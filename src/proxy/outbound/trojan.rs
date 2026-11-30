@@ -1,0 +1,293 @@
+use crate::common::stream::BoxedStream;
+use crate::common::{Metadata, TargetAddr};
+use crate::config::ProxyConfig;
+use crate::dns::DnsResolver;
+use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+use crate::transport::{dial_stream_transport, StreamTransportOptions};
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use bytes::{BufMut, BytesMut};
+use sha2::{Digest, Sha224};
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::Mutex;
+
+/// Coalesces the Trojan request header with the first client payload write into a single TLS record,
+/// while still flushing the header immediately if `poll_read` runs first (server-speaks-first protocols).
+pub struct TrojanStream {
+    inner: BoxedStream,
+    pending_req_header: BytesMut,
+    write_buf: BytesMut,
+    header_flush_by_read: bool,
+}
+
+impl TrojanStream {
+    pub fn new(inner: BoxedStream, req_header: BytesMut) -> Self {
+        Self {
+            inner,
+            pending_req_header: req_header,
+            write_buf: BytesMut::new(),
+            header_flush_by_read: false,
+        }
+    }
+
+    fn flush_pending_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if !self.pending_req_header.is_empty() {
+            self.write_buf.extend_from_slice(&self.pending_req_header.split());
+        }
+        while !self.write_buf.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(0)) => {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "trojan write zero"))
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = self.write_buf.split_to(n);
+                }
+            }
+        }
+        let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        Ok(())
+    }
+}
+
+impl AsyncRead for TrojanStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.pending_req_header.is_empty() {
+            this.header_flush_by_read = true;
+        }
+        if this.header_flush_by_read {
+            this.flush_pending_write_nonblocking(cx)?;
+            if this.pending_req_header.is_empty() && this.write_buf.is_empty() {
+                this.header_flush_by_read = false;
+            }
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrojanStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.header_flush_by_read = false;
+        while !this.write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "trojan write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.write_buf.split_to(n);
+                }
+            }
+        }
+
+        if !this.pending_req_header.is_empty() {
+            let take = buf.len().min(16 * 1024);
+            this.write_buf.reserve(this.pending_req_header.len() + take);
+            this.write_buf.extend_from_slice(&this.pending_req_header.split());
+            this.write_buf.extend_from_slice(&buf[..take]);
+            while !this.write_buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(n)) => {
+                        let _ = this.write_buf.split_to(n);
+                    }
+                }
+            }
+            return Poll::Ready(Ok(take));
+        }
+
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.pending_req_header.is_empty() {
+            this.write_buf.extend_from_slice(&this.pending_req_header.split());
+        }
+        while !this.write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "trojan flush zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.write_buf.split_to(n);
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+pub struct TrojanOutbound {
+    name: String,
+    server: String,
+    port: u16,
+    password_hash: [u8; 56],
+    transport: StreamTransportOptions,
+    udp: bool,
+    dns: Arc<DnsResolver>,
+    history: DelayHistory,
+}
+
+impl TrojanOutbound {
+    pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Arc<Self> {
+        let pw = cfg.password.as_deref().unwrap_or("");
+        let digest = Sha224::digest(pw.as_bytes());
+        let hex_str = hex::encode(digest);
+        let mut password_hash = [0u8; 56];
+        password_hash.copy_from_slice(&hex_str.as_bytes()[..56]);
+
+        let force_tls = cfg.tls.unwrap_or(true);
+        let transport = StreamTransportOptions::from_proxy(cfg, force_tls);
+        Arc::new(Self {
+            name: cfg.name.clone(),
+            server: cfg.server.clone(),
+            port: cfg.port,
+            password_hash,
+            transport,
+            udp: cfg.udp.unwrap_or(true),
+            dns,
+            history: DelayHistory::default(),
+        })
+    }
+
+    fn build_header(&self, cmd: u8, target: &TargetAddr) -> Result<BytesMut> {
+        let mut buf = BytesMut::with_capacity(96);
+        buf.put_slice(&self.password_hash);
+        buf.put_slice(b"\r\n");
+        buf.put_u8(cmd);
+        target.write_socks5(&mut buf)?;
+        buf.put_slice(b"\r\n");
+        Ok(buf)
+    }
+}
+
+struct TrojanUdpRelay {
+    reader: Mutex<tokio::io::ReadHalf<BoxedStream>>,
+    writer: Mutex<tokio::io::WriteHalf<BoxedStream>>,
+}
+
+#[async_trait]
+impl PacketRelay for TrojanUdpRelay {
+    async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        let mut pkt = BytesMut::with_capacity(64 + data.len());
+        target.write_socks5(&mut pkt)?;
+        pkt.put_u16(data.len() as u16);
+        pkt.put_slice(b"\r\n");
+        pkt.put_slice(data);
+        let mut w = self.writer.lock().await;
+        w.write_all(&pkt).await?;
+        w.flush().await?;
+        Ok(data.len())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
+        let mut r = self.reader.lock().await;
+        let addr = TargetAddr::read_socks5(&mut *r).await?;
+        let len = r.read_u16().await? as usize;
+        let mut crlf = [0u8; 2];
+        r.read_exact(&mut crlf).await?;
+        let mut payload = vec![0u8; len];
+        r.read_exact(&mut payload).await?;
+        let copy_len = len.min(buf.len());
+        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+        Ok((copy_len, addr))
+    }
+}
+
+#[async_trait]
+impl OutboundHandler for TrojanOutbound {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn proto_type(&self) -> &str {
+        "Trojan"
+    }
+
+    fn support_udp(&self) -> bool {
+        self.udp
+    }
+
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
+        let stream = dial_stream_transport(
+            &self.dns,
+            &self.server,
+            self.port,
+            &self.transport,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let hdr = self.build_header(0x01, &meta.target_addr())?;
+        Ok(DialedTcp {
+            stream: Box::new(TrojanStream::new(stream, hdr)),
+            chain: vec![self.name.clone()],
+            needs_handshake_on_first_write: true,
+        })
+    }
+
+    async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
+        if !self.udp {
+            bail!("UDP disabled on Trojan outbound '{}'", self.name);
+        }
+        let mut stream = dial_stream_transport(
+            &self.dns,
+            &self.server,
+            self.port,
+            &self.transport,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let hdr = self.build_header(0x03, &meta.target_addr())?;
+        stream.write_all(&hdr).await?;
+        stream.flush().await?;
+        let (r, w) = tokio::io::split(stream);
+        Ok(DialedUdp::simple(
+            Arc::new(TrojanUdpRelay {
+                reader: Mutex::new(r),
+                writer: Mutex::new(w),
+            }),
+            &self.name,
+        ))
+    }
+}

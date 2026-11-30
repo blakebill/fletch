@@ -1,0 +1,122 @@
+use crate::common::stream::BoxedStream;
+use crate::dns::DnsResolver;
+use crate::transport::tcp::dial_direct_tcp;
+use crate::transport::tls::{connect_tls, TlsOptions};
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::header::{HeaderValue, HOST, LOCATION, USER_AGENT};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use std::sync::Arc;
+use std::time::Duration;
+use url::Url;
+
+const MAX_REDIRECTS: usize = 5;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Duration) -> Result<Vec<u8>> {
+    let mut current = Url::parse(url_str.trim()).with_context(|| format!("invalid provider url: {url_str}"))?;
+    for _ in 0..=MAX_REDIRECTS {
+        let scheme = current.scheme().to_ascii_lowercase();
+        let is_tls = match scheme.as_str() {
+            "https" => true,
+            "http" => false,
+            other => bail!("unsupported provider URL scheme: {other}"),
+        };
+        let host = current
+            .host_str()
+            .ok_or_else(|| anyhow!("provider URL missing host"))?
+            .to_string();
+        let port = current.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
+        let mut path_and_query = current.path().to_string();
+        if path_and_query.is_empty() {
+            path_and_query.push('/');
+        }
+        if let Some(q) = current.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+
+        let host_header = if (is_tls && port == 443) || (!is_tls && port == 80) {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+
+        let mut last_err = anyhow!("provider HTTP fetch failed");
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            let attempt_res = tokio::time::timeout(timeout, async {
+                let tcp = dial_direct_tcp(dns, &host, None, port, true, timeout).await?;
+                let stream: BoxedStream = if is_tls {
+                    let tls_opts = TlsOptions {
+                        sni: host.clone(),
+                        alpn: vec!["http/1.1".to_string()],
+                        skip_cert_verify: false,
+                    };
+                    Box::new(connect_tls(tcp, &tls_opts, timeout).await?)
+                } else {
+                    Box::new(tcp)
+                };
+
+                let io = TokioIo::new(stream);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&path_and_query)
+                    .header(HOST, HeaderValue::from_str(&host_header)?)
+                    .header(
+                        USER_AGENT,
+                        HeaderValue::from_str(&format!("Fletch/{}", crate::cli::FLETCH_VERSION))?,
+                    )
+                    .body(Empty::<Bytes>::new())?;
+
+                let resp = sender.send_request(req).await?;
+                let status = resp.status();
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let body = resp.into_body().collect().await?.to_bytes();
+                if body.len() > MAX_BODY_BYTES {
+                    bail!("provider response exceeds maximum size ({} bytes)", MAX_BODY_BYTES);
+                }
+                Ok::<_, anyhow::Error>((status, loc, body.to_vec()))
+            })
+            .await
+            .map_err(|_| anyhow!("provider HTTP fetch timed out"))
+            .and_then(|r| r);
+
+            match attempt_res {
+                Ok(ok) => {
+                    resp_opt = Some(ok);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                }
+            }
+        }
+        let (status, location, body) = resp_opt.ok_or(last_err)?;
+        if status.is_redirection() {
+            if let Some(loc) = location {
+                current = current.join(&loc)?;
+                continue;
+            }
+        }
+        if !status.is_success() {
+            bail!("provider HTTP fetch returned status {}", status.as_u16());
+        }
+        return Ok(body);
+    }
+    bail!("provider HTTP fetch exceeded redirect limit")
+}

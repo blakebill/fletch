@@ -1,0 +1,24 @@
+pub mod cli;
+pub mod common;
+pub mod config;
+pub mod dns;
+pub mod feedback;
+pub mod geodata;
+pub mod hub;
+pub mod inbound;
+pub mod log_store;
+pub mod provider;
+pub mod proxy;
+pub mod rules;
+pub mod sniffer;
+pub mod transport;
+pub mod tunnel;
+
+use std::sync::Once;
+
+pub fn init_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
