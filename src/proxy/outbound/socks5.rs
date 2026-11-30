@@ -1,7 +1,7 @@
 use crate::common::stream::BoxedStream;
 use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
-use crate::dns::{create_physical_udp_socket, DnsResolver};
+use crate::dns::{create_udp_socket_for_ip, DnsResolver};
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
 use crate::transport::tcp::dial_proxy_tcp;
 use crate::transport::tls::{connect_tls, TlsOptions};
@@ -80,9 +80,10 @@ impl Socks5Outbound {
 }
 
 struct Socks5UdpRelay {
-    _ctrl: tokio::sync::Mutex<tokio::net::TcpStream>,
+    ctrl: tokio::sync::Mutex<tokio::net::TcpStream>,
     udp: UdpSocket,
     relay_addr: SocketAddr,
+    recv_buf: tokio::sync::Mutex<Vec<u8>>,
 }
 
 #[async_trait]
@@ -97,16 +98,36 @@ impl PacketRelay for Socks5UdpRelay {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
-        let mut raw = vec![0u8; 65535];
-        let (n, _) = self.udp.recv_from(&mut raw).await?;
-        if n < 4 {
-            bail!("truncated SOCKS5 UDP packet");
+        let mut raw = self.recv_buf.lock().await;
+        if raw.is_empty() {
+            raw.resize(65535, 0);
         }
-        let (addr, consumed) = TargetAddr::parse_socks5_slice(&raw[3..n])?;
-        let payload = &raw[3 + consumed..n];
-        let copy_len = payload.len().min(buf.len());
-        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-        Ok((copy_len, addr))
+        let mut ctrl = self.ctrl.lock().await;
+        let mut ctrl_scratch = [0u8; 16];
+        loop {
+            let (n, src) = tokio::select! {
+                res = self.udp.recv_from(&mut raw) => res?,
+                cres = ctrl.read(&mut ctrl_scratch) => {
+                    match cres {
+                        Ok(0) | Err(_) => bail!("SOCKS5 UDP control TCP connection closed"),
+                        Ok(_) => continue,
+                    }
+                }
+            };
+            if src != self.relay_addr {
+                continue;
+            }
+            if n < 4 || raw[2] != 0x00 {
+                continue;
+            }
+            let Ok((addr, consumed)) = TargetAddr::parse_socks5_slice(&raw[3..n]) else {
+                continue;
+            };
+            let payload = &raw[3 + consumed..n];
+            let copy_len = payload.len().min(buf.len());
+            buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+            return Ok((copy_len, addr));
+        }
     }
 }
 
@@ -132,18 +153,24 @@ impl OutboundHandler for Socks5Outbound {
         let mut stream =
             dial_proxy_tcp(&self.dns, &self.server, self.port, true, Duration::from_secs(8))
                 .await?;
-        self.handshake_auth(&mut stream).await?;
-        let mut req = BytesMut::with_capacity(64);
-        req.put_slice(&[0x05, 0x01, 0x00]);
-        meta.target_addr().write_socks5(&mut req)?;
-        stream.write_all(&req).await?;
+        let target = meta.target_addr();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            self.handshake_auth(&mut stream).await?;
+            let mut req = BytesMut::with_capacity(64);
+            req.put_slice(&[0x05, 0x01, 0x00]);
+            target.write_socks5(&mut req)?;
+            stream.write_all(&req).await?;
 
-        let mut head = [0u8; 3];
-        stream.read_exact(&mut head).await?;
-        if head[0] != 0x05 || head[1] != 0x00 {
-            bail!("SOCKS5 CONNECT failed with code 0x{:02x}", head[1]);
-        }
-        let _bound = TargetAddr::read_socks5(&mut stream).await?;
+            let mut head = [0u8; 3];
+            stream.read_exact(&mut head).await?;
+            if head[0] != 0x05 || head[1] != 0x00 {
+                bail!("SOCKS5 CONNECT failed with code 0x{:02x}", head[1]);
+            }
+            let _bound = TargetAddr::read_socks5(&mut stream).await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow!("SOCKS5 TCP handshake timeout"))??;
         Ok(DialedTcp::simple(Box::new(stream), &self.name))
     }
 
@@ -155,17 +182,21 @@ impl OutboundHandler for Socks5Outbound {
             dial_proxy_tcp(&self.dns, &self.server, self.port, true, Duration::from_secs(8))
                 .await?;
         let peer_ip = stream.peer_addr()?.ip();
-        self.handshake_auth(&mut stream).await?;
-        stream
-            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
+        let bound = tokio::time::timeout(Duration::from_secs(8), async {
+            self.handshake_auth(&mut stream).await?;
+            stream
+                .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
 
-        let mut head = [0u8; 3];
-        stream.read_exact(&mut head).await?;
-        if head[0] != 0x05 || head[1] != 0x00 {
-            bail!("SOCKS5 UDP ASSOCIATE failed with code 0x{:02x}", head[1]);
-        }
-        let bound = TargetAddr::read_socks5(&mut stream).await?;
+            let mut head = [0u8; 3];
+            stream.read_exact(&mut head).await?;
+            if head[0] != 0x05 || head[1] != 0x00 {
+                bail!("SOCKS5 UDP ASSOCIATE failed with code 0x{:02x}", head[1]);
+            }
+            TargetAddr::read_socks5(&mut stream).await
+        })
+        .await
+        .map_err(|_| anyhow!("SOCKS5 UDP ASSOCIATE handshake timeout"))??;
         let relay_addr = match bound {
             TargetAddr::Ip(mut sa) => {
                 if sa.ip().is_unspecified() {
@@ -178,12 +209,13 @@ impl OutboundHandler for Socks5Outbound {
                 SocketAddr::new(*ips.first().ok_or_else(|| anyhow!("no UDP relay IP"))?, p)
             }
         };
-        let udp = create_physical_udp_socket(relay_addr.is_ipv6())?;
+        let udp = create_udp_socket_for_ip(relay_addr.is_ipv6(), relay_addr.ip().is_loopback())?;
         Ok(DialedUdp::simple(
             Arc::new(Socks5UdpRelay {
-                _ctrl: tokio::sync::Mutex::new(stream),
+                ctrl: tokio::sync::Mutex::new(stream),
                 udp,
                 relay_addr,
+                recv_buf: tokio::sync::Mutex::new(Vec::new()),
             }),
             &self.name,
         ))
@@ -260,29 +292,38 @@ impl OutboundHandler for HttpOutbound {
             req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
         }
         req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n");
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
 
-        let mut header = Vec::with_capacity(256);
-        let mut b = [0u8; 1];
-        while header.len() < 8192 {
-            let n = stream.read(&mut b).await?;
-            if n == 0 {
-                bail!("EOF waiting for HTTP CONNECT response");
+            let mut header = Vec::with_capacity(256);
+            let mut b = [0u8; 1];
+            while header.len() < 8192 {
+                let n = stream.read(&mut b).await?;
+                if n == 0 {
+                    bail!("EOF waiting for HTTP CONNECT response");
+                }
+                header.push(b[0]);
+                if header.ends_with(b"\r\n\r\n") {
+                    break;
+                }
             }
-            header.push(b[0]);
-            if header.ends_with(b"\r\n\r\n") {
-                break;
+            if !header.ends_with(b"\r\n\r\n") {
+                bail!("HTTP CONNECT response header exceeded 8192 bytes");
             }
-        }
-        let line = std::str::from_utf8(&header)
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
-        if !line.contains(" 200") {
-            bail!("HTTP CONNECT rejected: {line}");
-        }
+            let line = std::str::from_utf8(&header)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            let status_code = line.split_whitespace().nth(1).unwrap_or("");
+            if !line.starts_with("HTTP/") || status_code != "200" {
+                bail!("HTTP CONNECT rejected: {line}");
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow!("HTTP CONNECT handshake timeout"))??;
         Ok(DialedTcp::simple(stream, &self.name))
     }
 

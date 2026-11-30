@@ -182,8 +182,24 @@ pub async fn dial_stream_transport(
                 .cloned()
                 .unwrap_or_else(|| opts.sni.clone());
             let http_stream =
-                h2::connect_http_upgrade(stream, &opts.http_method, &host, &opts.http_path).await?;
+                h2::HttpObfsStream::new(stream, &opts.http_method, &host, &opts.http_path);
             Ok(Box::new(http_stream))
+        }
+        "httpupgrade" => {
+            let host = opts
+                .http_hosts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| opts.sni.clone());
+            let http_stream = h2::connect_http_upgrade(
+                stream,
+                &opts.http_method,
+                &host,
+                &opts.http_path,
+                timeout,
+            )
+            .await?;
+            Ok(http_stream)
         }
         _ => Ok(stream),
     }

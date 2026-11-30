@@ -252,29 +252,52 @@ impl GeoDatabase {
     /// Compiles `geoip.dat` + `geosite.dat` in `workdir` into `fletch.fgd` (or `output`)
     /// and hot-mounts the memory-mapped `.fgd v2` image while clearing legacy heap caches
     /// and releasing any previously mapped `country.mmdb` view.
+    /// Compiles into a staging file first so compilation errors NEVER destroy an active `fletch.fgd`.
     pub fn compile_and_activate_fgd(&self, output: Option<&Path>) -> Result<FgdCompileStats> {
         let out_path = output
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.fgd_path.clone());
         let replacing_active = out_path == self.fgd_path;
-        if replacing_active {
-            // Release Windows file mapping handle before overwriting `fletch.fgd`
-            self.fgd.write().take();
+        if !replacing_active {
+            return compile_fgd_from_dat(&self.geoip_path, &self.geosite_path, &out_path);
         }
 
-        let stats = compile_fgd_from_dat(&self.geoip_path, &self.geosite_path, &out_path)?;
+        let stage_path = out_path.with_extension("fgd.stage");
+        let mut stats = compile_fgd_from_dat(&self.geoip_path, &self.geosite_path, &stage_path)?;
+        // Verify staged file parses cleanly before touching the live mapping.
+        let staged_bytes = std::fs::read(&stage_path)?;
+        let _ = FgdFile::from_bytes(staged_bytes.clone())?;
 
-        if replacing_active {
-            let mapped = Arc::new(FgdFile::open_mmap(&out_path)?);
-            let has_geoip = mapped.geoip_count() > 0;
-            let new_gen = self.next_fgd_gen.fetch_add(1, Ordering::AcqRel);
-            *self.fgd.write() = Some((new_gen, mapped));
-            self.geosite_cache.write().clear();
-            self.geoip_cache.write().clear();
-            if has_geoip {
-                *self.country_mmdb.write() = LazyMmdbState::Unloaded;
+        // Hold write lock across Windows mmap release + rename + remap so concurrent lookups
+        // never lose GeoData mid-swap.
+        let mut fgd_guard = self.fgd.write();
+        let old = fgd_guard.take();
+        drop(old);
+
+        if out_path.exists() {
+            let _ = std::fs::remove_file(&out_path);
+        }
+        let mapped = match std::fs::rename(&stage_path, &out_path)
+            .ok()
+            .and_then(|_| FgdFile::open_mmap(&out_path).ok())
+        {
+            Some(m) => Arc::new(m),
+            None => {
+                let _ = std::fs::remove_file(&stage_path);
+                Arc::new(FgdFile::from_bytes(staged_bytes)?)
             }
+        };
+        let has_geoip = mapped.geoip_count() > 0;
+        let new_gen = self.next_fgd_gen.fetch_add(1, Ordering::AcqRel);
+        *fgd_guard = Some((new_gen, mapped));
+        drop(fgd_guard);
+
+        self.geosite_cache.write().clear();
+        self.geoip_cache.write().clear();
+        if has_geoip {
+            *self.country_mmdb.write() = LazyMmdbState::Unloaded;
         }
+        stats.output_path = out_path.to_string_lossy().into_owned();
         Ok(stats)
     }
 
@@ -599,11 +622,15 @@ fn items_to_geosite_v2_input(
     out
 }
 
+const MAX_GEODATA_ENTRY_LEN: u64 = 64 * 1024 * 1024;
+const MAX_GEODATA_CODE_LEN: u64 = 1024;
+
 fn for_each_geodata_entry<F>(path: &Path, mut cb: F) -> Result<()>
 where
     F: FnMut(&str, &[u8]) -> Result<()>,
 {
     let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     loop {
         let mut tag = [0u8; 1];
@@ -614,6 +641,13 @@ where
             bail!("invalid geodata top-level tag 0x{:02x}", tag[0]);
         }
         let (entry_len, _) = read_varint_reader(&mut reader)?;
+        let pos_now = reader.stream_position()?;
+        let remaining = file_len.saturating_sub(pos_now);
+        if entry_len > MAX_GEODATA_ENTRY_LEN || entry_len > remaining {
+            bail!(
+                "geodata entry length {entry_len} exceeds bounds (remaining={remaining}, max={MAX_GEODATA_ENTRY_LEN})"
+            );
+        }
         let mut raw = vec![0u8; entry_len as usize];
         reader.read_exact(&mut raw)?;
         if let Some(code) = extract_entry_code(&raw)? {
@@ -623,6 +657,19 @@ where
     Ok(())
 }
 
+fn checked_pb_slice<'a>(buf: &'a [u8], pos: &mut usize, len_u64: u64, what: &str) -> Result<&'a [u8]> {
+    let len = usize::try_from(len_u64).map_err(|_| anyhow::anyhow!("{what} length overflow"))?;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| anyhow::anyhow!("{what} offset overflow"))?;
+    if end > buf.len() {
+        bail!("truncated {what}");
+    }
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
 fn extract_entry_code(buf: &[u8]) -> Result<Option<String>> {
     let mut pos = 0;
     while pos < buf.len() {
@@ -630,13 +677,9 @@ fn extract_entry_code(buf: &[u8]) -> Result<Option<String>> {
         let field_num = tag >> 3;
         let wire_type = tag & 0x07;
         if field_num == 1 && wire_type == 2 {
-            let len = read_varint_slice(buf, &mut pos)? as usize;
-            if pos + len > buf.len() {
-                bail!("truncated geodata code");
-            }
-            return Ok(Some(
-                String::from_utf8_lossy(&buf[pos..pos + len]).into_owned(),
-            ));
+            let len = read_varint_slice(buf, &mut pos)?;
+            let slice = checked_pb_slice(buf, &mut pos, len, "geodata code")?;
+            return Ok(Some(String::from_utf8_lossy(slice).into_owned()));
         }
         skip_pb_field(buf, &mut pos, wire_type)?;
     }
@@ -690,23 +733,26 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<()> {
             let _ = read_varint_slice(buf, pos)?;
         }
         1 => {
-            if *pos + 8 > buf.len() {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| anyhow::anyhow!("64-bit field offset overflow"))?;
+            if end > buf.len() {
                 bail!("truncated 64-bit field");
             }
-            *pos += 8;
+            *pos = end;
         }
         2 => {
-            let len = read_varint_slice(buf, pos)? as usize;
-            if *pos + len > buf.len() {
-                bail!("truncated length-delimited field");
-            }
-            *pos += len;
+            let len = read_varint_slice(buf, pos)?;
+            let _ = checked_pb_slice(buf, pos, len, "length-delimited field")?;
         }
         5 => {
-            if *pos + 4 > buf.len() {
+            let end = pos
+                .checked_add(4)
+                .ok_or_else(|| anyhow::anyhow!("32-bit field offset overflow"))?;
+            if end > buf.len() {
                 bail!("truncated 32-bit field");
             }
-            *pos += 4;
+            *pos = end;
         }
         other => bail!("unsupported protobuf wire type {other}"),
     }
@@ -717,6 +763,7 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<()> {
 /// the exact serialized bytes of the entry matching `code` without loading the full file.
 pub fn emit_geodata_entry(path: &Path, code: &str) -> Result<Vec<u8>> {
     let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(16 * 1024, file);
     loop {
         let mut tag = [0u8; 1];
@@ -728,23 +775,81 @@ pub fn emit_geodata_entry(path: &Path, code: &str) -> Result<Vec<u8>> {
         }
         let (entry_len, _) = read_varint_reader(&mut reader)?;
         let entry_start = reader.stream_position()?;
+        let Some(entry_end) = entry_start.checked_add(entry_len) else {
+            bail!("geodata entry offset overflow");
+        };
+        if entry_len > MAX_GEODATA_ENTRY_LEN || entry_end > file_len {
+            bail!("geodata entry length {entry_len} exceeds file size {file_len}");
+        }
 
-        let mut field_tag = [0u8; 1];
-        reader.read_exact(&mut field_tag)?;
-        if field_tag[0] == 0x0a {
-            let (name_len, _) = read_varint_reader(&mut reader)?;
-            let mut name_bytes = vec![0u8; name_len as usize];
-            reader.read_exact(&mut name_bytes)?;
-            let name = String::from_utf8_lossy(&name_bytes);
-            if name.eq_ignore_ascii_case(code) {
-                reader.seek(SeekFrom::Start(entry_start))?;
-                let mut result = vec![0u8; entry_len as usize];
-                reader.read_exact(&mut result)?;
-                return Ok(result);
+        // Scan protobuf fields within `[entry_start, entry_end)` to locate field 1 (`code`)
+        // even if field 1 is not the very first field in the serialized message.
+        let mut matched = false;
+        while reader.stream_position()? < entry_end {
+            let (ftag, _) = read_varint_reader(&mut reader)?;
+            let field_num = ftag >> 3;
+            let wire_type = ftag & 0x07;
+            if field_num == 1 && wire_type == 2 {
+                let (name_len, _) = read_varint_reader(&mut reader)?;
+                let pos_now = reader.stream_position()?;
+                if name_len > MAX_GEODATA_CODE_LEN
+                    || pos_now.checked_add(name_len).map(|e| e > entry_end).unwrap_or(true)
+                {
+                    bail!("geodata entry code length {name_len} out of bounds");
+                }
+                let mut name_bytes = vec![0u8; name_len as usize];
+                reader.read_exact(&mut name_bytes)?;
+                let name = String::from_utf8_lossy(&name_bytes);
+                matched = name.eq_ignore_ascii_case(code);
+                break;
+            }
+            match wire_type {
+                0 => {
+                    let _ = read_varint_reader(&mut reader)?;
+                }
+                1 => {
+                    let next = reader
+                        .stream_position()?
+                        .checked_add(8)
+                        .ok_or_else(|| anyhow::anyhow!("geodata seek overflow"))?;
+                    if next > entry_end {
+                        bail!("truncated 64-bit geodata field");
+                    }
+                    reader.seek(SeekFrom::Start(next))?;
+                }
+                2 => {
+                    let (slen, _) = read_varint_reader(&mut reader)?;
+                    let next = reader
+                        .stream_position()?
+                        .checked_add(slen)
+                        .ok_or_else(|| anyhow::anyhow!("geodata seek overflow"))?;
+                    if next > entry_end {
+                        bail!("truncated length-delimited geodata field");
+                    }
+                    reader.seek(SeekFrom::Start(next))?;
+                }
+                5 => {
+                    let next = reader
+                        .stream_position()?
+                        .checked_add(4)
+                        .ok_or_else(|| anyhow::anyhow!("geodata seek overflow"))?;
+                    if next > entry_end {
+                        bail!("truncated 32-bit geodata field");
+                    }
+                    reader.seek(SeekFrom::Start(next))?;
+                }
+                other => bail!("unsupported protobuf wire type {other} in geodata"),
             }
         }
 
-        reader.seek(SeekFrom::Start(entry_start + entry_len))?;
+        if matched {
+            reader.seek(SeekFrom::Start(entry_start))?;
+            let mut result = vec![0u8; entry_len as usize];
+            reader.read_exact(&mut result)?;
+            return Ok(result);
+        }
+
+        reader.seek(SeekFrom::Start(entry_end))?;
     }
 }
 
@@ -758,15 +863,11 @@ fn decode_geoip_to_fgd_input(buf: &[u8]) -> Result<FgdGeoIpInput> {
         let wire_type = tag & 0x07;
         match (field_num, wire_type) {
             (2, 2) => {
-                let len = read_varint_slice(buf, &mut pos)? as usize;
-                let end = pos + len;
-                if end > buf.len() {
-                    bail!("truncated CIDR message");
-                }
-                if let Some(net) = decode_cidr(&buf[pos..end])? {
+                let len = read_varint_slice(buf, &mut pos)?;
+                let slice = checked_pb_slice(buf, &mut pos, len, "CIDR message")?;
+                if let Some(net) = decode_cidr(slice)? {
                     cidrs.push(net);
                 }
-                pos = end;
             }
             (3, 0) => {
                 reverse_match = read_varint_slice(buf, &mut pos)? != 0;
@@ -796,12 +897,8 @@ fn decode_cidr(buf: &[u8]) -> Result<Option<IpNet>> {
         let wire_type = tag & 0x07;
         match (field_num, wire_type) {
             (1, 2) => {
-                let len = read_varint_slice(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
-                    bail!("truncated CIDR ip bytes");
-                }
-                ip_bytes = &buf[pos..pos + len];
-                pos += len;
+                let len = read_varint_slice(buf, &mut pos)?;
+                ip_bytes = checked_pb_slice(buf, &mut pos, len, "CIDR ip bytes")?;
             }
             (2, 0) => {
                 prefix = read_varint_slice(buf, &mut pos)? as u8;
@@ -840,18 +937,14 @@ fn parse_geosite_items(buf: &[u8]) -> Result<(Vec<ParsedDomainItem>, BTreeSet<St
         let wire_type = tag & 0x07;
         match (field_num, wire_type) {
             (2, 2) => {
-                let len = read_varint_slice(buf, &mut pos)? as usize;
-                let end = pos + len;
-                if end > buf.len() {
-                    bail!("truncated Domain message");
-                }
-                if let Some(item) = decode_domain_item(&buf[pos..end])? {
+                let len = read_varint_slice(buf, &mut pos)?;
+                let slice = checked_pb_slice(buf, &mut pos, len, "Domain message")?;
+                if let Some(item) = decode_domain_item(slice)? {
                     for a in &item.attrs {
                         distinct_attrs.insert(a.clone());
                     }
                     items.push(item);
                 }
-                pos = end;
             }
             _ => skip_pb_field(buf, &mut pos, wire_type)?,
         }
@@ -910,23 +1003,16 @@ fn decode_domain_item(buf: &[u8]) -> Result<Option<ParsedDomainItem>> {
                 dtype = read_varint_slice(buf, &mut pos)?;
             }
             (2, 2) => {
-                let len = read_varint_slice(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
-                    bail!("truncated domain value");
-                }
-                value = String::from_utf8_lossy(&buf[pos..pos + len]).to_ascii_lowercase();
-                pos += len;
+                let len = read_varint_slice(buf, &mut pos)?;
+                let slice = checked_pb_slice(buf, &mut pos, len, "domain value")?;
+                value = String::from_utf8_lossy(slice).to_ascii_lowercase();
             }
             (3, 2) => {
-                let len = read_varint_slice(buf, &mut pos)? as usize;
-                let end = pos + len;
-                if end > buf.len() {
-                    bail!("truncated attribute message");
-                }
-                if let Some(k) = decode_attr_key(&buf[pos..end])? {
+                let len = read_varint_slice(buf, &mut pos)?;
+                let slice = checked_pb_slice(buf, &mut pos, len, "attribute message")?;
+                if let Some(k) = decode_attr_key(slice)? {
                     attrs.push(k);
                 }
-                pos = end;
             }
             _ => skip_pb_field(buf, &mut pos, wire_type)?,
         }
@@ -948,13 +1034,9 @@ fn decode_attr_key(buf: &[u8]) -> Result<Option<String>> {
         let field_num = tag >> 3;
         let wire_type = tag & 0x07;
         if field_num == 1 && wire_type == 2 {
-            let len = read_varint_slice(buf, &mut pos)? as usize;
-            if pos + len > buf.len() {
-                bail!("truncated attr key");
-            }
-            return Ok(Some(
-                String::from_utf8_lossy(&buf[pos..pos + len]).to_ascii_lowercase(),
-            ));
+            let len = read_varint_slice(buf, &mut pos)?;
+            let slice = checked_pb_slice(buf, &mut pos, len, "attr key")?;
+            return Ok(Some(String::from_utf8_lossy(slice).to_ascii_lowercase()));
         }
         skip_pb_field(buf, &mut pos, wire_type)?;
     }

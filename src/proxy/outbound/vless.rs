@@ -44,13 +44,13 @@ impl VlessStream {
         }
     }
 
-    fn flush_pending_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+    fn flush_pending_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         if !self.pending_req_header.is_empty() {
             self.write_buf.extend_from_slice(&self.pending_req_header.split());
         }
         while !self.write_buf.is_empty() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
-                Poll::Pending => return Ok(()),
+                Poll::Pending => return Ok(false),
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Ready(Ok(0)) => {
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "vless write zero"))
@@ -60,8 +60,11 @@ impl VlessStream {
                 }
             }
         }
-        let _ = Pin::new(&mut self.inner).poll_flush(cx);
-        Ok(())
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(())) => Ok(true),
+        }
     }
 }
 
@@ -78,8 +81,7 @@ impl AsyncRead for VlessStream {
             this.header_flush_by_read = true;
         }
         if this.header_flush_by_read {
-            this.flush_pending_write_nonblocking(cx)?;
-            if this.pending_req_header.is_empty() && this.write_buf.is_empty() {
+            if this.flush_pending_write_nonblocking(cx)? {
                 this.header_flush_by_read = false;
             }
         }
@@ -221,7 +223,17 @@ struct VlessUdpRelay {
 
 #[async_trait]
 impl PacketRelay for VlessUdpRelay {
-    async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> Result<usize> {
+    async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        if target != &self.fixed_target {
+            bail!(
+                "VLESS UDP relay is bound to single target {}, cannot send to {}",
+                self.fixed_target,
+                target
+            );
+        }
+        if data.len() > u16::MAX as usize {
+            bail!("VLESS UDP datagram too large: {} bytes", data.len());
+        }
         let mut pkt = BytesMut::with_capacity(2 + data.len());
         pkt.put_u16(data.len() as u16);
         pkt.put_slice(data);

@@ -1,17 +1,33 @@
 use crate::common::stream::BoxedStream;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Method, Request};
+use parking_lot::Mutex;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+const MAX_GRPC_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+fn format_uri_host(host: &str) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') && h.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{h}]")
+    } else {
+        h.to_string()
+    }
+}
+
 /// Bidirectional byte stream over an HTTP/2 request/response body pair (`h2-opts`).
+/// Resolves HTTP/2 response headers lazily on first read so servers that wait for the inner
+/// proxy handshake before sending response headers never deadlock.
 pub struct H2ByteStream {
     send: h2::SendStream<Bytes>,
-    recv: h2::RecvStream,
+    resp_fut: Option<Mutex<h2::client::ResponseFuture>>,
+    recv: Option<h2::RecvStream>,
     read_buf: BytesMut,
 }
 
@@ -21,60 +37,85 @@ pub async fn connect_h2(
     path: &str,
     timeout: Duration,
 ) -> Result<H2ByteStream> {
-    let (mut client, conn) = tokio::time::timeout(timeout, h2::client::handshake(stream))
+    let (client, conn) = tokio::time::timeout(timeout, h2::client::handshake(stream))
         .await
         .map_err(|_| anyhow!("HTTP/2 handshake timeout"))??;
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    let mut client = tokio::time::timeout(timeout, client.ready())
+        .await
+        .map_err(|_| anyhow!("HTTP/2 ready timeout"))??;
 
     let clean_path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
+    let authority = format_uri_host(host);
     let req = Request::builder()
         .method(Method::PUT)
-        .uri(format!("https://{host}{clean_path}"))
-        .header("host", host)
+        .uri(format!("https://{authority}{clean_path}"))
+        .header("host", &authority)
         .body(())?;
 
     let (resp_fut, send) = client.send_request(req, false)?;
-    let resp = tokio::time::timeout(timeout, resp_fut)
-        .await
-        .map_err(|_| anyhow!("HTTP/2 response headers timeout"))??;
-    let recv = resp.into_body();
     Ok(H2ByteStream {
         send,
-        recv,
+        resp_fut: Some(Mutex::new(resp_fut)),
+        recv: None,
         read_buf: BytesMut::with_capacity(8192),
     })
 }
 
 impl AsyncRead for H2ByteStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.read_buf.is_empty() {
-            let n = self.read_buf.len().min(buf.remaining());
-            buf.put_slice(&self.read_buf.split_to(n));
+        let this = self.get_mut();
+        if !this.read_buf.is_empty() {
+            let n = this.read_buf.len().min(buf.remaining());
+            buf.put_slice(&this.read_buf.split_to(n));
             return Poll::Ready(Ok(()));
         }
+        if this.recv.is_none() {
+            let Some(fut_lock) = this.resp_fut.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            match Pin::new(fut_lock.get_mut()).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.resp_fut = None;
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
+                }
+                Poll::Ready(Ok(resp)) => {
+                    this.resp_fut = None;
+                    if !resp.status().is_success() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!("HTTP/2 unexpected status {}", resp.status()),
+                        )));
+                    }
+                    this.recv = Some(resp.into_body());
+                }
+            }
+        }
+        let recv = this.recv.as_mut().unwrap();
         loop {
-            match self.recv.poll_data(cx) {
+            match recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Ok(chunk))) => {
-                    let _ = self.recv.flow_control().release_capacity(chunk.len());
+                    let _ = recv.flow_control().release_capacity(chunk.len());
                     if chunk.is_empty() {
                         continue;
                     }
                     let n = chunk.len().min(buf.remaining());
                     buf.put_slice(&chunk[..n]);
                     if n < chunk.len() {
-                        self.read_buf.extend_from_slice(&chunk[n..]);
+                        this.read_buf.extend_from_slice(&chunk[n..]);
                     }
                     return Poll::Ready(Ok(()));
                 }
@@ -106,6 +147,9 @@ impl AsyncWrite for H2ByteStream {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())))
             }
             Poll::Ready(Some(Ok(cap))) => {
+                if cap == 0 {
+                    return Poll::Pending;
+                }
                 let n = cap.min(buf.len());
                 self.send
                     .send_data(Bytes::copy_from_slice(&buf[..n]), false)
@@ -129,7 +173,8 @@ impl AsyncWrite for H2ByteStream {
 /// Wire chunk format: `[0x00][4B BE grpc_len][0x0a][protobuf varint payload_len][payload]`.
 pub struct GrpcGunStream {
     send: h2::SendStream<Bytes>,
-    recv: h2::RecvStream,
+    resp_fut: Option<Mutex<h2::client::ResponseFuture>>,
+    recv: Option<h2::RecvStream>,
     raw_in: BytesMut,
     decoded_out: BytesMut,
     pending_out: BytesMut,
@@ -141,36 +186,46 @@ pub async fn connect_grpc(
     service_name: &str,
     timeout: Duration,
 ) -> Result<GrpcGunStream> {
-    let (mut client, conn) = tokio::time::timeout(timeout, h2::client::handshake(stream))
+    let (client, conn) = tokio::time::timeout(timeout, h2::client::handshake(stream))
         .await
         .map_err(|_| anyhow!("gRPC HTTP/2 handshake timeout"))??;
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    let mut client = tokio::time::timeout(timeout, client.ready())
+        .await
+        .map_err(|_| anyhow!("gRPC HTTP/2 ready timeout"))??;
 
     let clean_svc = service_name.trim_matches('/');
     let path = format!("/{clean_svc}/Tun");
+    let authority = format_uri_host(host);
     let req = Request::builder()
         .method(Method::POST)
-        .uri(format!("https://{host}{path}"))
-        .header("host", host)
+        .uri(format!("https://{authority}{path}"))
+        .header("host", &authority)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .header("user-agent", "grpc-go/1.64.0")
         .body(())?;
 
     let (resp_fut, send) = client.send_request(req, false)?;
-    let resp = tokio::time::timeout(timeout, resp_fut)
-        .await
-        .map_err(|_| anyhow!("gRPC response headers timeout"))??;
-    let recv = resp.into_body();
     Ok(GrpcGunStream {
         send,
-        recv,
+        resp_fut: Some(Mutex::new(resp_fut)),
+        recv: None,
         raw_in: BytesMut::with_capacity(8192),
         decoded_out: BytesMut::with_capacity(8192),
         pending_out: BytesMut::new(),
     })
+}
+
+fn varint_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
 }
 
 fn encode_varint(mut n: usize, out: &mut BytesMut) {
@@ -191,82 +246,142 @@ fn decode_varint(buf: &[u8]) -> Option<(usize, usize)> {
     let mut val = 0usize;
     let mut shift = 0u32;
     for (i, &b) in buf.iter().enumerate() {
-        val |= ((b & 0x7f) as usize) << shift;
+        let part = ((b & 0x7f) as usize).checked_shl(shift)?;
+        val |= part;
         if (b & 0x80) == 0 {
             return Some((val, i + 1));
         }
         shift += 7;
-        if shift >= 64 {
+        if shift >= usize::BITS {
             return None;
         }
     }
     None
 }
 
+/// Decodes zero or more complete gRPC Gun frames from `raw_in` into `decoded_out`,
+/// rejecting oversized frames and checked-arithmetic overflows without panicking.
+pub fn decode_grpc_gun_frames(raw_in: &mut BytesMut, decoded_out: &mut BytesMut) -> io::Result<()> {
+    while raw_in.len() >= 5 {
+        if raw_in[0] != 0x00 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported gRPC compression flag 0x{:02x}", raw_in[0]),
+            ));
+        }
+        let grpc_len = u32::from_be_bytes([raw_in[1], raw_in[2], raw_in[3], raw_in[4]]) as usize;
+        if grpc_len > MAX_GRPC_FRAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gRPC frame length exceeds cap: {grpc_len}"),
+            ));
+        }
+        let Some(total_len) = 5usize.checked_add(grpc_len) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gRPC frame length overflow",
+            ));
+        };
+        if raw_in.len() < total_len {
+            break;
+        }
+        let frame = raw_in.split_to(total_len);
+        let body = &frame[5..];
+        if body.is_empty() {
+            continue;
+        }
+        if body[0] != 0x0a {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid gRPC Gun protobuf tag",
+            ));
+        }
+        let Some((plen, vlen)) = decode_varint(&body[1..]) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid gRPC Gun protobuf varint",
+            ));
+        };
+        let Some(start) = 1usize.checked_add(vlen) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gRPC Gun header offset overflow",
+            ));
+        };
+        let Some(end) = start.checked_add(plen) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gRPC Gun payload length overflow",
+            ));
+        };
+        if end > body.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated gRPC Gun payload",
+            ));
+        }
+        decoded_out.extend_from_slice(&body[start..end]);
+    }
+    Ok(())
+}
+
 impl GrpcGunStream {
     fn try_decode_frames(&mut self) -> io::Result<()> {
-        while self.raw_in.len() >= 5 {
-            let grpc_len = u32::from_be_bytes([
-                self.raw_in[1],
-                self.raw_in[2],
-                self.raw_in[3],
-                self.raw_in[4],
-            ]) as usize;
-            if self.raw_in.len() < 5 + grpc_len {
-                break;
-            }
-            let frame = self.raw_in.split_to(5 + grpc_len);
-            let body = &frame[5..];
-            if body.is_empty() {
-                continue;
-            }
-            if body[0] != 0x0a {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid gRPC Gun protobuf tag",
-                ));
-            }
-            let Some((plen, vlen)) = decode_varint(&body[1..]) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid gRPC Gun protobuf varint",
-                ));
-            };
-            let start = 1 + vlen;
-            if start + plen > body.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated gRPC Gun payload",
-                ));
-            }
-            self.decoded_out.extend_from_slice(&body[start..start + plen]);
-        }
-        Ok(())
+        decode_grpc_gun_frames(&mut self.raw_in, &mut self.decoded_out)
     }
 }
 
 impl AsyncRead for GrpcGunStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.decoded_out.is_empty() {
-            let n = self.decoded_out.len().min(buf.remaining());
-            buf.put_slice(&self.decoded_out.split_to(n));
+        let this = self.get_mut();
+        if !this.decoded_out.is_empty() {
+            let n = this.decoded_out.len().min(buf.remaining());
+            buf.put_slice(&this.decoded_out.split_to(n));
             return Poll::Ready(Ok(()));
         }
+        if this.recv.is_none() {
+            let Some(fut_lock) = this.resp_fut.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            match Pin::new(fut_lock.get_mut()).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.resp_fut = None;
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
+                }
+                Poll::Ready(Ok(resp)) => {
+                    this.resp_fut = None;
+                    if !resp.status().is_success() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!("gRPC unexpected HTTP/2 status {}", resp.status()),
+                        )));
+                    }
+                    this.recv = Some(resp.into_body());
+                }
+            }
+        }
         loop {
-            match self.recv.poll_data(cx) {
+            let poll_res = this.recv.as_mut().unwrap().poll_data(cx);
+            match poll_res {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Ok(chunk))) => {
-                    let _ = self.recv.flow_control().release_capacity(chunk.len());
-                    self.raw_in.extend_from_slice(&chunk);
-                    self.try_decode_frames()?;
-                    if !self.decoded_out.is_empty() {
-                        let n = self.decoded_out.len().min(buf.remaining());
-                        buf.put_slice(&self.decoded_out.split_to(n));
+                    let _ = this
+                        .recv
+                        .as_mut()
+                        .unwrap()
+                        .flow_control()
+                        .release_capacity(chunk.len());
+                    this.raw_in.extend_from_slice(&chunk);
+                    this.try_decode_frames()?;
+                    if !this.decoded_out.is_empty() {
+                        let n = this.decoded_out.len().min(buf.remaining());
+                        buf.put_slice(&this.decoded_out.split_to(n));
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -288,19 +403,9 @@ impl AsyncWrite for GrpcGunStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if this.pending_out.is_empty() {
-            let chunk_len = buf.len().min(16384);
-            let mut pb = BytesMut::with_capacity(1 + 5 + chunk_len);
-            pb.put_u8(0x0a);
-            encode_varint(chunk_len, &mut pb);
-            pb.put_slice(&buf[..chunk_len]);
 
-            let mut framed = BytesMut::with_capacity(5 + pb.len());
-            framed.put_u8(0x00);
-            framed.put_u32(pb.len() as u32);
-            framed.put_slice(&pb);
-            this.pending_out = framed;
-
+        // First drain any partial tail from a previously accepted frame before touching `buf`.
+        while !this.pending_out.is_empty() {
             let want = this.pending_out.len();
             this.send.reserve_capacity(want);
             match this.send.poll_capacity(cx) {
@@ -315,37 +420,55 @@ impl AsyncWrite for GrpcGunStream {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
                 }
                 Poll::Ready(Some(Ok(cap))) => {
+                    if cap == 0 {
+                        return Poll::Pending;
+                    }
                     let n = cap.min(this.pending_out.len());
                     let data = this.pending_out.split_to(n).freeze();
                     this.send
                         .send_data(data, false)
                         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-                    return Poll::Ready(Ok(chunk_len));
                 }
             }
-        } else {
-            let want = this.pending_out.len();
-            this.send.reserve_capacity(want);
-            match this.send.poll_capacity(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "gRPC stream closed",
-                    )));
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
-                }
-                Poll::Ready(Some(Ok(cap))) => {
-                    let n = cap.min(this.pending_out.len());
-                    let data = this.pending_out.split_to(n).freeze();
-                    this.send
-                        .send_data(data, false)
-                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-                    cx.waker().wake_by_ref();
+        }
+
+        // Only frame and accept `buf[..chunk_len]` once H2 send capacity is actually available,
+        // preventing double-framing when `poll_capacity` returns `Poll::Pending`.
+        let chunk_len = buf.len().min(16384);
+        let framed_len = 5 + 1 + varint_len(chunk_len) + chunk_len;
+        this.send.reserve_capacity(framed_len);
+        match this.send.poll_capacity(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gRPC stream closed",
+            ))),
+            Poll::Ready(Some(Err(e))) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())))
+            }
+            Poll::Ready(Some(Ok(cap))) => {
+                if cap == 0 {
                     return Poll::Pending;
                 }
+                let mut pb = BytesMut::with_capacity(1 + 5 + chunk_len);
+                pb.put_u8(0x0a);
+                encode_varint(chunk_len, &mut pb);
+                pb.put_slice(&buf[..chunk_len]);
+
+                let mut framed = BytesMut::with_capacity(5 + pb.len());
+                framed.put_u8(0x00);
+                framed.put_u32(pb.len() as u32);
+                framed.put_slice(&pb);
+
+                let n = cap.min(framed.len());
+                let head = framed.split_to(n).freeze();
+                this.send
+                    .send_data(head, false)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                if !framed.is_empty() {
+                    this.pending_out = framed;
+                }
+                Poll::Ready(Ok(chunk_len))
             }
         }
     }
@@ -367,6 +490,9 @@ impl AsyncWrite for GrpcGunStream {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
                 }
                 Poll::Ready(Some(Ok(cap))) => {
+                    if cap == 0 {
+                        return Poll::Pending;
+                    }
                     let n = cap.min(this.pending_out.len());
                     let data = this.pending_out.split_to(n).freeze();
                     this.send
@@ -389,36 +515,249 @@ impl AsyncWrite for GrpcGunStream {
     }
 }
 
-/// HTTP/1.1 header framing transport (`http-opts` / HTTPUpgrade).
+/// Lazy HTTP/1.1 header-obfs wrapper (`network: http` / `http-opts`):
+/// prepends the HTTP request header on the first write and strips the HTTP response header
+/// lazily on the first read so servers expecting inner proxy bytes first never deadlock.
+pub struct HttpObfsStream {
+    inner: BoxedStream,
+    pending_req: BytesMut,
+    write_buf: BytesMut,
+    header_flush_by_read: bool,
+    resp_header_done: bool,
+    resp_buf: BytesMut,
+}
+
+impl HttpObfsStream {
+    pub fn new(inner: BoxedStream, method: &str, host: &str, path: &str) -> Self {
+        let clean_path = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let authority = format_uri_host(host);
+        let req = format!(
+            "{method} {clean_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        Self {
+            inner,
+            pending_req: BytesMut::from(req.as_bytes()),
+            write_buf: BytesMut::new(),
+            header_flush_by_read: false,
+            resp_header_done: false,
+            resp_buf: BytesMut::with_capacity(512),
+        }
+    }
+
+    fn flush_pending_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        if !self.pending_req.is_empty() {
+            self.write_buf.extend_from_slice(&self.pending_req.split());
+        }
+        while !self.write_buf.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
+                Poll::Pending => return Ok(false),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "http obfs write zero",
+                    ))
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = self.write_buf.split_to(n);
+                }
+            }
+        }
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(())) => Ok(true),
+        }
+    }
+}
+
+impl AsyncRead for HttpObfsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.pending_req.is_empty() {
+            this.header_flush_by_read = true;
+        }
+        if this.header_flush_by_read {
+            if this.flush_pending_write_nonblocking(cx)? {
+                this.header_flush_by_read = false;
+            }
+        }
+        if this.resp_header_done {
+            if !this.resp_buf.is_empty() {
+                let n = this.resp_buf.len().min(buf.remaining());
+                buf.put_slice(&this.resp_buf.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
+
+        loop {
+            this.resp_buf.reserve(512);
+            match tokio_util::io::poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.resp_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(_)) => {
+                    if let Some(pos) = this.resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let _ = this.resp_buf.split_to(pos + 4);
+                        this.resp_header_done = true;
+                        if !this.resp_buf.is_empty() {
+                            let n = this.resp_buf.len().min(buf.remaining());
+                            buf.put_slice(&this.resp_buf.split_to(n));
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Pin::new(&mut this.inner).poll_read(cx, buf);
+                    }
+                    if this.resp_buf.len() >= 8192 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HTTP obfs response header exceeded 8192 bytes",
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for HttpObfsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.header_flush_by_read = false;
+        while !this.write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "http obfs write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.write_buf.split_to(n);
+                }
+            }
+        }
+        if !this.pending_req.is_empty() {
+            let take = buf.len().min(16 * 1024);
+            this.write_buf.reserve(this.pending_req.len() + take);
+            this.write_buf.extend_from_slice(&this.pending_req.split());
+            this.write_buf.extend_from_slice(&buf[..take]);
+            while !this.write_buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(n)) => {
+                        let _ = this.write_buf.split_to(n);
+                    }
+                }
+            }
+            return Poll::Ready(Ok(take));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.pending_req.is_empty() {
+            this.write_buf.extend_from_slice(&this.pending_req.split());
+        }
+        while !this.write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "http obfs flush zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.write_buf.split_to(n);
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Real HTTPUpgrade transport (`network: httpupgrade`): performs an explicit `HTTP/1.1 101`
+/// upgrade handshake with timeout and status validation.
 pub async fn connect_http_upgrade(
     mut stream: BoxedStream,
     method: &str,
     host: &str,
     path: &str,
+    timeout: Duration,
 ) -> Result<BoxedStream> {
     let clean_path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
+    let authority = format_uri_host(host);
+    let m = if method.trim().is_empty() {
+        "GET"
+    } else {
+        method.trim()
+    };
     let req = format!(
-        "{method} {clean_path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n"
+        "{m} {clean_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+    tokio::time::timeout(timeout, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
 
-    // Read HTTP response headers up to \r\n\r\n
-    let mut header_buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while header_buf.len() < 8192 {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            break;
+        let mut header_buf = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while header_buf.len() < 8192 {
+            let n = stream.read(&mut byte).await?;
+            if n == 0 {
+                bail!("EOF waiting for HTTPUpgrade 101 response");
+            }
+            header_buf.push(byte[0]);
+            if header_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
         }
-        header_buf.push(byte[0]);
-        if header_buf.ends_with(b"\r\n\r\n") {
-            break;
+        if !header_buf.ends_with(b"\r\n\r\n") {
+            bail!("HTTPUpgrade response header exceeded 8192 bytes");
         }
-    }
+        let status_line = std::str::from_utf8(&header_buf)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+        if !status_line.starts_with("HTTP/") || status_code != "101" {
+            bail!("HTTPUpgrade rejected: {status_line}");
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("HTTPUpgrade handshake timeout"))??;
     Ok(stream)
 }

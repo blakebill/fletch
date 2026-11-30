@@ -24,6 +24,7 @@ pub struct RawConfig {
     pub geodata_loader: String,
     pub geo_auto_update: bool,
     pub external_controller: String,
+    #[serde(default, deserialize_with = "de_string_lenient")]
     pub secret: String,
     pub external_ui: String,
     pub external_ui_url: String,
@@ -270,10 +271,12 @@ pub struct ProxyConfig {
     #[serde(deserialize_with = "de_u16_lenient")]
     pub port: u16,
     pub cipher: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub password: Option<String>,
     pub uuid: Option<String>,
     #[serde(rename = "alterId", alias = "alter-id", default, deserialize_with = "de_opt_u16_lenient")]
     pub alter_id: Option<u16>,
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub username: Option<String>,
     pub network: Option<String>,
     pub tls: Option<bool>,
@@ -292,8 +295,11 @@ pub struct ProxyConfig {
     pub grpc_opts: Option<GrpcOpts>,
     // Hysteria2 / TUIC / AnyTLS fields
     pub obfs: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub obfs_password: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub up: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub down: Option<String>,
     pub congestion_controller: Option<String>,
     pub udp_relay_mode: Option<String>,
@@ -367,6 +373,7 @@ pub struct ProxyGroupConfig {
     pub filter: Option<String>,
     pub exclude_filter: Option<String>,
     pub exclude_type: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub expected_status: Option<String>,
     pub empty_fallback: Option<String>,
     pub disable_udp: Option<bool>,
@@ -389,20 +396,44 @@ pub struct RuleProviderConfig {
     pub interval: Option<u64>,
 }
 
+fn yaml_scalar_to_string(v: Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn de_string_lenient<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(val.and_then(yaml_scalar_to_string).unwrap_or_default())
+}
+
+fn de_opt_string_lenient<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(val.and_then(yaml_scalar_to_string))
+}
+
 fn de_string_vec_lenient<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let values: Vec<Value> = Vec::deserialize(deserializer)?;
-    let mut out = Vec::with_capacity(values.len());
-    for v in values {
-        match v {
-            Value::String(s) => out.push(s),
-            Value::Number(n) => out.push(n.to_string()),
-            _ => {}
-        }
+    let val = Option::<Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Sequence(values)) => Ok(values
+            .into_iter()
+            .filter_map(yaml_scalar_to_string)
+            .collect()),
+        Some(single) => Ok(yaml_scalar_to_string(single).into_iter().collect()),
     }
-    Ok(out)
 }
 
 fn de_u16_lenient<'de, D>(deserializer: D) -> std::result::Result<u16, D::Error>
@@ -443,9 +474,32 @@ pub fn load_config_from_file(path: &Path) -> Result<RawConfig> {
     parse_and_validate_yaml(&raw)
 }
 
+/// Recursively removes `Value::Null` map entries so explicit YAML `proxies: null` /
+/// empty sections (`rules:`) cleanly fall back to `#[serde(default)]` defaults.
+fn strip_null_map_entries(val: &mut Value) {
+    match val {
+        Value::Mapping(map) => {
+            map.retain(|_, v| !v.is_null());
+            for (_, v) in map.iter_mut() {
+                strip_null_map_entries(v);
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq.iter_mut() {
+                strip_null_map_entries(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn parse_and_validate_yaml(yaml: &str) -> Result<RawConfig> {
     let cleaned = yaml.trim_start_matches('\u{FEFF}');
-    let mut cfg: RawConfig = serde_yaml::from_str(cleaned).context("invalid YAML configuration")?;
+    let mut val: Value = serde_yaml::from_str(cleaned).context("invalid YAML configuration")?;
+    val.apply_merge()
+        .context("invalid YAML merge key (<<) in configuration")?;
+    strip_null_map_entries(&mut val);
+    let mut cfg: RawConfig = serde_yaml::from_value(val).context("invalid YAML configuration")?;
     cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
     validate_config(&cfg)?;
     Ok(cfg)
@@ -544,5 +598,71 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
         }
     }
 
+    // Detect cyclic proxy-group references (including implicit auto-generated `GLOBAL` -> all groups).
+    validate_proxy_group_acyclic(cfg)?;
+
+    Ok(())
+}
+
+fn validate_proxy_group_acyclic(cfg: &RawConfig) -> Result<()> {
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(cfg.proxy_groups.len() + 1);
+    let mut has_global = false;
+    for g in &cfg.proxy_groups {
+        if g.name == "GLOBAL" {
+            has_global = true;
+        }
+        let mut edges: Vec<&str> = g.proxies.iter().map(|s| s.as_str()).collect();
+        if let Some(fb) = g.empty_fallback.as_deref() {
+            if !fb.is_empty() {
+                edges.push(fb);
+            }
+        }
+        adj.insert(g.name.as_str(), edges);
+    }
+    if !has_global {
+        let global_edges: Vec<&str> = cfg.proxy_groups.iter().map(|g| g.name.as_str()).collect();
+        adj.insert("GLOBAL", global_edges);
+    }
+
+    // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = finished
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(adj.len());
+    let mut stack: Vec<&str> = Vec::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        adj: &HashMap<&'a str, Vec<&'a str>>,
+        state: &mut HashMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<()> {
+        state.insert(node, 1);
+        stack.push(node);
+        if let Some(neighbors) = adj.get(node) {
+            for &next in neighbors {
+                if !adj.contains_key(next) {
+                    continue;
+                }
+                match state.get(next).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&n| n == next).unwrap_or(0);
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(next);
+                        bail!("cyclic proxy-group reference detected: {}", cycle.join(" -> "));
+                    }
+                    0 => dfs(next, adj, state, stack)?,
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node, 2);
+        Ok(())
+    }
+
+    let keys: Vec<&str> = adj.keys().copied().collect();
+    for k in keys {
+        if state.get(k).copied().unwrap_or(0) == 0 {
+            dfs(k, &adj, &mut state, &mut stack)?;
+        }
+    }
     Ok(())
 }

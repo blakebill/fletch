@@ -46,6 +46,7 @@ pub struct MemberStats {
     pub penalty: f64,
     pub last_success: Option<Instant>,
     pub last_failure: Option<Instant>,
+    pub last_penalty_decay: Option<Instant>,
     pub success_since_fail: i32,
     pub weight: f64,
     pub alive: bool,
@@ -70,6 +71,7 @@ impl MemberStats {
             penalty: 0.0,
             last_success: None,
             last_failure: None,
+            last_penalty_decay: None,
             success_since_fail: 0,
             weight,
             alive: true,
@@ -373,12 +375,12 @@ impl EngineInner {
             None => return,
         };
         let opts = self.opts.clone();
-        let tkey = self.ensure_target(target, network, now);
-        if tkey.is_none() || outcome == Outcome::Success {
-            if let Some(m) = self.member_map_mut(network).get_mut(tag) {
-                record_member(m, outcome, rtt_ms, now, &opts);
-            }
+        // Always update global member stats (Success, Failure, and SoftFail) so dead or degraded
+        // nodes are immediately penalized across unseen domains as well as sticky targets.
+        if let Some(m) = self.member_map_mut(network).get_mut(tag) {
+            record_member(m, outcome, rtt_ms, now, &opts);
         }
+        let tkey = self.ensure_target(target, network, now);
         if let Some(key) = tkey {
             if let Some(ts) = self.targets.get_mut(&key) {
                 let tm = ts
@@ -403,12 +405,10 @@ impl EngineInner {
             Some(m) => m.weight,
             None => return,
         };
-        let tkey = self.ensure_target(target, network, now);
-        if tkey.is_none() {
-            if let Some(m) = self.member_map_mut(network).get_mut(tag) {
-                record_first_byte_member(m, success, latency_ms);
-            }
+        if let Some(m) = self.member_map_mut(network).get_mut(tag) {
+            record_first_byte_member(m, success, latency_ms);
         }
+        let tkey = self.ensure_target(target, network, now);
         if let Some(key) = tkey {
             if let Some(ts) = self.targets.get_mut(&key) {
                 let tm = ts
@@ -553,19 +553,22 @@ fn target_key(target: &str, network: SmartNetwork) -> String {
 
 fn decay_penalty(m: &mut MemberStats, now: Instant, opts: &SmartOptions) {
     if m.penalty <= 0.0 {
+        m.last_penalty_decay = None;
         return;
     }
-    let Some(last_fail) = m.last_failure else {
+    let Some(since) = m.last_penalty_decay.or(m.last_failure) else {
         return;
     };
-    let elapsed = now.saturating_duration_since(last_fail);
+    let elapsed = now.saturating_duration_since(since);
     if elapsed.is_zero() {
         return;
     }
     let half_lives = elapsed.as_secs_f64() / opts.penalty_half_life.as_secs_f64().max(1.0);
     m.penalty *= 0.5_f64.powf(half_lives);
+    m.last_penalty_decay = Some(now);
     if m.penalty < 0.05 {
         m.penalty = 0.0;
+        m.last_penalty_decay = None;
     }
 }
 
@@ -596,6 +599,9 @@ fn record_member(
             m.penalty *= 0.25;
             if m.penalty < 0.05 {
                 m.penalty = 0.0;
+                m.last_penalty_decay = None;
+            } else {
+                m.last_penalty_decay = Some(now);
             }
             m.alive = true;
         }
@@ -603,6 +609,7 @@ fn record_member(
             m.failure_rate = m.failure_rate * 0.75 + 0.25;
             m.consecutive_fails = (m.consecutive_fails + 1).min(16);
             m.last_failure = Some(now);
+            m.last_penalty_decay = Some(now);
             m.success_since_fail = 0;
             if m.penalty <= 0.0 {
                 m.penalty = opts.penalty_base;
@@ -656,6 +663,9 @@ fn base_cost(m: &MemberStats, now: Instant, opts: &SmartOptions) -> f64 {
     base += m.first_byte_fail_rate * 500.0;
     base += (m.consecutive_fails as f64) * 180.0;
     base += m.penalty * 100.0;
+    if !m.alive {
+        base += 2000.0;
+    }
     if m.weight > 0.0 {
         base *= m.weight;
     }

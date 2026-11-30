@@ -352,7 +352,7 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
             if leaves_len < 1 || leaves_len > 20_000_000 {
                 bail!("invalid MRS DomainSet leaves length {leaves_len}");
             }
-            let mut leaves = Vec::with_capacity(leaves_len as usize);
+            let mut leaves = Vec::with_capacity((leaves_len as usize).min(65_536));
             for _ in 0..leaves_len {
                 leaves.push(read_u64_be(&mut decoder)?);
             }
@@ -360,7 +360,7 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
             if bm_len < 1 || bm_len > 20_000_000 {
                 bail!("invalid MRS DomainSet labelBitmap length {bm_len}");
             }
-            let mut label_bitmap = Vec::with_capacity(bm_len as usize);
+            let mut label_bitmap = Vec::with_capacity((bm_len as usize).min(65_536));
             for _ in 0..bm_len {
                 label_bitmap.push(read_u64_be(&mut decoder)?);
             }
@@ -368,8 +368,19 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
             if labels_len < 1 || labels_len > 100_000_000 {
                 bail!("invalid MRS DomainSet labels length {labels_len}");
             }
-            let mut labels = vec![0u8; labels_len as usize];
-            decoder.read_exact(&mut labels)?;
+            // Read labels incrementally so a forged header claiming 100 MiB fails at EOF
+            // without pre-allocating 100 MiB up front.
+            let target_len = labels_len as usize;
+            let mut labels = Vec::with_capacity(target_len.min(65_536));
+            let mut chunk = [0u8; 16 * 1024];
+            while labels.len() < target_len {
+                let want = (target_len - labels.len()).min(chunk.len());
+                let n = decoder.read(&mut chunk[..want])?;
+                if n == 0 {
+                    bail!("unexpected EOF reading MRS DomainSet labels");
+                }
+                labels.extend_from_slice(&chunk[..n]);
+            }
 
             Ok(ParsedMrsRaw::Domain {
                 leaves,

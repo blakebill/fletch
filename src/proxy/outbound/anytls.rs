@@ -12,6 +12,7 @@ use dashmap::DashMap;
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::{CancellationToken, PollSender};
 
 const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
@@ -43,11 +45,75 @@ fn encode_frame(cmd: u8, sid: u32, data: &[u8]) -> Bytes {
     buf.freeze()
 }
 
+/// Encodes a `TargetAddr` using sing-box / mihomo UoT address family bytes:
+/// `0x00` = IPv4, `0x01` = IPv6, `0x02` = FQDN (1-byte len + bytes), followed by 2-byte BE port.
+pub fn write_uot_addr(target: &TargetAddr, out: &mut BytesMut) -> Result<()> {
+    match target {
+        TargetAddr::Ip(SocketAddr::V4(v4)) => {
+            out.put_u8(0x00);
+            out.put_slice(&v4.ip().octets());
+            out.put_u16(v4.port());
+        }
+        TargetAddr::Ip(SocketAddr::V6(v6)) => {
+            out.put_u8(0x01);
+            out.put_slice(&v6.ip().octets());
+            out.put_u16(v6.port());
+        }
+        TargetAddr::Domain(host, port) => {
+            let b = host.as_bytes();
+            if b.len() > 255 {
+                bail!("UoT domain too long: {}", b.len());
+            }
+            out.put_u8(0x02);
+            out.put_u8(b.len() as u8);
+            out.put_slice(b);
+            out.put_u16(*port);
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a UoT address (`0x00` IPv4, `0x01` IPv6, `0x02` FQDN) from an async stream.
+pub async fn read_uot_addr<R: AsyncRead + Unpin>(r: &mut R) -> Result<TargetAddr> {
+    let atyp = r.read_u8().await?;
+    match atyp {
+        0x00 => {
+            let mut ip = [0u8; 4];
+            r.read_exact(&mut ip).await?;
+            let port = r.read_u16().await?;
+            Ok(TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(ip)),
+                port,
+            )))
+        }
+        0x01 => {
+            let mut ip = [0u8; 16];
+            r.read_exact(&mut ip).await?;
+            let port = r.read_u16().await?;
+            Ok(TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(ip)),
+                port,
+            )))
+        }
+        0x02 => {
+            let len = r.read_u8().await? as usize;
+            let mut domain = vec![0u8; len];
+            r.read_exact(&mut domain).await?;
+            let port = r.read_u16().await?;
+            let host = String::from_utf8(domain)
+                .map_err(|_| anyhow!("invalid UTF-8 domain in UoT packet"))?;
+            Ok(TargetAddr::Domain(host, port))
+        }
+        other => bail!("unsupported UoT address type: 0x{other:02x}"),
+    }
+}
+
 struct AnyTlsSession {
-    write_tx: mpsc::UnboundedSender<Bytes>,
-    streams: Arc<DashMap<u32, mpsc::UnboundedSender<Bytes>>>,
+    write_tx: mpsc::Sender<Bytes>,
+    streams: Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
     next_sid: AtomicU32,
     closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
     created_at: Instant,
 }
 
@@ -80,13 +146,24 @@ impl AnyTlsSession {
         tls.flush().await?;
 
         let (mut reader, mut writer) = tokio::io::split(tls);
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Bytes>();
-        let streams: Arc<DashMap<u32, mpsc::UnboundedSender<Bytes>>> = Arc::new(DashMap::new());
+        let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(512);
+        let streams: Arc<DashMap<u32, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
         let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
 
         let closed_w = closed.clone();
+        let cancel_w = cancel.clone();
+        let streams_w = streams.clone();
         tokio::spawn(async move {
-            while let Some(frame) = write_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = cancel_w.cancelled() => break,
+                    item = write_rx.recv() => match item {
+                        Some(f) => f,
+                        None => break,
+                    }
+                };
                 if writer.write_all(&frame).await.is_err() {
                     break;
                 }
@@ -103,16 +180,24 @@ impl AnyTlsSession {
                 }
             }
             closed_w.store(true, Ordering::Release);
+            cancel_w.cancel();
+            streams_w.clear();
             let _ = writer.shutdown().await;
         });
 
         let streams_r = streams.clone();
         let closed_r = closed.clone();
+        let cancel_r = cancel.clone();
         let write_tx_r = write_tx.clone();
         tokio::spawn(async move {
             let mut hdr = [0u8; 7];
             loop {
-                if reader.read_exact(&mut hdr).await.is_err() {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = cancel_r.cancelled() => break,
+                    res = reader.read_exact(&mut hdr) => res,
+                };
+                if read_res.is_err() {
                     break;
                 }
                 let cmd = hdr[0];
@@ -124,15 +209,19 @@ impl AnyTlsSession {
                 }
                 match cmd {
                     CMD_PSH => {
-                        if let Some(tx) = streams_r.get(&sid) {
-                            let _ = tx.send(Bytes::from(payload));
+                        // Clone Sender out of DashMap before awaiting so shard lock is never held across `.await`.
+                        let tx_opt = streams_r.get(&sid).map(|r| r.value().clone());
+                        if let Some(tx) = tx_opt {
+                            if tx.send(Bytes::from(payload)).await.is_err() {
+                                streams_r.remove(&sid);
+                            }
                         }
                     }
                     CMD_FIN => {
                         streams_r.remove(&sid);
                     }
                     CMD_HEART_REQUEST => {
-                        let _ = write_tx_r.send(encode_frame(CMD_HEART_RESPONSE, sid, &[]));
+                        let _ = write_tx_r.try_send(encode_frame(CMD_HEART_RESPONSE, sid, &[]));
                     }
                     CMD_ALERT => {
                         break;
@@ -143,6 +232,7 @@ impl AnyTlsSession {
                 }
             }
             closed_r.store(true, Ordering::Release);
+            cancel_r.cancel();
             streams_r.clear();
         });
 
@@ -151,34 +241,42 @@ impl AnyTlsSession {
             streams,
             next_sid: AtomicU32::new(1),
             closed,
+            cancel,
             created_at: Instant::now(),
         }))
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::Acquire) || self.cancel.is_cancelled()
     }
 
-    fn open_stream(&self, target: &TargetAddr) -> Result<AnyTlsStream> {
+    async fn open_stream(&self, target: &TargetAddr) -> Result<AnyTlsStream> {
         if self.is_closed() {
             bail!("AnyTLS session is closed");
         }
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
-        let (rx_tx, rx) = mpsc::unbounded_channel();
+        let (rx_tx, rx) = mpsc::channel(256);
         self.streams.insert(sid, rx_tx);
 
-        self.write_tx
-            .send(encode_frame(CMD_SYN, sid, &[]))
-            .map_err(|_| anyhow!("AnyTLS session writer closed"))?;
+        if let Err(_) = self.write_tx.send(encode_frame(CMD_SYN, sid, &[])).await {
+            self.streams.remove(&sid);
+            bail!("AnyTLS session writer closed");
+        }
 
         let mut addr_buf = BytesMut::with_capacity(64);
         target.write_socks5(&mut addr_buf)?;
-        self.write_tx
+        if let Err(_) = self
+            .write_tx
             .send(encode_frame(CMD_PSH, sid, &addr_buf))
-            .map_err(|_| anyhow!("AnyTLS session writer closed"))?;
+            .await
+        {
+            self.streams.remove(&sid);
+            bail!("AnyTLS session writer closed");
+        }
 
         Ok(AnyTlsStream {
             sid,
+            write_poll: PollSender::new(self.write_tx.clone()),
             write_tx: self.write_tx.clone(),
             streams: self.streams.clone(),
             rx,
@@ -191,9 +289,10 @@ impl AnyTlsSession {
 
 pub struct AnyTlsStream {
     sid: u32,
-    write_tx: mpsc::UnboundedSender<Bytes>,
-    streams: Arc<DashMap<u32, mpsc::UnboundedSender<Bytes>>>,
-    rx: mpsc::UnboundedReceiver<Bytes>,
+    write_poll: PollSender<Bytes>,
+    write_tx: mpsc::Sender<Bytes>,
+    streams: Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
+    rx: mpsc::Receiver<Bytes>,
     read_buf: BytesMut,
     eof: bool,
     fin_sent: bool,
@@ -203,7 +302,7 @@ impl Drop for AnyTlsStream {
     fn drop(&mut self) {
         self.streams.remove(&self.sid);
         if !self.fin_sent {
-            let _ = self.write_tx.send(encode_frame(CMD_FIN, self.sid, &[]));
+            let _ = self.write_tx.try_send(encode_frame(CMD_FIN, self.sid, &[]));
         }
     }
 }
@@ -242,16 +341,27 @@ impl AsyncRead for AnyTlsStream {
 
 impl AsyncWrite for AnyTlsStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        match self.write_poll.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "AnyTLS session closed",
+                )))
+            }
+            Poll::Ready(Ok(())) => {}
+        }
         let chunk = &buf[..buf.len().min(16384)];
-        self.write_tx
-            .send(encode_frame(CMD_PSH, self.sid, chunk))
+        let sid = self.sid;
+        self.write_poll
+            .send_item(encode_frame(CMD_PSH, sid, chunk))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "AnyTLS session closed"))?;
         Poll::Ready(Ok(chunk.len()))
     }
@@ -260,10 +370,19 @@ impl AsyncWrite for AnyTlsStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.fin_sent {
-            self.fin_sent = true;
-            let _ = self.write_tx.send(encode_frame(CMD_FIN, self.sid, &[]));
+            match self.write_poll.poll_reserve(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => {
+                    let sid = self.sid;
+                    let _ = self.write_poll.send_item(encode_frame(CMD_FIN, sid, &[]));
+                    self.fin_sent = true;
+                }
+                Poll::Ready(Err(_)) => {
+                    self.fin_sent = true;
+                }
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -277,8 +396,11 @@ struct AnyTlsUotRelay {
 #[async_trait]
 impl PacketRelay for AnyTlsUotRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        if data.len() > u16::MAX as usize {
+            bail!("AnyTLS UoT datagram too large: {} bytes", data.len());
+        }
         let mut pkt = BytesMut::with_capacity(64 + data.len());
-        target.write_socks5(&mut pkt)?;
+        write_uot_addr(target, &mut pkt)?;
         pkt.put_u16(data.len() as u16);
         pkt.put_slice(data);
         let mut w = self.writer.lock().await;
@@ -289,7 +411,7 @@ impl PacketRelay for AnyTlsUotRelay {
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
         let mut r = self.reader.lock().await;
-        let addr = TargetAddr::read_socks5(&mut *r).await?;
+        let addr = read_uot_addr(&mut *r).await?;
         let len = r.read_u16().await? as usize;
         let mut payload = vec![0u8; len];
         r.read_exact(&mut payload).await?;
@@ -365,6 +487,21 @@ impl AnyTlsOutbound {
         *guard = Some(fresh.clone());
         Ok(fresh)
     }
+
+    async fn invalidate_session(&self, failed: &Arc<AnyTlsSession>) {
+        if self.disable_reuse {
+            return;
+        }
+        let mut guard = self.session.lock().await;
+        if guard
+            .as_ref()
+            .map(|cur| Arc::ptr_eq(cur, failed))
+            .unwrap_or(false)
+        {
+            *guard = None;
+        }
+        failed.cancel.cancel();
+    }
 }
 
 #[async_trait]
@@ -386,8 +523,17 @@ impl OutboundHandler for AnyTlsOutbound {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
+        let target = meta.target_addr();
         let sess = self.acquire_session().await?;
-        let stream = sess.open_stream(&meta.target_addr())?;
+        let stream = match sess.open_stream(&target).await {
+            Ok(s) => s,
+            Err(_) if !self.disable_reuse => {
+                self.invalidate_session(&sess).await;
+                let fresh = self.acquire_session().await?;
+                fresh.open_stream(&target).await?
+            }
+            Err(e) => return Err(e),
+        };
         Ok(DialedTcp::simple(Box::new(stream), &self.name))
     }
 
@@ -395,11 +541,26 @@ impl OutboundHandler for AnyTlsOutbound {
         if !self.udp {
             bail!("UDP disabled on AnyTLS outbound '{}'", self.name);
         }
-        let sess = self.acquire_session().await?;
         let uot_target = TargetAddr::Domain("sp.v2.udp-over-tcp.arpa".to_string(), 0);
-        let mut stream: BoxedStream = Box::new(sess.open_stream(&uot_target)?);
-        // UoT v2 header: isConnect = 0 (packet mode)
-        stream.write_all(&[0x00]).await?;
+        let sess = self.acquire_session().await?;
+        let raw_stream = match sess.open_stream(&uot_target).await {
+            Ok(s) => s,
+            Err(_) if !self.disable_reuse => {
+                self.invalidate_session(&sess).await;
+                let fresh = self.acquire_session().await?;
+                fresh.open_stream(&uot_target).await?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut stream: BoxedStream = Box::new(raw_stream);
+        // UoT v2 request header: isConnect = 0 (multi-destination packet mode) + UoT destination 0.0.0.0:0
+        let mut uot_hdr = BytesMut::with_capacity(8);
+        uot_hdr.put_u8(0x00); // isConnect = 0
+        write_uot_addr(
+            &TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            &mut uot_hdr,
+        )?;
+        stream.write_all(&uot_hdr).await?;
         stream.flush().await?;
         let (r, w) = tokio::io::split(stream);
         Ok(DialedUdp::simple(

@@ -381,15 +381,16 @@ impl AsyncWrite for ChannelStream {
 
 const MAX_UDP_NAT_SESSIONS: usize = 2048;
 const MAX_TCP_TUN_CONNECTIONS: usize = 2048;
-const TUN_TCP_SOCKET_BUF_BYTES: usize = 256 * 1024;
-const TUN_CHANNEL_CAPACITY: usize = 64;
+const TUN_TCP_RX_BUF_BYTES: usize = 64 * 1024;
+const TUN_TCP_TX_BUF_BYTES: usize = 128 * 1024;
+const TUN_CHANNEL_CAPACITY: usize = 32;
 const TUN_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-fn is_unroutable_tun_src(ip: IpAddr) -> bool {
+pub(crate) fn is_unroutable_tun_src(ip: IpAddr) -> bool {
     ip.is_multicast() || ip.is_unspecified()
 }
 
-fn is_multicast_or_broadcast(ip: IpAddr) -> bool {
+pub(crate) fn is_multicast_or_broadcast(ip: IpAddr) -> bool {
     if ip.is_multicast() || ip.is_unspecified() {
         return true;
     }
@@ -502,10 +503,11 @@ pub async fn run_tun_stack(
     loop {
         refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
         let smol_now = now_smol();
+        let idle_poll_ms = if tcp_bridges.is_empty() { 1000 } else { 50 };
         let next_poll_ms = iface
             .poll_delay(smol_now, &sockets)
-            .map(|d| d.total_millis().clamp(1, 50))
-            .unwrap_or(50);
+            .map(|d| d.total_millis().clamp(1, idle_poll_ms))
+            .unwrap_or(idle_poll_ms);
 
         tokio::select! {
             biased;
@@ -705,6 +707,10 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                     tun.connections.unregister(&active.id);
                     return;
                 }
+                active
+                    .upload
+                    .fetch_add(first_pkt.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                tun.connections.traffic.add_upload(first_pkt.len() as u64);
 
                 let cancel = active.cancel.clone();
                 let cur_mtu = tun.tun_mtu.load(Ordering::Relaxed) as usize;
@@ -767,8 +773,8 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                 if tcp_bridges.len() >= MAX_TCP_TUN_CONNECTIONS {
                     return;
                 }
-                let rx_buf = TcpSocketBuffer::new(vec![0u8; TUN_TCP_SOCKET_BUF_BYTES]);
-                let tx_buf = TcpSocketBuffer::new(vec![0u8; TUN_TCP_SOCKET_BUF_BYTES]);
+                let rx_buf = TcpSocketBuffer::new(vec![0u8; TUN_TCP_RX_BUF_BYTES]);
+                let tx_buf = TcpSocketBuffer::new(vec![0u8; TUN_TCP_TX_BUF_BYTES]);
                 let mut sock = TcpSocket::new(rx_buf, tx_buf);
                 sock.set_nagle_enabled(false);
                 let listen_ip = match dst_addr.ip() {
@@ -986,7 +992,7 @@ fn drain_device_tx(device: &mut VirtualIpDevice, outbound_tx: &mpsc::Sender<Vec<
     }
 }
 
-async fn handle_tcp_dns_hijack<S>(mut stream: S, tunnel: Arc<Tunnel>) -> anyhow::Result<()>
+pub(crate) async fn handle_tcp_dns_hijack<S>(mut stream: S, tunnel: Arc<Tunnel>) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

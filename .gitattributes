@@ -1,2 +1,3 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Enforce LF line endings for text files and keep DLLs binary
+* text=auto eol=lf
+*.dll binary

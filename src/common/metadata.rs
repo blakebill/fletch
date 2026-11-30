@@ -340,9 +340,13 @@ impl Metadata {
     }
 
     pub fn target_addr(&self) -> TargetAddr {
-        let h = self.effective_host();
+        // Use `dst_host` (NOT `effective_host()` / `sniffed_host`) so dialing honors
+        // `sniffer.override-destination: false`: tunnel only copies `sniffed_host` into
+        // `dst_host` when `override_destination` is true (or for unmapped Fake-IPs).
+        let h = self.dst_host.trim();
         if !h.is_empty() {
-            if let Ok(ip) = h.parse::<IpAddr>() {
+            let bare = h.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = bare.parse::<IpAddr>() {
                 return TargetAddr::Ip(SocketAddr::new(ip, self.dst_port));
             }
             return TargetAddr::Domain(h.to_string(), self.dst_port);
@@ -350,7 +354,8 @@ impl Metadata {
         if let Some(ip) = self.dst_ip {
             return TargetAddr::Ip(SocketAddr::new(ip, self.dst_port));
         }
-        TargetAddr::Domain(String::new(), self.dst_port)
+        let fallback = self.effective_host().trim();
+        TargetAddr::Domain(fallback.to_string(), self.dst_port)
     }
 
     pub fn destination_ip_string(&self) -> String {

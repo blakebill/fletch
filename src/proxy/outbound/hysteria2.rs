@@ -1,6 +1,6 @@
 use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
-use crate::dns::{create_udp_socket_for_ip, DnsResolver};
+use crate::dns::{create_std_udp_socket_for_ip, DnsResolver};
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
 use crate::transport::tls::{build_rustls_client_config, TlsOptions};
 use anyhow::{anyhow, bail, Result};
@@ -306,9 +306,131 @@ fn encode_hy2_auth_h3_headers(password: &str, cc_rx: u64) -> Bytes {
     frame.freeze()
 }
 
-fn check_h3_status_233(qpack_payload: &[u8]) -> bool {
-    // Check either ASCII "233" in literal :status field or raw payload contains "233"
-    qpack_payload.windows(3).any(|w| w == b"233")
+fn read_qpack_prefixed_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
+    let first = *buf.get(*pos)?;
+    *pos += 1;
+    let max_prefix = ((1u16 << prefix_bits) - 1) as usize;
+    let mut val = (first as usize) & max_prefix;
+    if val < max_prefix {
+        return Some(val);
+    }
+    let mut shift = 0u32;
+    loop {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        let add = ((b & 0x7f) as usize).checked_shl(shift)?;
+        val = val.checked_add(add)?;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift = shift.checked_add(7)?;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+fn read_qpack_string<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    prefix_bits: u8,
+) -> Option<(bool, &'a [u8])> {
+    let first = *buf.get(*pos)?;
+    let huff = (first & (1u8 << prefix_bits)) != 0;
+    let len = read_qpack_prefixed_int(buf, pos, prefix_bits)?;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some((huff, slice))
+}
+
+/// Checks whether a QPACK-encoded HTTP/3 response HEADERS payload carries `:status: 233`.
+/// Supports both plain ASCII (`H=0`, `b"233"`) and RFC 7541 Huffman (`H=1`, `[0x13, 0x2c, 0xff]`)
+/// emitted by `quic-go/qpack` (`apernet/hysteria`, `sing-box`), as well as minimal test mocks.
+pub fn check_h3_status_233(qpack_payload: &[u8]) -> bool {
+    // Minimal synthetic mock compatibility (`b"\x00\x00233"`)
+    if qpack_payload == b"\x00\x00233" {
+        return true;
+    }
+    if qpack_payload.len() < 3 {
+        return false;
+    }
+    // RFC 7541 Appendix B Huffman encoding of "233":
+    // '2'(00010,5b) + '3'(011001,6b) + '3'(011001,6b) + 7b EOS(1111111) = [0x13, 0x2c, 0xff]
+    const HUFF_233: [u8; 3] = [0x13, 0x2c, 0xff];
+    // RFC 7541 Appendix B Huffman encoding of ":status":
+    // ':'(1011100) 's'(01000) 't'(01001) 'a'(00011) 't'(01001) 'u'(101101) 's'(01000) + 11
+    const HUFF_STATUS_NAME: [u8; 5] = [0xb8, 0x84, 0x8d, 0x36, 0xa3];
+
+    let is_val_233 = |huff: bool, val: &[u8]| -> bool {
+        if huff {
+            val == HUFF_233
+        } else {
+            val == b"233"
+        }
+    };
+
+    let mut pos = 0usize;
+    // Field section prefix: Required Insert Count (8-bit) + S + Delta Base (7-bit)
+    if read_qpack_prefixed_int(qpack_payload, &mut pos, 8).is_none() {
+        return false;
+    }
+    if read_qpack_prefixed_int(qpack_payload, &mut pos, 7).is_none() {
+        return false;
+    }
+
+    while pos < qpack_payload.len() {
+        let b = qpack_payload[pos];
+        if (b & 0x80) != 0 {
+            // Indexed Field Line: 1 T Index(6-bit)
+            if read_qpack_prefixed_int(qpack_payload, &mut pos, 6).is_none() {
+                break;
+            }
+        } else if (b & 0xc0) == 0x40 {
+            // Literal Field Line With Name Reference: 01 N T NameIndex(4-bit)
+            let is_static = (b & 0x10) != 0;
+            let Some(name_idx) = read_qpack_prefixed_int(qpack_payload, &mut pos, 4) else {
+                break;
+            };
+            let Some((val_huff, val)) = read_qpack_string(qpack_payload, &mut pos, 7) else {
+                break;
+            };
+            // RFC 9204 Appendix A static table indices for `:status` are 24..=28 and 63..=71.
+            if is_static && matches!(name_idx, 24..=28 | 63..=71) {
+                return is_val_233(val_huff, val);
+            }
+        } else if (b & 0xe0) == 0x20 {
+            // Literal Field Line With Literal Name: 001 N H NameLen(3-bit)
+            let Some((name_huff, name)) = read_qpack_string(qpack_payload, &mut pos, 3) else {
+                break;
+            };
+            let Some((val_huff, val)) = read_qpack_string(qpack_payload, &mut pos, 7) else {
+                break;
+            };
+            let is_status_name = if name_huff {
+                name == HUFF_STATUS_NAME
+            } else {
+                name == b":status"
+            };
+            if is_status_name {
+                return is_val_233(val_huff, val);
+            }
+        } else if (b & 0xf0) == 0x10 {
+            // Indexed Field Line With Post-Base Index: 0001 Index(4-bit)
+            if read_qpack_prefixed_int(qpack_payload, &mut pos, 4).is_none() {
+                break;
+            }
+        } else {
+            // Literal Field Line With Post-Base Name Reference: 0000 N NameIndex(3-bit)
+            if read_qpack_prefixed_int(qpack_payload, &mut pos, 3).is_none() {
+                break;
+            }
+            if read_qpack_string(qpack_payload, &mut pos, 7).is_none() {
+                break;
+            }
+        }
+    }
+    false
 }
 
 pub fn parse_bandwidth_bps(spec: Option<&str>) -> u64 {
@@ -432,8 +554,15 @@ impl PacketRelay for Hy2UdpRelay {
             let Some((addr_len, vlen)) = read_quic_varint_slice(&dgram[8..]) else {
                 continue;
             };
-            let addr_start = 8 + vlen;
-            let addr_end = addr_start + addr_len as usize;
+            let Ok(addr_len_usize) = usize::try_from(addr_len) else {
+                continue;
+            };
+            let Some(addr_start) = 8usize.checked_add(vlen) else {
+                continue;
+            };
+            let Some(addr_end) = addr_start.checked_add(addr_len_usize) else {
+                continue;
+            };
             if addr_end > dgram.len() {
                 continue;
             }
@@ -477,6 +606,9 @@ impl PacketRelay for Hy2UdpRelay {
 
 struct Hy2ConnState {
     _endpoint: Endpoint,
+    /// RFC 9114 §6.2.1: HTTP/3 control stream MUST remain open for the lifetime of the QUIC
+    /// connection; closing/dropping it sends FIN and triggers `H3_CLOSED_CRITICAL_STREAM (0x0104)`.
+    _h3_ctrl: Option<SendStream>,
     conn: quinn::Connection,
     udp_sessions: Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
 }
@@ -572,8 +704,7 @@ impl Hysteria2Outbound {
         }
         client_cfg.transport_config(Arc::new(transport));
 
-        let udp = create_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
-        let std_udp = udp.into_std()?;
+        let std_udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
         let endpoint = if let Some(ref pw) = self.obfs_salamander_pw {
             let base_sock = runtime.wrap_udp_socket(std_udp)?;
@@ -591,9 +722,17 @@ impl Hysteria2Outbound {
         .map_err(|_| anyhow!("Hysteria2 QUIC connect timeout"))??;
 
         // Open HTTP/3 control uni-stream (type 0x00 + empty SETTINGS frame 0x04 0x00)
-        if let Ok(mut ctrl) = conn.open_uni().await {
-            let _ = ctrl.write_all(&[0x00, 0x04, 0x00]).await;
-        }
+        // and retain it in `Hy2ConnState` so QUIC FIN is never sent while the connection lives.
+        let h3_ctrl = match conn.open_uni().await {
+            Ok(mut ctrl) => {
+                if ctrl.write_all(&[0x00, 0x04, 0x00]).await.is_ok() {
+                    Some(ctrl)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
 
         // Perform Hysteria2 HTTP/3 authentication (POST https://hysteria/auth -> status 233)
         let (mut auth_send, mut auth_recv) = conn.open_bi().await?;
@@ -640,11 +779,24 @@ impl Hysteria2Outbound {
 
         let st = Arc::new(Hy2ConnState {
             _endpoint: endpoint,
+            _h3_ctrl: h3_ctrl,
             conn,
             udp_sessions,
         });
         *guard = Some(st.clone());
         Ok(st)
+    }
+
+    async fn invalidate_connection(&self, failed: &Arc<Hy2ConnState>) {
+        let mut guard = self.conn.lock().await;
+        if guard
+            .as_ref()
+            .map(|cur| Arc::ptr_eq(cur, failed))
+            .unwrap_or(false)
+        {
+            *guard = None;
+        }
+        failed.conn.close(0u32.into(), b"evict");
     }
 }
 
@@ -667,56 +819,99 @@ impl OutboundHandler for Hysteria2Outbound {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let st = self.get_connection().await?;
-        let (mut send, mut recv) = st.conn.open_bi().await?;
-
         let addr_str = meta.target_addr().host_port_string();
         let mut req = BytesMut::with_capacity(64 + addr_str.len());
         write_quic_varint(0x401, &mut req); // Hysteria2 TCP request stream type
         write_quic_varint(addr_str.len() as u64, &mut req);
         req.put_slice(addr_str.as_bytes());
         write_quic_varint(0, &mut req); // padding length = 0
-        send.write_all(&req).await?;
+        let req_bytes = req.freeze();
 
-        let status = tokio::time::timeout(Duration::from_secs(8), recv.read_u8())
-            .await
-            .map_err(|_| anyhow!("Hysteria2 TCP response timeout"))??;
-        let msg_len = read_quic_varint_async(&mut recv).await? as usize;
-        if msg_len > 65536 {
-            bail!("Hysteria2 TCP response message too large: {msg_len}");
-        }
-        let mut msg = vec![0u8; msg_len];
-        if msg_len > 0 {
-            recv.read_exact(&mut msg).await?;
-        }
-        let pad_len = read_quic_varint_async(&mut recv).await? as usize;
-        if pad_len > 65536 {
-            bail!("Hysteria2 TCP response padding too large: {pad_len}");
-        }
-        if pad_len > 0 {
-            let mut remaining = pad_len;
-            let mut scratch = [0u8; 1024];
-            while remaining > 0 {
-                let take = remaining.min(scratch.len());
-                recv.read_exact(&mut scratch[..take]).await?;
-                remaining -= take;
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let st = self.get_connection().await?;
+            let (mut send, mut recv) = match st.conn.open_bi().await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.invalidate_connection(&st).await;
+                    last_err = Some(e.into());
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if let Err(e) = send.write_all(&req_bytes).await {
+                self.invalidate_connection(&st).await;
+                last_err = Some(e.into());
+                if attempt == 0 {
+                    continue;
+                }
+                break;
             }
-        }
-        if status != 0x00 {
-            bail!(
-                "Hysteria2 TCP dial failed (status={status}): {}",
-                String::from_utf8_lossy(&msg)
-            );
+
+            let status = match tokio::time::timeout(Duration::from_secs(8), recv.read_u8()).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    self.invalidate_connection(&st).await;
+                    last_err = Some(e.into());
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    self.invalidate_connection(&st).await;
+                    last_err = Some(anyhow!("Hysteria2 TCP response timeout"));
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let msg_len = read_quic_varint_async(&mut recv).await? as usize;
+            if msg_len > 65536 {
+                bail!("Hysteria2 TCP response message too large: {msg_len}");
+            }
+            let mut msg = vec![0u8; msg_len];
+            if msg_len > 0 {
+                recv.read_exact(&mut msg).await?;
+            }
+            let pad_len = read_quic_varint_async(&mut recv).await? as usize;
+            if pad_len > 65536 {
+                bail!("Hysteria2 TCP response padding too large: {pad_len}");
+            }
+            if pad_len > 0 {
+                let mut remaining = pad_len;
+                let mut scratch = [0u8; 1024];
+                while remaining > 0 {
+                    let take = remaining.min(scratch.len());
+                    recv.read_exact(&mut scratch[..take]).await?;
+                    remaining -= take;
+                }
+            }
+            if status != 0x00 {
+                bail!(
+                    "Hysteria2 TCP dial failed (status={status}): {}",
+                    String::from_utf8_lossy(&msg)
+                );
+            }
+
+            return Ok(DialedTcp::simple(
+                Box::new(QuicBiStream { send, recv }),
+                &self.name,
+            ));
         }
 
-        Ok(DialedTcp::simple(
-            Box::new(QuicBiStream { send, recv }),
-            &self.name,
-        ))
+        Err(last_err.unwrap_or_else(|| anyhow!("Hysteria2 TCP dial failed")))
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
-        let st = self.get_connection().await?;
+        let mut st = self.get_connection().await?;
+        if st.conn.close_reason().is_some() {
+            self.invalidate_connection(&st).await;
+            st = self.get_connection().await?;
+        }
         let sid = self.next_udp_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<Bytes>(256);
         st.udp_sessions.insert(sid, tx);

@@ -15,6 +15,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest, Md5};
 use rand::RngCore;
 use sha2::Sha256;
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -286,6 +287,10 @@ pub struct VmessStream {
     resp_hdr_len: Option<usize>,
     raw_in: BytesMut,
     plain_in: BytesMut,
+    udp_packets: VecDeque<Vec<u8>>,
+    is_udp: bool,
+    read_eof: bool,
+    eof_sent: bool,
     pending_chunk_len: Option<usize>,
 }
 
@@ -354,6 +359,10 @@ impl VmessStream {
             resp_hdr_len: None,
             raw_in: BytesMut::with_capacity(8192),
             plain_in: BytesMut::with_capacity(8192),
+            udp_packets: VecDeque::new(),
+            is_udp,
+            read_eof: false,
+            eof_sent: false,
             pending_chunk_len: None,
         })
     }
@@ -416,6 +425,7 @@ impl VmessStream {
             if let Some(clen) = self.pending_chunk_len {
                 if clen == 0 {
                     self.pending_chunk_len = None;
+                    self.read_eof = true;
                     break;
                 }
                 if self.raw_in.len() < clen {
@@ -427,20 +437,32 @@ impl VmessStream {
                     .open_in_place(self.dec_count, &self.resp_iv, &mut chunk)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 self.dec_count = self.dec_count.wrapping_add(1);
-                self.plain_in.extend_from_slice(plain);
                 self.pending_chunk_len = None;
+                if plain.is_empty() {
+                    // Empty AEAD chunk signals clean VMess stream EOF.
+                    self.read_eof = true;
+                    break;
+                }
+                if self.is_udp {
+                    self.udp_packets.push_back(plain.to_vec());
+                } else {
+                    self.plain_in.extend_from_slice(plain);
+                }
             } else {
                 if self.raw_in.len() < 2 {
                     break;
                 }
                 let len_bytes = self.raw_in.split_to(2);
                 let clen = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
-                if clen == 0 || clen == self.dec.overhead() {
-                    if clen == self.dec.overhead() && clen > 0 {
-                        self.pending_chunk_len = Some(clen);
-                        continue;
-                    }
+                if clen == 0 {
+                    self.read_eof = true;
                     break;
+                }
+                if clen < self.dec.overhead() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("VMess chunk shorter than AEAD overhead: {clen}"),
+                    ));
                 }
                 self.pending_chunk_len = Some(clen);
             }
@@ -456,9 +478,18 @@ impl AsyncRead for VmessStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.plain_in.is_empty() {
+        if this.is_udp {
+            if let Some(pkt) = this.udp_packets.pop_front() {
+                let n = pkt.len().min(buf.remaining());
+                buf.put_slice(&pkt[..n]);
+                return Poll::Ready(Ok(()));
+            }
+        } else if !this.plain_in.is_empty() {
             let n = this.plain_in.len().min(buf.remaining());
             buf.put_slice(&this.plain_in.split_to(n));
+            return Poll::Ready(Ok(()));
+        }
+        if this.read_eof {
             return Poll::Ready(Ok(()));
         }
 
@@ -467,12 +498,24 @@ impl AsyncRead for VmessStream {
             match poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw_in) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(0)) => {
+                    this.read_eof = true;
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Ready(Ok(_)) => {
                     this.process_incoming()?;
-                    if !this.plain_in.is_empty() {
+                    if this.is_udp {
+                        if let Some(pkt) = this.udp_packets.pop_front() {
+                            let n = pkt.len().min(buf.remaining());
+                            buf.put_slice(&pkt[..n]);
+                            return Poll::Ready(Ok(()));
+                        }
+                    } else if !this.plain_in.is_empty() {
                         let n = this.plain_in.len().min(buf.remaining());
                         buf.put_slice(&this.plain_in.split_to(n));
+                        return Poll::Ready(Ok(()));
+                    }
+                    if this.read_eof {
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -548,6 +591,18 @@ impl AsyncWrite for VmessStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        {
+            let this = self.as_mut().get_mut();
+            if !this.eof_sent {
+                // Emit VMess protocol EOF chunk (empty payload) before closing the write half
+                // so V2Ray/Xray/Mihomo servers recognize clean client half-close.
+                this.enc
+                    .seal_into(this.enc_count, &this.req_iv, &[], &mut this.write_buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                this.enc_count = this.enc_count.wrapping_add(1);
+                this.eof_sent = true;
+            }
+        }
         match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -561,11 +616,26 @@ struct VmessUdpRelay {
     reader: Mutex<tokio::io::ReadHalf<VmessStream>>,
     writer: Mutex<tokio::io::WriteHalf<VmessStream>>,
     target: TargetAddr,
+    max_payload: usize,
 }
 
 #[async_trait]
 impl PacketRelay for VmessUdpRelay {
-    async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> Result<usize> {
+    async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        if target != &self.target {
+            bail!(
+                "VMess UDP relay is bound to single target {}, cannot send to {}",
+                self.target,
+                target
+            );
+        }
+        if data.len() > self.max_payload {
+            bail!(
+                "VMess UDP datagram too large ({} > {} bytes)",
+                data.len(),
+                self.max_payload
+            );
+        }
         let mut w = self.writer.lock().await;
         w.write_all(data).await?;
         w.flush().await?;
@@ -672,12 +742,14 @@ impl OutboundHandler for VmessOutbound {
         )
         .await?;
         let vmess = VmessStream::connect(stream, &self.cmd_key, self.security, &target, true).await?;
+        let max_payload = CHUNK_SIZE - vmess.enc.overhead();
         let (r, w) = tokio::io::split(vmess);
         Ok(DialedUdp::simple(
             Arc::new(VmessUdpRelay {
                 reader: Mutex::new(r),
                 writer: Mutex::new(w),
                 target,
+                max_payload,
             }),
             &self.name,
         ))

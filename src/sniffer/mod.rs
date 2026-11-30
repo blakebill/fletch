@@ -356,29 +356,35 @@ pub fn sniff_quic_sni(packet: &[u8]) -> Option<String> {
         return None;
     }
 
-    let mut pos = 5;
+    let mut pos = 5usize;
     let dcid_len = *packet.get(pos)? as usize;
-    pos += 1;
-    let dcid = packet.get(pos..pos + dcid_len)?;
-    pos += dcid_len;
+    pos = pos.checked_add(1)?;
+    let dcid_end = pos.checked_add(dcid_len)?;
+    let dcid = packet.get(pos..dcid_end)?;
+    pos = dcid_end;
 
     let scid_len = *packet.get(pos)? as usize;
-    pos += 1 + scid_len;
+    pos = pos.checked_add(1)?.checked_add(scid_len)?;
     if pos >= packet.len() {
         return None;
     }
 
     let (token_len, n) = read_quic_varint(&packet[pos..])?;
-    pos += n + (token_len as usize);
+    let token_len_usize = usize::try_from(token_len).ok()?;
+    pos = pos.checked_add(n)?.checked_add(token_len_usize)?;
     if pos >= packet.len() {
         return None;
     }
 
     let (payload_len, n) = read_quic_varint(&packet[pos..])?;
-    pos += n;
+    let payload_len_usize = usize::try_from(payload_len).ok()?;
+    pos = pos.checked_add(n)?;
     let pn_offset = pos;
-    let pkt_end = packet.len().min(pn_offset + payload_len as usize);
-    if pn_offset + 20 > pkt_end {
+    let pkt_end = match pn_offset.checked_add(payload_len_usize) {
+        Some(end) => packet.len().min(end),
+        None => packet.len(),
+    };
+    if pn_offset.checked_add(20).map(|e| e > pkt_end).unwrap_or(true) {
         return None;
     }
 
@@ -452,14 +458,18 @@ pub fn sniff_quic_sni(packet: &[u8]) -> Option<String> {
             0x00 | 0x01 => continue, // PADDING / PING
             0x06 => {
                 let (off, n1) = read_quic_varint(&ciphertext[fp..])?;
-                fp += n1;
+                fp = fp.checked_add(n1)?;
                 let (len, n2) = read_quic_varint(&ciphertext[fp..])?;
-                fp += n2;
-                let end = fp + len as usize;
+                fp = fp.checked_add(n2)?;
+                let off_usize = usize::try_from(off).ok()?;
+                let len_usize = usize::try_from(len).ok()?;
+                let Some(end) = fp.checked_add(len_usize) else {
+                    break;
+                };
                 if end > ciphertext.len() {
                     break;
                 }
-                fragments.push((off as usize, ciphertext[fp..end].to_vec()));
+                fragments.push((off_usize, ciphertext[fp..end].to_vec()));
                 fp = end;
             }
             _ => break,

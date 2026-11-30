@@ -26,6 +26,7 @@ pub struct ProxyProviderEntry {
     pub exclude_types: Vec<String>,
     pub proxies: RwLock<Vec<Arc<dyn OutboundHandler>>>,
     pub updated_at: RwLock<String>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl ProxyProviderEntry {
@@ -70,17 +71,19 @@ impl ProxyProviderEntry {
             exclude_types,
             proxies: RwLock::new(Vec::new()),
             updated_at: RwLock::new(chrono::Utc::now().to_rfc3339()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     pub fn load_from_disk(&self, dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
         let raw = std::fs::read(&self.cache_path)
             .with_context(|| format!("failed to read proxy-provider file {}", self.cache_path.display()))?;
-        self.apply_bytes(&raw, dns, tcp_concurrent)
+        self.apply_bytes(&raw, dns, tcp_concurrent, false)
     }
 
     pub async fn refresh(&self, dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
-        let raw = if self.vehicle_type == "HTTP" {
+        let _guard = self.refresh_lock.lock().await;
+        if self.vehicle_type == "HTTP" {
             let url = self
                 .config
                 .url
@@ -88,23 +91,45 @@ impl ProxyProviderEntry {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow!("http proxy-provider '{}' missing url", self.name))?;
             let bytes = fetch_url_bytes(url, dns, Duration::from_secs(20)).await?;
+            // Validate & build proxies completely BEFORE writing to disk cache or swapping live nodes.
+            let count = self.apply_bytes(&bytes, dns, tcp_concurrent, true)?;
             if let Some(parent) = self.cache_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&self.cache_path, &bytes);
-            bytes
+            let mut tmp_os = self.cache_path.as_os_str().to_os_string();
+            tmp_os.push(".tmp");
+            let tmp_path = PathBuf::from(tmp_os);
+            if std::fs::write(&tmp_path, &bytes).is_ok() {
+                if self.cache_path.exists() {
+                    let _ = std::fs::remove_file(&self.cache_path);
+                }
+                let _ = std::fs::rename(&tmp_path, &self.cache_path);
+            }
+            Ok(count)
         } else {
-            std::fs::read(&self.cache_path)
-                .with_context(|| format!("failed to read proxy-provider file {}", self.cache_path.display()))?
-        };
-        self.apply_bytes(&raw, dns, tcp_concurrent)
+            let raw = std::fs::read(&self.cache_path)
+                .with_context(|| format!("failed to read proxy-provider file {}", self.cache_path.display()))?;
+            self.apply_bytes(&raw, dns, tcp_concurrent, false)
+        }
     }
 
-    fn apply_bytes(&self, raw: &[u8], dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
+    fn apply_bytes(
+        &self,
+        raw: &[u8],
+        dns: &Arc<DnsResolver>,
+        tcp_concurrent: bool,
+        require_non_empty: bool,
+    ) -> Result<usize> {
         let text = std::str::from_utf8(raw)
             .context("proxy-provider payload is not valid UTF-8")?
             .trim_start_matches('\u{FEFF}');
         let configs = parse_proxy_provider_payload(text)?;
+        if require_non_empty && configs.is_empty() {
+            bail!(
+                "proxy-provider '{}' parsed 0 valid proxies (refusing to overwrite existing nodes)",
+                self.name
+            );
+        }
         let mut built = Vec::new();
         for cfg in configs {
             if !self.matches_filters(&cfg) {
@@ -120,6 +145,12 @@ impl ProxyProviderEntry {
                     );
                 }
             }
+        }
+        if require_non_empty && built.is_empty() && !self.proxies.read().is_empty() {
+            bail!(
+                "proxy-provider '{}' yielded 0 usable proxies after filtering (keeping existing nodes)",
+                self.name
+            );
         }
         let count = built.len();
         *self.proxies.write() = built;
@@ -394,6 +425,45 @@ fn apply_common_transport(cfg: &mut ProxyConfig, q: &HashMap<String, String>) {
     }
 }
 
+fn clean_url_host(url: &Url, scheme: &str) -> Result<String> {
+    let h = url
+        .host_str()
+        .ok_or_else(|| anyhow!("{scheme}:// missing host"))?;
+    Ok(h.trim_start_matches('[').trim_end_matches(']').to_string())
+}
+
+fn parse_host_port_strict(hp: &str) -> Result<(String, u16)> {
+    // Strip any trailing path (e.g. `1.2.3.4:80/`)
+    let clean = hp.trim().split('/').next().unwrap_or("").trim();
+    if let Some(rest) = clean.strip_prefix('[') {
+        let close = rest
+            .find(']')
+            .ok_or_else(|| anyhow!("ss:// unclosed IPv6 bracket in '{hp}'"))?;
+        let host = rest[..close].to_string();
+        let after = &rest[close + 1..];
+        let port_str = after
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("ss:// missing port in '{hp}'"))?;
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow!("ss:// invalid port '{port_str}'"))?;
+        if host.is_empty() || port == 0 {
+            bail!("ss:// empty host or zero port in '{hp}'");
+        }
+        return Ok((host, port));
+    }
+    let (host, port_str) = clean
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("ss:// missing port in '{hp}'"))?;
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| anyhow!("ss:// invalid port '{port_str}'"))?;
+    if host.is_empty() || port == 0 {
+        bail!("ss:// empty host or zero port in '{hp}'");
+    }
+    Ok((host.to_string(), port))
+}
+
 fn parse_ss_link(rest: &str) -> Result<ProxyConfig> {
     let (main, frag) = match rest.split_once('#') {
         Some((m, f)) => (m, pct_decode(f)),
@@ -415,9 +485,7 @@ fn parse_ss_link(rest: &str) -> Result<ProxyConfig> {
     let (cipher, password) = userinfo_raw
         .split_once(':')
         .ok_or_else(|| anyhow!("ss:// missing cipher:password"))?;
-    let fake = Url::parse(&format!("http://{hostport}"))?;
-    let server = fake.host_str().ok_or_else(|| anyhow!("ss:// missing host"))?.to_string();
-    let port = fake.port().ok_or_else(|| anyhow!("ss:// missing port"))?;
+    let (server, port) = parse_host_port_strict(&hostport)?;
 
     Ok(ProxyConfig {
         name: if frag.is_empty() {
@@ -512,7 +580,7 @@ fn parse_vmess_link(rest: &str) -> Result<ProxyConfig> {
 
 fn parse_vless_link(url: &Url) -> Result<ProxyConfig> {
     let q = query_map(url);
-    let server = url.host_str().ok_or_else(|| anyhow!("vless:// missing host"))?.to_string();
+    let server = clean_url_host(url, "vless")?;
     let port = url.port().unwrap_or(443);
     let uuid = pct_decode(url.username());
     let name = url
@@ -538,7 +606,7 @@ fn parse_vless_link(url: &Url) -> Result<ProxyConfig> {
 
 fn parse_trojan_link(url: &Url) -> Result<ProxyConfig> {
     let q = query_map(url);
-    let server = url.host_str().ok_or_else(|| anyhow!("trojan:// missing host"))?.to_string();
+    let server = clean_url_host(url, "trojan")?;
     let port = url.port().unwrap_or(443);
     let password = pct_decode(url.username());
     let name = url
@@ -562,7 +630,7 @@ fn parse_trojan_link(url: &Url) -> Result<ProxyConfig> {
 
 fn parse_hy2_link(url: &Url) -> Result<ProxyConfig> {
     let q = query_map(url);
-    let server = url.host_str().ok_or_else(|| anyhow!("hy2:// missing host"))?.to_string();
+    let server = clean_url_host(url, "hy2")?;
     let port = url.port().unwrap_or(443);
     let password = pct_decode(url.username());
     let name = url
@@ -587,7 +655,7 @@ fn parse_hy2_link(url: &Url) -> Result<ProxyConfig> {
 
 fn parse_tuic_link(url: &Url) -> Result<ProxyConfig> {
     let q = query_map(url);
-    let server = url.host_str().ok_or_else(|| anyhow!("tuic:// missing host"))?.to_string();
+    let server = clean_url_host(url, "tuic")?;
     let port = url.port().unwrap_or(443);
     let uuid = pct_decode(url.username());
     let password = url.password().map(pct_decode).unwrap_or_default();
@@ -614,7 +682,7 @@ fn parse_tuic_link(url: &Url) -> Result<ProxyConfig> {
 
 fn parse_anytls_link(url: &Url) -> Result<ProxyConfig> {
     let q = query_map(url);
-    let server = url.host_str().ok_or_else(|| anyhow!("anytls:// missing host"))?.to_string();
+    let server = clean_url_host(url, "anytls")?;
     let port = url.port().unwrap_or(443);
     let password = pct_decode(url.username());
     let name = url
@@ -637,7 +705,7 @@ fn parse_anytls_link(url: &Url) -> Result<ProxyConfig> {
 }
 
 fn parse_socks5_link(url: &Url) -> Result<ProxyConfig> {
-    let server = url.host_str().ok_or_else(|| anyhow!("socks5:// missing host"))?.to_string();
+    let server = clean_url_host(url, "socks5")?;
     let port = url.port().unwrap_or(1080);
     let name = url
         .fragment()

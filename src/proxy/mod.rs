@@ -7,7 +7,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 #[async_trait]
@@ -52,15 +52,33 @@ pub struct DelayHistoryEntry {
     pub delay: u16,
 }
 
+const MAX_DELAY_HISTORY_URLS: usize = 16;
+
+#[derive(Debug, Default)]
+struct DelayHistoryInner {
+    entries: HashMap<String, Vec<DelayHistoryEntry>>,
+    url_order: VecDeque<String>,
+    last_url: String,
+}
+
 #[derive(Debug, Default)]
 pub struct DelayHistory {
-    entries: RwLock<HashMap<String, Vec<DelayHistoryEntry>>>,
+    inner: RwLock<DelayHistoryInner>,
 }
 
 impl DelayHistory {
     pub fn record(&self, test_url: &str, delay: u16) {
-        let mut map = self.entries.write();
-        let list = map.entry(test_url.to_string()).or_default();
+        let mut st = self.inner.write();
+        let key = test_url.to_string();
+        if !st.entries.contains_key(&key) {
+            if st.entries.len() >= MAX_DELAY_HISTORY_URLS {
+                if let Some(evicted) = st.url_order.pop_front() {
+                    st.entries.remove(&evicted);
+                }
+            }
+            st.url_order.push_back(key.clone());
+        }
+        let list = st.entries.entry(key.clone()).or_default();
         list.push(DelayHistoryEntry {
             time: chrono::Utc::now().to_rfc3339(),
             delay,
@@ -68,21 +86,39 @@ impl DelayHistory {
         if list.len() > 10 {
             list.drain(0..list.len() - 10);
         }
+        st.last_url = key;
     }
 
     pub fn last_delay(&self, test_url: &str) -> Option<u16> {
-        let map = self.entries.read();
+        let st = self.inner.read();
         if !test_url.is_empty() {
-            if let Some(v) = map.get(test_url).and_then(|l| l.last()) {
+            if let Some(v) = st.entries.get(test_url).and_then(|l| l.last()) {
                 return Some(v.delay);
             }
         }
-        map.values().filter_map(|l| l.last()).map(|e| e.delay).last()
+        if !st.last_url.is_empty() {
+            if let Some(v) = st.entries.get(&st.last_url).and_then(|l| l.last()) {
+                return Some(v.delay);
+            }
+        }
+        st.url_order
+            .iter()
+            .rev()
+            .find_map(|u| st.entries.get(u).and_then(|l| l.last()).map(|e| e.delay))
     }
 
     pub fn history_snapshot(&self) -> Vec<DelayHistoryEntry> {
-        let map = self.entries.read();
-        map.values().next().cloned().unwrap_or_default()
+        let st = self.inner.read();
+        if !st.last_url.is_empty() {
+            if let Some(v) = st.entries.get(&st.last_url) {
+                return v.clone();
+            }
+        }
+        st.url_order
+            .iter()
+            .rev()
+            .find_map(|u| st.entries.get(u).cloned())
+            .unwrap_or_default()
     }
 }
 

@@ -35,13 +35,13 @@ impl TrojanStream {
         }
     }
 
-    fn flush_pending_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+    fn flush_pending_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         if !self.pending_req_header.is_empty() {
             self.write_buf.extend_from_slice(&self.pending_req_header.split());
         }
         while !self.write_buf.is_empty() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
-                Poll::Pending => return Ok(()),
+                Poll::Pending => return Ok(false),
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Ready(Ok(0)) => {
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "trojan write zero"))
@@ -51,8 +51,11 @@ impl TrojanStream {
                 }
             }
         }
-        let _ = Pin::new(&mut self.inner).poll_flush(cx);
-        Ok(())
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(())) => Ok(true),
+        }
     }
 }
 
@@ -67,8 +70,7 @@ impl AsyncRead for TrojanStream {
             this.header_flush_by_read = true;
         }
         if this.header_flush_by_read {
-            this.flush_pending_write_nonblocking(cx)?;
-            if this.pending_req_header.is_empty() && this.write_buf.is_empty() {
+            if this.flush_pending_write_nonblocking(cx)? {
                 this.header_flush_by_read = false;
             }
         }

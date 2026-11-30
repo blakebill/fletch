@@ -6,7 +6,7 @@ use bytes::Bytes;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::header::{ACCEPT, CONTENT_TYPE};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
@@ -14,11 +14,12 @@ use ipnet::IpNet;
 use lru::LruCache;
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,6 +30,10 @@ use tokio_rustls::TlsConnector;
 /// so DNS bootstrap and outbound sockets bypass TUN and never loop.
 pub static EGRESS_IPV4_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 pub static EGRESS_IPV6_IF_INDEX: AtomicU32 = AtomicU32::new(0);
+/// Explicit TUN route-active flags so direct physical dials / system DNS never loop into TUN
+/// even when the host has no physical IPv6 (or offline IPv4) interface (`EGRESS_*_IF_INDEX == 0`).
+pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub enum UpstreamKind {
@@ -75,10 +80,16 @@ impl DnsServerSpec {
 
         if addr_part.starts_with("https://") {
             let parsed = url::Url::parse(addr_part).ok()?;
-            let host = parsed.host_str()?.to_string();
+            let host = parsed
+                .host_str()?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
             let port = parsed.port().unwrap_or(443);
+            let after_scheme = &addr_part["https://".len()..];
+            let has_explicit_path = after_scheme.contains('/');
             let mut path = parsed.path().to_string();
-            if path.is_empty() {
+            if !has_explicit_path || path.is_empty() {
                 path = "/dns-query".to_string();
             }
             if let Some(q) = parsed.query() {
@@ -155,6 +166,45 @@ fn split_host_port_default(raw: &str, default_port: u16) -> Option<(String, u16)
     Some((s.to_string(), default_port))
 }
 
+const MAX_DNS_RECORDS: usize = 500;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsQueryRecord {
+    pub id: u64,
+    pub time: String,
+    pub domain: String,
+    pub qtype: String,
+    pub source: String,
+    pub answers: Vec<String>,
+    pub upstream: String,
+    pub latency_ms: u64,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsRecordsSnapshot {
+    pub fake_ip_enabled: bool,
+    pub cache_count: usize,
+    pub fake_ip_count: usize,
+    pub total_queries: u64,
+    pub cache_hits: u64,
+    pub fake_ip_hits: u64,
+    pub error_count: u64,
+    pub records: Vec<DnsQueryRecord>,
+}
+
+#[derive(Default)]
+struct DnsHistoryState {
+    next_id: u64,
+    total_queries: u64,
+    cache_hits: u64,
+    fake_ip_hits: u64,
+    error_count: u64,
+    records: VecDeque<DnsQueryRecord>,
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     ips: Vec<IpAddr>,
@@ -173,6 +223,7 @@ pub struct DnsResolver {
     default_nameservers: Vec<DnsServerSpec>,
     proxy_server_nameservers: Vec<DnsServerSpec>,
     direct_nameservers: Vec<DnsServerSpec>,
+    direct_nameserver_follow_policy: bool,
     nameservers: Vec<DnsServerSpec>,
     fallbacks: Vec<DnsServerSpec>,
     policies: Vec<PolicyEntry>,
@@ -183,6 +234,7 @@ pub struct DnsResolver {
     geo: Arc<GeoDatabase>,
     pub fakeip: Arc<FakeIpPool>,
     cache: Mutex<LruCache<String, CacheEntry>>,
+    history: Mutex<DnsHistoryState>,
     tls_config: Arc<rustls::ClientConfig>,
 }
 
@@ -232,18 +284,18 @@ impl DnsResolver {
                 l
             }
         };
-        let direct_nameservers = {
-            let l = parse_list(&cfg.direct_nameserver);
+        let nameservers = {
+            let l = parse_list(&cfg.nameserver);
             if l.is_empty() {
                 default_nameservers.clone()
             } else {
                 l
             }
         };
-        let nameservers = {
-            let l = parse_list(&cfg.nameserver);
+        let direct_nameservers = {
+            let l = parse_list(&cfg.direct_nameserver);
             if l.is_empty() {
-                default_nameservers.clone()
+                nameservers.clone()
             } else {
                 l
             }
@@ -299,6 +351,7 @@ impl DnsResolver {
             default_nameservers,
             proxy_server_nameservers,
             direct_nameservers,
+            direct_nameserver_follow_policy: cfg.direct_nameserver_follow_policy,
             nameservers,
             fallbacks,
             policies,
@@ -318,12 +371,80 @@ impl DnsResolver {
             geo,
             fakeip,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
+            history: Mutex::new(DnsHistoryState::default()),
             tls_config,
         })
     }
 
     pub fn flush_cache(&self) {
         self.cache.lock().clear();
+    }
+
+    pub fn clear_records(&self) {
+        self.history.lock().records.clear();
+    }
+
+    pub fn records_snapshot(&self) -> DnsRecordsSnapshot {
+        let cache_count = self.cache.lock().len();
+        let fake_ip_count = self.fakeip.len();
+        let h = self.history.lock();
+        DnsRecordsSnapshot {
+            fake_ip_enabled: self.fakeip.is_enabled(),
+            cache_count,
+            fake_ip_count,
+            total_queries: h.total_queries,
+            cache_hits: h.cache_hits,
+            fake_ip_hits: h.fake_ip_hits,
+            error_count: h.error_count,
+            records: h.records.iter().rev().cloned().collect(),
+        }
+    }
+
+    fn record_query(
+        &self,
+        domain: &str,
+        qtype: &str,
+        source: &str,
+        answers: Vec<String>,
+        upstream: &str,
+        latency_ms: u64,
+        cached: bool,
+    ) {
+        let mut h = self.history.lock();
+        h.next_id = h.next_id.wrapping_add(1);
+        h.total_queries = h.total_queries.saturating_add(1);
+        if cached {
+            h.cache_hits = h.cache_hits.saturating_add(1);
+        }
+        if source == "fake-ip" {
+            h.fake_ip_hits = h.fake_ip_hits.saturating_add(1);
+        }
+        if source == "error" {
+            h.error_count = h.error_count.saturating_add(1);
+        }
+        let rec = DnsQueryRecord {
+            id: h.next_id,
+            time: chrono::Utc::now().to_rfc3339(),
+            domain: domain.to_string(),
+            qtype: qtype.to_string(),
+            source: source.to_string(),
+            answers,
+            upstream: upstream.to_string(),
+            latency_ms,
+            cached,
+        };
+        if h.records.len() >= MAX_DNS_RECORDS {
+            h.records.pop_front();
+        }
+        h.records.push_back(rec);
+    }
+
+    fn format_servers_label(servers: &[DnsServerSpec]) -> String {
+        match servers.first() {
+            Some(first) if servers.len() > 1 => format!("{} (+{})", first.raw, servers.len() - 1),
+            Some(first) => first.raw.clone(),
+            None => "system".to_string(),
+        }
     }
 
     pub fn lookup_hosts(&self, domain: &str) -> Option<Vec<IpAddr>> {
@@ -347,23 +468,69 @@ impl DnsResolver {
         if let Ok(ip) = host.trim().parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
+        let started = Instant::now();
         if let Some(ips) = self.lookup_hosts(host) {
+            self.record_query(
+                host,
+                "HOST",
+                "hosts",
+                ips.iter().map(ToString::to_string).collect(),
+                "hosts",
+                0,
+                false,
+            );
             return Ok(ips);
         }
         let cache_key = format!("proxy:{}", host.to_ascii_lowercase());
         if let Some(ips) = self.get_cached(&cache_key) {
+            self.record_query(
+                host,
+                "HOST",
+                "cache",
+                ips.iter().map(ToString::to_string).collect(),
+                "proxy-server-cache",
+                0,
+                true,
+            );
             return Ok(ips);
         }
         let ips = self
             .query_server_group(host, &self.proxy_server_nameservers, true)
             .await
-            .or_else(|_| Err(anyhow!("proxy server dns failed")))
-            .or_else(|_| Ok::<Vec<IpAddr>, anyhow::Error>(Vec::new()))?;
-        let final_ips = if ips.is_empty() {
-            system_lookup(host, self.ipv6).await?
+            .map(|(v, _)| v)
+            .unwrap_or_default();
+        let (final_ips, source, upstream) = if ips.is_empty() {
+            match system_lookup(host, self.ipv6).await {
+                Ok(v) => (v, "system", "system".to_string()),
+                Err(err) => {
+                    self.record_query(
+                        host,
+                        "HOST",
+                        "error",
+                        vec![],
+                        &Self::format_servers_label(&self.proxy_server_nameservers),
+                        started.elapsed().as_millis() as u64,
+                        false,
+                    );
+                    return Err(err);
+                }
+            }
         } else {
-            ips
+            (
+                ips,
+                "proxy-server",
+                Self::format_servers_label(&self.proxy_server_nameservers),
+            )
         };
+        self.record_query(
+            host,
+            "HOST",
+            source,
+            final_ips.iter().map(ToString::to_string).collect(),
+            &upstream,
+            started.elapsed().as_millis() as u64,
+            false,
+        );
         self.put_cached(cache_key, final_ips.clone(), 120);
         Ok(final_ips)
     }
@@ -373,20 +540,75 @@ impl DnsResolver {
         if let Ok(ip) = host.trim().parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
+        let started = Instant::now();
         if let Some(ips) = self.lookup_hosts(host) {
+            self.record_query(
+                host,
+                "HOST",
+                "hosts",
+                ips.iter().map(ToString::to_string).collect(),
+                "hosts",
+                0,
+                false,
+            );
             return Ok(ips);
         }
         let cache_key = format!("direct:{}", host.to_ascii_lowercase());
         if let Some(ips) = self.get_cached(&cache_key) {
+            self.record_query(
+                host,
+                "HOST",
+                "cache",
+                ips.iter().map(ToString::to_string).collect(),
+                "direct-cache",
+                0,
+                true,
+            );
             return Ok(ips);
         }
-        let ips = match self
-            .query_server_group(host, &self.direct_nameservers, false)
+        let (direct_servers, direct_src) = if self.direct_nameserver_follow_policy {
+            if let Some(policy) = self.match_policy(host) {
+                (policy, "policy")
+            } else {
+                (self.direct_nameservers.as_slice(), "direct")
+            }
+        } else {
+            (self.direct_nameservers.as_slice(), "direct")
+        };
+        let (ips, source, upstream) = match self
+            .query_server_group(host, direct_servers, false)
             .await
         {
-            Ok(v) if !v.is_empty() => v,
-            _ => system_lookup(host, self.ipv6).await?,
+            Ok((v, _)) if !v.is_empty() => (
+                v,
+                direct_src,
+                Self::format_servers_label(direct_servers),
+            ),
+            _ => match system_lookup(host, self.ipv6).await {
+                Ok(v) => (v, "system", "system".to_string()),
+                Err(err) => {
+                    self.record_query(
+                        host,
+                        "HOST",
+                        "error",
+                        vec![],
+                        &Self::format_servers_label(direct_servers),
+                        started.elapsed().as_millis() as u64,
+                        false,
+                    );
+                    return Err(err);
+                }
+            },
         };
+        self.record_query(
+            host,
+            "HOST",
+            source,
+            ips.iter().map(ToString::to_string).collect(),
+            &upstream,
+            started.elapsed().as_millis() as u64,
+            false,
+        );
         self.put_cached(cache_key, ips.clone(), 120);
         Ok(ips)
     }
@@ -397,57 +619,166 @@ impl DnsResolver {
         if let Ok(ip) = h.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        if let Some(ips) = self.lookup_hosts(&h) {
-            return Ok(ips);
+        let started = Instant::now();
+        match self.resolve_with_meta(&h).await {
+            Ok((ips, source, upstream, cached, rcode)) => {
+                if ips.is_empty() {
+                    self.record_query(
+                        &h,
+                        "HOST",
+                        source,
+                        vec![],
+                        &upstream,
+                        if cached { 0 } else { started.elapsed().as_millis() as u64 },
+                        cached,
+                    );
+                    bail!("dns returned no IP answers for {h} ({rcode})");
+                }
+                self.record_query(
+                    &h,
+                    "HOST",
+                    source,
+                    ips.iter().map(ToString::to_string).collect(),
+                    &upstream,
+                    if cached { 0 } else { started.elapsed().as_millis() as u64 },
+                    cached,
+                );
+                Ok(ips)
+            }
+            Err(err) => {
+                self.record_query(
+                    &h,
+                    "HOST",
+                    "error",
+                    vec![],
+                    &Self::format_servers_label(&self.nameservers),
+                    started.elapsed().as_millis() as u64,
+                    false,
+                );
+                Err(err)
+            }
         }
-        if let Some(ips) = self.get_cached(&h) {
-            return Ok(ips);
+    }
+
+    async fn resolve_with_meta(
+        &self,
+        h: &str,
+    ) -> Result<(Vec<IpAddr>, &'static str, String, bool, ResponseCode)> {
+        if let Some(ips) = self.lookup_hosts(h) {
+            return Ok((ips, "hosts", "hosts".to_string(), false, ResponseCode::NoError));
+        }
+        if let Some(ips) = self.get_cached(h) {
+            return Ok((ips, "cache", "cache".to_string(), true, ResponseCode::NoError));
         }
 
         // Check nameserver-policy first
-        if let Some(policy_servers) = self.match_policy(&h) {
-            if let Ok(ips) = self.query_server_group(&h, policy_servers, false).await {
+        if let Some(policy_servers) = self.match_policy(h) {
+            if let Ok((ips, rcode)) = self.query_server_group(h, policy_servers, false).await {
                 if !ips.is_empty() {
-                    self.put_cached(h, ips.clone(), 120);
-                    return Ok(ips);
+                    self.put_cached(h.to_string(), ips.clone(), 120);
+                    return Ok((
+                        ips,
+                        "policy",
+                        Self::format_servers_label(policy_servers),
+                        false,
+                        rcode,
+                    ));
+                }
+                if rcode == ResponseCode::NXDomain || rcode == ResponseCode::NoError {
+                    return Ok((
+                        Vec::new(),
+                        "policy",
+                        Self::format_servers_label(policy_servers),
+                        false,
+                        rcode,
+                    ));
                 }
             }
         }
 
-        let primary = self.query_server_group(&h, &self.nameservers, false).await;
-        if let Ok(ips) = primary {
+        let primary = self.query_server_group(h, &self.nameservers, false).await;
+        if let Ok((ips, rcode)) = primary {
             if !ips.is_empty() {
-                if self.fallbacks.is_empty() || !self.should_use_fallback(&h, &ips) {
-                    self.put_cached(h, ips.clone(), 120);
-                    return Ok(ips);
+                if self.fallbacks.is_empty() || !self.should_use_fallback(h, &ips) {
+                    self.put_cached(h.to_string(), ips.clone(), 120);
+                    return Ok((
+                        ips,
+                        "nameserver",
+                        Self::format_servers_label(&self.nameservers),
+                        false,
+                        rcode,
+                    ));
                 }
-                if let Ok(fb_ips) = self.query_server_group(&h, &self.fallbacks, false).await {
+                if let Ok((fb_ips, fb_rcode)) =
+                    self.query_server_group(h, &self.fallbacks, false).await
+                {
                     if !fb_ips.is_empty() {
-                        self.put_cached(h, fb_ips.clone(), 120);
-                        return Ok(fb_ips);
+                        self.put_cached(h.to_string(), fb_ips.clone(), 120);
+                        return Ok((
+                            fb_ips,
+                            "fallback",
+                            Self::format_servers_label(&self.fallbacks),
+                            false,
+                            fb_rcode,
+                        ));
                     }
                 }
-                self.put_cached(h, ips.clone(), 60);
-                return Ok(ips);
+                self.put_cached(h.to_string(), ips.clone(), 60);
+                return Ok((
+                    ips,
+                    "nameserver",
+                    Self::format_servers_label(&self.nameservers),
+                    false,
+                    rcode,
+                ));
+            }
+            if self.fallbacks.is_empty()
+                && (rcode == ResponseCode::NXDomain || rcode == ResponseCode::NoError)
+            {
+                return Ok((
+                    Vec::new(),
+                    "nameserver",
+                    Self::format_servers_label(&self.nameservers),
+                    false,
+                    rcode,
+                ));
             }
         }
 
         if !self.fallbacks.is_empty() {
-            if let Ok(fb_ips) = self.query_server_group(&h, &self.fallbacks, false).await {
+            if let Ok((fb_ips, fb_rcode)) =
+                self.query_server_group(h, &self.fallbacks, false).await
+            {
                 if !fb_ips.is_empty() {
-                    self.put_cached(h, fb_ips.clone(), 120);
-                    return Ok(fb_ips);
+                    self.put_cached(h.to_string(), fb_ips.clone(), 120);
+                    return Ok((
+                        fb_ips,
+                        "fallback",
+                        Self::format_servers_label(&self.fallbacks),
+                        false,
+                        fb_rcode,
+                    ));
+                }
+                if fb_rcode == ResponseCode::NXDomain || fb_rcode == ResponseCode::NoError {
+                    return Ok((
+                        Vec::new(),
+                        "fallback",
+                        Self::format_servers_label(&self.fallbacks),
+                        false,
+                        fb_rcode,
+                    ));
                 }
             }
         }
 
-        let sys = system_lookup(&h, self.ipv6).await?;
-        self.put_cached(h, sys.clone(), 60);
-        Ok(sys)
+        let sys = system_lookup(h, self.ipv6).await?;
+        self.put_cached(h.to_string(), sys.clone(), 60);
+        Ok((sys, "system", "system".to_string(), false, ResponseCode::NoError))
     }
 
     /// Handles a raw RFC 1035 DNS wire query (used by Phase 2 TUN `dns-hijack` for UDP/TCP port 53).
     pub async fn handle_dns_packet(&self, wire_req: &[u8]) -> Result<Vec<u8>> {
+        let started = Instant::now();
         let req = Message::from_vec(wire_req)?;
         let mut resp = Message::new();
         resp.set_id(req.id());
@@ -465,14 +796,68 @@ impl DnsResolver {
         let qname = q.name().to_utf8();
         let domain = qname.trim_end_matches('.');
         let qtype = q.query_type();
+        let qtype_str = qtype.to_string();
 
-        // Check Fake-IP pool first for A / AAAA when Fake-IP is active
-        if self.fakeip.is_enabled() && matches!(qtype, RecordType::A | RecordType::AAAA) {
+        // Respect static `hosts:` entries BEFORE Fake-IP allocation so user-configured hosts
+        // mappings are never shadowed by synthetic 198.18.x.x Fake-IPs.
+        let hosts_hit = self.lookup_hosts(domain);
+        if let Some(ref host_ips) = hosts_hit {
+            if matches!(qtype, RecordType::A | RecordType::AAAA) {
+                let mut matched_answers = Vec::new();
+                for &ip in host_ips {
+                    match (qtype, ip) {
+                        (RecordType::A, IpAddr::V4(v4)) => {
+                            matched_answers.push(v4.to_string());
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(v4)),
+                            ));
+                        }
+                        (RecordType::AAAA, IpAddr::V6(v6)) => {
+                            matched_answers.push(v6.to_string());
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::AAAA(AAAA(v6)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                self.record_query(
+                    domain,
+                    &qtype_str,
+                    "hosts",
+                    matched_answers,
+                    "hosts",
+                    0,
+                    false,
+                );
+                resp.set_response_code(ResponseCode::NoError);
+                return Ok(resp.to_vec()?);
+            }
+        }
+
+        // Check Fake-IP pool for A / AAAA when Fake-IP is active (and not overridden by `hosts:`)
+        if hosts_hit.is_none()
+            && self.fakeip.is_enabled()
+            && matches!(qtype, RecordType::A | RecordType::AAAA)
+        {
             if self.fakeip.should_fake(domain) {
                 match qtype {
                     RecordType::A => {
                         let fake = self.fakeip.allocate_v4(domain);
                         crate::klog_debug!("[DNS] Fake-IP {domain} -> {fake}");
+                        self.record_query(
+                            domain,
+                            &qtype_str,
+                            "fake-ip",
+                            vec![fake.to_string()],
+                            "fake-ip",
+                            0,
+                            false,
+                        );
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
                             1,
@@ -481,14 +866,17 @@ impl DnsResolver {
                         return Ok(resp.to_vec()?);
                     }
                     RecordType::AAAA => {
+                        let mut ans = Vec::new();
                         if let Some(fake6) = self.fakeip.allocate_v6(domain) {
                             crate::klog_debug!("[DNS] Fake-IP {domain} -> {fake6}");
+                            ans.push(fake6.to_string());
                             resp.add_answer(Record::from_rdata(
                                 q.name().clone(),
                                 1,
                                 RData::AAAA(AAAA(fake6)),
                             ));
                         }
+                        self.record_query(domain, &qtype_str, "fake-ip", ans, "fake-ip", 0, false);
                         return Ok(resp.to_vec()?);
                     }
                     _ => {}
@@ -497,22 +885,27 @@ impl DnsResolver {
         }
 
         // Suppress HTTPS/SVCB records for Fake-IP domains so browsers don't bypass Fake-IP via ECH/IP hints
-        if self.fakeip.is_enabled()
+        if hosts_hit.is_none()
+            && self.fakeip.is_enabled()
             && matches!(qtype, RecordType::HTTPS | RecordType::SVCB)
             && self.fakeip.should_fake(domain)
         {
+            self.record_query(domain, &qtype_str, "suppressed", vec![], "fake-ip", 0, false);
             resp.set_response_code(ResponseCode::NoError);
             return Ok(resp.to_vec()?);
         }
 
         match qtype {
             RecordType::A | RecordType::AAAA => {
-                match self.resolve(domain).await {
-                    Ok(ips) => {
-                        crate::klog_debug!("[DNS] {domain} ({qtype}) -> {ips:?}");
+                let h = domain.trim().to_ascii_lowercase();
+                match self.resolve_with_meta(&h).await {
+                    Ok((ips, source, upstream, cached, rcode)) => {
+                        crate::klog_debug!("[DNS] {domain} ({qtype}) -> {ips:?} ({rcode})");
+                        let mut matched_answers = Vec::new();
                         for ip in ips {
                             match (qtype, ip) {
                                 (RecordType::A, IpAddr::V4(v4)) => {
+                                    matched_answers.push(v4.to_string());
                                     resp.add_answer(Record::from_rdata(
                                         q.name().clone(),
                                         60,
@@ -520,6 +913,7 @@ impl DnsResolver {
                                     ));
                                 }
                                 (RecordType::AAAA, IpAddr::V6(v6)) => {
+                                    matched_answers.push(v6.to_string());
                                     resp.add_answer(Record::from_rdata(
                                         q.name().clone(),
                                         60,
@@ -529,10 +923,28 @@ impl DnsResolver {
                                 _ => {}
                             }
                         }
-                        resp.set_response_code(ResponseCode::NoError);
+                        self.record_query(
+                            domain,
+                            &qtype_str,
+                            source,
+                            matched_answers,
+                            &upstream,
+                            if cached { 0 } else { started.elapsed().as_millis() as u64 },
+                            cached,
+                        );
+                        resp.set_response_code(rcode);
                     }
                     Err(err) => {
                         crate::klog_warn!("[DNS] resolve {domain} ({qtype}) failed: {err:#}");
+                        self.record_query(
+                            domain,
+                            &qtype_str,
+                            "error",
+                            vec![],
+                            &Self::format_servers_label(&self.nameservers),
+                            started.elapsed().as_millis() as u64,
+                            false,
+                        );
                         resp.set_response_code(ResponseCode::ServFail);
                     }
                 }
@@ -545,9 +957,37 @@ impl DnsResolver {
                     .unwrap_or(&self.nameservers);
                 for srv in servers {
                     if let Ok(raw_resp) = self.exchange_wire_single(srv, wire_req, false).await {
+                        let ans: Vec<String> = Message::from_vec(&raw_resp)
+                            .ok()
+                            .map(|m| {
+                                m.answers()
+                                    .iter()
+                                    .filter_map(|r| r.data().map(|d| d.to_string()))
+                                    .take(4)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.record_query(
+                            domain,
+                            &qtype_str,
+                            "nameserver",
+                            ans,
+                            &srv.raw,
+                            started.elapsed().as_millis() as u64,
+                            false,
+                        );
                         return Ok(raw_resp);
                     }
                 }
+                self.record_query(
+                    domain,
+                    &qtype_str,
+                    "error",
+                    vec![],
+                    &Self::format_servers_label(servers),
+                    started.elapsed().as_millis() as u64,
+                    false,
+                );
                 resp.set_response_code(ResponseCode::ServFail);
                 Ok(resp.to_vec()?)
             }
@@ -615,17 +1055,27 @@ impl DnsResolver {
         host: &str,
         servers: &[DnsServerSpec],
         is_bootstrap: bool,
-    ) -> Result<Vec<IpAddr>> {
+    ) -> Result<(Vec<IpAddr>, ResponseCode)> {
         if servers.is_empty() {
-            return system_lookup(host, self.ipv6).await;
+            return system_lookup(host, self.ipv6)
+                .await
+                .map(|ips| (ips, ResponseCode::NoError));
         }
         let mut last_err = anyhow!("no dns servers succeeded");
+        let mut authoritative_empty: Option<ResponseCode> = None;
         for srv in servers {
             match self.query_single_server(host, srv, is_bootstrap).await {
-                Ok(ips) if !ips.is_empty() => return Ok(ips),
-                Ok(_) => {}
+                Ok((ips, rcode)) if !ips.is_empty() => return Ok((ips, rcode)),
+                Ok((_, rcode)) => {
+                    if authoritative_empty.is_none() || rcode == ResponseCode::NXDomain {
+                        authoritative_empty = Some(rcode);
+                    }
+                }
                 Err(e) => last_err = e,
             }
+        }
+        if let Some(rcode) = authoritative_empty {
+            return Ok((Vec::new(), rcode));
         }
         Err(last_err)
     }
@@ -635,54 +1085,131 @@ impl DnsResolver {
         host: &str,
         srv: &DnsServerSpec,
         is_bootstrap: bool,
-    ) -> Result<Vec<IpAddr>> {
+    ) -> Result<(Vec<IpAddr>, ResponseCode)> {
         if matches!(srv.kind, UpstreamKind::System) {
-            return system_lookup(host, self.ipv6).await;
+            return system_lookup(host, self.ipv6)
+                .await
+                .map(|ips| (ips, ResponseCode::NoError));
         }
         let mut out = Vec::new();
+        let mut got_valid_resp = false;
+        let mut last_rcode = ResponseCode::ServFail;
+        let mut last_err: Option<anyhow::Error> = None;
+
         let req_a = build_dns_query(host, RecordType::A)?;
-        if let Ok(raw) = self.exchange_wire_single(srv, &req_a, is_bootstrap).await {
-            extract_ips(&raw, &mut out);
+        match self.exchange_wire_single(srv, &req_a, is_bootstrap).await {
+            Ok(raw) => {
+                if let Ok(msg) = Message::from_vec(&raw) {
+                    let rc = msg.response_code();
+                    if rc == ResponseCode::NoError || rc == ResponseCode::NXDomain {
+                        got_valid_resp = true;
+                        last_rcode = rc;
+                    }
+                    extract_ips_from_message(&msg, &mut out);
+                }
+            }
+            Err(e) => last_err = Some(e),
         }
         if self.ipv6 {
             let req_aaaa = build_dns_query(host, RecordType::AAAA)?;
-            if let Ok(raw) = self.exchange_wire_single(srv, &req_aaaa, is_bootstrap).await {
-                extract_ips(&raw, &mut out);
-            }
-        }
-        if out.is_empty() {
-            bail!("dns server {} returned empty answers for {host}", srv.raw);
-        }
-        Ok(out)
-    }
-
-    async fn resolve_bootstrap_host(&self, host: &str) -> Result<IpAddr> {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(ip);
-        }
-        if let Some(ips) = self.lookup_hosts(host) {
-            if let Some(&ip) = ips.first() {
-                return Ok(ip);
-            }
-        }
-        for srv in &self.default_nameservers {
-            if let UpstreamKind::Udp(h, p) = &srv.kind {
-                if let Ok(ip) = h.parse::<IpAddr>() {
-                    let req = build_dns_query(host, RecordType::A)?;
-                    if let Ok(raw) = exchange_udp(SocketAddr::new(ip, *p), &req).await {
-                        let mut ips = Vec::new();
-                        extract_ips(&raw, &mut ips);
-                        if let Some(first) = ips.into_iter().next() {
-                            return Ok(first);
+            match self.exchange_wire_single(srv, &req_aaaa, is_bootstrap).await {
+                Ok(raw) => {
+                    if let Ok(msg) = Message::from_vec(&raw) {
+                        let rc = msg.response_code();
+                        if rc == ResponseCode::NoError || rc == ResponseCode::NXDomain {
+                            got_valid_resp = true;
+                            if last_rcode != ResponseCode::NoError {
+                                last_rcode = rc;
+                            }
                         }
+                        extract_ips_from_message(&msg, &mut out);
+                    }
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
                     }
                 }
             }
         }
-        let ips = system_lookup(host, false).await?;
-        ips.into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("failed to bootstrap DNS host {host}"))
+        if !out.is_empty() {
+            return Ok((out, ResponseCode::NoError));
+        }
+        if got_valid_resp {
+            return Ok((Vec::new(), last_rcode));
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("dns server {} returned no valid response for {host}", srv.raw)))
+    }
+
+    async fn resolve_bootstrap_host(&self, host: &str) -> Result<IpAddr> {
+        let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            return Ok(ip);
+        }
+        if let Some(ips) = self.lookup_hosts(clean) {
+            if let Some(&ip) = ips.first() {
+                return Ok(ip);
+            }
+        }
+        let cache_key = format!("bootstrap:{}", clean.to_ascii_lowercase());
+        if let Some(ips) = self.get_cached(&cache_key) {
+            if let Some(&ip) = ips.first() {
+                return Ok(ip);
+            }
+        }
+        let req = build_dns_query(clean, RecordType::A)?;
+        for srv in &self.default_nameservers {
+            let raw_opt = match &srv.kind {
+                UpstreamKind::Udp(h, p) => match h.parse::<IpAddr>() {
+                    Ok(ip) => exchange_udp(SocketAddr::new(ip, *p), &req).await.ok(),
+                    Err(_) => None,
+                },
+                UpstreamKind::Tcp(h, p) => match h.parse::<IpAddr>() {
+                    Ok(ip) => exchange_tcp(SocketAddr::new(ip, *p), &req).await.ok(),
+                    Err(_) => None,
+                },
+                UpstreamKind::Tls { host: h, port, sni } => match h.parse::<IpAddr>() {
+                    Ok(ip) => {
+                        exchange_dot(SocketAddr::new(ip, *port), sni, &req, self.tls_config.clone())
+                            .await
+                            .ok()
+                    }
+                    Err(_) => None,
+                },
+                UpstreamKind::Doh {
+                    host: h,
+                    port,
+                    path,
+                    ..
+                } => match h.parse::<IpAddr>() {
+                    Ok(ip) => exchange_doh(
+                        SocketAddr::new(ip, *port),
+                        h,
+                        path,
+                        &req,
+                        self.tls_config.clone(),
+                    )
+                    .await
+                    .ok(),
+                    Err(_) => None,
+                },
+                UpstreamKind::System => None,
+            };
+            if let Some(raw) = raw_opt {
+                let mut ips = Vec::new();
+                extract_ips(&raw, &mut ips);
+                if let Some(&first) = ips.first() {
+                    self.put_cached(cache_key, ips, 300);
+                    return Ok(first);
+                }
+            }
+        }
+        let ips = system_lookup(clean, false).await?;
+        let first = *ips
+            .first()
+            .ok_or_else(|| anyhow!("failed to bootstrap DNS host {clean}"))?;
+        self.put_cached(cache_key, ips, 120);
+        Ok(first)
     }
 
     async fn exchange_wire_single(
@@ -742,33 +1269,41 @@ fn build_dns_query(host: &str, rtype: RecordType) -> Result<Vec<u8>> {
     Ok(msg.to_vec()?)
 }
 
-fn extract_ips(wire: &[u8], out: &mut Vec<IpAddr>) {
-    if let Ok(msg) = Message::from_vec(wire) {
-        for rec in msg.answers() {
-            if let Some(rdata) = rec.data() {
-                match rdata {
-                    RData::A(a) => {
-                        let ip = IpAddr::V4(a.0);
-                        if !out.contains(&ip) {
-                            out.push(ip);
-                        }
+fn extract_ips_from_message(msg: &Message, out: &mut Vec<IpAddr>) {
+    for rec in msg.answers() {
+        if let Some(rdata) = rec.data() {
+            match rdata {
+                RData::A(a) => {
+                    let ip = IpAddr::V4(a.0);
+                    if !out.contains(&ip) {
+                        out.push(ip);
                     }
-                    RData::AAAA(aaaa) => {
-                        let ip = IpAddr::V6(aaaa.0);
-                        if !out.contains(&ip) {
-                            out.push(ip);
-                        }
-                    }
-                    _ => {}
                 }
+                RData::AAAA(aaaa) => {
+                    let ip = IpAddr::V6(aaaa.0);
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                _ => {}
             }
         }
     }
 }
 
+fn extract_ips(wire: &[u8], out: &mut Vec<IpAddr>) {
+    if let Ok(msg) = Message::from_vec(wire) {
+        extract_ips_from_message(&msg, out);
+    }
+}
+
 async fn system_lookup(host: &str, ipv6: bool) -> Result<Vec<IpAddr>> {
     // Prevent DNS self-loop when Windows TUN is active and system DNS points to our TUN dns-hijack IP.
-    if EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed) != 0 {
+    if TUN_IPV4_ACTIVE.load(Ordering::Relaxed)
+        || TUN_IPV6_ACTIVE.load(Ordering::Relaxed)
+        || EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed) != 0
+        || EGRESS_IPV6_IF_INDEX.load(Ordering::Relaxed) != 0
+    {
         bail!("skipping system DNS fallback while TUN is active for {host}");
     }
     let addrs = tokio::time::timeout(
@@ -855,6 +1390,19 @@ pub fn bind_egress_socket_options(sock: &socket2::Socket, is_v6: bool) {
 
 pub async fn dial_physical_tcp(target: SocketAddr, timeout: Duration) -> Result<TcpStream> {
     let is_loopback = target.ip().is_loopback();
+    if !is_loopback {
+        if target.is_ipv6() {
+            if TUN_IPV6_ACTIVE.load(Ordering::Relaxed)
+                && EGRESS_IPV6_IF_INDEX.load(Ordering::Relaxed) == 0
+            {
+                bail!("no physical IPv6 egress interface available while TUN IPv6 is active (refusing loop to {target})");
+            }
+        } else if TUN_IPV4_ACTIVE.load(Ordering::Relaxed)
+            && EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed) == 0
+        {
+            bail!("no physical IPv4 egress interface available while TUN IPv4 is active (refusing loop to {target})");
+        }
+    }
     let domain = if target.is_ipv6() {
         socket2::Domain::IPV6
     } else {
@@ -881,7 +1429,23 @@ pub async fn dial_physical_tcp(target: SocketAddr, timeout: Duration) -> Result<
     Ok(stream)
 }
 
-pub fn create_udp_socket_for_ip(is_v6: bool, is_loopback: bool) -> Result<UdpSocket> {
+pub fn create_std_udp_socket_for_ip(
+    is_v6: bool,
+    is_loopback: bool,
+) -> Result<std::net::UdpSocket> {
+    if !is_loopback {
+        if is_v6 {
+            if TUN_IPV6_ACTIVE.load(Ordering::Relaxed)
+                && EGRESS_IPV6_IF_INDEX.load(Ordering::Relaxed) == 0
+            {
+                bail!("no physical IPv6 egress interface available while TUN IPv6 is active");
+            }
+        } else if TUN_IPV4_ACTIVE.load(Ordering::Relaxed)
+            && EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed) == 0
+        {
+            bail!("no physical IPv4 egress interface available while TUN IPv4 is active");
+        }
+    }
     let domain = if is_v6 {
         socket2::Domain::IPV6
     } else {
@@ -899,7 +1463,11 @@ pub fn create_udp_socket_for_ip(is_v6: bool, is_loopback: bool) -> Result<UdpSoc
         (false, false) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
     };
     sock.bind(&bind_addr.into())?;
-    let std_udp: std::net::UdpSocket = sock.into();
+    Ok(sock.into())
+}
+
+pub fn create_udp_socket_for_ip(is_v6: bool, is_loopback: bool) -> Result<UdpSocket> {
+    let std_udp = create_std_udp_socket_for_ip(is_v6, is_loopback)?;
     Ok(UdpSocket::from_std(std_udp)?)
 }
 
@@ -912,12 +1480,25 @@ async fn exchange_udp(server: SocketAddr, wire_req: &[u8]) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 4096];
     for wait_ms in [1200u64, 1800u64] {
         sock.send_to(wire_req, server).await?;
-        if let Ok(res) =
-            tokio::time::timeout(Duration::from_millis(wait_ms), sock.recv_from(&mut buf)).await
-        {
-            let (n, _) = res?;
-            buf.truncate(n);
-            return Ok(buf);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => {
+                    if from != server {
+                        continue;
+                    }
+                    if wire_req.len() >= 2 && (n < 2 || buf[0..2] != wire_req[0..2]) {
+                        continue;
+                    }
+                    buf.truncate(n);
+                    return Ok(buf);
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => break,
+            }
         }
     }
     Err(anyhow!("UDP DNS timeout to {server}"))
@@ -984,10 +1565,23 @@ async fn exchange_doh(
         let _ = conn.await;
     });
 
+    let host_hdr = {
+        let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let bracketed = if bare.parse::<Ipv6Addr>().is_ok() {
+            format!("[{bare}]")
+        } else {
+            bare.to_string()
+        };
+        if server.port() == 443 {
+            bracketed
+        } else {
+            format!("{bracketed}:{}", server.port())
+        }
+    };
     let req = Request::builder()
         .method(Method::POST)
         .uri(path)
-        .header("host", host)
+        .header("host", &host_hdr)
         .header(CONTENT_TYPE, "application/dns-message")
         .header(ACCEPT, "application/dns-message")
         .body(Full::new(Bytes::copy_from_slice(wire_req)))?;
@@ -998,6 +1592,13 @@ async fn exchange_doh(
     if !resp.status().is_success() {
         bail!("DoH server returned status {}", resp.status());
     }
-    let body = resp.into_body().collect().await?.to_bytes();
+    let body = tokio::time::timeout(
+        Duration::from_secs(4),
+        Limited::new(resp.into_body(), 64 * 1024).collect(),
+    )
+    .await
+    .map_err(|_| anyhow!("DoH body timeout"))?
+    .map_err(|e| anyhow!("DoH body read error: {e}"))?
+    .to_bytes();
     Ok(body.to_vec())
 }

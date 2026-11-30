@@ -59,15 +59,18 @@ impl FakeIpPool {
             .unwrap_or_else(|_| "198.18.0.1/16".parse().unwrap());
         let v4_base = u32::from(v4_net.network());
         let v4_bcast = u32::from(v4_net.broadcast());
-        // Skip .0 (network) and .1 (TUN gateway) and .2 (DNS hijack target) -> allocate from +3
-        let v4_min = v4_base.saturating_add(3).min(v4_bcast.saturating_sub(1));
+        // Skip .0 (network), .1 (TUN gateway), .2 (DNS hijack / NAT peer), and .3 (default /30 broadcast)
+        // so 198.18.0.3 is never allocated and rejected by Windows tcpip.sys as a subnet broadcast.
+        let v4_min = v4_base.saturating_add(4).min(v4_bcast.saturating_sub(1));
         let v4_max = v4_bcast.saturating_sub(1).max(v4_min);
 
         let v6_net: Option<Ipv6Net> = v6_cidr.and_then(|s| s.trim().parse().ok());
         let (v6_min, v6_max) = if let Some(n6) = v6_net {
             let b = u128::from(n6.network());
-            let top = b.saturating_add(65535);
-            (b.saturating_add(3), top)
+            let bcast = u128::from(n6.broadcast());
+            let top = b.saturating_add(65535).min(bcast);
+            let min = b.saturating_add(4).min(top);
+            (min, top)
         } else {
             (0, 0)
         };
@@ -104,9 +107,11 @@ impl FakeIpPool {
                         }
                         if let Some(n6) = v6_net {
                             for (h, ip) in saved.v6 {
-                                if n6.contains(&ip) {
+                                let v = u128::from(ip);
+                                if n6.contains(&ip) && v >= v6_min && v <= v6_max {
                                     state.host_to_v6.insert(h.clone(), ip);
                                     state.v6_to_host.insert(ip, h);
+                                    state.v6_cursor = state.v6_cursor.max(v.saturating_add(1));
                                 }
                             }
                         }
@@ -133,6 +138,11 @@ impl FakeIpPool {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn len(&self) -> usize {
+        let st = self.state.read();
+        st.host_to_v4.len() + st.host_to_v6.len()
     }
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
@@ -279,7 +289,10 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Supports Clash/Mihomo domain wildcards: `+.example.com`, `*.example.com`, `time.*.com`, exact match.
+/// Supports Clash/Mihomo domain wildcards:
+/// `+.example.com` (apex + any subdomain), `.example.com` (any subdomain),
+/// `**.example.com` (one or more subdomain labels), `*.example.com` (single label),
+/// partial-label `*` (`time*.com`, `ad-*.example.com`), `?` (single non-dot char), and exact match.
 pub fn wildcard_domain_match(pattern: &str, domain: &str) -> bool {
     let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -292,18 +305,69 @@ pub fn wildcard_domain_match(pattern: &str, domain: &str) -> bool {
     if let Some(root) = p.strip_prefix('.') {
         return d.ends_with(&format!(".{root}"));
     }
-    if !p.contains('*') {
+    if !p.contains('*') && !p.contains('?') {
         return p == d;
     }
     let p_labels: Vec<&str> = p.split('.').collect();
     let d_labels: Vec<&str> = d.split('.').collect();
-    if p_labels.len() != d_labels.len() {
-        return false;
+    labels_wildcard_match(&p_labels, &d_labels)
+}
+
+fn labels_wildcard_match(p: &[&str], d: &[&str]) -> bool {
+    let pn = p.len();
+    let dn = d.len();
+    if pn == 0 || dn == 0 {
+        return pn == dn;
     }
-    for (pl, dl) in p_labels.iter().zip(d_labels.iter()) {
-        if *pl != "*" && pl != dl {
+    // Dynamic programming over label slices: `**` matches 1+ labels; other labels use intra-label glob.
+    let mut prev = vec![false; dn + 1];
+    prev[0] = true;
+    for &pl in p {
+        let mut curr = vec![false; dn + 1];
+        if pl == "**" {
+            let mut seen_prev = false;
+            for j in 1..=dn {
+                if prev[j - 1] {
+                    seen_prev = true;
+                }
+                curr[j] = seen_prev;
+            }
+        } else {
+            let pb = pl.as_bytes();
+            for j in 1..=dn {
+                if prev[j - 1] && label_glob_match(pb, d[j - 1].as_bytes()) {
+                    curr[j] = true;
+                }
+            }
+        }
+        prev = curr;
+    }
+    prev[dn]
+}
+
+fn label_glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
             return false;
         }
     }
-    true
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }

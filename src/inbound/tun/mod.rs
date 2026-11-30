@@ -1,4 +1,5 @@
 pub mod stack;
+pub mod system_tcp;
 pub mod win_route;
 pub mod wintun_ffi;
 
@@ -14,6 +15,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub struct TunHandle {
+    #[cfg(windows)]
+    system_tcp: Option<system_tcp::SystemTcpHandle>,
     #[cfg(windows)]
     route_guard: Option<win_route::TunRouteGuard>,
     #[cfg(windows)]
@@ -36,6 +39,9 @@ impl TunHandle {
         self.tunnel.unregister_tun_interface();
         #[cfg(windows)]
         {
+            if let Some(sys) = self.system_tcp.take() {
+                sys.disable_and_stop();
+            }
             if let Some(mut wt) = self.writer_task.take() {
                 if tokio::time::timeout(std::time::Duration::from_millis(500), &mut wt)
                     .await
@@ -68,6 +74,9 @@ impl Drop for TunHandle {
         self.tunnel.unregister_tun_interface();
         #[cfg(windows)]
         {
+            if let Some(sys) = self.system_tcp.take() {
+                sys.disable_and_stop();
+            }
             if let Some(wt) = self.writer_task.take() {
                 wt.abort();
             }
@@ -80,7 +89,8 @@ impl Drop for TunHandle {
     }
 }
 
-/// Starts the Windows Wintun (`Dart TUN`) adapter, routes, and pure-Rust `smoltcp` L3 stack.
+/// Starts the Windows Wintun (`Dart TUN`) adapter, routes, and mixed (native Windows System TCP
+/// + pure-Rust UDP fast-path) or `smoltcp` L3 stack with live startup self-probe fallback.
 #[cfg(windows)]
 pub async fn start_tun(
     mut tun_cfg: TunConfig,
@@ -145,6 +155,40 @@ pub async fn start_tun(
     .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
     tunnel.register_tun_interface(adapter.luid(), v6_net.is_some());
 
+    // Decide whether to enable native Windows System TCP ("mixed" / "system") or pure userspace "smoltcp"
+    let requested_stack = tun_cfg.stack.trim().to_ascii_lowercase();
+    let want_system_tcp = !matches!(requested_stack.as_str(), "gvisor" | "smoltcp");
+    let mut system_tcp: Option<system_tcp::SystemTcpHandle> = None;
+    let mut fw_rule_ok = false;
+    if want_system_tcp {
+        let tun_v4 = v4_net.addr();
+        let nat_v4 = system_tcp::derive_nat_v4(v4_net);
+        let v6_addrs = v6_net.map(|n6| (n6.addr(), system_tcp::derive_nat_v6(n6)));
+        fw_rule_ok = win_route::ensure_system_tcp_firewall_rule(tun_v4, v6_net.map(|n| n.addr()));
+        let hijack = stack::DnsHijackMatcher::from_config(&tun_cfg.dns_hijack);
+        match system_tcp::SystemTcpHandle::start(
+            tun_v4,
+            nat_v4,
+            v6_addrs,
+            hijack,
+            tunnel.clone(),
+            shutdown.clone(),
+        ) {
+            Ok(handle) => {
+                crate::klog_info!(
+                    "[TUN] System TCP listener bound on {tun_v4}:{} (nat={nat_v4})",
+                    handle.nat.listen_v4_port
+                );
+                system_tcp = Some(handle);
+            }
+            Err(err) => {
+                crate::klog_warn!(
+                    "[TUN] System TCP listener startup failed ({err:#}); falling back to smoltcp stack"
+                );
+            }
+        }
+    }
+
     // 4 MiB Wintun ring buffer
     let session = adapter
         .start_session(0x0040_0000)
@@ -154,14 +198,14 @@ pub async fn start_tun(
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(4096);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(4096);
 
-    // Spawn pure-Rust smoltcp + UDP fast-path stack task
+    // Spawn pure-Rust UDP fast-path + smoltcp fallback stack task
     let stack_shutdown = shutdown.clone();
     let stack_tunnel = tunnel.clone();
     tokio::spawn(async move {
         stack::run_tun_stack(tun_cfg, stack_tunnel, inbound_rx, outbound_tx, stack_shutdown).await;
     });
 
-    // Spawn Wintun packet writer task with burst batching
+    // Spawn Wintun packet writer task with burst batching (handles UDP + smoltcp fallback)
     let write_session = session.clone();
     let write_shutdown = shutdown.clone();
     let writer_task = tokio::spawn(async move {
@@ -193,26 +237,44 @@ pub async fn start_tun(
         stop_flag_sig.store(true, Ordering::SeqCst);
     });
 
-    // Dedicated OS reader thread waiting on WintunGetReadWaitEvent with 50ms poll for fast graceful exit
+    // Dedicated OS reader thread waiting on WintunGetReadWaitEvent with 50ms poll for fast graceful exit.
+    // In mixed/system mode, TCP packets are NAT-rewritten in place inside a single reusable scratch
+    // buffer and injected straight back into Wintun with zero heap allocations and zero channel hops!
     let read_session = session.clone();
     let read_wait_usize = read_session.read_wait_event() as usize;
     let reader_stop = stop_flag.clone();
+    let reader_sys_tcp = system_tcp
+        .as_ref()
+        .map(|h| (h.nat.clone(), h.enabled.clone()));
     let reader_thread = std::thread::Builder::new()
         .name("fletch-wintun-rx".to_string())
         .spawn(move || {
             let wait_handle = read_wait_usize as windows_sys::Win32::Foundation::HANDLE;
+            let mut scratch = Vec::with_capacity(65536);
             while !reader_stop.load(Ordering::Relaxed) {
                 loop {
                     if reader_stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    match read_session.try_receive() {
-                        Ok(Some(pkt)) => {
-                            if inbound_tx.blocking_send(pkt).is_err() {
+                    match read_session.try_receive_into(&mut scratch) {
+                        Ok(true) => {
+                            if let Some((ref sys_nat, ref sys_enabled)) = reader_sys_tcp {
+                                if sys_enabled.load(Ordering::Acquire) {
+                                    match sys_nat.process_packet(&mut scratch) {
+                                        system_tcp::SystemTcpAction::Inject => {
+                                            let _ = read_session.send_packet(&scratch);
+                                            continue;
+                                        }
+                                        system_tcp::SystemTcpAction::Drop => continue,
+                                        system_tcp::SystemTcpAction::PassThrough => {}
+                                    }
+                                }
+                            }
+                            if inbound_tx.blocking_send(scratch.clone()).is_err() {
                                 return;
                             }
                         }
-                        Ok(None) => break,
+                        Ok(false) => break,
                         Err(_) => return,
                     }
                 }
@@ -227,15 +289,42 @@ pub async fn start_tun(
     // when `TunHandle::close` joins both, `WintunEndSession` runs strictly before `WintunCloseAdapter`.
     drop(session);
 
+    // Live end-to-end startup self-probe for System TCP through Wintun + Windows tcpip.sys + Firewall/WFP.
+    // If any third-party firewall/AV silently drops NAT'd SYN packets, automatically fall back to smoltcp!
+    let effective_stack = if let Some(ref sys) = system_tcp {
+        match system_tcp::run_system_tcp_self_probe(&sys.nat, std::time::Duration::from_millis(1600))
+            .await
+        {
+            Ok(()) => {
+                crate::klog_info!(
+                    "[TUN] System TCP live self-probe passed (native Windows kernel TCP + userspace UDP active, fw_rule_ok={fw_rule_ok})"
+                );
+                "mixed"
+            }
+            Err(err) => {
+                crate::klog_warn!(
+                    "[TUN] System TCP live self-probe failed ({err:#}, fw_rule_ok={fw_rule_ok}); automatically falling back to smoltcp stack"
+                );
+                sys.disable_and_stop();
+                system_tcp = None;
+                "smoltcp"
+            }
+        }
+    } else {
+        "smoltcp"
+    };
+
+    tunnel.set_tun_stack(effective_stack);
     tunnel.tun_active.store(true, Ordering::Relaxed);
     crate::flog_event!(
         crate::log_store::LogLevel::Info,
         "tun",
         "tun_ready",
-        "Wintun adapter listening: {device_name} ({v4_net}, mtu={mtu})"
+        "Wintun adapter listening: {device_name} ({v4_net}, mtu={mtu}, stack={effective_stack})"
     );
 
     Ok(TunHandle {
+        system_tcp,
         route_guard: Some(route_guard),
         adapter: Some(adapter),
         reader_thread: Some(reader_thread),

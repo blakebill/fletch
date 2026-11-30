@@ -2,6 +2,7 @@ use chrono::{Local, Utc};
 use parking_lot::RwLock;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use tokio::sync::broadcast;
@@ -173,6 +174,9 @@ impl LogHub {
         };
 
         let lvl_str = level.as_str();
+        // Write safely ignoring BrokenPipe when GUI parent closes stdout during shutdown
+        // (avoids panic=abort before Wintun route teardown and Fake-IP persistence run).
+        let mut stdout = std::io::stdout().lock();
         match self.format() {
             LogFormat::Json => {
                 let rec = StructuredLogRecord {
@@ -183,18 +187,19 @@ impl LogHub {
                     msg: clean_msg,
                 };
                 if let Ok(line) = serde_json::to_string(&rec) {
-                    println!("{line}");
+                    let _ = writeln!(stdout, "{line}");
                 }
             }
             LogFormat::Text => {
                 let now = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
                 if comp.is_empty() {
-                    println!("{now} {} {clean_msg}", level.short_tag());
+                    let _ = writeln!(stdout, "{now} {} {clean_msg}", level.short_tag());
                 } else {
-                    println!("{now} {} [{comp}] {clean_msg}", level.short_tag());
+                    let _ = writeln!(stdout, "{now} {} [{comp}] {clean_msg}", level.short_tag());
                 }
             }
         }
+        drop(stdout);
 
         let payload = if comp.is_empty() {
             clean_msg.to_string()

@@ -1,7 +1,7 @@
 use crate::log_store::LogFormat;
 use std::path::PathBuf;
 
-pub const FLETCH_VERSION: &str = "0.4.0";
+pub const FLETCH_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeodataCommand {

@@ -83,6 +83,7 @@ pub async fn start_controller(
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/cache/fakeip/flush", post(flush_fakeip_cache))
         .route("/fletch/info", get(fletch_info_handler))
+        .route("/fletch/dns/records", get(get_dns_records).delete(clear_dns_records))
         .route("/fletch/geodata/compile", post(compile_geodata_handler))
         .route("/fletch/dial-feedback", get(get_dial_feedback))
         .route("/dart/dial-feedback", get(get_dial_feedback))
@@ -175,6 +176,7 @@ async fn version_handler() -> impl IntoResponse {
 async fn fletch_info_handler(State(state): State<HubState>) -> impl IntoResponse {
     let tun_active = state.tunnel.tun_active.load(Ordering::Relaxed);
     let tun_mtu = state.tunnel.get_tun_mtu();
+    let tun_stack = state.tunnel.get_tun_stack();
     let (geodata_backend, fgd_geosite, fgd_geoip) = state.tunnel.geo.backend_info();
     Json(json!({
         "engine": "fletch",
@@ -184,6 +186,7 @@ async fn fletch_info_handler(State(state): State<HubState>) -> impl IntoResponse
         "tun": true,
         "tunActive": tun_active,
         "tunMtu": tun_mtu,
+        "tunStack": tun_stack,
         "mrs": true,
         "fgd": true,
         "geodataBackend": geodata_backend,
@@ -193,11 +196,18 @@ async fn fletch_info_handler(State(state): State<HubState>) -> impl IntoResponse
 }
 
 async fn compile_geodata_handler(State(state): State<HubState>) -> Response {
-    match state.tunnel.geo.compile_and_activate_fgd(None) {
-        Ok(stats) => (StatusCode::OK, Json(json!(stats))).into_response(),
-        Err(err) => (
+    let geo = state.tunnel.geo.clone();
+    let res = tokio::task::spawn_blocking(move || geo.compile_and_activate_fgd(None)).await;
+    match res {
+        Ok(Ok(stats)) => (StatusCode::OK, Json(json!(stats))).into_response(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "message": format!("{err:#}") })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": format!("geodata compile task failed: {join_err}") })),
         )
             .into_response(),
     }
@@ -208,6 +218,7 @@ async fn get_configs(State(state): State<HubState>) -> impl IntoResponse {
     let mode = state.tunnel.get_mode().as_str().to_string();
     let tun_enable = state.tunnel.tun_active.load(Ordering::Relaxed) || cfg.tun.enable;
     let tun_mtu = state.tunnel.get_tun_mtu();
+    let tun_stack = state.tunnel.get_tun_stack();
     Json(json!({
         "port": cfg.port,
         "socks-port": cfg.socks_port,
@@ -220,7 +231,7 @@ async fn get_configs(State(state): State<HubState>) -> impl IntoResponse {
         "tun": {
             "enable": tun_enable,
             "device": cfg.tun.device,
-            "stack": cfg.tun.stack,
+            "stack": tun_stack,
             "mtu": tun_mtu,
         }
     }))
@@ -428,11 +439,17 @@ async fn get_logs(ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Re
     if let Ok(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
             let mut rx = rx;
-            while let Ok(ev) = rx.recv().await {
-                if let Ok(text) = serde_json::to_string(&ev) {
-                    if socket.send(WsMsg::Text(text.into())).await.is_err() {
-                        break;
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Ok(text) = serde_json::to_string(&ev) {
+                            if socket.send(WsMsg::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
                 }
             }
         });
@@ -513,6 +530,19 @@ async fn flush_dns_cache(State(state): State<HubState>) -> impl IntoResponse {
 
 async fn flush_fakeip_cache(State(state): State<HubState>) -> impl IntoResponse {
     state.tunnel.dns.fakeip.flush();
+    StatusCode::NO_CONTENT
+}
+
+async fn get_dns_records(State(state): State<HubState>) -> Response {
+    let snap = state.tunnel.dns.records_snapshot();
+    let mut resp = Json(snap).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn clear_dns_records(State(state): State<HubState>) -> impl IntoResponse {
+    state.tunnel.dns.clear_records();
     StatusCode::NO_CONTENT
 }
 

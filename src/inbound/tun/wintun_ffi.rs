@@ -377,6 +377,7 @@ impl WintunAdapter {
             adapter: self.clone(),
             handle: session,
             read_event,
+            send_lock: Mutex::new(()),
         }))
     }
 }
@@ -397,6 +398,7 @@ pub struct WintunSession {
     adapter: Arc<WintunAdapter>,
     handle: WintunSessionHandle,
     read_event: HANDLE,
+    send_lock: Mutex<()>,
 }
 
 #[cfg(windows)]
@@ -410,29 +412,42 @@ impl WintunSession {
         self.read_event
     }
 
-    /// Attempts to receive a single L3 IP packet without blocking. Returns `Ok(None)` when ring is empty.
-    pub fn try_receive(&self) -> Result<Option<Vec<u8>>> {
+    /// Attempts to receive a single L3 IP packet without blocking into a reusable caller buffer.
+    /// Returns `Ok(true)` if a packet was copied into `buf`, or `Ok(false)` when the ring is empty.
+    pub fn try_receive_into(&self, buf: &mut Vec<u8>) -> Result<bool> {
         let mut size = 0u32;
         let ptr = unsafe { (self.adapter.lib.receive_packet)(self.handle, &mut size) };
         if ptr.is_null() {
             let err = unsafe { GetLastError() };
             // ERROR_NO_MORE_ITEMS = 259
             if err == 259 {
-                return Ok(None);
+                return Ok(false);
             }
             bail!("WintunReceivePacket failed with Win32 error 0x{err:08X}");
         }
         let slice = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
-        let pkt = slice.to_vec();
+        buf.clear();
+        buf.extend_from_slice(slice);
         unsafe { (self.adapter.lib.release_receive_packet)(self.handle, ptr) };
-        Ok(Some(pkt))
+        Ok(true)
     }
 
-    /// Allocates and injects a single L3 IP packet into the Wintun adapter.
+    /// Attempts to receive a single L3 IP packet without blocking. Returns `Ok(None)` when ring is empty.
+    pub fn try_receive(&self) -> Result<Option<Vec<u8>>> {
+        let mut pkt = Vec::new();
+        if self.try_receive_into(&mut pkt)? {
+            Ok(Some(pkt))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Allocates and injects a single L3 IP packet into the Wintun adapter (serialized across threads).
     pub fn send_packet(&self, data: &[u8]) -> Result<()> {
         if data.is_empty() || data.len() > u32::MAX as usize {
             return Ok(());
         }
+        let _guard = self.send_lock.lock();
         let ptr = unsafe { (self.adapter.lib.allocate_send_packet)(self.handle, data.len() as u32) };
         if ptr.is_null() {
             let err = unsafe { GetLastError() };

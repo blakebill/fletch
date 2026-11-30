@@ -371,20 +371,50 @@ async fn tun_stack_in_memory_dns_hijack_fakeip_and_smoltcp_tcp_udp_roundtrip() {
         }
     });
 
-    // 2. Build Tunnel with Fake-IP + DNS hijack + hosts mapping tun-target.example -> 127.0.0.1
+    // 2. Start local mock UDP DNS answering `tun-target.example -> 127.0.0.1` so Fake-IP
+    //    is allocated on TUN DNS hijack (static `hosts:` now properly bypasses Fake-IP)
+    //    while DirectOutbound resolves `tun-target.example` to 127.0.0.1.
+    let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mock_dns_port = dns_sock.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+            if let Ok(req) = Message::from_vec(&buf[..n]) {
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_op_code(OpCode::Query);
+                resp.set_recursion_desired(req.recursion_desired());
+                resp.set_recursion_available(true);
+                if let Some(q) = req.queries().first().cloned() {
+                    resp.add_query(q.clone());
+                    if q.query_type() == RecordType::A {
+                        resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                }
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = dns_sock.send_to(&wire, peer).await;
+                }
+            }
+        }
+    });
+
     let tmp = tempfile::tempdir().unwrap();
-    let yaml = r#"
+    let yaml = format!(
+        r#"
 mixed-port: 0
 mode: rule
 log-level: silent
-hosts:
-  tun-target.example: 127.0.0.1
 dns:
   enable: true
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   nameserver:
-    - system
+    - 127.0.0.1:{mock_dns_port}
 tun:
   enable: true
   device: Dart TUN
@@ -395,8 +425,9 @@ tun:
 rules:
   - DOMAIN,tun-target.example,DIRECT
   - MATCH,DIRECT
-"#;
-    let cfg = parse_and_validate_yaml(yaml).unwrap();
+"#
+    );
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
     let tunnel = Tunnel::from_config(cfg.clone(), tmp.path()).unwrap();
     let shutdown = CancellationToken::new();
 
@@ -707,6 +738,22 @@ rules:
     assert_eq!(dialed_target, "github.com:80");
     drop(client_side);
     let _ = tokio::time::timeout(Duration::from_secs(2), relay_task).await;
+
+    // 5. Verify DNS query records snapshot + flush cache / flush fake-ip / clear records
+    let snap = tunnel.dns.records_snapshot();
+    assert!(snap.fake_ip_enabled);
+    assert!(snap.fake_ip_count >= 3);
+    assert!(snap.total_queries >= 2);
+    assert!(snap.records.iter().any(|r| r.domain == "github.com"));
+    assert!(snap.records.iter().any(|r| r.domain == "cn-site.example"));
+
+    tunnel.dns.flush_cache();
+    tunnel.dns.fakeip.flush();
+    tunnel.dns.clear_records();
+    let after = tunnel.dns.records_snapshot();
+    assert_eq!(after.cache_count, 0);
+    assert_eq!(after.fake_ip_count, 0);
+    assert!(after.records.is_empty());
 }
 
 async fn http_get_json(addr: SocketAddr, path: &str) -> serde_json::Value {

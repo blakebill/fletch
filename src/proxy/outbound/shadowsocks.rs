@@ -416,17 +416,24 @@ impl ShadowsocksStream {
                     .decrypt_in_place(&self.dec_nonce, &mut enc_len)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 inc_nonce_le(&mut self.dec_nonce);
-                let len = (u16::from_be_bytes([plain_len[0], plain_len[1]]) & 0x3fff) as usize;
+                let raw_len = u16::from_be_bytes([plain_len[0], plain_len[1]]);
+                // Classic Shadowsocks AEAD caps chunk length to 14 bits (0x3fff), whereas SIP022
+                // Shadowsocks-2022 uses full 16-bit chunk lengths (e.g. 0x4000 / 0x8000).
+                let len = if self.kind.is_2022() {
+                    raw_len as usize
+                } else {
+                    (raw_len & 0x3fff) as usize
+                };
                 self.pending_chunk_len = Some(len);
             }
         }
         Ok(())
     }
 
-    fn try_drain_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+    fn try_drain_write_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         while !self.write_buf.is_empty() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
-                Poll::Pending => return Ok(()),
+                Poll::Pending => return Ok(false),
                 Poll::Ready(Err(e)) => return Err(e),
                 Poll::Ready(Ok(0)) => {
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"))
@@ -436,10 +443,11 @@ impl ShadowsocksStream {
                 }
             }
         }
-        if self.write_buf.is_empty() {
-            let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(())) => Ok(true),
         }
-        Ok(())
     }
 }
 
@@ -464,10 +472,7 @@ impl AsyncRead for ShadowsocksStream {
             this.header_flush_by_read = true;
         }
         if this.header_flush_by_read {
-            if !this.write_buf.is_empty() {
-                this.try_drain_write_nonblocking(cx)?;
-            }
-            if this.write_buf.is_empty() {
+            if this.try_drain_write_nonblocking(cx)? {
                 this.header_flush_by_read = false;
             }
         }
@@ -754,8 +759,19 @@ impl PacketRelay for SsUdpRelay {
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
         let mut raw = self.recv_buf.lock().await;
-        let (n, _) = self.sock.recv_from(&mut raw).await?;
-        self.decrypt_udp_into(&mut raw[..n], buf)
+        if raw.is_empty() {
+            raw.resize(65535, 0);
+        }
+        loop {
+            let (n, src) = self.sock.recv_from(&mut raw).await?;
+            if src != self.server_addr {
+                continue;
+            }
+            match self.decrypt_udp_into(&mut raw[..n], buf) {
+                Ok(res) => return Ok(res),
+                Err(_) => continue,
+            }
+        }
     }
 }
 
@@ -842,7 +858,7 @@ impl OutboundHandler for ShadowsocksOutbound {
                 master_key: self.master_key.clone(),
                 session_id: rand::random::<u64>(),
                 packet_id: AtomicU64::new(0),
-                recv_buf: Mutex::new(vec![0u8; 65535]),
+                recv_buf: Mutex::new(Vec::new()),
             }),
             &self.name,
         ))

@@ -4,10 +4,12 @@ use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRe
 use crate::transport::tcp::dial_direct_tcp;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use parking_lot::RwLock;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 
 pub struct DirectOutbound {
     name: String,
@@ -28,15 +30,48 @@ impl DirectOutbound {
 }
 
 struct DirectUdpRelay {
-    sock_v4: Option<Arc<UdpSocket>>,
-    sock_v6: Option<Arc<UdpSocket>>,
+    sock_v4: RwLock<Option<Arc<UdpSocket>>>,
+    sock_v6: RwLock<Option<Arc<UdpSocket>>>,
+    sock_added: Notify,
     dns: Arc<DnsResolver>,
+}
+
+impl DirectUdpRelay {
+    fn get_or_open_v4(&self, is_loopback: bool) -> Result<Arc<UdpSocket>> {
+        if let Some(s) = self.sock_v4.read().as_ref() {
+            return Ok(s.clone());
+        }
+        let mut guard = self.sock_v4.write();
+        if let Some(s) = guard.as_ref() {
+            return Ok(s.clone());
+        }
+        let s = Arc::new(create_udp_socket_for_ip(false, is_loopback)?);
+        *guard = Some(s.clone());
+        drop(guard);
+        self.sock_added.notify_waiters();
+        Ok(s)
+    }
+
+    fn get_or_open_v6(&self, is_loopback: bool) -> Result<Arc<UdpSocket>> {
+        if let Some(s) = self.sock_v6.read().as_ref() {
+            return Ok(s.clone());
+        }
+        let mut guard = self.sock_v6.write();
+        if let Some(s) = guard.as_ref() {
+            return Ok(s.clone());
+        }
+        let s = Arc::new(create_udp_socket_for_ip(true, is_loopback)?);
+        *guard = Some(s.clone());
+        drop(guard);
+        self.sock_added.notify_waiters();
+        Ok(s)
+    }
 }
 
 #[async_trait]
 impl PacketRelay for DirectUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        let sa = match target {
+        let mut sa = match target {
             TargetAddr::Ip(sa) => *sa,
             TargetAddr::Domain(host, port) => {
                 let ips = self.dns.resolve_direct(host).await?;
@@ -46,6 +81,11 @@ impl PacketRelay for DirectUdpRelay {
                 SocketAddr::new(ip, *port)
             }
         };
+        if let SocketAddr::V6(v6) = sa {
+            if let Some(mapped_v4) = v6.ip().to_ipv4_mapped() {
+                sa = SocketAddr::new(IpAddr::V4(mapped_v4), v6.port());
+            }
+        }
         match sa {
             SocketAddr::V4(v4) => {
                 let ip = *v4.ip();
@@ -56,10 +96,7 @@ impl PacketRelay for DirectUdpRelay {
                 {
                     bail!("refusing direct UDP send to unroutable/fake address {sa}");
                 }
-                let s4 = self
-                    .sock_v4
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("IPv4 UDP socket unavailable"))?;
+                let s4 = self.get_or_open_v4(ip.is_loopback())?;
                 Ok(s4.send_to(data, sa).await?)
             }
             SocketAddr::V6(v6) => {
@@ -70,42 +107,56 @@ impl PacketRelay for DirectUdpRelay {
                 {
                     bail!("refusing direct UDP send to unroutable/fake address {sa}");
                 }
-                let s6 = self
-                    .sock_v6
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("IPv6 UDP socket unavailable"))?;
+                let s6 = self.get_or_open_v6(ip.is_loopback())?;
                 Ok(s6.send_to(data, sa).await?)
             }
         }
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
-        match (&self.sock_v4, &self.sock_v6) {
-            (Some(s4), None) => {
-                let (n, sa) = s4.recv_from(buf).await?;
-                Ok((n, TargetAddr::Ip(sa)))
-            }
-            (None, Some(s6)) => {
-                let (n, sa) = s6.recv_from(buf).await?;
-                Ok((n, TargetAddr::Ip(sa)))
-            }
-            (Some(s4), Some(s6)) => {
-                let mut b4 = vec![0u8; buf.len()];
-                let mut b6 = vec![0u8; buf.len()];
-                tokio::select! {
-                    res = s4.recv_from(&mut b4) => {
-                        let (n, sa) = res?;
-                        buf[..n].copy_from_slice(&b4[..n]);
-                        Ok((n, TargetAddr::Ip(sa)))
-                    }
-                    res = s6.recv_from(&mut b6) => {
-                        let (n, sa) = res?;
-                        buf[..n].copy_from_slice(&b6[..n]);
-                        Ok((n, TargetAddr::Ip(sa)))
+        loop {
+            let notified = self.sock_added.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let s4 = self.sock_v4.read().clone();
+            let s6 = self.sock_v6.read().clone();
+            match (s4, s6) {
+                (Some(s4), None) => {
+                    tokio::select! {
+                        res = s4.recv_from(buf) => {
+                            let (n, sa) = res?;
+                            return Ok((n, TargetAddr::Ip(sa)));
+                        }
+                        _ = &mut notified => continue,
                     }
                 }
+                (None, Some(s6)) => {
+                    tokio::select! {
+                        res = s6.recv_from(buf) => {
+                            let (n, sa) = res?;
+                            return Ok((n, TargetAddr::Ip(sa)));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+                (Some(s4), Some(s6)) => {
+                    let mut b4 = vec![0u8; buf.len()];
+                    let mut b6 = vec![0u8; buf.len()];
+                    tokio::select! {
+                        res = s4.recv_from(&mut b4) => {
+                            let (n, sa) = res?;
+                            buf[..n].copy_from_slice(&b4[..n]);
+                            return Ok((n, TargetAddr::Ip(sa)));
+                        }
+                        res = s6.recv_from(&mut b6) => {
+                            let (n, sa) = res?;
+                            buf[..n].copy_from_slice(&b6[..n]);
+                            return Ok((n, TargetAddr::Ip(sa)));
+                        }
+                    }
+                }
+                (None, None) => bail!("no direct UDP socket available"),
             }
-            (None, None) => bail!("no direct UDP socket available"),
         }
     }
 }
@@ -135,9 +186,16 @@ impl OutboundHandler for DirectOutbound {
                 bail!("refusing direct TCP dial to unroutable/fake IP {ip}");
             }
         }
+        let dial_host = if !meta.dst_host.is_empty() {
+            meta.dst_host.as_str()
+        } else if dst_ip.is_some() {
+            ""
+        } else {
+            meta.effective_host()
+        };
         let stream = dial_direct_tcp(
             &self.dns,
-            meta.effective_host(),
+            dial_host,
             dst_ip,
             meta.dst_port,
             self.tcp_concurrent,
@@ -170,8 +228,9 @@ impl OutboundHandler for DirectOutbound {
         };
         Ok(DialedUdp::simple(
             Arc::new(DirectUdpRelay {
-                sock_v4,
-                sock_v6,
+                sock_v4: RwLock::new(sock_v4),
+                sock_v6: RwLock::new(sock_v6),
+                sock_added: Notify::new(),
                 dns: self.dns.clone(),
             }),
             &self.name,

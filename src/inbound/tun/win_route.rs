@@ -1,4 +1,6 @@
-use crate::dns::resolver::{EGRESS_IPV4_IF_INDEX, EGRESS_IPV6_IF_INDEX};
+use crate::dns::resolver::{
+    EGRESS_IPV4_IF_INDEX, EGRESS_IPV6_IF_INDEX, TUN_IPV4_ACTIVE, TUN_IPV6_ACTIVE,
+};
 use anyhow::{bail, Result};
 use ipnet::{Ipv4Net, Ipv6Net};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -69,7 +71,11 @@ impl TunRouteGuard {
         let _ = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut tun_if_index) };
 
         // 2. Assign unicast IPv4 address (e.g. 198.18.0.1/30)
-        add_unicast_v4(&luid, v4)?;
+        if let Err(e) = add_unicast_v4(&luid, v4) {
+            EGRESS_IPV4_IF_INDEX.store(0, Ordering::Relaxed);
+            EGRESS_IPV6_IF_INDEX.store(0, Ordering::Relaxed);
+            return Err(e);
+        }
         configure_interface_mtu_and_metric(&luid, AF_INET, mtu, 5);
 
         // 3. Assign optional IPv6 unicast address
@@ -90,9 +96,19 @@ impl TunRouteGuard {
                 (Ipv4Addr::new(0, 0, 0, 0), 1u8),
                 (Ipv4Addr::new(128, 0, 0, 0), 1u8),
             ];
+            let mut v4_routes_ok = false;
             for (prefix, len) in v4_splits {
                 if let Ok(row) = add_v4_route(&luid, prefix, len, 0) {
                     installed_routes.push(row);
+                    v4_routes_ok = true;
+                }
+            }
+            if v4_routes_ok {
+                TUN_IPV4_ACTIVE.store(true, Ordering::Relaxed);
+                if v4_egress == 0 {
+                    crate::klog_warn!(
+                        "[TUN] IPv4 auto-route active without physical IPv4 egress; direct IPv4 dials blocked to prevent TUN routing loop"
+                    );
                 }
             }
             if v6.is_some() {
@@ -100,9 +116,19 @@ impl TunRouteGuard {
                     (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 1u8),
                     (Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1u8),
                 ];
+                let mut v6_routes_ok = false;
                 for (prefix, len) in v6_splits {
                     if let Ok(row) = add_v6_route(&luid, prefix, len, 0) {
                         installed_routes.push(row);
+                        v6_routes_ok = true;
+                    }
+                }
+                if v6_routes_ok {
+                    TUN_IPV6_ACTIVE.store(true, Ordering::Relaxed);
+                    if v6_egress == 0 {
+                        crate::klog_info!(
+                            "[TUN] IPv6 auto-route active without physical IPv6 egress; direct IPv6 dials blocked to prevent TUN routing loop (proxied IPv6 unaffected)"
+                        );
                     }
                 }
             }
@@ -114,6 +140,8 @@ impl TunRouteGuard {
 
 impl Drop for TunRouteGuard {
     fn drop(&mut self) {
+        TUN_IPV4_ACTIVE.store(false, Ordering::Relaxed);
+        TUN_IPV6_ACTIVE.store(false, Ordering::Relaxed);
         EGRESS_IPV4_IF_INDEX.store(0, Ordering::Relaxed);
         EGRESS_IPV6_IF_INDEX.store(0, Ordering::Relaxed);
         #[cfg(windows)]
@@ -297,6 +325,80 @@ pub fn update_interface_mtu(luid_val: u64, mtu: u32, ipv6: bool) {
 
 #[cfg(not(windows))]
 pub fn update_interface_mtu(_luid_val: u64, _mtu: u32, _ipv6: bool) {}
+
+/// Ensures Windows Defender Firewall allows inbound TCP strictly to the local private Wintun
+/// adapter IP(s) for the current `fletch.exe` binary (zero exposure on LAN or WAN interfaces).
+#[cfg(windows)]
+pub fn ensure_system_tcp_firewall_rule(tun_v4: Ipv4Addr, tun_v6: Option<Ipv6Addr>) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_raw = exe.to_string_lossy();
+    let exe_str = exe_raw.strip_prefix(r"\\?\").unwrap_or(&exe_raw);
+    let local_ip = match tun_v6 {
+        Some(v6) => format!("{tun_v4},{v6}"),
+        None => tun_v4.to_string(),
+    };
+    // Space-free rule name so Windows `netsh advfirewall` never misparses quoted `name=...` args.
+    let rule_name = "FletchTunSystemTcp";
+
+    // Refresh cleanly so exe path or TUN IP changes never leave stale rules behind.
+    let _ = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ])
+        .output();
+
+    let out = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={rule_name}"),
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("localip={local_ip}"),
+            "profile=any",
+            "enable=yes",
+        ])
+        .raw_arg(format!("program=\"{exe_str}\""))
+        .output();
+
+    match out {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stdout);
+            let err = String::from_utf8_lossy(&o.stderr);
+            crate::klog_warn!(
+                "[TUN] netsh advfirewall add rule ({rule_name}, localip={local_ip}) failed (code={:?}): {} {}",
+                o.status.code(),
+                msg.trim(),
+                err.trim()
+            );
+            false
+        }
+        Err(e) => {
+            crate::klog_warn!("[TUN] failed to spawn netsh advfirewall: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ensure_system_tcp_firewall_rule(_tun_v4: Ipv4Addr, _tun_v6: Option<Ipv6Addr>) -> bool {
+    false
+}
 
 #[cfg(windows)]
 fn configure_interface_mtu_and_metric(luid: &NET_LUID_LH, family: u16, mtu: u32, metric: u32) {

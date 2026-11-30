@@ -1,6 +1,6 @@
 use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
-use crate::dns::{create_udp_socket_for_ip, DnsResolver};
+use crate::dns::{create_std_udp_socket_for_ip, DnsResolver};
 use crate::proxy::outbound::hysteria2::{QuicBiStream, SalamanderUdpSocket};
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
 use crate::transport::tls::{build_rustls_client_config, TlsOptions};
@@ -129,7 +129,9 @@ impl PacketRelay for TuicUdpRelay {
             let payload = &raw[payload_start..payload_start + size];
 
             if frag_total <= 1 {
-                let addr = maybe_addr.ok_or_else(|| anyhow!("TUIC packet missing address"))?;
+                let Some(addr) = maybe_addr else {
+                    continue;
+                };
                 let n = payload.len().min(buf.len());
                 buf[..n].copy_from_slice(&payload[..n]);
                 return Ok((n, addr));
@@ -150,7 +152,9 @@ impl PacketRelay for TuicUdpRelay {
             }
             if entry.1.iter().all(Option::is_some) {
                 let (_, frags, saved_addr) = map.remove(&pkt_id).unwrap();
-                let addr = saved_addr.ok_or_else(|| anyhow!("TUIC fragmented packet missing addr"))?;
+                let Some(addr) = saved_addr else {
+                    continue;
+                };
                 let mut full = Vec::new();
                 for f in frags.into_iter().flatten() {
                     full.extend_from_slice(&f);
@@ -277,8 +281,7 @@ impl TuicOutbound {
         }
         client_cfg.transport_config(Arc::new(transport));
 
-        let udp = create_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
-        let std_udp = udp.into_std()?;
+        let std_udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
         let endpoint = if let Some(ref pw) = self.obfs_salamander_pw {
             let base_sock = runtime.wrap_udp_socket(std_udp)?;
@@ -364,6 +367,18 @@ impl TuicOutbound {
         *guard = Some(st.clone());
         Ok(st)
     }
+
+    async fn invalidate_connection(&self, failed: &Arc<TuicConnState>) {
+        let mut guard = self.conn.lock().await;
+        if guard
+            .as_ref()
+            .map(|cur| Arc::ptr_eq(cur, failed))
+            .unwrap_or(false)
+        {
+            *guard = None;
+        }
+        failed.conn.close(0u32.into(), b"evict");
+    }
 }
 
 #[async_trait]
@@ -385,21 +400,48 @@ impl OutboundHandler for TuicOutbound {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let st = self.get_connection().await?;
-        let (mut send, recv) = st.conn.open_bi().await?;
         let mut hdr = BytesMut::with_capacity(64);
         hdr.put_u8(TUIC_V5_VER);
         hdr.put_u8(CMD_CONNECT);
         meta.target_addr().write_tuic(&mut hdr)?;
-        send.write_all(&hdr).await?;
-        Ok(DialedTcp::simple(
-            Box::new(QuicBiStream { send, recv }),
-            &self.name,
-        ))
+        let hdr_bytes = hdr.freeze();
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let st = self.get_connection().await?;
+            let (mut send, recv) = match st.conn.open_bi().await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.invalidate_connection(&st).await;
+                    last_err = Some(e.into());
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if let Err(e) = send.write_all(&hdr_bytes).await {
+                self.invalidate_connection(&st).await;
+                last_err = Some(e.into());
+                if attempt == 0 {
+                    continue;
+                }
+                break;
+            }
+            return Ok(DialedTcp::simple(
+                Box::new(QuicBiStream { send, recv }),
+                &self.name,
+            ));
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("TUIC TCP dial failed")))
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
-        let st = self.get_connection().await?;
+        let mut st = self.get_connection().await?;
+        if st.conn.close_reason().is_some() {
+            self.invalidate_connection(&st).await;
+            st = self.get_connection().await?;
+        }
         let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<Bytes>(256);
         st.udp_sessions.insert(assoc_id, tx);

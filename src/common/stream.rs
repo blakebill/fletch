@@ -266,6 +266,7 @@ impl AsyncWrite for FirstWriteCallbackStream {
 /// Zero-lock steady state: relies on `Pin<&mut Self>` exclusivity for `AsyncRead`/`AsyncWrite`.
 pub struct FirstByteObserveStream {
     inner: BoxedStream,
+    created_at: Instant,
     armed_at: Option<Instant>,
     observed: bool,
     callback: Option<Box<dyn FnOnce(Option<&io::Error>, Duration) + Send + Sync>>,
@@ -278,16 +279,10 @@ impl FirstByteObserveStream {
     ) -> Self {
         Self {
             inner,
+            created_at: Instant::now(),
             armed_at: None,
             observed: false,
             callback: Some(Box::new(callback)),
-        }
-    }
-
-    #[inline]
-    fn arm(&mut self) {
-        if self.armed_at.is_none() {
-            self.armed_at = Some(Instant::now());
         }
     }
 
@@ -296,11 +291,9 @@ impl FirstByteObserveStream {
             return;
         }
         self.observed = true;
-        self.arm();
-        let latency = self
-            .armed_at
-            .map(|t| t.elapsed())
-            .unwrap_or_else(|| Duration::from_millis(0));
+        // Measure from first client write if one occurred (ignoring browser preconnect/keep-alive
+        // idle time); fall back to stream creation time for server-speaks-first protocols (SSH/SMTP).
+        let latency = self.armed_at.unwrap_or(self.created_at).elapsed();
         if let Some(cb) = self.callback.take() {
             cb(err, latency);
         }
@@ -314,10 +307,9 @@ impl AsyncRead for FirstByteObserveStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if this.observed {
+        if this.observed || buf.remaining() == 0 {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
-        this.arm();
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
@@ -345,8 +337,8 @@ impl AsyncWrite for FirstByteObserveStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if !this.observed {
-            this.arm();
+        if !this.observed && !buf.is_empty() && this.armed_at.is_none() {
+            this.armed_at = Some(Instant::now());
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }

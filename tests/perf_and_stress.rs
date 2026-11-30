@@ -2249,8 +2249,8 @@ async fn v040_tun_mtu_hot_switch_tls_resumption_and_ss_udp_zero_alloc() {
 
     init_crypto_provider();
 
-    // 1. Version 0.4.0 & unified default TUN MTU = 9000 (including `mtu: 0` normalization)
-    assert_eq!(FLETCH_VERSION, "0.4.0");
+    // 1. Version & unified default TUN MTU = 9000 (including `mtu: 0` normalization)
+    assert_eq!(FLETCH_VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(DEFAULT_TUN_MTU, 9000);
     assert_eq!(TunConfig::default().mtu, 9000);
     assert_eq!(normalize_tun_mtu(0), 9000);
@@ -2331,17 +2331,20 @@ async fn v040_tun_mtu_hot_switch_tls_resumption_and_ss_udp_zero_alloc() {
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
-                match s.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {
+                match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
+                    Ok(Err(e))
+                        if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() =>
+                    {
                         break;
                     }
-                    Err(_) if attempt < 2 => {
+                    _ if attempt < 2 => {
                         raw.clear();
                         break;
                     }
-                    Err(e) => panic!("http_req failed: {e}"),
+                    Ok(Err(e)) => panic!("http_req failed: {e}"),
+                    Err(_) => panic!("http_req read timed out for {method} {path}"),
                 }
             }
             if !raw.is_empty() {
@@ -2403,7 +2406,7 @@ rules:
         let info_resp = http_req(api_addr, "GET", "/fletch/info", None).await;
         let info_json: serde_json::Value =
             serde_json::from_str(info_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(info_json["version"], "0.4.0");
+        assert_eq!(info_json["version"], FLETCH_VERSION);
         assert_eq!(info_json["tunMtu"], 9000);
 
         // Helper: download 32 KiB through TUN and return max IP packet size emitted by `run_tun_stack`
@@ -2776,5 +2779,1622 @@ rules:
         obs.read_exact(&mut r).await.unwrap();
         assert_eq!(&r, b"chunk-2");
         assert_eq!(fires.load(Ordering::SeqCst), 1);
+    }
+}
+
+// ==================== 10. System TCP (`mixed` Stack) NAT, Checksums, IPv4/IPv6 E2E & Lifecycle ====================
+
+#[tokio::test]
+async fn system_tcp_mixed_stack_nat_checksums_e2e_and_lifecycle() {
+    use fletch::inbound::tun::stack::DnsHijackMatcher;
+    use fletch::inbound::tun::system_tcp::{
+        compute_full_tcp_checksum, derive_nat_v4, derive_nat_v6, rewrite_ipv4_tcp_in_place,
+        rewrite_ipv6_tcp_in_place, SystemTcpAction, SystemTcpHandle, SystemTcpNat,
+        SYSTEM_TCP_PROBE_REPLY,
+    };
+    use smoltcp::wire::{IpListenEndpoint, Ipv6Address};
+    use std::net::{SocketAddrV4, SocketAddrV6};
+
+    init_crypto_provider();
+
+    // 1. Subnet peer NAT derivation (`derive_nat_v4` / `derive_nat_v6`)
+    assert_eq!(
+        derive_nat_v4("198.18.0.1/30".parse().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 2)
+    );
+    assert_eq!(
+        derive_nat_v4("198.18.0.2/30".parse().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 1)
+    );
+    assert_eq!(
+        derive_nat_v4("172.19.0.1/30".parse().unwrap()),
+        Ipv4Addr::new(172, 19, 0, 2)
+    );
+    assert_eq!(
+        derive_nat_v6("fdfe:dcba:9876::1/126".parse().unwrap()),
+        "fdfe:dcba:9876::2".parse::<Ipv6Addr>().unwrap()
+    );
+
+    // 2. Exhaustive RFC 1624 incremental checksum verification (IPv4 incl. options + jumbo 9000B + IPv6)
+    fn ipv4_hdr_csum(hdr: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i + 1 < hdr.len() {
+            let w = if i == 10 {
+                0
+            } else {
+                u16::from_be_bytes([hdr[i], hdr[i + 1]])
+            };
+            sum += w as u32;
+            i += 2;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        lcg
+    };
+
+    for iter in 0..250usize {
+        let has_opts = (iter % 5) == 0;
+        let ihl = if has_opts { 24 } else { 20 };
+        let payload_len = match iter % 6 {
+            0 => 0,
+            1 => 1,
+            2 => 17,
+            3 => 1459,
+            4 => 1460,
+            _ => 8900 - (iter % 13),
+        };
+        let total_len = ihl + 20 + payload_len;
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x40 | ((ihl / 4) as u8);
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[4..6].copy_from_slice(&(iter as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF, no fragment
+        pkt[8] = 128;
+        pkt[9] = 6; // TCP
+        let s1 = Ipv4Addr::from((next_u64() as u32) | 0x0100_0001);
+        let d1 = Ipv4Addr::from((next_u64() as u32) | 0x0100_0001);
+        let sp1 = (next_u64() as u16).max(1);
+        let dp1 = (next_u64() as u16).max(1);
+        pkt[12..16].copy_from_slice(&s1.octets());
+        pkt[16..20].copy_from_slice(&d1.octets());
+        if has_opts {
+            pkt[20..24].copy_from_slice(&[0x01, 0x01, 0x01, 0x00]); // NOP options
+        }
+        let hc = ipv4_hdr_csum(&pkt[..ihl]);
+        pkt[10..12].copy_from_slice(&hc.to_be_bytes());
+
+        pkt[ihl..ihl + 2].copy_from_slice(&sp1.to_be_bytes());
+        pkt[ihl + 2..ihl + 4].copy_from_slice(&dp1.to_be_bytes());
+        pkt[ihl + 4..ihl + 8].copy_from_slice(&(next_u64() as u32).to_be_bytes());
+        pkt[ihl + 12] = 5 << 4;
+        pkt[ihl + 13] = 0x18; // PSH+ACK
+        pkt[ihl + 14..ihl + 16].copy_from_slice(&65535u16.to_be_bytes());
+        for b in &mut pkt[ihl + 20..] {
+            *b = (next_u64() >> 24) as u8;
+        }
+        let tc = compute_full_tcp_checksum(&pkt).unwrap();
+        pkt[ihl + 16..ihl + 18].copy_from_slice(&tc.to_be_bytes());
+        let orig = pkt.clone();
+
+        let s2 = Ipv4Addr::new(198, 18, 0, 2);
+        let d2 = Ipv4Addr::new(198, 18, 0, 1);
+        let sp2 = 10000 + (iter as u16);
+        let dp2 = 45000u16;
+        rewrite_ipv4_tcp_in_place(&mut pkt, ihl, s1, d1, sp1, dp1, s2, d2, sp2, dp2);
+        assert_eq!(
+            u16::from_be_bytes([pkt[10], pkt[11]]),
+            ipv4_hdr_csum(&pkt[..ihl]),
+            "IPv4 hdr csum mismatch at iter={iter}"
+        );
+        assert_eq!(
+            u16::from_be_bytes([pkt[ihl + 16], pkt[ihl + 17]]),
+            compute_full_tcp_checksum(&pkt).unwrap(),
+            "IPv4 incremental TCP csum mismatch at iter={iter}"
+        );
+
+        rewrite_ipv4_tcp_in_place(&mut pkt, ihl, s2, d2, sp2, dp2, s1, d1, sp1, dp1);
+        assert_eq!(pkt, orig, "IPv4 reverse rewrite did not restore original bytes");
+    }
+
+    for iter in 0..250usize {
+        let payload_len = match iter % 5 {
+            0 => 0,
+            1 => 1,
+            2 => 63,
+            3 => 1440,
+            _ => 8850 - (iter % 11),
+        };
+        let tcp_len = 20 + payload_len;
+        let mut pkt = vec![0u8; 40 + tcp_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+        pkt[6] = 6; // TCP
+        pkt[7] = 64;
+        let s1 = Ipv6Addr::from(((next_u64() as u128) << 64) | (next_u64() as u128));
+        let d1 = Ipv6Addr::from(((next_u64() as u128) << 64) | (next_u64() as u128));
+        let sp1 = (next_u64() as u16).max(1);
+        let dp1 = (next_u64() as u16).max(1);
+        pkt[8..24].copy_from_slice(&s1.octets());
+        pkt[24..40].copy_from_slice(&d1.octets());
+        pkt[40..42].copy_from_slice(&sp1.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dp1.to_be_bytes());
+        pkt[52] = 5 << 4;
+        pkt[53] = 0x10;
+        for b in &mut pkt[60..] {
+            *b = (next_u64() >> 16) as u8;
+        }
+        let tc = compute_full_tcp_checksum(&pkt).unwrap();
+        pkt[56..58].copy_from_slice(&tc.to_be_bytes());
+        let orig = pkt.clone();
+
+        let s2 = "fdfe:dcba:9876::2".parse::<Ipv6Addr>().unwrap();
+        let d2 = "fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap();
+        let sp2 = 20000 + (iter as u16);
+        let dp2 = 45001u16;
+        rewrite_ipv6_tcp_in_place(&mut pkt, s1, d1, sp1, dp1, s2, d2, sp2, dp2);
+        assert_eq!(
+            u16::from_be_bytes([pkt[56], pkt[57]]),
+            compute_full_tcp_checksum(&pkt).unwrap(),
+            "IPv6 incremental TCP csum mismatch at iter={iter}"
+        );
+
+        rewrite_ipv6_tcp_in_place(&mut pkt, s2, d2, sp2, dp2, s1, d1, sp1, dp1);
+        assert_eq!(pkt, orig, "IPv6 reverse rewrite did not restore original bytes");
+    }
+
+    // Verify UDP passes through, while fragmented/multicast/stray non-SYN TCP packets drop cleanly
+    let tun_v4 = Ipv4Addr::new(198, 18, 0, 1);
+    let nat_v4 = Ipv4Addr::new(198, 18, 0, 2);
+    let tun_v6 = "fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap();
+    let nat_v6 = "fdfe:dcba:9876::2".parse::<Ipv6Addr>().unwrap();
+    let listen_v4_port = 45000u16;
+    let listen_v6_port = 45001u16;
+    let nat = SystemTcpNat::new(
+        tun_v4,
+        nat_v4,
+        listen_v4_port,
+        Some((tun_v6, nat_v6, listen_v6_port)),
+        DnsHijackMatcher::from_config(&["tcp://any:53".to_string()]),
+    );
+
+    let mut udp_pkt = build_udp_ip_packet(
+        "198.18.0.1:50000".parse().unwrap(),
+        "1.1.1.1:53".parse().unwrap(),
+        b"dns-query",
+    )
+    .unwrap();
+    assert_eq!(nat.process_packet(&mut udp_pkt), SystemTcpAction::PassThrough);
+
+    // Fragmented IPv4 TCP packet must Drop
+    let mut frag_pkt = vec![0u8; 40];
+    frag_pkt[0] = 0x45;
+    frag_pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    frag_pkt[6..8].copy_from_slice(&0x2001u16.to_be_bytes()); // MF + offset 1
+    frag_pkt[9] = 6;
+    frag_pkt[12..16].copy_from_slice(&[198, 18, 0, 1]);
+    frag_pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    frag_pkt[32] = 5 << 4;
+    frag_pkt[33] = 0x02;
+    assert_eq!(nat.process_packet(&mut frag_pkt), SystemTcpAction::Drop);
+
+    // Stray ACK (no prior SYN) must Drop
+    let mut stray_ack = vec![0u8; 40];
+    stray_ack[0] = 0x45;
+    stray_ack[2..4].copy_from_slice(&40u16.to_be_bytes());
+    stray_ack[9] = 6;
+    stray_ack[12..16].copy_from_slice(&[198, 18, 0, 1]);
+    stray_ack[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    stray_ack[20..22].copy_from_slice(&51111u16.to_be_bytes());
+    stray_ack[22..24].copy_from_slice(&443u16.to_be_bytes());
+    stray_ack[32] = 5 << 4;
+    stray_ack[33] = 0x10; // ACK only
+    assert_eq!(nat.process_packet(&mut stray_ack), SystemTcpAction::Drop);
+
+    // 3. Full 2-sided `smoltcp` (App) <-> `SystemTcpNat` <-> `smoltcp` (OS Listener) E2E test:
+    //    IPv4 Jumbo MTU 9000 + Half-Close + Immediate 4-Tuple Reuse + DNS Hijack `198.18.0.2:53` + IPv6
+    struct MtuDev {
+        mtu: usize,
+        rx: VecDeque<Vec<u8>>,
+        tx: VecDeque<Vec<u8>>,
+    }
+    impl Device for MtuDev {
+        type RxToken<'a> = TestRxToken where Self: 'a;
+        type TxToken<'a> = TestTxToken<'a> where Self: 'a;
+        fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let p = self.rx.pop_front()?;
+            Some((TestRxToken(p), TestTxToken(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
+            Some(TestTxToken(&mut self.tx))
+        }
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut c = DeviceCapabilities::default();
+            c.medium = Medium::Ip;
+            c.max_transmission_unit = self.mtu;
+            c
+        }
+    }
+
+    let make_iface = |dev: &mut MtuDev, now: SmolInstant| -> Interface {
+        let mut iface = Interface::new(SmolConfig::new(HardwareAddress::Ip), dev, now);
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(tun_v4), 0));
+            let _ = a.push(IpCidr::new(IpAddress::Ipv6(tun_v6), 0));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 2));
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv6_route(Ipv6Address::from(nat_v6));
+        iface
+    };
+
+    // Helper running one full 2-sided echo + half-close through `SystemTcpNat`
+    let run_two_sided_stream = |nat: &SystemTcpNat,
+                                mtu: usize,
+                                remote_ip: IpAddress,
+                                remote_port: u16,
+                                local_port: u16,
+                                listen_port: u16,
+                                payload: &[u8]|
+     -> (Vec<u8>, usize, u16, u64, SocketAddr, SocketAddr) {
+        let t0 = Instant::now();
+        let now_fn = || SmolInstant::from_millis(t0.elapsed().as_millis() as i64);
+
+        let mut app_dev = MtuDev {
+            mtu,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut srv_dev = MtuDev {
+            mtu,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut app_iface = make_iface(&mut app_dev, now_fn());
+        let mut srv_iface = make_iface(&mut srv_dev, now_fn());
+        let mut app_socks = SocketSet::new(Vec::new());
+        let mut srv_socks = SocketSet::new(Vec::new());
+
+        let app_h = app_socks.add(TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 256 * 1024]),
+            TcpSocketBuffer::new(vec![0u8; 256 * 1024]),
+        ));
+        let srv_h = srv_socks.add(TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 256 * 1024]),
+            TcpSocketBuffer::new(vec![0u8; 256 * 1024]),
+        ));
+        let is_v6 = matches!(remote_ip, IpAddress::Ipv6(_));
+        let listen_ip = if is_v6 {
+            IpAddress::Ipv6(tun_v6)
+        } else {
+            IpAddress::Ipv4(tun_v4)
+        };
+        srv_socks
+            .get_mut::<TcpSocket>(srv_h)
+            .listen(IpListenEndpoint {
+                addr: Some(listen_ip),
+                port: listen_port,
+            })
+            .unwrap();
+        app_socks
+            .get_mut::<TcpSocket>(app_h)
+            .connect(
+                app_iface.context(),
+                IpEndpoint::new(remote_ip, remote_port),
+                local_port,
+            )
+            .unwrap();
+
+        let mut sent_off = 0usize;
+        let mut app_closed = false;
+        let mut srv_rx_buf = Vec::with_capacity(payload.len());
+        let mut srv_tx_buf = Vec::new();
+        let mut srv_tx_off = 0usize;
+        let mut srv_closed = false;
+        let mut app_got = Vec::new();
+        let mut max_wire_pkt = 0usize;
+        let mut accepted_info: Option<(u16, u64, SocketAddr, SocketAddr)> = None;
+
+        for _step in 0..4000 {
+            let _ = app_iface.poll(now_fn(), &mut app_dev, &mut app_socks);
+            {
+                let s = app_socks.get_mut::<TcpSocket>(app_h);
+                if sent_off < payload.len() && s.can_send() {
+                    if let Ok(n) = s.send_slice(&payload[sent_off..]) {
+                        sent_off += n;
+                    }
+                }
+                if sent_off == payload.len() && !app_closed && s.state() == TcpState::Established {
+                    s.close(); // Half-close FIN!
+                    app_closed = true;
+                }
+                if s.can_recv() {
+                    let _ = s.recv(|d| {
+                        app_got.extend_from_slice(d);
+                        (d.len(), ())
+                    });
+                }
+            }
+            let _ = app_iface.poll(now_fn(), &mut app_dev, &mut app_socks);
+
+            // App -> Wintun -> SystemTcpNat (forward) -> Listener
+            while let Some(mut pkt) = app_dev.tx.pop_front() {
+                max_wire_pkt = max_wire_pkt.max(pkt.len());
+                assert_eq!(nat.process_packet(&mut pkt), SystemTcpAction::Inject);
+                srv_dev.rx.push_back(pkt);
+            }
+
+            let _ = srv_iface.poll(now_fn(), &mut srv_dev, &mut srv_socks);
+            {
+                let s = srv_socks.get_mut::<TcpSocket>(srv_h);
+                if accepted_info.is_none() && s.is_active() && s.remote_endpoint().is_some() {
+                    let peer = s.remote_endpoint().unwrap();
+                    let (gen, osrc, odst) = nat.lookup_for_accept(is_v6, peer.port).unwrap();
+                    accepted_info = Some((peer.port, gen, osrc, odst));
+                }
+                if s.can_recv() {
+                    let _ = s.recv(|d| {
+                        srv_rx_buf.extend_from_slice(d);
+                        (d.len(), ())
+                    });
+                }
+                // Wait for client half-close EOF before echoing payload + "EOF_OK" and closing
+                if s.state() == TcpState::CloseWait && !srv_closed {
+                    if srv_tx_buf.is_empty() {
+                        srv_tx_buf.extend_from_slice(&srv_rx_buf);
+                        srv_tx_buf.extend_from_slice(b":EOF_OK");
+                    }
+                    if srv_tx_off < srv_tx_buf.len() && s.can_send() {
+                        if let Ok(n) = s.send_slice(&srv_tx_buf[srv_tx_off..]) {
+                            srv_tx_off += n;
+                        }
+                    }
+                    if srv_tx_off == srv_tx_buf.len() {
+                        s.close();
+                        srv_closed = true;
+                    }
+                }
+            }
+            let _ = srv_iface.poll(now_fn(), &mut srv_dev, &mut srv_socks);
+
+            // Listener -> Wintun -> SystemTcpNat (reverse) -> App
+            while let Some(mut pkt) = srv_dev.tx.pop_front() {
+                max_wire_pkt = max_wire_pkt.max(pkt.len());
+                assert_eq!(nat.process_packet(&mut pkt), SystemTcpAction::Inject);
+                app_dev.rx.push_back(pkt);
+            }
+
+            let app_state = app_socks.get::<TcpSocket>(app_h).state();
+            let srv_state = srv_socks.get::<TcpSocket>(srv_h).state();
+            if app_closed
+                && srv_closed
+                && app_got.len() == payload.len() + 7
+                && matches!(app_state, TcpState::TimeWait | TcpState::Closed)
+                && matches!(srv_state, TcpState::Closed | TcpState::LastAck)
+            {
+                break;
+            }
+        }
+
+        let (nat_port, gen, osrc, odst) = accepted_info.expect("listener never accepted");
+        (app_got, max_wire_pkt, nat_port, gen, osrc, odst)
+    };
+
+    // 3A) IPv4 Jumbo MTU 9000 + Half-Close + SHA-256 verification
+    let jumbo_payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 53 + 11) & 0xff) as u8).collect();
+    let (got_v4, max_pkt_v4, nat_port_1, gen_1, osrc_1, odst_1) = run_two_sided_stream(
+        &nat,
+        9000,
+        IpAddress::v4(1, 1, 1, 1),
+        443,
+        52000,
+        listen_v4_port,
+        &jumbo_payload,
+    );
+    assert!(max_pkt_v4 > 1500, "expected jumbo >1500B packets, got {max_pkt_v4}");
+    assert_eq!(osrc_1, "198.18.0.1:52000".parse::<SocketAddr>().unwrap());
+    assert_eq!(odst_1, "1.1.1.1:443".parse::<SocketAddr>().unwrap());
+    assert_eq!(got_v4.len(), jumbo_payload.len() + 7);
+    assert_eq!(&got_v4[jumbo_payload.len()..], b":EOF_OK");
+    assert_eq!(Sha256::digest(&got_v4[..jumbo_payload.len()]), Sha256::digest(&jumbo_payload));
+    nat.mark_closed(false, nat_port_1, gen_1);
+
+    // 3B) Immediate 4-tuple reuse (same 198.18.0.1:52000 -> 1.1.1.1:443) allocates a NEW nat_port
+    let small_payload = b"immediate-4tuple-reuse";
+    let (got_reuse, _, nat_port_2, gen_2, _, _) = run_two_sided_stream(
+        &nat,
+        1500,
+        IpAddress::v4(1, 1, 1, 1),
+        443,
+        52000,
+        listen_v4_port,
+        small_payload,
+    );
+    assert_ne!(nat_port_2, nat_port_1, "reused 4-tuple must allocate fresh nat_port");
+    assert_eq!(&got_reuse[..small_payload.len()], small_payload);
+    assert_eq!(&got_reuse[small_payload.len()..], b":EOF_OK");
+    // ABA check: stale mark_closed with old generation must NOT close the new session
+    nat.mark_closed(false, nat_port_2, gen_1);
+    nat.mark_closed(false, nat_port_2, gen_2);
+
+    // 3C) Coexistence when orig_dst == nat_v4:53 (198.18.0.2:53 TCP DNS hijack)
+    let dns_payload = b"tcp-dns-53-coexist";
+    let (got_dns, _, nat_port_dns, gen_dns, _, odst_dns) = run_two_sided_stream(
+        &nat,
+        1500,
+        IpAddress::Ipv4(nat_v4),
+        53,
+        52001,
+        listen_v4_port,
+        dns_payload,
+    );
+    assert_eq!(odst_dns, "198.18.0.2:53".parse::<SocketAddr>().unwrap());
+    assert_eq!(&got_dns[..dns_payload.len()], dns_payload);
+    nat.mark_closed(false, nat_port_dns, gen_dns);
+
+    // 3D) IPv6 E2E 64 KiB roundtrip through `SystemTcpNat`
+    let v6_payload: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+    let (got_v6, max_pkt_v6, nat_port_v6, gen_v6, osrc_v6, odst_v6) = run_two_sided_stream(
+        &nat,
+        9000,
+        IpAddress::Ipv6("2606:4700:4700::1111".parse().unwrap()),
+        443,
+        52002,
+        listen_v6_port,
+        &v6_payload,
+    );
+    assert!(max_pkt_v6 > 1500, "expected IPv6 jumbo >1500B packets, got {max_pkt_v6}");
+    assert_eq!(
+        osrc_v6,
+        SocketAddr::V6(SocketAddrV6::new(tun_v6, 52002, 0, 0))
+    );
+    assert_eq!(
+        odst_v6,
+        SocketAddr::V6(SocketAddrV6::new(
+            "2606:4700:4700::1111".parse().unwrap(),
+            443,
+            0,
+            0
+        ))
+    );
+    assert_eq!(
+        Sha256::digest(&got_v6[..v6_payload.len()]),
+        Sha256::digest(&v6_payload)
+    );
+    nat.mark_closed(true, nat_port_v6, gen_v6);
+
+    // 4. Real OS `SystemTcpHandle` (`TcpListener` + `accept_loop` + Fake-IP + Self-Probe + Reject unknown peer)
+    struct TagEchoOutbound;
+    #[async_trait::async_trait]
+    impl fletch::proxy::OutboundHandler for TagEchoOutbound {
+        fn name(&self) -> &str {
+            "tag-echo"
+        }
+        fn proto_type(&self) -> &str {
+            "Direct"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, meta: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
+            let host = meta.effective_host().to_string();
+            let (client_side, mut server_side) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut req = [0u8; 256];
+                let n = server_side.read(&mut req).await.unwrap_or(0);
+                let mut resp = format!("SYS-MIXED:{host}:").into_bytes();
+                resp.extend_from_slice(&req[..n]);
+                let _ = server_side.write_all(&resp).await;
+                let _ = server_side.flush().await;
+                let _ = server_side.shutdown().await;
+                let mut drain = [0u8; 16];
+                let _ = tokio::time::timeout(Duration::from_millis(50), server_side.read(&mut drain)).await;
+            });
+            Ok(fletch::proxy::DialedTcp::simple(Box::new(client_side), "tag-echo"))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
+            anyhow::bail!("no udp")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+tun:
+  enable: true
+  stack: mixed
+rules:
+  - DOMAIN,echo.sys.test,tag-echo
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    tunnel
+        .proxies
+        .write()
+        .insert("tag-echo".to_string(), Arc::new(TagEchoOutbound));
+    assert_eq!(tunnel.get_tun_stack(), "mixed");
+
+    let fake_ip = tunnel.dns.fakeip.allocate_v4("echo.sys.test");
+    let shutdown = CancellationToken::new();
+    let lo = Ipv4Addr::LOCALHOST;
+    let handle = SystemTcpHandle::start(
+        lo,
+        lo,
+        None,
+        DnsHijackMatcher::from_config(&["tcp://any:53".to_string()]),
+        tunnel.clone(),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let listen_addr = SocketAddr::V4(SocketAddrV4::new(lo, handle.nat.listen_v4_port));
+
+    // Helper: bind local TCP socket to ephemeral port, pre-register NAT mapping, and connect
+    let connect_via_nat = |orig_dst: SocketAddr, register: bool| {
+        let nat_c = handle.nat.clone();
+        async move {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            sock.set_nonblocking(true).unwrap();
+            sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, 0)).into())
+                .unwrap();
+            let cli_addr = sock.local_addr().unwrap().as_socket().unwrap();
+            if register {
+                nat_c.insert_test_session_v4_port(cli_addr.port(), cli_addr, orig_dst);
+            }
+            let ts = tokio::net::TcpSocket::from_std_stream(sock.into());
+            ts.connect(listen_addr).await.unwrap()
+        }
+    };
+
+    // 4A) Sentinel self-probe returns `FLETCH-SYS-OK`
+    handle.nat.set_probe_armed(true);
+    let mut probe_s = connect_via_nat(SocketAddr::V4(handle.nat.probe_dst_v4), true).await;
+    let mut pbuf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), probe_s.read_to_end(&mut pbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pbuf.as_slice(), SYSTEM_TCP_PROBE_REPLY);
+    handle.nat.set_probe_armed(false);
+
+    // 4B) Real OS TcpStream -> SystemTcpHandle -> Fake-IP domain recovery -> TagEchoOutbound
+    let mut app_s = connect_via_nat(SocketAddr::V4(SocketAddrV4::new(fake_ip, 443)), true).await;
+    app_s.write_all(b"hello-native-win-tcp").await.unwrap();
+    app_s.flush().await.unwrap();
+    let expected_reply = b"SYS-MIXED:echo.sys.test:hello-native-win-tcp";
+    let mut rbuf = vec![0u8; expected_reply.len()];
+    tokio::time::timeout(Duration::from_secs(2), app_s.read_exact(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rbuf.as_slice(), expected_reply);
+
+    // 4C) Real OS TcpStream -> SystemTcpHandle -> TCP DNS hijack (198.18.0.2:53 -> Fake-IP answer)
+    {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        use hickory_proto::rr::{Name, RData, RecordType};
+        use std::str::FromStr;
+
+        let mut qmsg = Message::new();
+        qmsg.set_id(0x4242);
+        qmsg.set_message_type(MessageType::Query);
+        qmsg.set_op_code(OpCode::Query);
+        qmsg.set_recursion_desired(true);
+        qmsg.add_query(Query::query(Name::from_str("hijack.sys.test.").unwrap(), RecordType::A));
+        let wire_q = qmsg.to_vec().unwrap();
+
+        let mut dns_s = connect_via_nat("198.18.0.2:53".parse().unwrap(), true).await;
+        dns_s.write_u16(wire_q.len() as u16).await.unwrap();
+        dns_s.write_all(&wire_q).await.unwrap();
+        dns_s.flush().await.unwrap();
+        let rlen = tokio::time::timeout(Duration::from_secs(2), dns_s.read_u16())
+            .await
+            .unwrap()
+            .unwrap() as usize;
+        let mut wire_r = vec![0u8; rlen];
+        tokio::time::timeout(Duration::from_secs(2), dns_s.read_exact(&mut wire_r))
+            .await
+            .unwrap()
+            .unwrap();
+        let rmsg = Message::from_vec(&wire_r).unwrap();
+        assert_eq!(rmsg.id(), 0x4242);
+        let ans_ip = match rmsg.answers()[0].data() {
+            Some(RData::A(a)) => a.0,
+            other => panic!("expected A record from TCP DNS hijack, got {other:?}"),
+        };
+        assert!(
+            tunnel.dns.fakeip.is_fake_ip(IpAddr::V4(ans_ip)),
+            "expected Fake-IP answer from TCP DNS hijack, got {ans_ip}"
+        );
+        assert_eq!(
+            tunnel.dns.fakeip.lookup(IpAddr::V4(ans_ip)).as_deref(),
+            Some("hijack.sys.test")
+        );
+    }
+
+    // 4D) Unregistered peer port is dropped immediately (EOF / Reset)
+    let mut rogue_s = connect_via_nat("1.1.1.1:80".parse().unwrap(), false).await;
+    let mut r2 = [0u8; 16];
+    let n_rogue = tokio::time::timeout(Duration::from_secs(2), rogue_s.read(&mut r2))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n_rogue, 0, "unmapped peer must be closed immediately");
+
+    handle.disable_and_stop();
+    shutdown.cancel();
+}
+
+// ==================== 13. v0.5.0 Full-Pipeline Audit Regression Suite ====================
+
+#[tokio::test]
+async fn v050_full_audit_bugfix_regressions() {
+    use fletch::common::stream::{BoxedStream, FirstByteObserveStream};
+    use fletch::dns::fakeip::{wildcard_domain_match, FakeIpPool};
+    use fletch::dns::resolver::{dial_physical_tcp, EGRESS_IPV6_IF_INDEX, TUN_IPV6_ACTIVE};
+    use fletch::proxy::group::smart::SmartGroup;
+    use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
+    use fletch::proxy::group::MemberSource;
+    use fletch::proxy::outbound::anytls::{read_uot_addr, write_uot_addr};
+    use fletch::proxy::outbound::hysteria2::{
+        check_h3_status_233, read_quic_varint_async, write_quic_varint,
+    };
+    use fletch::proxy::outbound::vmess::{vmess_kdf, VmessSecurity, VmessStream};
+    use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler};
+    use fletch::provider::proxy_provider::{parse_single_share_link, ProxyProviderEntry};
+    use fletch::provider::rule_provider::RuleProviderEntry;
+    use fletch::rules::parse_rule_line;
+    use fletch::sniffer::sniff_quic_sni;
+    use fletch::transport::h2::{connect_grpc, decode_grpc_gun_frames};
+    use fletch::transport::tls::normalize_tls_sni;
+    use fletch::transport::ws::connect_ws;
+    use futures_util::{SinkExt, StreamExt};
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RData, RecordType};
+    use std::str::FromStr;
+    use std::sync::atomic::Ordering;
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    // 1) Fake-IP skips 198.18.0.3 (/30 broadcast), advances IPv6 cursor on reload, & wildcards
+    {
+        let store = tmp.path().join("fakeip-audit.json");
+        let pool = FakeIpPool::new(
+            true,
+            "198.18.0.1/16",
+            Some("fc00::/18"),
+            "blacklist",
+            vec![],
+            geo.clone(),
+            Some(store.clone()),
+        );
+        let first_v4 = pool.allocate_v4("first.audit.test");
+        assert_eq!(first_v4, Ipv4Addr::new(198, 18, 0, 4), "must skip 198.18.0.3 broadcast");
+        let first_v6 = pool.allocate_v6("first.audit.test").unwrap();
+        assert_eq!(first_v6, "fc00::4".parse::<std::net::Ipv6Addr>().unwrap());
+        pool.persist();
+
+        // Inject a stale legacy 198.18.0.3 record into persisted JSON and reload
+        let mut persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        persisted["v4"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(["stale.bcast.test", "198.18.0.3"]));
+        std::fs::write(&store, persisted.to_string()).unwrap();
+
+        let reloaded = FakeIpPool::new(
+            true,
+            "198.18.0.1/16",
+            Some("fc00::/18"),
+            "blacklist",
+            vec![],
+            geo.clone(),
+            Some(store),
+        );
+        assert!(
+            reloaded.lookup(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3))).is_none(),
+            "stale 198.18.0.3 must be ignored on reload"
+        );
+        let second_v6 = reloaded.allocate_v6("second.audit.test").unwrap();
+        assert_ne!(second_v6, first_v6, "IPv6 cursor must advance past persisted entries");
+        assert_eq!(
+            reloaded.lookup(IpAddr::V6(first_v6)).as_deref(),
+            Some("first.audit.test")
+        );
+
+        assert!(wildcard_domain_match("host?.example.com", "host1.example.com"));
+        assert!(!wildcard_domain_match("host?.example.com", "host12.example.com"));
+        assert!(wildcard_domain_match("time*.com", "time123.com"));
+        assert!(wildcard_domain_match("ad-*.example.com", "ad-banner.example.com"));
+        assert!(wildcard_domain_match("**.example.com", "a.b.c.example.com"));
+        assert!(!wildcard_domain_match("**.example.com", "example.com"));
+        assert!(!wildcard_domain_match("*.example.com", "a.b.example.com"));
+    }
+
+    // 2) TUN IPv6 active without physical IPv6 egress refuses direct non-loopback dial (zero loop)
+    {
+        let prev_v6_active = TUN_IPV6_ACTIVE.swap(true, Ordering::Relaxed);
+        let prev_v6_if = EGRESS_IPV6_IF_INDEX.swap(0, Ordering::Relaxed);
+        let res = dial_physical_tcp(
+            "[2606:4700:4700::1111]:443".parse().unwrap(),
+            Duration::from_millis(500),
+        )
+        .await;
+        TUN_IPV6_ACTIVE.store(prev_v6_active, Ordering::Relaxed);
+        EGRESS_IPV6_IF_INDEX.store(prev_v6_if, Ordering::Relaxed);
+        assert!(res.is_err(), "direct IPv6 dial must fail fast when TUN IPv6 has no egress");
+    }
+
+    // 3) SmartGroup total_ms RTT (no 0.05ms poisoning), SmartEngine decay & global failures, FirstByteObserveStream
+    {
+        struct DelayedHandshakeOutbound {
+            name: String,
+            dial_delay: Duration,
+        }
+        #[async_trait::async_trait]
+        impl OutboundHandler for DelayedHandshakeOutbound {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn proto_type(&self) -> &str {
+                "Trojan"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+                tokio::time::sleep(self.dial_delay).await;
+                let (client, mut server) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let n = server.read(&mut buf).await.unwrap_or(0);
+                    if n > 0 {
+                        let _ = server.write_all(&buf[..n]).await;
+                    }
+                });
+                Ok(DialedTcp {
+                    stream: Box::new(client),
+                    chain: vec![self.name.clone()],
+                    needs_handshake_on_first_write: true,
+                })
+            }
+            async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+                anyhow::bail!("no udp")
+            }
+        }
+
+        let reg: Arc<parking_lot::RwLock<std::collections::HashMap<String, Arc<dyn OutboundHandler>>>> =
+            Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+        let slow_node: Arc<dyn OutboundHandler> = Arc::new(DelayedHandshakeOutbound {
+            name: "Slow-Overseas".to_string(),
+            dial_delay: Duration::from_millis(120),
+        });
+        reg.write().insert("Slow-Overseas".to_string(), slow_node.clone());
+        let src = MemberSource::new(
+            vec!["Slow-Overseas".to_string()],
+            vec![],
+            false,
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            reg,
+            Arc::new(parking_lot::RwLock::new(None)),
+        );
+        let smart = SmartGroup::new(
+            "Smart-Audit".to_string(),
+            "balanced".to_string(),
+            String::new(),
+            false,
+            false,
+            None,
+            src,
+            slow_node,
+        );
+        let m = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Domain("overseas.example".to_string(), 443),
+        );
+        for _ in 0..2 {
+            let mut d = smart.dial_tcp(&m).await.unwrap();
+            d.stream.write_all(b"ping").await.unwrap();
+            d.stream.flush().await.unwrap();
+            let mut out = [0u8; 4];
+            d.stream.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"ping");
+        }
+        let stats = smart.engine().snapshot(SmartNetwork::Tcp);
+        assert!(
+            stats[0].ewma_ms >= 90.0,
+            "Smart EWMA must record dial+write RTT (~120ms), got {:.2}ms",
+            stats[0].ewma_ms
+        );
+        assert_eq!(stats[0].consecutive_fails, 0, "second 120ms dial must NOT soft-fail");
+
+        // SmartEngine penalty decay must not compound on repeated reads, and global failures must apply to unseen domains
+        let eng = SmartEngine::new(
+            &["Dead".to_string(), "Alive".to_string()],
+            SmartOptions::for_mode("balanced"),
+        );
+        eng.set_url_test_prior("Dead", 30);
+        eng.set_url_test_prior("Alive", 80);
+        for _ in 0..3 {
+            eng.record_for("site-a.com", SmartNetwork::Tcp, "Dead", Outcome::Failure, 0.0);
+        }
+        let p_before = eng.snapshot(SmartNetwork::Tcp)[0].penalty;
+        assert!(p_before >= 3.5);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for _ in 0..200 {
+            let _ = eng.select_for("site-b.com", SmartNetwork::Tcp);
+        }
+        let p_after = eng.snapshot(SmartNetwork::Tcp)[0].penalty;
+        assert!(
+            p_after > p_before * 0.95,
+            "penalty decayed abnormally fast on reads: before={p_before}, after={p_after}"
+        );
+        let unseen = eng.select_for("brand-new-unseen.org", SmartNetwork::Tcp);
+        assert_eq!(
+            unseen[0].tag, "Alive",
+            "globally failing node must rank behind Alive even on unseen domain"
+        );
+
+        // FirstByteObserveStream must ignore preconnect idle before client writes
+        let (cli_raw, mut srv_raw) = tokio::io::duplex(4096);
+        let observed_ms = Arc::new(parking_lot::Mutex::new(None::<f64>));
+        let obs_clone = observed_ms.clone();
+        let mut obs_stream = FirstByteObserveStream::new(Box::new(cli_raw), move |err, dur| {
+            assert!(err.is_none());
+            *obs_clone.lock() = Some(dur.as_secs_f64() * 1000.0);
+        });
+        let srv_task = tokio::spawn(async move {
+            let mut b = [0u8; 4];
+            srv_raw.read_exact(&mut b).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            srv_raw.write_all(b"pong").await.unwrap();
+        });
+        // Trigger a Pending poll_read first, sleep 160ms (simulating preconnect idle), THEN write
+        let mut rbuf = [0u8; 4];
+        let _ = tokio::time::timeout(Duration::from_millis(10), obs_stream.read(&mut rbuf)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        obs_stream.write_all(b"ping").await.unwrap();
+        obs_stream.read_exact(&mut rbuf).await.unwrap();
+        srv_task.await.unwrap();
+        let ttfb = observed_ms.lock().unwrap();
+        assert!(
+            ttfb < 100.0,
+            "FirstByteObserveStream included 150ms preconnect idle time: {ttfb:.1}ms"
+        );
+    }
+
+    // 4) Forward-referenced SelectorGroup lazy init + YAML cycle detection + DelayHistory cap
+    {
+        let fwd_yaml = r#"
+proxies:
+  - name: Node-1
+    type: direct
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Auto
+      - DIRECT
+  - name: Auto
+    type: url-test
+    proxies:
+      - Node-1
+rules:
+  - MATCH,PROXY
+"#;
+        let cfg = parse_and_validate_yaml(fwd_yaml).unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        assert_eq!(
+            tun.get_proxy("PROXY").unwrap().current_selected().as_deref(),
+            Some("Auto"),
+            "forward-referenced child group must be selected instead of DIRECT"
+        );
+
+        let cyclic_yaml = r#"
+proxies: []
+proxy-groups:
+  - name: A
+    type: select
+    proxies: [B]
+  - name: B
+    type: select
+    proxies: [A]
+"#;
+        assert!(parse_and_validate_yaml(cyclic_yaml).is_err(), "A->B->A cycle must be rejected");
+
+        let global_cycle_yaml = r#"
+proxies: []
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [GLOBAL]
+"#;
+        assert!(
+            parse_and_validate_yaml(global_cycle_yaml).is_err(),
+            "Proxy->GLOBAL cycle must be rejected"
+        );
+
+        let dh = DelayHistory::default();
+        for i in 0..25 {
+            dh.record(&format!("http://url-{i}.test"), 10 + i);
+        }
+        assert_eq!(dh.last_delay(""), Some(34));
+        assert_eq!(dh.history_snapshot().last().unwrap().delay, 34);
+    }
+
+    // 5) SS-2022 full 16-bit chunk lengths (>= 16384 = 0x4000 & 20000 = 0x4e20)
+    {
+        let dns = DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
+        let ss22_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ss22_addr = ss22_listener.local_addr().unwrap();
+        let psk = [0x33u8; 16];
+        let psk_b64 = base64::engine::general_purpose::STANDARD.encode(psk);
+        let chunk1 = vec![0xABu8; 16384]; // 0x4000 -> previously masked to 0!
+        let chunk2 = vec![0xCDu8; 20000]; // 0x4e20 -> previously masked to 3616!
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+
+        tokio::spawn(async move {
+            let (mut s, _) = ss22_listener.accept().await.unwrap();
+            let mut salt = [0u8; 16];
+            s.read_exact(&mut salt).await.unwrap();
+            let mut mat = Vec::new();
+            mat.extend_from_slice(&psk);
+            mat.extend_from_slice(&salt);
+            let sub = blake3::derive_key("shadowsocks 2022 session subkey", &mat);
+            let dec = Aes128Gcm::new_from_slice(&sub[..16]).unwrap();
+            let mut enc_fixed = [0u8; 27];
+            s.read_exact(&mut enc_fixed).await.unwrap();
+            let fixed = dec.decrypt(Nonce::from_slice(&[0u8; 12]), &enc_fixed[..]).unwrap();
+            let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+            let mut enc_var = vec![0u8; vlen + 16];
+            s.read_exact(&mut enc_var).await.unwrap();
+
+            let resp_salt = [0x99u8; 16];
+            let mut rmat = Vec::new();
+            rmat.extend_from_slice(&psk);
+            rmat.extend_from_slice(&resp_salt);
+            let rsub = blake3::derive_key("shadowsocks 2022 session subkey", &rmat);
+            let enc = Aes128Gcm::new_from_slice(&rsub[..16]).unwrap();
+            let mut enonce = [0u8; 12];
+            let mut rfixed = BytesMut::new();
+            rfixed.put_u8(0x01);
+            rfixed.put_u64(0);
+            rfixed.put_slice(&salt);
+            rfixed.put_u16(0);
+            let ef = enc.encrypt(Nonce::from_slice(&enonce), rfixed.as_ref()).unwrap();
+            inc_nonce_le(&mut enonce);
+            s.write_all(&resp_salt).await.unwrap();
+            s.write_all(&ef).await.unwrap();
+
+            for chunk in [&c1, &c2] {
+                let el = enc
+                    .encrypt(Nonce::from_slice(&enonce), &(chunk.len() as u16).to_be_bytes()[..])
+                    .unwrap();
+                inc_nonce_le(&mut enonce);
+                let eb = enc.encrypt(Nonce::from_slice(&enonce), chunk.as_slice()).unwrap();
+                inc_nonce_le(&mut enonce);
+                s.write_all(&el).await.unwrap();
+                s.write_all(&eb).await.unwrap();
+            }
+            s.flush().await.unwrap();
+            let mut drain = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(200), s.read(&mut drain)).await;
+        });
+
+        let cfg = serde_yaml::from_str(&format!(
+            "name: ss22-big\ntype: ss\nserver: 127.0.0.1\nport: {}\ncipher: 2022-blake3-aes-128-gcm\npassword: {psk_b64}",
+            ss22_addr.port()
+        ))
+        .unwrap();
+        let ob = fletch::proxy::outbound::build_outbound(&cfg, dns, true).unwrap();
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Domain("big.ss2022.test".to_string(), 443),
+        );
+        let mut d = ob.dial_tcp(&meta).await.unwrap();
+        d.stream.write_all(b"go").await.unwrap();
+        d.stream.flush().await.unwrap();
+        let mut got = vec![0u8; 16384 + 20000];
+        d.stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..16384], chunk1.as_slice());
+        assert_eq!(&got[16384..], chunk2.as_slice());
+    }
+
+    // 6) Hysteria2 QPACK Huffman `:status: 233` & persistent HTTP/3 control stream (no early FIN)
+    {
+        // RFC 9204 static name ref `:status` (index 24 = 0x5f 0x09) + Huffman "233" (`0x83 0x13 0x2c 0xff`)
+        let qpack_huff_233 = [0x00u8, 0x00, 0x5f, 0x09, 0x83, 0x13, 0x2c, 0xff];
+        assert!(check_h3_status_233(&qpack_huff_233));
+        // Plain ASCII `:status: 233`
+        let qpack_plain_233 = [0x00u8, 0x00, 0x5f, 0x09, 0x03, b'2', b'3', b'3'];
+        assert!(check_h3_status_233(&qpack_plain_233));
+        // Must reject `:status: 404` even if padding header contains "233"
+        let qpack_404_with_233_pad = [
+            0x00u8, 0x00, 0xc0 | 27, // indexed :status 404
+            0x23, b'p', b'a', b'd', 0x03, b'2', b'3', b'3',
+        ];
+        assert!(!check_h3_status_233(&qpack_404_with_233_pad));
+
+        // Live QUIC check: H3 control uni-stream stays open (no FIN) & Huffman 233 auth succeeds
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+                ),
+            )
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qsrv = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap(),
+        ));
+        let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = std_udp.local_addr().unwrap();
+        let rt = quinn::default_runtime().unwrap();
+        let base_sock = rt.wrap_udp_socket(std_udp).unwrap();
+        let obf_sock = Arc::new(fletch::proxy::outbound::hysteria2::SalamanderUdpSocket::new(
+            base_sock,
+            b"audit-sal".to_vec(),
+        ));
+        let ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(qsrv),
+            obf_sock,
+            rt,
+        )
+        .unwrap();
+        let ctrl_remained_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctrl_flag = ctrl_remained_open.clone();
+        tokio::spawn(async move {
+            let conn = ep.accept().await.unwrap().await.unwrap();
+            let mut ctrl = conn.accept_uni().await.unwrap();
+            let mut settings = [0u8; 3];
+            ctrl.read_exact(&mut settings).await.unwrap();
+            assert_eq!(settings, [0x00, 0x04, 0x00]);
+            // Verify control stream does NOT receive FIN during handshake
+            let fin_check =
+                tokio::time::timeout(Duration::from_millis(60), ctrl.read_u8()).await;
+            ctrl_flag.store(fin_check.is_err(), Ordering::Release);
+
+            let (mut auth_s, mut auth_r) = conn.accept_bi().await.unwrap();
+            let _ft = read_quic_varint_async(&mut auth_r).await.unwrap();
+            let flen = read_quic_varint_async(&mut auth_r).await.unwrap() as usize;
+            let mut body = vec![0u8; flen];
+            auth_r.read_exact(&mut body).await.unwrap();
+            let mut resp = BytesMut::new();
+            write_quic_varint(0x01, &mut resp);
+            write_quic_varint(qpack_huff_233.len() as u64, &mut resp);
+            resp.put_slice(&qpack_huff_233);
+            auth_s.write_all(&resp).await.unwrap();
+            let _ = auth_s.finish();
+
+            let (mut s, mut r) = conn.accept_bi().await.unwrap();
+            let _st = read_quic_varint_async(&mut r).await.unwrap();
+            let alen = read_quic_varint_async(&mut r).await.unwrap() as usize;
+            let mut ab = vec![0u8; alen];
+            r.read_exact(&mut ab).await.unwrap();
+            let _plen = read_quic_varint_async(&mut r).await.unwrap();
+            s.write_all(&[0x00, 0x00, 0x00]).await.unwrap();
+            let mut p = [0u8; 6];
+            r.read_exact(&mut p).await.unwrap();
+            s.write_all(&p).await.unwrap();
+            let _ = s.finish();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let dns = DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
+        let cfg = serde_yaml::from_str(&format!(
+            "name: hy2-huff\ntype: hysteria2\nserver: 127.0.0.1\nport: {}\npassword: pw\nobfs: salamander\nobfs-password: audit-sal\nsni: localhost\nskip-cert-verify: true",
+            srv_addr.port()
+        ))
+        .unwrap();
+        let ob = fletch::proxy::outbound::build_outbound(&cfg, dns, true).unwrap();
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Domain("hy2.huff.test".to_string(), 443),
+        );
+        let mut d = ob.dial_tcp(&meta).await.unwrap();
+        d.stream.write_all(b"hy2-ok").await.unwrap();
+        d.stream.flush().await.unwrap();
+        let mut out = [0u8; 6];
+        d.stream.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"hy2-ok");
+        assert!(
+            ctrl_remained_open.load(Ordering::Acquire),
+            "HTTP/3 control uni-stream must remain open without sending FIN"
+        );
+    }
+
+    // 7) AnyTLS UoT v2 address codec (`0x00/0x01/0x02`) & 8-byte UoT v2 request header
+    {
+        for addr in [
+            TargetAddr::Ip("1.2.3.4:53".parse().unwrap()),
+            TargetAddr::Ip("[2001:db8::1]:443".parse().unwrap()),
+            TargetAddr::Domain("dns.google".to_string(), 53),
+        ] {
+            let mut buf = BytesMut::new();
+            write_uot_addr(&addr, &mut buf).unwrap();
+            let mut cursor = std::io::Cursor::new(buf.as_ref());
+            let decoded = read_uot_addr(&mut cursor).await.unwrap();
+            assert_eq!(decoded, addr);
+        }
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+                    ),
+                )
+                .unwrap(),
+        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(srv_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut auth = [0u8; 32];
+            tls.read_exact(&mut auth).await.unwrap();
+            let pad_len = tls.read_u16().await.unwrap() as usize;
+            let mut pad = vec![0u8; pad_len];
+            tls.read_exact(&mut pad).await.unwrap();
+            let mut stream_data = Vec::new();
+            let mut got_target = false;
+            let mut hdr = [0u8; 7];
+            loop {
+                tls.read_exact(&mut hdr).await.unwrap();
+                let cmd = hdr[0];
+                let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut payload = vec![0u8; len];
+                if len > 0 {
+                    tls.read_exact(&mut payload).await.unwrap();
+                }
+                if cmd == 2 {
+                    if !got_target {
+                        let (tgt, _) = TargetAddr::parse_socks5_slice(&payload).unwrap();
+                        assert_eq!(tgt.host_str(), "sp.v2.udp-over-tcp.arpa");
+                        got_target = true;
+                    } else {
+                        stream_data.extend_from_slice(&payload);
+                        // Wait for 8B UoT v2 header + UoT packet (1+4+2+2+6 = 15B) = 23B
+                        if stream_data.len() >= 23 {
+                            assert_eq!(&stream_data[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
+                            let mut cur = std::io::Cursor::new(&stream_data[8..]);
+                            let dst = read_uot_addr(&mut cur).await.unwrap();
+                            assert_eq!(dst, TargetAddr::Ip("8.8.8.8:53".parse().unwrap()));
+                            let plen = cur.read_u16().await.unwrap() as usize;
+                            let mut body = vec![0u8; plen];
+                            cur.read_exact(&mut body).await.unwrap();
+                            // Echo back UoT packet frame
+                            let mut reply_pkt = BytesMut::new();
+                            write_uot_addr(&dst, &mut reply_pkt).unwrap();
+                            reply_pkt.put_u16(body.len() as u16);
+                            reply_pkt.put_slice(&body);
+                            let mut frame = BytesMut::new();
+                            frame.put_u8(2);
+                            frame.put_u32(sid);
+                            frame.put_u16(reply_pkt.len() as u16);
+                            frame.put_slice(&reply_pkt);
+                            tls.write_all(&frame).await.unwrap();
+                            tls.flush().await.unwrap();
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        let dns = DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
+        let cfg = serde_yaml::from_str(&format!(
+            "name: any-uot\ntype: anytls\nserver: 127.0.0.1\nport: {}\npassword: pw\nsni: localhost\nskip-cert-verify: true",
+            addr.port()
+        ))
+        .unwrap();
+        let ob = fletch::proxy::outbound::build_outbound(&cfg, dns, true).unwrap();
+        let meta = Metadata::from_target(
+            Network::Udp,
+            "test",
+            None,
+            TargetAddr::Ip("8.8.8.8:53".parse().unwrap()),
+        );
+        let dialed = ob.dial_udp(&meta).await.unwrap();
+        let tgt: TargetAddr = TargetAddr::Ip("8.8.8.8:53".parse().unwrap());
+        dialed.conn.send_to(b"uot-v2", &tgt).await.unwrap();
+        let mut rbuf = [0u8; 64];
+        let (n, from) = dialed.conn.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf[..n], b"uot-v2");
+        assert_eq!(from, tgt);
+    }
+
+    // 8) gRPC lazy response headers (no deadlock) + 256 KiB upload (no backpressure duplication) + varint overflow safety
+    {
+        // Varint overflow must return Err(InvalidData), NEVER panic
+        let mut hostile = BytesMut::from(&[0x00, 0x00, 0x00, 0x00, 0x0c, 0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00][..]);
+        let mut decoded = BytesMut::new();
+        assert!(decode_grpc_gun_frames(&mut hostile, &mut decoded).is_err());
+
+        // Live H2 gRPC test: server waits for client's first DATA frame BEFORE sending HTTP/2 200 headers
+        let (c_io, s_io) = tokio::io::duplex(32 * 1024);
+        let upload_payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_upload = upload_payload.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(s_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let driver = tokio::spawn(async move {
+                while let Some(_) = conn.accept().await {}
+            });
+            let mut body = req.into_body();
+            let mut raw = BytesMut::new();
+            let mut out = BytesMut::new();
+            let mut sent_resp_hdrs = false;
+            let mut send_stream = None;
+            while let Some(chunk) = body.data().await {
+                let data = chunk.unwrap();
+                let _ = body.flow_control().release_capacity(data.len());
+                raw.extend_from_slice(&data);
+                decode_grpc_gun_frames(&mut raw, &mut out).unwrap();
+                if !sent_resp_hdrs && !out.is_empty() {
+                    sent_resp_hdrs = true;
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    send_stream = Some(respond.send_response(resp, false).unwrap());
+                }
+            }
+            assert_eq!(
+                out.len(),
+                expected_upload.len(),
+                "gRPC upload size mismatch (backpressure duplication bug!)"
+            );
+            assert_eq!(out.as_ref(), expected_upload.as_slice());
+            // Send 1 small gRPC Gun reply frame ("ok")
+            let mut send = send_stream.unwrap();
+            let reply =
+                bytes::Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, b'o', b'k']);
+            send.send_data(reply, true).unwrap();
+            drop(send);
+            let _ = driver.await;
+        });
+
+        let mut grpc = connect_grpc(Box::new(c_io), "grpc.local", "GunService", Duration::from_secs(5))
+            .await
+            .unwrap();
+        grpc.write_all(&upload_payload).await.unwrap();
+        grpc.shutdown().await.unwrap();
+        let mut ack = [0u8; 2];
+        grpc.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ok");
+        drop(grpc);
+        srv_task.await.unwrap();
+    }
+
+    // 9) WebSocket half-close must NOT send Close frame; TLS SNI normalization
+    {
+        assert_eq!(normalize_tls_sni("example.com:443"), "example.com");
+        assert_eq!(normalize_tls_sni("[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(normalize_tls_sni("2001:db8::1"), "2001:db8::1");
+
+        let (c_io, s_io) = tokio::io::duplex(8192);
+        let srv_task = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(s_io).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            assert_eq!(msg.into_data().as_ref(), b"req");
+            // Wait briefly so client's `shutdown()` runs first, then send response
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+                bytes::Bytes::from_static(b"after-half-close"),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.close(None).await;
+        });
+        let mut ws_cli = connect_ws(
+            c_io,
+            "ws.local",
+            "/ws?ed=2048",
+            &[],
+            false,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        ws_cli.write_all(b"req").await.unwrap();
+        ws_cli.shutdown().await.unwrap();
+        let mut resp = [0u8; 16];
+        ws_cli.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"after-half-close");
+        srv_task.await.unwrap();
+    }
+
+    // 10) VMess UDP preserves datagram boundaries (no coalescing) & handles EOF chunk
+    {
+        let (c_io, mut s_io) = tokio::io::duplex(16 * 1024);
+        let cmd_key = [0x11u8; 16];
+        let srv_task = tokio::spawn(async move {
+            let mut auth_id = [0u8; 16];
+            s_io.read_exact(&mut auth_id).await.unwrap();
+            let mut enc_len = [0u8; 18];
+            s_io.read_exact(&mut enc_len).await.unwrap();
+            let mut conn_nonce = [0u8; 8];
+            s_io.read_exact(&mut conn_nonce).await.unwrap();
+            let lkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
+            let liv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+            let lplain = Aes128Gcm::new_from_slice(&lkey[..16])
+                .unwrap()
+                .decrypt(
+                    Nonce::from_slice(&liv[..12]),
+                    aes_gcm::aead::Payload { msg: &enc_len, aad: &auth_id },
+                )
+                .unwrap();
+            let hlen = u16::from_be_bytes([lplain[0], lplain[1]]) as usize;
+            let mut enc_hdr = vec![0u8; hlen + 16];
+            s_io.read_exact(&mut enc_hdr).await.unwrap();
+            let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
+            let hiv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+            let hplain = Aes128Gcm::new_from_slice(&hkey[..16])
+                .unwrap()
+                .decrypt(
+                    Nonce::from_slice(&hiv[..12]),
+                    aes_gcm::aead::Payload { msg: &enc_hdr, aad: &auth_id },
+                )
+                .unwrap();
+            let req_iv: [u8; 16] = hplain[1..17].try_into().unwrap();
+            let req_key: [u8; 16] = hplain[17..33].try_into().unwrap();
+            let resp_v = hplain[33];
+            let resp_key_full: [u8; 32] = sha2::Sha256::digest(req_key).into();
+            let resp_iv_full: [u8; 32] = sha2::Sha256::digest(req_iv).into();
+            let resp_key = &resp_key_full[..16];
+            let resp_iv = &resp_iv_full[..16];
+
+            // Coalesce response header + 2 separate UDP chunks + empty EOF chunk into ONE write!
+            let mut out = BytesMut::new();
+            let rlkey = vmess_kdf(resp_key, &[b"AEAD Resp Header Len Key"]);
+            let rliv = vmess_kdf(resp_iv, &[b"AEAD Resp Header Len IV"]);
+            out.extend_from_slice(
+                &Aes128Gcm::new_from_slice(&rlkey[..16])
+                    .unwrap()
+                    .encrypt(Nonce::from_slice(&rliv[..12]), &4u16.to_be_bytes()[..])
+                    .unwrap(),
+            );
+            let rhkey = vmess_kdf(resp_key, &[b"AEAD Resp Header Key"]);
+            let rhiv = vmess_kdf(resp_iv, &[b"AEAD Resp Header IV"]);
+            out.extend_from_slice(
+                &Aes128Gcm::new_from_slice(&rhkey[..16])
+                    .unwrap()
+                    .encrypt(Nonce::from_slice(&rhiv[..12]), &[resp_v, 0, 0, 0][..])
+                    .unwrap(),
+            );
+            let enc = Aes128Gcm::new_from_slice(resp_key).unwrap();
+            for (idx, pkt) in [b"PKT-1".as_slice(), b"PKT-TWO".as_slice(), b"".as_slice()]
+                .iter()
+                .enumerate()
+            {
+                let mut nonce = [0u8; 12];
+                nonce[..2].copy_from_slice(&(idx as u16).to_be_bytes());
+                nonce[2..12].copy_from_slice(&resp_iv[2..12]);
+                let ct = enc.encrypt(Nonce::from_slice(&nonce), *pkt).unwrap();
+                out.put_u16(ct.len() as u16);
+                out.extend_from_slice(&ct);
+            }
+            s_io.write_all(&out).await.unwrap();
+            s_io.flush().await.unwrap();
+        });
+
+        let mut vs = VmessStream::connect(
+            Box::new(c_io) as BoxedStream,
+            &cmd_key,
+            VmessSecurity::Aes128Gcm,
+            &TargetAddr::Ip("8.8.8.8:53".parse().unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+        let mut b = [0u8; 64];
+        let n1 = vs.read(&mut b).await.unwrap();
+        assert_eq!(&b[..n1], b"PKT-1", "UDP packet 1 must not coalesce with packet 2");
+        let n2 = vs.read(&mut b).await.unwrap();
+        assert_eq!(&b[..n2], b"PKT-TWO");
+        let n3 = vs.read(&mut b).await.unwrap();
+        assert_eq!(n3, 0, "empty VMess AEAD chunk must signal clean EOF");
+        srv_task.await.unwrap();
+    }
+
+    // 11) DNS hosts: beats Fake-IP, Metadata::target_addr honors override-destination=false,
+    //     YAML merge/null/numeric, DOMAIN-REGEX commas, share links, provider atomicity, QUIC sniffer
+    {
+        // hosts: overrides Fake-IP
+        let yaml_hosts = r#"
+hosts:
+  pinned.local: 10.9.8.7
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+"#;
+        let cfg_h = parse_and_validate_yaml(yaml_hosts).unwrap();
+        let dns_h = DnsResolver::new(&cfg_h.dns, &cfg_h.hosts, geo.clone(), false);
+        let mut q = Message::new();
+        q.set_id(0x1111);
+        q.set_message_type(MessageType::Query);
+        q.set_op_code(OpCode::Query);
+        q.add_query(Query::query(Name::from_str("pinned.local.").unwrap(), RecordType::A));
+        let wire_r = dns_h.handle_dns_packet(&q.to_vec().unwrap()).await.unwrap();
+        let rmsg = Message::from_vec(&wire_r).unwrap();
+        match rmsg.answers()[0].data() {
+            Some(RData::A(a)) => assert_eq!(a.0, Ipv4Addr::new(10, 9, 8, 7)),
+            other => panic!("expected hosts IP 10.9.8.7, got {other:?}"),
+        }
+
+        // Metadata::target_addr honors override-destination=false
+        let mut meta_no_override = Metadata::from_target(
+            Network::Tcp,
+            "tun",
+            None,
+            TargetAddr::Ip("93.184.216.34:443".parse().unwrap()),
+        );
+        meta_no_override.sniffed_host = Some("example.com".to_string());
+        assert_eq!(meta_no_override.effective_host(), "example.com");
+        assert_eq!(
+            meta_no_override.target_addr(),
+            TargetAddr::Ip("93.184.216.34:443".parse().unwrap())
+        );
+
+        // YAML merge keys (<<: *anchor), null sections, and numeric passwords/secret/status
+        let complex_yaml = r#"
+_common: &common_proxy
+  type: ss
+  cipher: aes-128-gcm
+  udp: true
+secret: 123456
+hosts: null
+rules: null
+proxies:
+  - <<: *common_proxy
+    name: NumPwNode
+    server: 1.2.3.4
+    port: "8388"
+    password: 987654321
+proxy-groups:
+  - name: G1
+    type: url-test
+    expected-status: 204
+    proxies:
+      - NumPwNode
+"#;
+        let parsed_complex = parse_and_validate_yaml(complex_yaml).unwrap();
+        assert_eq!(parsed_complex.secret, "123456");
+        assert_eq!(parsed_complex.proxies[0].password.as_deref(), Some("987654321"));
+        assert_eq!(parsed_complex.proxies[0].port, 8388);
+        assert_eq!(
+            parsed_complex.proxy_groups[0].expected_status.as_deref(),
+            Some("204")
+        );
+
+        // DOMAIN-REGEX with `{1,5}` comma quantifier
+        let regex_rule = parse_rule_line(r"DOMAIN-REGEX,^api-[a-z]{1,5}\.example\.com$,PROXY").unwrap();
+        assert_eq!(regex_rule.target, "PROXY");
+        let meta_re = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Domain("api-abc.example.com".to_string(), 443),
+        );
+        assert!(regex_rule.matches(&meta_re, &geo, None));
+
+        // SS port-80 share link & IPv6 bracket stripping in share links
+        let ss80 = parse_single_share_link(&format!(
+            "ss://{}@1.2.3.4:80#Port80",
+            base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pw")
+        ))
+        .unwrap();
+        assert_eq!(ss80.server, "1.2.3.4");
+        assert_eq!(ss80.port, 80);
+        let vl_v6 = parse_single_share_link(
+            "vless://22222222-2222-2222-2222-222222222222@[2001:db8::1]:443?security=tls#V6",
+        )
+        .unwrap();
+        assert_eq!(vl_v6.server, "2001:db8::1");
+
+        // Provider atomicity: HTML error response must NOT clobber active rules/proxies or disk cache
+        let html_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let html_addr = html_srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = html_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut req = [0u8; 512];
+                    let _ = s.read(&mut req).await;
+                    let body = b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+        let dns_local = DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
+        let rp_cfg: fletch::config::RuleProviderConfig = serde_yaml::from_str(&format!(
+            "type: http\nbehavior: domain\nformat: yaml\nurl: http://{html_addr}/bad.yaml\npath: atomic_rules.yaml"
+        ))
+        .unwrap();
+        let rp = RuleProviderEntry::new("atomic-rp".to_string(), rp_cfg, tmp.path());
+        let good_rules = b"payload:\n  - '+.keep-alive.test'\n";
+        std::fs::write(&rp.cache_path, good_rules).unwrap();
+        assert_eq!(rp.load_from_disk(&geo).unwrap(), 1);
+        assert!(rp.refresh(&dns_local, &geo).await.is_err());
+        assert_eq!(rp.data.read().count(), 1, "HTML error must NOT wipe live rule-provider");
+        assert_eq!(
+            std::fs::read(&rp.cache_path).unwrap(),
+            good_rules,
+            "HTML error must NOT overwrite rule-provider disk cache"
+        );
+
+        let pp_cfg: fletch::config::ProxyProviderConfig = serde_yaml::from_str(&format!(
+            "type: http\nurl: http://{html_addr}/bad_proxies.yaml\npath: atomic_proxies.yaml"
+        ))
+        .unwrap();
+        let pp = ProxyProviderEntry::new("atomic-pp".to_string(), pp_cfg, tmp.path());
+        let good_proxies = b"proxies:\n  - name: Keep-Me\n    type: direct\n";
+        std::fs::write(&pp.cache_path, good_proxies).unwrap();
+        assert_eq!(pp.load_from_disk(&dns_local, true).unwrap(), 1);
+        assert!(pp.refresh(&dns_local, true).await.is_err());
+        assert_eq!(pp.proxies.read().len(), 1, "HTML error must NOT wipe live proxy-provider");
+        assert_eq!(
+            std::fs::read(&pp.cache_path).unwrap(),
+            good_proxies,
+            "HTML error must NOT overwrite proxy-provider disk cache"
+        );
+
+        // QUIC SNI sniffer varint overflow safety (must return None, never panic)
+        let mut evil_quic = vec![0xc0u8, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0x00];
+        // Max 62-bit QUIC varint as token_len (`0xff * 8`)
+        evil_quic.extend_from_slice(&[0xff; 8]);
+        evil_quic.extend_from_slice(&[0x00; 32]);
+        assert_eq!(sniff_quic_sni(&evil_quic), None);
     }
 }

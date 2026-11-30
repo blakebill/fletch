@@ -245,6 +245,78 @@ fn eval_matcher_fast(
     }
 }
 
+/// Tri-state matcher evaluation without triggering DNS resolution:
+/// - `Some(true)` / `Some(false)`: definitively decided without needing `meta.dst_ip`
+/// - `None`: depends on an IP rule and `meta.dst_ip` is currently `None` (caller should resolve DNS)
+fn eval_matcher_without_ip(
+    m: &RuleMatcher,
+    host_lower: &str,
+    meta: &Metadata,
+    geo: &GeoDatabase,
+    rule_sets: Option<&dyn RuleSetLookup>,
+    no_resolve: bool,
+) -> Option<bool> {
+    match m {
+        RuleMatcher::IpCidr(_) | RuleMatcher::GeoIp { .. } | RuleMatcher::IpAsn(_) => {
+            if meta.dst_ip.is_some() || no_resolve {
+                Some(eval_matcher_fast(m, host_lower, meta, geo, rule_sets))
+            } else {
+                None
+            }
+        }
+        RuleMatcher::RuleSet(name) => {
+            let Some(rs) = rule_sets else {
+                return Some(false);
+            };
+            if meta.dst_ip.is_some() || no_resolve || !rs.needs_ip_resolution(name) {
+                return Some(rs.matches_rule_set(name, meta));
+            }
+            // Classical rule-set containing both domain and IP rules: evaluate non-IP rules first
+            // so domain hits short-circuit without triggering DNS resolution.
+            if rs.matches_rule_set(name, meta) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        RuleMatcher::And(items) => {
+            let mut unresolved = false;
+            for c in items {
+                match eval_matcher_without_ip(c, host_lower, meta, geo, rule_sets, no_resolve) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => unresolved = true,
+                }
+            }
+            if unresolved {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        RuleMatcher::Or(items) => {
+            let mut unresolved = false;
+            for c in items {
+                match eval_matcher_without_ip(c, host_lower, meta, geo, rule_sets, no_resolve) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => unresolved = true,
+                }
+            }
+            if unresolved {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        RuleMatcher::Not(inner) => {
+            eval_matcher_without_ip(inner, host_lower, meta, geo, rule_sets, no_resolve)
+                .map(|b| !b)
+        }
+        _ => Some(eval_matcher_fast(m, host_lower, meta, geo, rule_sets)),
+    }
+}
+
 pub fn parse_rule_line(raw: &str) -> Result<CompiledRule> {
     let s = raw.trim();
     let Some((raw_type, rest)) = s.split_once(',') else {
@@ -279,7 +351,7 @@ pub fn parse_rule_line(raw: &str) -> Result<CompiledRule> {
             .ok_or_else(|| anyhow::anyhow!("logical rule empty target: {raw}"))?
             .to_string();
         let no_resolve = tail.any(|t| t.eq_ignore_ascii_case("no-resolve"));
-        let matcher = parse_logical_matcher(&rule_type, &payload)?;
+        let matcher = parse_logical_matcher(&rule_type, &payload, 0)?;
         return Ok(CompiledRule {
             rule_type,
             payload,
@@ -289,17 +361,40 @@ pub fn parse_rule_line(raw: &str) -> Result<CompiledRule> {
         });
     }
 
-    let Some((payload_raw, after_payload)) = rest.split_once(',') else {
-        bail!("rule missing payload or target: {raw}");
+    // For `DOMAIN-REGEX`, patterns frequently contain commas (e.g. `{1,5}` quantifiers).
+    // Peel optional trailing `,no-resolve`, then split the target from the right.
+    let (payload, target, no_resolve) = if rule_type == "DOMAIN-REGEX" {
+        let (body, no_res) = if let Some((before, last)) = rest.rsplit_once(',') {
+            if last.trim().eq_ignore_ascii_case("no-resolve") {
+                (before.trim(), true)
+            } else {
+                (rest, false)
+            }
+        } else {
+            (rest, false)
+        };
+        let Some((pat, tgt)) = body.rsplit_once(',') else {
+            bail!("rule missing payload or target: {raw}");
+        };
+        let target = tgt.trim().to_string();
+        if target.is_empty() {
+            bail!("rule missing target: {raw}");
+        }
+        (pat.trim().to_string(), target, no_res)
+    } else {
+        let Some((payload_raw, after_payload)) = rest.split_once(',') else {
+            bail!("rule missing payload or target: {raw}");
+        };
+        let payload = payload_raw.trim().to_string();
+        let mut tail = after_payload.split(',').map(str::trim);
+        let target = tail
+            .next()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("rule missing target: {raw}"))?
+            .to_string();
+        let no_resolve = tail.any(|t| t.eq_ignore_ascii_case("no-resolve"));
+        (payload, target, no_resolve)
     };
-    let payload = payload_raw.trim().to_string();
-    let mut tail = after_payload.split(',').map(str::trim);
-    let target = tail
-        .next()
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("rule missing target: {raw}"))?
-        .to_string();
-    let no_resolve = tail.any(|t| t.eq_ignore_ascii_case("no-resolve"));
     let matcher = parse_simple_matcher(&rule_type, &payload)?;
 
     Ok(CompiledRule {
@@ -319,9 +414,21 @@ pub fn parse_classical_condition(raw: &str) -> Result<RuleMatcher> {
     let rtype = raw_type.trim().to_ascii_uppercase();
     let rest = rest.trim();
     if matches!(rtype.as_str(), "AND" | "OR" | "NOT") {
-        return parse_logical_matcher(&rtype, rest);
+        return parse_logical_matcher(&rtype, rest, 0);
     }
-    let payload = rest.split(',').next().unwrap_or("").trim();
+    let payload = if rtype == "DOMAIN-REGEX" {
+        if let Some((before, last)) = rest.rsplit_once(',') {
+            if last.trim().eq_ignore_ascii_case("no-resolve") {
+                before.trim()
+            } else {
+                rest
+            }
+        } else {
+            rest
+        }
+    } else {
+        rest.split(',').next().unwrap_or("").trim()
+    };
     parse_simple_matcher(&rtype, payload)
 }
 
@@ -384,7 +491,12 @@ fn find_matching_paren(s: &str) -> Result<usize> {
     bail!("unbalanced parentheses in logical rule")
 }
 
-fn parse_logical_matcher(logical_type: &str, payload: &str) -> Result<RuleMatcher> {
+const MAX_LOGICAL_RULE_DEPTH: usize = 16;
+
+fn parse_logical_matcher(logical_type: &str, payload: &str, depth: usize) -> Result<RuleMatcher> {
+    if depth >= MAX_LOGICAL_RULE_DEPTH {
+        bail!("logical rule nesting exceeds max depth ({MAX_LOGICAL_RULE_DEPTH})");
+    }
     let trimmed = payload.trim();
     if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
         bail!("invalid logical payload: {payload}");
@@ -411,9 +523,21 @@ fn parse_logical_matcher(logical_type: &str, payload: &str) -> Result<RuleMatche
         let sub_type = sub_type_raw.trim().to_ascii_uppercase();
         let sub_rest = sub_rest.trim();
         let child = if matches!(sub_type.as_str(), "AND" | "OR" | "NOT") {
-            parse_logical_matcher(&sub_type, sub_rest)?
+            parse_logical_matcher(&sub_type, sub_rest, depth + 1)?
         } else {
-            let sub_payload = sub_rest.split(',').next().unwrap_or("").trim();
+            let sub_payload = if sub_type == "DOMAIN-REGEX" {
+                if let Some((before, last)) = sub_rest.rsplit_once(',') {
+                    if last.trim().eq_ignore_ascii_case("no-resolve") {
+                        before.trim()
+                    } else {
+                        sub_rest
+                    }
+                } else {
+                    sub_rest
+                }
+            } else {
+                sub_rest.split(',').next().unwrap_or("").trim()
+            };
             parse_simple_matcher(&sub_type, sub_payload)?
         };
         children.push(child);
@@ -592,6 +716,18 @@ impl RuleEngine {
         dns: &crate::dns::DnsResolver,
         rule_sets: Option<&dyn RuleSetLookup>,
     ) -> (String, String, String) {
+        // Normalize IP literal passed in `dst_host` (e.g. HTTP CONNECT / SOCKS5 domain-typed IP)
+        if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
+            let trimmed = meta
+                .dst_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                meta.dst_ip = Some(ip);
+                meta.dst_host.clear();
+            }
+        }
         // Defense in depth: a synthetic Fake-IP (e.g. 198.18.x.x) is never a real destination IP.
         // Strip it before rule matching so `IP-CIDR,198.18.0.0/16,DIRECT,no-resolve` cannot hijack
         // proxied domains and non-no-resolve IP rules (e.g. `GEOIP,CN,DIRECT`) resolve real DNS.
@@ -619,11 +755,34 @@ impl RuleEngine {
                 }
             }
             let rule = &self.rules[idx];
-            if !resolved_attempted && rule.needs_ip(rule_sets) && !host_str.is_empty() {
-                resolved_attempted = true;
-                if let Ok(ips) = dns.resolve(host_str).await {
-                    if let Some(&first) = ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip)) {
-                        meta.dst_ip = Some(first);
+            if !resolved_attempted {
+                match eval_matcher_without_ip(
+                    &rule.matcher,
+                    host_str,
+                    meta,
+                    &self.geo,
+                    rule_sets,
+                    rule.no_resolve,
+                ) {
+                    Some(true) => {
+                        return (
+                            rule.target.clone(),
+                            rule.rule_type.clone(),
+                            rule.payload.clone(),
+                        );
+                    }
+                    Some(false) => continue,
+                    None => {
+                        if !host_str.is_empty() {
+                            resolved_attempted = true;
+                            if let Ok(ips) = dns.resolve(host_str).await {
+                                if let Some(&first) =
+                                    ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip))
+                                {
+                                    meta.dst_ip = Some(first);
+                                }
+                            }
+                        }
                     }
                 }
             }

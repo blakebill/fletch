@@ -223,6 +223,7 @@ pub struct Tunnel {
     pub unified_delay: bool,
     pub tun_active: AtomicBool,
     pub tun_mtu: Arc<AtomicU32>,
+    tun_stack: RwLock<String>,
     tun_iface_ctl: RwLock<Option<(u64, bool)>>,
     tun_wake: RwLock<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     local_inbound_ports: std::collections::HashSet<u16>,
@@ -414,6 +415,11 @@ impl Tunnel {
             }
         }
 
+        let initial_tun_stack = if cfg.tun.stack.trim().is_empty() {
+            "mixed".to_string()
+        } else {
+            cfg.tun.stack.trim().to_ascii_lowercase()
+        };
         Ok(Arc::new(Self {
             config: RwLock::new(cfg),
             mode: RwLock::new(mode),
@@ -429,10 +435,21 @@ impl Tunnel {
             unified_delay,
             tun_active: AtomicBool::new(false),
             tun_mtu: Arc::new(AtomicU32::new(initial_tun_mtu)),
+            tun_stack: RwLock::new(initial_tun_stack),
             tun_iface_ctl: RwLock::new(None),
             tun_wake: RwLock::new(None),
             local_inbound_ports,
         }))
+    }
+
+    pub fn get_tun_stack(&self) -> String {
+        self.tun_stack.read().clone()
+    }
+
+    pub fn set_tun_stack(&self, stack: impl Into<String>) {
+        let s = stack.into();
+        *self.tun_stack.write() = s.clone();
+        self.config.write().tun.stack = s;
     }
 
     pub fn register_tun_interface(&self, luid: u64, ipv6: bool) {
@@ -512,8 +529,16 @@ impl Tunnel {
 
     pub fn all_proxies_json(&self) -> HashMap<String, ProxyInfoJson> {
         let mut map = HashMap::new();
-        for (k, v) in self.proxies.read().iter() {
-            map.insert(k.clone(), v.info_json());
+        // Snapshot Arcs before calling `info_json()` so we never hold `self.proxies.read()`
+        // across `MemberSource::resolve()` -> `registry.read()`.
+        let entries: Vec<(String, Arc<dyn OutboundHandler>)> = self
+            .proxies
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in entries {
+            map.insert(k, v.info_json());
         }
         if let Some(prov) = self.dynamic_providers.read().as_ref() {
             for p in prov.all_provider_proxies() {
@@ -548,6 +573,17 @@ impl Tunnel {
     }
 
     fn enrich_metadata(&self, meta: &mut Metadata) {
+        if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
+            let trimmed = meta
+                .dst_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                meta.dst_ip = Some(ip);
+                meta.dst_host.clear();
+            }
+        }
         if let Some(ip) = meta.dst_ip {
             if let Some(host) = self.dns.fakeip.lookup(ip) {
                 meta.dst_host = host;

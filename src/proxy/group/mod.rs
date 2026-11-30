@@ -7,9 +7,70 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+pub(crate) const MAX_GROUP_RECURSION_DEPTH: usize = 16;
+
+thread_local! {
+    static SYNC_GROUP_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) struct SyncDepthGuard;
+
+impl Drop for SyncDepthGuard {
+    fn drop(&mut self) {
+        SYNC_GROUP_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn enter_sync_group_depth() -> Option<SyncDepthGuard> {
+    SYNC_GROUP_DEPTH.with(|c| {
+        let d = c.get();
+        if d >= MAX_GROUP_RECURSION_DEPTH {
+            None
+        } else {
+            c.set(d + 1);
+            Some(SyncDepthGuard)
+        }
+    })
+}
+
+tokio::task_local! {
+    static ASYNC_GROUP_DEPTH: AtomicUsize;
+}
+
+struct AsyncDepthGuard;
+
+impl Drop for AsyncDepthGuard {
+    fn drop(&mut self) {
+        let _ = ASYNC_GROUP_DEPTH.try_with(|c| {
+            let cur = c.load(Ordering::Relaxed);
+            if cur > 0 {
+                c.store(cur - 1, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
+pub(crate) async fn run_with_group_depth<F, T>(group_name: &str, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match ASYNC_GROUP_DEPTH.try_with(|c| c.load(Ordering::Relaxed)) {
+        Ok(depth) => {
+            if depth >= MAX_GROUP_RECURSION_DEPTH {
+                bail!("proxy group cycle or max nesting depth exceeded at '{group_name}'");
+            }
+            let _ = ASYNC_GROUP_DEPTH.try_with(|c| c.fetch_add(1, Ordering::Relaxed));
+            let _guard = AsyncDepthGuard;
+            fut.await
+        }
+        Err(_) => ASYNC_GROUP_DEPTH.scope(AtomicUsize::new(1), fut).await,
+    }
+}
 
 pub trait DynamicProviderLookup: Send + Sync {
     fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>>;
@@ -152,11 +213,8 @@ impl SelectorGroup {
         source: Arc<MemberSource>,
         fallback: Arc<dyn OutboundHandler>,
     ) -> Arc<Self> {
-        let initial = source
-            .resolve()
-            .first()
-            .map(|p| p.name().to_string())
-            .unwrap_or_else(|| fallback.name().to_string());
+        // Initialize lazily so forward-referenced child groups / providers resolve on first use
+        // instead of locking onto fallback (`DIRECT`) during construction.
         Arc::new(Self {
             name,
             disable_udp,
@@ -164,7 +222,7 @@ impl SelectorGroup {
             icon,
             source,
             fallback,
-            selected: RwLock::new(initial),
+            selected: RwLock::new(String::new()),
         })
     }
 
@@ -194,7 +252,13 @@ impl OutboundHandler for SelectorGroup {
     }
 
     fn support_udp(&self) -> bool {
-        !self.disable_udp && self.current_proxy().support_udp()
+        if self.disable_udp {
+            return false;
+        }
+        let Some(_g) = enter_sync_group_depth() else {
+            return false;
+        };
+        self.current_proxy().support_udp()
     }
 
     fn select_member(&self, name: &str) -> Result<()> {
@@ -238,20 +302,26 @@ impl OutboundHandler for SelectorGroup {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let p = self.current_proxy();
-        let mut res = p.dial_tcp(meta).await?;
-        res.chain.push(self.name.clone());
-        Ok(res)
+        run_with_group_depth(&self.name, async {
+            let p = self.current_proxy();
+            let mut res = p.dial_tcp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
         if self.disable_udp {
             bail!("UDP disabled on selector '{}'", self.name);
         }
-        let p = self.current_proxy();
-        let mut res = p.dial_udp(meta).await?;
-        res.chain.push(self.name.clone());
-        Ok(res)
+        run_with_group_depth(&self.name, async {
+            let p = self.current_proxy();
+            let mut res = p.dial_udp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 }
 
@@ -281,11 +351,6 @@ impl UrlTestGroup {
         source: Arc<MemberSource>,
         fallback: Arc<dyn OutboundHandler>,
     ) -> Arc<Self> {
-        let initial = source
-            .resolve()
-            .first()
-            .map(|p| p.name().to_string())
-            .unwrap_or_else(|| fallback.name().to_string());
         Arc::new(Self {
             name,
             test_url,
@@ -295,7 +360,7 @@ impl UrlTestGroup {
             icon,
             source,
             fallback,
-            current: RwLock::new(initial),
+            current: RwLock::new(String::new()),
         })
     }
 
@@ -349,7 +414,13 @@ impl OutboundHandler for UrlTestGroup {
     }
 
     fn support_udp(&self) -> bool {
-        !self.disable_udp && self.pick_best().support_udp()
+        if self.disable_udp {
+            return false;
+        }
+        let Some(_g) = enter_sync_group_depth() else {
+            return false;
+        };
+        self.pick_best().support_udp()
     }
 
     fn current_selected(&self) -> Option<String> {
@@ -381,20 +452,26 @@ impl OutboundHandler for UrlTestGroup {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let p = self.pick_best();
-        let mut res = p.dial_tcp(meta).await?;
-        res.chain.push(self.name.clone());
-        Ok(res)
+        run_with_group_depth(&self.name, async {
+            let p = self.pick_best();
+            let mut res = p.dial_tcp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
         if self.disable_udp {
             bail!("UDP disabled on url-test group '{}'", self.name);
         }
-        let p = self.pick_best();
-        let mut res = p.dial_udp(meta).await?;
-        res.chain.push(self.name.clone());
-        Ok(res)
+        run_with_group_depth(&self.name, async {
+            let p = self.pick_best();
+            let mut res = p.dial_udp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 }
 
@@ -419,11 +496,6 @@ impl FallbackGroup {
         source: Arc<MemberSource>,
         fallback: Arc<dyn OutboundHandler>,
     ) -> Arc<Self> {
-        let initial = source
-            .resolve()
-            .first()
-            .map(|p| p.name().to_string())
-            .unwrap_or_else(|| fallback.name().to_string());
         Arc::new(Self {
             name,
             disable_udp,
@@ -431,7 +503,7 @@ impl FallbackGroup {
             icon,
             source,
             fallback,
-            current: RwLock::new(initial),
+            current: RwLock::new(String::new()),
         })
     }
 }
@@ -447,21 +519,22 @@ impl OutboundHandler for FallbackGroup {
     }
 
     fn support_udp(&self) -> bool {
-        !self.disable_udp
-            && self
-                .source
-                .resolve()
-                .iter()
-                .any(|p| p.support_udp())
+        if self.disable_udp {
+            return false;
+        }
+        let Some(_g) = enter_sync_group_depth() else {
+            return false;
+        };
+        self.source.resolve().iter().any(|p| p.support_udp())
     }
 
     fn current_selected(&self) -> Option<String> {
+        let proxies = self.source.resolve();
         let cur = self.current.read().clone();
-        if !cur.is_empty() {
+        if !cur.is_empty() && proxies.iter().any(|p| p.name() == cur) {
             return Some(cur);
         }
-        self.source
-            .resolve()
+        proxies
             .first()
             .map(|p| p.name().to_string())
             .or_else(|| Some(self.fallback.name().to_string()))
@@ -492,47 +565,53 @@ impl OutboundHandler for FallbackGroup {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let proxies = self.source.resolve();
-        if proxies.is_empty() {
-            return self.fallback.dial_tcp(meta).await;
-        }
-        let mut last_err = None;
-        for p in proxies {
-            match p.dial_tcp(meta).await {
-                Ok(mut res) => {
-                    *self.current.write() = p.name().to_string();
-                    res.chain.push(self.name.clone());
-                    return Ok(res);
-                }
-                Err(e) => last_err = Some(e),
+        run_with_group_depth(&self.name, async {
+            let proxies = self.source.resolve();
+            if proxies.is_empty() {
+                return self.fallback.dial_tcp(meta).await;
             }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all fallback members failed")))
+            let mut last_err = None;
+            for p in proxies {
+                match p.dial_tcp(meta).await {
+                    Ok(mut res) => {
+                        *self.current.write() = p.name().to_string();
+                        res.chain.push(self.name.clone());
+                        return Ok(res);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all fallback members failed")))
+        })
+        .await
     }
 
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
         if self.disable_udp {
             bail!("UDP disabled on fallback group '{}'", self.name);
         }
-        let proxies = self.source.resolve();
-        if proxies.is_empty() {
-            return self.fallback.dial_udp(meta).await;
-        }
-        let mut last_err = None;
-        for p in proxies {
-            if !p.support_udp() {
-                continue;
+        run_with_group_depth(&self.name, async {
+            let proxies = self.source.resolve();
+            if proxies.is_empty() {
+                return self.fallback.dial_udp(meta).await;
             }
-            match p.dial_udp(meta).await {
-                Ok(mut res) => {
-                    *self.current.write() = p.name().to_string();
-                    res.chain.push(self.name.clone());
-                    return Ok(res);
+            let mut last_err = None;
+            for p in proxies {
+                if !p.support_udp() {
+                    continue;
                 }
-                Err(e) => last_err = Some(e),
+                match p.dial_udp(meta).await {
+                    Ok(mut res) => {
+                        *self.current.write() = p.name().to_string();
+                        res.chain.push(self.name.clone());
+                        return Ok(res);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all UDP fallback members failed")))
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all UDP fallback members failed")))
+        })
+        .await
     }
 }
 
@@ -602,7 +681,13 @@ impl OutboundHandler for LoadBalanceGroup {
     }
 
     fn support_udp(&self) -> bool {
-        !self.disable_udp && self.source.resolve().iter().any(|p| p.support_udp())
+        if self.disable_udp {
+            return false;
+        }
+        let Some(_g) = enter_sync_group_depth() else {
+            return false;
+        };
+        self.source.resolve().iter().any(|p| p.support_udp())
     }
 
     fn current_selected(&self) -> Option<String> {
@@ -637,19 +722,25 @@ impl OutboundHandler for LoadBalanceGroup {
     }
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let p = self.pick(meta);
-        let mut res = p.dial_tcp(meta).await?;
-        res.chain.push(self.name.clone());
-        Ok(res)
+        run_with_group_depth(&self.name, async {
+            let p = self.pick(meta);
+            let mut res = p.dial_tcp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
         if self.disable_udp {
             bail!("UDP disabled on load-balance group '{}'", self.name);
         }
-        let p = self.pick(meta);
-        let mut res = p.dial_udp(meta).await?;
-        res.chain.push(self.name.clone());
-        Ok(res)
+        run_with_group_depth(&self.name, async {
+            let p = self.pick(meta);
+            let mut res = p.dial_udp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 }

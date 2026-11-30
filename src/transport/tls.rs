@@ -129,6 +129,29 @@ pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
     }
 }
 
+pub fn normalize_tls_sni(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return "localhost".to_string();
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+    }
+    // Keep bare IPv6 literal intact (multiple colons) so ServerName::try_from parses IpAddress.
+    if s.matches(':').count() > 1 {
+        return s.to_string();
+    }
+    if let Some((host, port_part)) = s.rsplit_once(':') {
+        if !host.is_empty() && !port_part.is_empty() && port_part.chars().all(|c| c.is_ascii_digit())
+        {
+            return host.to_string();
+        }
+    }
+    s.to_string()
+}
+
 pub async fn connect_tls<S>(
     stream: S,
     opts: &TlsOptions,
@@ -139,11 +162,7 @@ where
 {
     let cfg = build_rustls_client_config(opts);
     let connector = TlsConnector::from(cfg);
-    let sni = if opts.sni.trim().is_empty() {
-        "localhost".to_string()
-    } else {
-        opts.sni.trim().to_string()
-    };
+    let sni = normalize_tls_sni(&opts.sni);
     let server_name =
         ServerName::try_from(sni.clone()).map_err(|_| anyhow!("invalid TLS SNI: {sni}"))?;
     let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, stream))

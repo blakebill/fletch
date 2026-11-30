@@ -4,18 +4,19 @@ use crate::transport::tcp::dial_direct_tcp;
 use crate::transport::tls::{connect_tls, TlsOptions};
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::header::{HeaderValue, HOST, LOCATION, USER_AGENT};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
     let mut current = Url::parse(url_str.trim()).with_context(|| format!("invalid provider url: {url_str}"))?;
     for _ in 0..=MAX_REDIRECTS {
         let scheme = current.scheme().to_ascii_lowercase();
@@ -24,9 +25,13 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
             "http" => false,
             other => bail!("unsupported provider URL scheme: {other}"),
         };
-        let host = current
+        let raw_host = current
             .host_str()
             .ok_or_else(|| anyhow!("provider URL missing host"))?
+            .to_string();
+        let dial_host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_string();
         let port = current.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
         let mut path_and_query = current.path().to_string();
@@ -39,23 +44,27 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
         }
 
         let host_header = if (is_tls && port == 443) || (!is_tls && port == 80) {
-            host.clone()
+            raw_host.clone()
         } else {
-            format!("{host}:{port}")
+            format!("{raw_host}:{port}")
         };
 
         let mut last_err = anyhow!("provider HTTP fetch failed");
         let mut resp_opt = None;
         for attempt in 0..2 {
-            let attempt_res = tokio::time::timeout(timeout, async {
-                let tcp = dial_direct_tcp(dns, &host, None, port, true, timeout).await?;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!("provider HTTP fetch timed out");
+            }
+            let attempt_res = tokio::time::timeout(rem, async {
+                let tcp = dial_direct_tcp(dns, &dial_host, None, port, true, rem).await?;
                 let stream: BoxedStream = if is_tls {
                     let tls_opts = TlsOptions {
-                        sni: host.clone(),
+                        sni: dial_host.clone(),
                         alpn: vec!["http/1.1".to_string()],
                         skip_cert_verify: false,
                     };
-                    Box::new(connect_tls(tcp, &tls_opts, timeout).await?)
+                    Box::new(connect_tls(tcp, &tls_opts, rem).await?)
                 } else {
                     Box::new(tcp)
                 };
@@ -83,10 +92,11 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
                     .get(LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
-                let body = resp.into_body().collect().await?.to_bytes();
-                if body.len() > MAX_BODY_BYTES {
-                    bail!("provider response exceeds maximum size ({} bytes)", MAX_BODY_BYTES);
-                }
+                let body = Limited::new(resp.into_body(), MAX_BODY_BYTES)
+                    .collect()
+                    .await
+                    .map_err(|e| anyhow!("provider response body error (limit {} bytes): {e}", MAX_BODY_BYTES))?
+                    .to_bytes();
                 Ok::<_, anyhow::Error>((status, loc, body.to_vec()))
             })
             .await
@@ -100,8 +110,10 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
                 }
                 Err(e) => {
                     last_err = e;
-                    if attempt == 0 {
+                    if attempt == 0 && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(100) {
                         tokio::time::sleep(Duration::from_millis(30)).await;
+                    } else {
+                        break;
                     }
                 }
             }

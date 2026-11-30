@@ -34,18 +34,44 @@ impl ProviderManager {
         })
     }
 
-    /// Loads all file/cached providers synchronously or over HTTP on startup, then spawns interval refresh loops.
+    /// Loads all disk caches immediately, fetches uncached HTTP providers concurrently (and
+    /// refreshes cached HTTP providers in the background so startup never blocks on slow URLs),
+    /// then spawns interval refresh loops.
     pub async fn start(self: &Arc<Self>, shutdown: CancellationToken) {
+        let mut initial_proxy_fetches = Vec::new();
         for entry in self.proxies.entries() {
-            // Load cached file first so nodes are immediately usable even if remote HTTP is momentarily slow
-            let _ = entry.load_from_disk(&self.tunnel.dns, self.tcp_concurrent);
+            let cached_ok = entry
+                .load_from_disk(&self.tunnel.dns, self.tcp_concurrent)
+                .map(|n| n > 0)
+                .unwrap_or(false);
             if entry.vehicle_type == "HTTP" {
-                match entry.refresh(&self.tunnel.dns, self.tcp_concurrent).await {
-                    Ok(n) => crate::klog_info!("proxy-provider '{}' loaded {} proxies", entry.name, n),
-                    Err(err) => crate::klog_warn!("proxy-provider '{}' initial fetch failed: {err:#}", entry.name),
+                let mgr = self.clone();
+                let ent = entry.clone();
+                if cached_ok {
+                    // Disk cache is already active; refresh asynchronously in background.
+                    tokio::spawn(async move {
+                        match ent.refresh(&mgr.tunnel.dns, mgr.tcp_concurrent).await {
+                            Ok(n) => {
+                                mgr.tunnel.sync_all_groups();
+                                crate::klog_info!("proxy-provider '{}' refreshed {} proxies", ent.name, n);
+                            }
+                            Err(err) => crate::klog_warn!(
+                                "proxy-provider '{}' background refresh failed (keeping disk cache): {err:#}",
+                                ent.name
+                            ),
+                        }
+                    });
+                } else {
+                    initial_proxy_fetches.push(async move {
+                        match ent.refresh(&mgr.tunnel.dns, mgr.tcp_concurrent).await {
+                            Ok(n) => crate::klog_info!("proxy-provider '{}' loaded {} proxies", ent.name, n),
+                            Err(err) => crate::klog_warn!(
+                                "proxy-provider '{}' initial fetch failed: {err:#}",
+                                ent.name
+                            ),
+                        }
+                    });
                 }
-            }
-            if entry.vehicle_type == "HTTP" {
                 if let Some(secs) = entry.config.interval.filter(|&i| i > 0) {
                     let mgr = self.clone();
                     let ent = entry.clone();
@@ -67,17 +93,41 @@ impl ProviderManager {
                 }
             }
         }
+        if !initial_proxy_fetches.is_empty() {
+            futures_util::future::join_all(initial_proxy_fetches).await;
+        }
         self.tunnel.sync_all_groups();
 
+        let mut initial_rule_fetches = Vec::new();
         for entry in self.rules.entries() {
-            let _ = entry.load_from_disk(&self.tunnel.geo);
+            let cached_ok = entry
+                .load_from_disk(&self.tunnel.geo)
+                .map(|n| n > 0)
+                .unwrap_or(false);
             if entry.vehicle_type == "HTTP" {
-                match entry.refresh(&self.tunnel.dns, &self.tunnel.geo).await {
-                    Ok(n) => crate::klog_info!("rule-provider '{}' loaded {} rules", entry.name, n),
-                    Err(err) => crate::klog_warn!("rule-provider '{}' initial fetch failed: {err:#}", entry.name),
+                let mgr = self.clone();
+                let ent = entry.clone();
+                if cached_ok {
+                    tokio::spawn(async move {
+                        match ent.refresh(&mgr.tunnel.dns, &mgr.tunnel.geo).await {
+                            Ok(n) => crate::klog_info!("rule-provider '{}' refreshed {} rules", ent.name, n),
+                            Err(err) => crate::klog_warn!(
+                                "rule-provider '{}' background refresh failed (keeping disk cache): {err:#}",
+                                ent.name
+                            ),
+                        }
+                    });
+                } else {
+                    initial_rule_fetches.push(async move {
+                        match ent.refresh(&mgr.tunnel.dns, &mgr.tunnel.geo).await {
+                            Ok(n) => crate::klog_info!("rule-provider '{}' loaded {} rules", ent.name, n),
+                            Err(err) => crate::klog_warn!(
+                                "rule-provider '{}' initial fetch failed: {err:#}",
+                                ent.name
+                            ),
+                        }
+                    });
                 }
-            }
-            if entry.vehicle_type == "HTTP" {
                 if let Some(secs) = entry.config.interval.filter(|&i| i > 0) {
                     let mgr = self.clone();
                     let ent = entry.clone();
@@ -96,6 +146,9 @@ impl ProviderManager {
                     });
                 }
             }
+        }
+        if !initial_rule_fetches.is_empty() {
+            futures_util::future::join_all(initial_rule_fetches).await;
         }
     }
 }

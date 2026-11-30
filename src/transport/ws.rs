@@ -17,6 +17,29 @@ pub struct WsStream<S> {
     eof: bool,
 }
 
+fn strip_ws_ed_query(path: &str) -> String {
+    let mut p = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    if let Some((base, query)) = p.split_once('?') {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|kv| {
+                let key = kv.split('=').next().unwrap_or("");
+                !key.eq_ignore_ascii_case("ed")
+            })
+            .collect();
+        p = if kept.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}?{}", kept.join("&"))
+        };
+    }
+    p
+}
+
 pub async fn connect_ws<S>(
     stream: S,
     host: &str,
@@ -29,13 +52,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let scheme = if is_tls { "wss" } else { "ws" };
-    let clean_path = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
     // Strip ?ed=... early-data query parameter for compatibility with V2Ray/Mihomo WS servers
-    let uri = format!("{scheme}://{host}{clean_path}");
+    let clean_path = strip_ws_ed_query(path);
+    let uri_host = if host.contains(':')
+        && !host.starts_with('[')
+        && host.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let uri = format!("{scheme}://{uri_host}{clean_path}");
     let mut req = uri.into_client_request()?;
     for (k, v) in extra_headers {
         if let (Ok(name), Ok(val)) = (
@@ -147,8 +174,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner)
-            .poll_close(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+        // WebSocket has no half-close frame; sending a Close frame on local write-EOF causes
+        // proxy servers to tear down the stream and drop in-flight response frames.
+        self.as_mut().poll_flush(cx)
     }
 }

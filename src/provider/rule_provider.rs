@@ -205,6 +205,44 @@ pub struct RuleProviderEntry {
     pub cache_path: PathBuf,
     pub data: RwLock<CompiledRuleSetData>,
     pub updated_at: RwLock<String>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+enum PreparedRuleSet {
+    Domain {
+        fgd_bytes: Vec<u8>,
+        wildcards: Vec<String>,
+        count: usize,
+    },
+    IpCidr {
+        fgd_bytes: Vec<u8>,
+        count: usize,
+    },
+    Classical {
+        fgd_bytes: Option<Vec<u8>>,
+        has_domain_rules: bool,
+        has_ip_rules: bool,
+        fallback: Option<RuleEngine>,
+        needs_ip: bool,
+        count: usize,
+    },
+}
+
+fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    std::fs::write(&tmp_path, content)?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
 }
 
 impl RuleProviderEntry {
@@ -230,6 +268,7 @@ impl RuleProviderEntry {
             cache_path,
             data: RwLock::new(CompiledRuleSetData::Empty),
             updated_at: RwLock::new(chrono::Utc::now().to_rfc3339()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -317,7 +356,8 @@ impl RuleProviderEntry {
     }
 
     pub async fn refresh(&self, dns: &Arc<DnsResolver>, geo: &Arc<GeoDatabase>) -> Result<usize> {
-        let raw = if self.vehicle_type == "HTTP" {
+        let _guard = self.refresh_lock.lock().await;
+        if self.vehicle_type == "HTTP" {
             let url = self
                 .config
                 .url
@@ -325,20 +365,22 @@ impl RuleProviderEntry {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| anyhow!("http rule-provider '{}' missing url", self.name))?;
             let bytes = fetch_url_bytes(url, dns, Duration::from_secs(20)).await?;
-            if let Some(parent) = self.cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            // Validate and compile completely BEFORE touching disk cache or live in-memory rules.
+            let prepared = self.prepare_bytes(&bytes, geo)?;
+            if prepared.count() == 0 {
+                bail!("http rule-provider '{}' returned 0 valid rules", self.name);
             }
-            let _ = std::fs::write(&self.cache_path, &bytes);
-            bytes
+            self.commit_prepared(prepared, Some(&bytes))
         } else {
-            std::fs::read(&self.cache_path).with_context(|| {
+            let raw = std::fs::read(&self.cache_path).with_context(|| {
                 format!("failed to read rule-provider file {}", self.cache_path.display())
-            })?
-        };
-        self.apply_bytes(&raw, geo)
+            })?;
+            let prepared = self.prepare_bytes(&raw, geo)?;
+            self.commit_prepared(prepared, None)
+        }
     }
 
-    fn persist_and_open_fgd(&self, fgd_bytes: Vec<u8>) -> Result<FgdFile> {
+    fn persist_and_open_fgd_locked(&self, fgd_bytes: Vec<u8>) -> Result<FgdFile> {
         let fgd_path = self.fgd_cache_path();
         if let Some(parent) = fgd_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -368,18 +410,94 @@ impl RuleProviderEntry {
         if wildcards.is_empty() {
             let _ = std::fs::remove_file(&wc_path);
         } else {
-            if let Some(parent) = wc_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&wc_path, wildcards.join("\n"));
+            let _ = write_bytes_atomic(&wc_path, wildcards.join("\n").as_bytes());
         }
     }
 
     pub fn apply_bytes(&self, raw: &[u8], geo: &Arc<GeoDatabase>) -> Result<usize> {
-        // Release any active Windows mmap file mapping handle before overwriting `<cache>.fgd`
-        *self.data.write() = CompiledRuleSetData::Empty;
+        let prepared = self.prepare_bytes(raw, geo)?;
+        self.commit_prepared(prepared, None)
+    }
 
-        let compiled = match self.format {
+    fn commit_prepared(
+        &self,
+        prepared: PreparedRuleSet,
+        raw_to_cache: Option<&[u8]>,
+    ) -> Result<usize> {
+        // Persist raw payload cache atomically before swapping the active mmap image.
+        if let Some(bytes) = raw_to_cache {
+            let _ = write_bytes_atomic(&self.cache_path, bytes);
+        }
+
+        // Hold `self.data.write()` across releasing the old Windows mmap handle, updating
+        // `<cache>.fgd`, and mounting the new image so readers never observe an Empty window.
+        let mut data_guard = self.data.write();
+        *data_guard = CompiledRuleSetData::Empty;
+
+        let compiled = match prepared {
+            PreparedRuleSet::Domain {
+                fgd_bytes,
+                wildcards,
+                count,
+            } => {
+                self.write_wildcard_sidecar(&wildcards);
+                let fgd = self.persist_and_open_fgd_locked(fgd_bytes)?;
+                let handle = fgd.resolve_geosite(PROVIDER_SET_NAME);
+                CompiledRuleSetData::DomainFgd {
+                    fgd,
+                    handle,
+                    wildcards,
+                    count,
+                }
+            }
+            PreparedRuleSet::IpCidr { fgd_bytes, count } => {
+                let fgd = self.persist_and_open_fgd_locked(fgd_bytes)?;
+                let handle = fgd.resolve_geoip(PROVIDER_SET_NAME);
+                CompiledRuleSetData::IpCidrFgd { fgd, handle, count }
+            }
+            PreparedRuleSet::Classical {
+                fgd_bytes,
+                has_domain_rules,
+                has_ip_rules,
+                fallback,
+                needs_ip,
+                count,
+            } => {
+                let (fgd, gs_handle, gi_handle) = if let Some(bytes) = fgd_bytes {
+                    let f = self.persist_and_open_fgd_locked(bytes)?;
+                    let gsh = if has_domain_rules {
+                        f.resolve_geosite(PROVIDER_SET_NAME)
+                    } else {
+                        None
+                    };
+                    let gih = if has_ip_rules {
+                        f.resolve_geoip(PROVIDER_SET_NAME)
+                    } else {
+                        None
+                    };
+                    (Some(f), gsh, gih)
+                } else {
+                    (None, None, None)
+                };
+                CompiledRuleSetData::Classical {
+                    fgd,
+                    gs_handle,
+                    gi_handle,
+                    fallback,
+                    needs_ip,
+                    count,
+                }
+            }
+        };
+        let count = compiled.count();
+        *data_guard = compiled;
+        drop(data_guard);
+        *self.updated_at.write() = chrono::Utc::now().to_rfc3339();
+        Ok(count)
+    }
+
+    fn prepare_bytes(&self, raw: &[u8], geo: &Arc<GeoDatabase>) -> Result<PreparedRuleSet> {
+        match self.format {
             RuleFormat::Mrs => match self.behavior {
                 RuleBehavior::Domain => match parse_mrs_raw(raw, MrsBehavior::Domain)? {
                     ParsedMrsRaw::Domain {
@@ -394,15 +512,11 @@ impl RuleProviderEntry {
                             vec![(PROVIDER_SET_NAME.to_string(), payload, count as u64)],
                             Vec::new(),
                         );
-                        self.write_wildcard_sidecar(&[]);
-                        let fgd = self.persist_and_open_fgd(fgd_bytes)?;
-                        let handle = fgd.resolve_geosite(PROVIDER_SET_NAME);
-                        CompiledRuleSetData::DomainFgd {
-                            fgd,
-                            handle,
+                        Ok(PreparedRuleSet::Domain {
+                            fgd_bytes,
                             wildcards: Vec::new(),
                             count,
-                        }
+                        })
                     }
                     _ => bail!("unexpected MRS set type"),
                 },
@@ -417,9 +531,7 @@ impl RuleProviderEntry {
                             Vec::new(),
                             vec![(PROVIDER_SET_NAME.to_string(), payload, count as u64)],
                         );
-                        let fgd = self.persist_and_open_fgd(fgd_bytes)?;
-                        let handle = fgd.resolve_geoip(PROVIDER_SET_NAME);
-                        CompiledRuleSetData::IpCidrFgd { fgd, handle, count }
+                        Ok(PreparedRuleSet::IpCidr { fgd_bytes, count })
                     }
                     _ => bail!("unexpected MRS set type"),
                 },
@@ -432,20 +544,16 @@ impl RuleProviderEntry {
                     .context("rule-provider payload is not valid UTF-8")?
                     .trim_start_matches('\u{FEFF}');
                 let lines = extract_rule_payload_lines(text, self.format)?;
-                self.compile_text_rules_to_fgd(&lines, geo.clone())?
+                self.prepare_text_rules(&lines, geo.clone())
             }
-        };
-        let count = compiled.count();
-        *self.data.write() = compiled;
-        *self.updated_at.write() = chrono::Utc::now().to_rfc3339();
-        Ok(count)
+        }
     }
 
-    fn compile_text_rules_to_fgd(
+    fn prepare_text_rules(
         &self,
         lines: &[String],
         geo: Arc<GeoDatabase>,
-    ) -> Result<CompiledRuleSetData> {
+    ) -> Result<PreparedRuleSet> {
         match self.behavior {
             RuleBehavior::Domain => {
                 let mut v2 = FgdGeoSiteV2Input::default();
@@ -482,12 +590,8 @@ impl RuleProviderEntry {
                     vec![(PROVIDER_SET_NAME.to_string(), payload, count as u64)],
                     Vec::new(),
                 );
-                self.write_wildcard_sidecar(&wildcards);
-                let fgd = self.persist_and_open_fgd(fgd_bytes)?;
-                let handle = fgd.resolve_geosite(PROVIDER_SET_NAME);
-                Ok(CompiledRuleSetData::DomainFgd {
-                    fgd,
-                    handle,
+                Ok(PreparedRuleSet::Domain {
+                    fgd_bytes,
                     wildcards,
                     count,
                 })
@@ -509,9 +613,7 @@ impl RuleProviderEntry {
                     Vec::new(),
                     vec![(PROVIDER_SET_NAME.to_string(), payload, count as u64)],
                 );
-                let fgd = self.persist_and_open_fgd(fgd_bytes)?;
-                let handle = fgd.resolve_geoip(PROVIDER_SET_NAME);
-                Ok(CompiledRuleSetData::IpCidrFgd { fgd, handle, count })
+                Ok(PreparedRuleSet::IpCidr { fgd_bytes, count })
             }
             RuleBehavior::Classical => {
                 let mut gs_input = FgdGeoSiteV2Input::default();
@@ -529,9 +631,22 @@ impl RuleProviderEntry {
                     let mut pushed_to_fgd = false;
                     if let Some((raw_type, rest)) = t.split_once(',') {
                         let rtype = raw_type.trim().to_ascii_uppercase();
-                        let mut parts = rest.split(',').map(str::trim);
-                        let payload = parts.next().unwrap_or("");
-                        let no_resolve = parts.any(|p| p.eq_ignore_ascii_case("no-resolve"));
+                        let rest_trimmed = rest.trim();
+                        let (rest_no_flag, no_resolve) =
+                            if let Some((before, last)) = rest_trimmed.rsplit_once(',') {
+                                if last.trim().eq_ignore_ascii_case("no-resolve") {
+                                    (before.trim(), true)
+                                } else {
+                                    (rest_trimmed, false)
+                                }
+                            } else {
+                                (rest_trimmed, false)
+                            };
+                        let payload = if rtype == "DOMAIN-REGEX" {
+                            rest_no_flag
+                        } else {
+                            rest_no_flag.split(',').next().unwrap_or("").trim()
+                        };
                         match rtype.as_str() {
                             "DOMAIN" if !payload.is_empty() => {
                                 gs_input.full.push(FgdGeoSiteV2Entry {
@@ -585,44 +700,35 @@ impl RuleProviderEntry {
                         }
                     }
                     if !pushed_to_fgd {
-                        if t.to_ascii_lowercase().ends_with(",no-resolve") {
-                            let prefix = &t[..t.len() - ",no-resolve".len()];
-                            fallback_lines.push(format!("{prefix},MATCHED,no-resolve"));
-                        } else {
-                            fallback_lines.push(format!("{t},MATCHED"));
+                        if let Some((prefix, last)) = t.rsplit_once(',') {
+                            if last.trim().eq_ignore_ascii_case("no-resolve") {
+                                fallback_lines.push(format!("{},MATCHED,no-resolve", prefix.trim()));
+                                continue;
+                            }
                         }
+                        fallback_lines.push(format!("{t},MATCHED"));
                     }
                 }
 
-                let (fgd, gs_handle, gi_handle) = if has_domain_rules || !cidrs.is_empty() {
+                let has_ip_rules = !cidrs.is_empty();
+                let fgd_bytes = if has_domain_rules || has_ip_rules {
                     let gs_vec = if has_domain_rules {
                         let (p, cnt) = encode_geosite_v2_payload(&gs_input);
                         vec![(PROVIDER_SET_NAME.to_string(), p, cnt)]
                     } else {
                         Vec::new()
                     };
-                    let gi_vec = if !cidrs.is_empty() {
+                    let gi_vec = if has_ip_rules {
                         let ip_in = FgdGeoIpInput::from_cidrs(&cidrs, false);
                         let (p, cnt) = encode_geoip_payload(&ip_in);
                         vec![(PROVIDER_SET_NAME.to_string(), p, cnt)]
                     } else {
                         Vec::new()
                     };
-                    let (fgd_bytes, _, _) = assemble_fgd_v2_bytes(gs_vec, gi_vec);
-                    let f = self.persist_and_open_fgd(fgd_bytes)?;
-                    let gsh = if has_domain_rules {
-                        f.resolve_geosite(PROVIDER_SET_NAME)
-                    } else {
-                        None
-                    };
-                    let gih = if !cidrs.is_empty() {
-                        f.resolve_geoip(PROVIDER_SET_NAME)
-                    } else {
-                        None
-                    };
-                    (Some(f), gsh, gih)
+                    let (bytes, _, _) = assemble_fgd_v2_bytes(gs_vec, gi_vec);
+                    Some(bytes)
                 } else {
-                    (None, None, None)
+                    None
                 };
 
                 let fallback = if !fallback_lines.is_empty() {
@@ -637,10 +743,10 @@ impl RuleProviderEntry {
                         .map(|e| e.any_rule_needs_ip())
                         .unwrap_or(false);
 
-                Ok(CompiledRuleSetData::Classical {
-                    fgd,
-                    gs_handle,
-                    gi_handle,
+                Ok(PreparedRuleSet::Classical {
+                    fgd_bytes,
+                    has_domain_rules,
+                    has_ip_rules,
                     fallback,
                     needs_ip,
                     count: fgd_rule_count + fallback_count,
@@ -667,23 +773,59 @@ impl RuleProviderEntry {
     }
 }
 
+impl PreparedRuleSet {
+    fn count(&self) -> usize {
+        match self {
+            Self::Domain { count, .. } => *count,
+            Self::IpCidr { count, .. } => *count,
+            Self::Classical { count, .. } => *count,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct YamlRulePayload {
-    #[serde(default)]
-    payload: Vec<String>,
+    payload: Option<Vec<String>>,
+}
+
+fn looks_like_html_error_page(text: &str) -> bool {
+    let head: String = text
+        .trim_start()
+        .chars()
+        .take(256)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || (head.contains("<head") && head.contains("<body"))
 }
 
 fn extract_rule_payload_lines(text: &str, format: RuleFormat) -> Result<Vec<String>> {
+    if looks_like_html_error_page(text) {
+        bail!("rule-provider payload appears to be an HTML error page");
+    }
     if format == RuleFormat::Yaml {
-        if let Ok(doc) = serde_yaml::from_str::<YamlRulePayload>(text) {
-            if !doc.payload.is_empty() {
-                return Ok(doc.payload);
+        let val: serde_yaml::Value =
+            serde_yaml::from_str(text).context("invalid YAML in rule-provider payload")?;
+        match val {
+            serde_yaml::Value::Mapping(_) => {
+                let doc: YamlRulePayload = serde_yaml::from_value(val)
+                    .context("YAML rule-provider mapping missing valid 'payload' list")?;
+                let payload = doc
+                    .payload
+                    .ok_or_else(|| anyhow!("YAML rule-provider mapping missing 'payload' key"))?;
+                return Ok(payload);
             }
-        }
-        if let Ok(vec) = serde_yaml::from_str::<Vec<String>>(text) {
-            if !vec.is_empty() {
+            serde_yaml::Value::Sequence(_) => {
+                let vec: Vec<String> = serde_yaml::from_value(val)
+                    .context("invalid YAML sequence in rule-provider payload")?;
                 return Ok(vec);
             }
+            serde_yaml::Value::Null => return Ok(Vec::new()),
+            serde_yaml::Value::String(_) => {
+                // Fall through to plain-text line parsing for line-delimited lists lacking `format: text`
+            }
+            _ => bail!("unexpected YAML root type in rule-provider payload"),
         }
     }
     let mut out = Vec::new();

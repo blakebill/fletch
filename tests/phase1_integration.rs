@@ -508,6 +508,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             s.write_all(&resp_salt).await.unwrap();
             s.write_all(&rlen).await.unwrap();
             s.write_all(&rbody).await.unwrap();
+            let _ = s.shutdown().await;
+            let mut drain = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(100), s.read(&mut drain)).await;
         });
 
         let cfg = serde_yaml::from_str(&format!(
@@ -572,6 +575,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             s.write_all(&resp_salt).await.unwrap();
             s.write_all(&enc_rfixed).await.unwrap();
             s.write_all(&enc_rbody).await.unwrap();
+            let _ = s.shutdown().await;
+            let mut drain = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(100), s.read(&mut drain)).await;
         });
 
         let cfg = serde_yaml::from_str(&format!(
@@ -618,6 +624,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             let mut p = [0u8; 11];
             tls.read_exact(&mut p).await.unwrap();
             tls.write_all(&p).await.unwrap();
+            let _ = tls.shutdown().await;
+            let mut drain = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(100), tls.read(&mut drain)).await;
         });
 
         let cfg = serde_yaml::from_str(&format!(
@@ -669,6 +678,7 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             ws.send(tokio_tungstenite::tungstenite::Message::Binary(reply.into()))
                 .await
                 .unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
         });
 
         let cfg = serde_yaml::from_str(&format!(
@@ -775,6 +785,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
                 .unwrap();
             s.write_u16(enc_chunk.len() as u16).await.unwrap();
             s.write_all(&enc_chunk).await.unwrap();
+            let _ = s.shutdown().await;
+            let mut drain = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(100), s.read(&mut drain)).await;
         });
 
         let cfg = serde_yaml::from_str(&format!(
@@ -840,6 +853,8 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
                         frame.put_slice(&payload);
                         tls.write_all(&frame).await.unwrap();
                         tls.flush().await.unwrap();
+                        let mut drain = [0u8; 8];
+                        let _ = tokio::time::timeout(Duration::from_millis(100), tls.read(&mut drain)).await;
                         break;
                     }
                 }

@@ -83,20 +83,29 @@ async fn handle_socks4(
     let port = stream.read_u16().await?;
     let mut ip_bytes = [0u8; 4];
     stream.read_exact(&mut ip_bytes).await?;
-    // Read null-terminated userid
+    // Read null-terminated userid (bounded to 512 bytes to prevent unbounded memory/CPU DoS)
+    const MAX_SOCKS4_STR_LEN: usize = 512;
+    let mut userid_len = 0usize;
     loop {
         let b = stream.read_u8().await?;
         if b == 0 {
             break;
         }
+        userid_len += 1;
+        if userid_len > MAX_SOCKS4_STR_LEN {
+            bail!("SOCKS4 userid exceeds {MAX_SOCKS4_STR_LEN} bytes");
+        }
     }
     let target = if ip_bytes[0] == 0 && ip_bytes[1] == 0 && ip_bytes[2] == 0 && ip_bytes[3] != 0 {
-        // SOCKS4a domain
-        let mut domain = Vec::new();
+        // SOCKS4a domain (bounded to 512 bytes)
+        let mut domain = Vec::with_capacity(64);
         loop {
             let b = stream.read_u8().await?;
             if b == 0 {
                 break;
+            }
+            if domain.len() >= MAX_SOCKS4_STR_LEN {
+                bail!("SOCKS4a domain exceeds {MAX_SOCKS4_STR_LEN} bytes");
             }
             domain.push(b);
         }
@@ -172,15 +181,20 @@ async fn handle_socks5_udp_associate(
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 64];
 
-    // Lazy dial UDP relay upon receiving first client UDP datagram so rules/sniffer see destination
-    let (first_n, client_udp) = tokio::select! {
-        res = udp_sock.recv_from(&mut buf) => res?,
-        _ = ctrl_tcp.read(&mut ctrl_buf) => return Ok(()),
+    // Lazy dial UDP relay upon receiving first valid client UDP datagram so rules/sniffer see destination
+    let (first_n, client_udp, first_target, consumed) = loop {
+        let (n, src) = tokio::select! {
+            res = udp_sock.recv_from(&mut buf) => res?,
+            _ = ctrl_tcp.read(&mut ctrl_buf) => return Ok(()),
+        };
+        // RFC 1928 §7: drop truncated datagrams and fragmented packets (FRAG != 0)
+        if n < 4 || buf[2] != 0x00 {
+            continue;
+        }
+        if let Ok((tgt, off)) = TargetAddr::parse_socks5_slice(&buf[3..n]) {
+            break (n, src, tgt, off);
+        }
     };
-    if first_n < 4 {
-        return Ok(());
-    }
-    let (first_target, consumed) = TargetAddr::parse_socks5_slice(&buf[3..first_n])?;
     let first_payload = &buf[3 + consumed..first_n];
 
     let mut meta = Metadata::from_target(
@@ -194,7 +208,21 @@ async fn handle_socks5_udp_associate(
         .await?;
     let relay = dialed.conn;
 
-    if let Ok(sent) = relay.send_to(first_payload, &first_target).await {
+    // Use `meta.target_addr()` (after Fake-IP translation / sniffing override) instead of raw `first_target`.
+    let first_resolved_target = meta.target_addr();
+    let fake_reverse: Arc<parking_lot::RwLock<std::collections::HashMap<String, IpAddr>>> =
+        Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+    if meta.is_fake_ip {
+        if let TargetAddr::Ip(fake_sa) = &first_target {
+            if !meta.dst_host.is_empty() {
+                fake_reverse
+                    .write()
+                    .insert(meta.dst_host.to_ascii_lowercase(), fake_sa.ip());
+            }
+        }
+    }
+
+    if let Ok(sent) = relay.send_to(first_payload, &first_resolved_target).await {
         active.upload.fetch_add(sent as u64, Ordering::Relaxed);
         tunnel.connections.traffic.add_upload(sent as u64);
     }
@@ -204,15 +232,32 @@ async fn handle_socks5_udp_associate(
     let active_recv = active.clone();
     let traffic_recv = tunnel.connections.traffic.clone();
     let cancel = active.cancel.clone();
+    let tunnel_c2r = tunnel.clone();
+    let fake_rev_c2r = fake_reverse.clone();
+    let fake_rev_r2c = fake_reverse.clone();
 
     let c2r = async {
         let mut rbuf = vec![0u8; 65535];
         loop {
             let (n, src) = udp_sock.recv_from(&mut rbuf).await?;
-            if src != client_udp || n < 4 {
+            // Enforce client peer, minimum header length, and FRAG == 0
+            if src != client_udp || n < 4 || rbuf[2] != 0x00 {
                 continue;
             }
-            if let Ok((tgt, off)) = TargetAddr::parse_socks5_slice(&rbuf[3..n]) {
+            if let Ok((mut tgt, off)) = TargetAddr::parse_socks5_slice(&rbuf[3..n]) {
+                // Translate Fake-IP destinations on subsequent datagrams so 198.18.x.x is never sent upstream.
+                if let TargetAddr::Ip(sa) = tgt {
+                    if tunnel_c2r.dns.fakeip.is_fake_ip(sa.ip()) {
+                        if let Some(host) = tunnel_c2r.dns.fakeip.lookup(sa.ip()) {
+                            fake_rev_c2r
+                                .write()
+                                .insert(host.to_ascii_lowercase(), sa.ip());
+                            tgt = TargetAddr::Domain(host, sa.port());
+                        } else {
+                            continue;
+                        }
+                    }
+                }
                 let payload = &rbuf[3 + off..n];
                 if let Ok(sent) = relay.send_to(payload, &tgt).await {
                     active.upload.fetch_add(sent as u64, Ordering::Relaxed);
@@ -227,7 +272,12 @@ async fn handle_socks5_udp_associate(
     let r2c = async {
         let mut rbuf = vec![0u8; 65535];
         loop {
-            let (n, src_target) = relay_recv.recv_from(&mut rbuf).await?;
+            let (n, mut src_target) = relay_recv.recv_from(&mut rbuf).await?;
+            if let TargetAddr::Domain(ref host, port) = src_target {
+                if let Some(&fake_ip) = fake_rev_r2c.read().get(&host.to_ascii_lowercase()) {
+                    src_target = TargetAddr::Ip(SocketAddr::new(fake_ip, port));
+                }
+            }
             let mut pkt = BytesMut::with_capacity(32 + n);
             pkt.put_slice(&[0x00, 0x00, 0x00]);
             src_target.write_socks5(&mut pkt)?;
@@ -313,9 +363,13 @@ async fn handle_http(
 
     // Plain HTTP proxy request: convert absolute URI (`http://host[:port]/path`) to origin-form (`/path`)
     let (target, origin_path, host_header) = if let Ok(parsed) = url::Url::parse(uri) {
-        let host = parsed
+        let raw_host = parsed
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("HTTP proxy URI missing host"))?
+            .to_string();
+        let bare_host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_string();
         let port = parsed.port().unwrap_or(80);
         let mut path = parsed.path().to_string();
@@ -326,15 +380,15 @@ async fn handle_http(
             path.push('?');
             path.push_str(q);
         }
-        let target = if let Ok(ip) = host.parse::<IpAddr>() {
+        let target = if let Ok(ip) = bare_host.parse::<IpAddr>() {
             TargetAddr::Ip(SocketAddr::new(ip, port))
         } else {
-            TargetAddr::Domain(host.clone(), port)
+            TargetAddr::Domain(bare_host, port)
         };
         let host_hdr = if port == 80 {
-            host
+            raw_host
         } else {
-            format!("{host}:{port}")
+            format!("{raw_host}:{port}")
         };
         (target, path, host_hdr)
     } else {
@@ -359,7 +413,7 @@ async fn handle_http(
         (target, uri.to_string(), found_host)
     };
 
-    let mut rewritten = Vec::with_capacity(header_bytes.len() + 32);
+    let mut rewritten = Vec::with_capacity(header_bytes.len() + 48);
     rewritten.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
     let mut saw_host = false;
     for l in head_str.split("\r\n").skip(1) {
@@ -368,7 +422,7 @@ async fn handle_http(
         }
         if let Some((k, _)) = l.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
-            if kl == "proxy-connection" || kl == "proxy-authorization" {
+            if kl == "proxy-connection" || kl == "proxy-authorization" || kl == "connection" {
                 continue;
             }
             if kl == "host" {
@@ -381,7 +435,9 @@ async fn handle_http(
     if !saw_host {
         rewritten.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
     }
-    rewritten.extend_from_slice(b"\r\n");
+    // Force Connection: close on plain HTTP proxy tunnels so clients never reuse this
+    // single-destination upstream TCP stream for a different host.
+    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
     rewritten.extend_from_slice(&leftover);
 
     let meta = Metadata::from_target(Network::Tcp, "HTTP", Some(peer), target);
