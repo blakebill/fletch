@@ -6,14 +6,14 @@ use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRe
 use crate::transport::{dial_stream_transport, StreamTransportOptions};
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
-use aes_gcm::aead::{Aead, AeadInPlace};
-use aes_gcm::{Aes128Gcm, Nonce, Tag};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
-use bytes::{BufMut, BytesMut};
-use chacha20poly1305::ChaCha20Poly1305;
+use bytes::{Buf, BufMut, BytesMut};
 use md5::{Digest, Md5};
 use rand::RngCore;
+use ring::aead::{
+    Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_128_GCM, CHACHA20_POLY1305,
+};
 use sha2::Sha256;
 use std::collections::VecDeque;
 use std::io;
@@ -39,6 +39,9 @@ const KDF_SALT_RESP_KEY: &[u8] = b"AEAD Resp Header Key";
 const KDF_SALT_RESP_IV: &[u8] = b"AEAD Resp Header IV";
 
 const CHUNK_SIZE: usize = 16 * 1024;
+const WRITE_BATCH_SIZE: usize = 64 * 1024 - 256;
+const MIN_READ_RESERVE_SIZE: usize = 16 * 1024;
+const MAX_READ_RESERVE_SIZE: usize = 64 * 1024;
 const TAG_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,33 +136,40 @@ pub fn seal_vmess_aead_header(cmd_key: &[u8; 16], header_plain: &[u8], unix_ts: 
     let mut conn_nonce = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut conn_nonce);
 
-    let len_bytes = (header_plain.len() as u16).to_be_bytes();
-
     let len_key = vmess_kdf(cmd_key, &[KDF_SALT_HDR_LEN_KEY, &auth_id, &conn_nonce]);
     let len_iv = vmess_kdf(cmd_key, &[KDF_SALT_HDR_LEN_IV, &auth_id, &conn_nonce]);
-    let len_cipher = Aes128Gcm::new_from_slice(&len_key[..16])?;
-    let enc_len = len_cipher
-        .encrypt(
-            Nonce::from_slice(&len_iv[..12]),
-            aes_gcm::aead::Payload {
-                msg: &len_bytes,
-                aad: &auth_id,
-            },
+    let len_cipher = LessSafeKey::new(
+        UnboundKey::new(&AES_128_GCM, &len_key[..16]).map_err(|_| anyhow!("invalid AES key"))?,
+    );
+    let mut len_nonce = [0u8; 12];
+    len_nonce.copy_from_slice(&len_iv[..12]);
+    let mut enc_len = (header_plain.len() as u16).to_be_bytes().to_vec();
+    let len_tag = len_cipher
+        .seal_in_place_separate_tag(
+            RingNonce::assume_unique_for_key(len_nonce),
+            Aad::from(&auth_id[..]),
+            &mut enc_len,
         )
         .map_err(|_| anyhow!("VMess header length seal failed"))?;
+    enc_len.extend_from_slice(len_tag.as_ref());
 
     let hdr_key = vmess_kdf(cmd_key, &[KDF_SALT_HDR_KEY, &auth_id, &conn_nonce]);
     let hdr_iv = vmess_kdf(cmd_key, &[KDF_SALT_HDR_IV, &auth_id, &conn_nonce]);
-    let hdr_cipher = Aes128Gcm::new_from_slice(&hdr_key[..16])?;
-    let enc_hdr = hdr_cipher
-        .encrypt(
-            Nonce::from_slice(&hdr_iv[..12]),
-            aes_gcm::aead::Payload {
-                msg: header_plain,
-                aad: &auth_id,
-            },
+    let hdr_cipher = LessSafeKey::new(
+        UnboundKey::new(&AES_128_GCM, &hdr_key[..16]).map_err(|_| anyhow!("invalid AES key"))?,
+    );
+    let mut hdr_nonce = [0u8; 12];
+    hdr_nonce.copy_from_slice(&hdr_iv[..12]);
+    let mut enc_hdr = Vec::with_capacity(header_plain.len() + TAG_LEN);
+    enc_hdr.extend_from_slice(header_plain);
+    let hdr_tag = hdr_cipher
+        .seal_in_place_separate_tag(
+            RingNonce::assume_unique_for_key(hdr_nonce),
+            Aad::from(&auth_id[..]),
+            &mut enc_hdr,
         )
         .map_err(|_| anyhow!("VMess header payload seal failed"))?;
+    enc_hdr.extend_from_slice(hdr_tag.as_ref());
 
     let mut out = Vec::with_capacity(16 + enc_len.len() + 8 + enc_hdr.len());
     out.extend_from_slice(&auth_id);
@@ -171,33 +181,40 @@ pub fn seal_vmess_aead_header(cmd_key: &[u8; 16], header_plain: &[u8], unix_ts: 
 
 enum DataAead {
     None,
-    Aes128(Aes128Gcm),
-    ChaCha(ChaCha20Poly1305),
+    Key(LessSafeKey),
 }
 
 impl DataAead {
     fn new(sec: VmessSecurity, key16: &[u8; 16]) -> Result<Self> {
         match sec {
             VmessSecurity::None => Ok(Self::None),
-            VmessSecurity::Aes128Gcm => Ok(Self::Aes128(Aes128Gcm::new_from_slice(key16)?)),
+            VmessSecurity::Aes128Gcm => {
+                let unbound = UnboundKey::new(&AES_128_GCM, key16)
+                    .map_err(|_| anyhow!("invalid VMess AES-128 key"))?;
+                Ok(Self::Key(LessSafeKey::new(unbound)))
+            }
             VmessSecurity::ChaCha20Poly1305 => {
                 let mut key32 = [0u8; 32];
                 let t1: [u8; 16] = Md5::digest(key16).into();
                 key32[..16].copy_from_slice(&t1);
                 let t2: [u8; 16] = Md5::digest(&key32[..16]).into();
                 key32[16..].copy_from_slice(&t2);
-                Ok(Self::ChaCha(ChaCha20Poly1305::new_from_slice(&key32)?))
+                let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key32)
+                    .map_err(|_| anyhow!("invalid VMess ChaCha20 key"))?;
+                Ok(Self::Key(LessSafeKey::new(unbound)))
             }
         }
     }
 
+    #[inline]
     fn overhead(&self) -> usize {
         match self {
             Self::None => 0,
-            _ => TAG_LEN,
+            Self::Key(_) => TAG_LEN,
         }
     }
 
+    #[inline]
     fn seal_into(&self, count: u16, iv: &[u8; 16], plain: &[u8], out: &mut BytesMut) -> Result<()> {
         let total_ct_len = plain.len() + self.overhead();
         out.reserve(2 + total_ct_len);
@@ -206,67 +223,42 @@ impl DataAead {
         out.extend_from_slice(plain);
         match self {
             Self::None => Ok(()),
-            Self::Aes128(c) => {
+            Self::Key(key) => {
                 let mut nonce = [0u8; 12];
                 nonce[..2].copy_from_slice(&count.to_be_bytes());
                 nonce[2..12].copy_from_slice(&iv[2..12]);
-                let tag = c
-                    .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut out[body_off..])
-                    .map_err(|_| anyhow!("VMess AES-GCM encrypt failed"))?;
-                out.extend_from_slice(tag.as_slice());
-                Ok(())
-            }
-            Self::ChaCha(c) => {
-                let mut nonce = [0u8; 12];
-                nonce[..2].copy_from_slice(&count.to_be_bytes());
-                nonce[2..12].copy_from_slice(&iv[2..12]);
-                let tag = c
-                    .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut out[body_off..])
-                    .map_err(|_| anyhow!("VMess ChaCha20 encrypt failed"))?;
-                out.extend_from_slice(tag.as_slice());
+                let tag = key
+                    .seal_in_place_separate_tag(
+                        RingNonce::assume_unique_for_key(nonce),
+                        Aad::empty(),
+                        &mut out[body_off..],
+                    )
+                    .map_err(|_| anyhow!("VMess AEAD encrypt failed"))?;
+                out.extend_from_slice(tag.as_ref());
                 Ok(())
             }
         }
     }
 
+    #[inline]
     fn open_in_place<'a>(&self, count: u16, iv: &[u8; 16], chunk: &'a mut [u8]) -> Result<&'a [u8]> {
         match self {
             Self::None => Ok(chunk),
-            Self::Aes128(c) => {
+            Self::Key(key) => {
                 if chunk.len() < TAG_LEN {
-                    bail!("VMess AES-GCM chunk shorter than tag");
+                    bail!("VMess AEAD chunk shorter than tag");
                 }
-                let ct_len = chunk.len() - TAG_LEN;
-                let (ct, tag_slice) = chunk.split_at_mut(ct_len);
                 let mut nonce = [0u8; 12];
                 nonce[..2].copy_from_slice(&count.to_be_bytes());
                 nonce[2..12].copy_from_slice(&iv[2..12]);
-                c.decrypt_in_place_detached(
-                    Nonce::from_slice(&nonce),
-                    b"",
-                    ct,
-                    Tag::from_slice(tag_slice),
-                )
-                .map_err(|_| anyhow!("VMess AES-GCM decrypt failed"))?;
-                Ok(&chunk[..ct_len])
-            }
-            Self::ChaCha(c) => {
-                if chunk.len() < TAG_LEN {
-                    bail!("VMess ChaCha20 chunk shorter than tag");
-                }
-                let ct_len = chunk.len() - TAG_LEN;
-                let (ct, tag_slice) = chunk.split_at_mut(ct_len);
-                let mut nonce = [0u8; 12];
-                nonce[..2].copy_from_slice(&count.to_be_bytes());
-                nonce[2..12].copy_from_slice(&iv[2..12]);
-                c.decrypt_in_place_detached(
-                    Nonce::from_slice(&nonce),
-                    b"",
-                    ct,
-                    Tag::from_slice(tag_slice),
-                )
-                .map_err(|_| anyhow!("VMess ChaCha20 decrypt failed"))?;
-                Ok(&chunk[..ct_len])
+                let plain = key
+                    .open_in_place(
+                        RingNonce::assume_unique_for_key(nonce),
+                        Aad::empty(),
+                        chunk,
+                    )
+                    .map_err(|_| anyhow!("VMess AEAD decrypt failed"))?;
+                Ok(plain)
             }
         }
     }
@@ -354,11 +346,11 @@ impl VmessStream {
             resp_v,
             enc_count: 0,
             dec_count: 0,
-            write_buf: BytesMut::with_capacity(8192),
+            write_buf: BytesMut::new(),
             resp_header_done: false,
             resp_hdr_len: None,
-            raw_in: BytesMut::with_capacity(8192),
-            plain_in: BytesMut::with_capacity(8192),
+            raw_in: BytesMut::new(),
+            plain_in: BytesMut::new(),
             udp_packets: VecDeque::new(),
             is_udp,
             read_eof: false,
@@ -367,19 +359,26 @@ impl VmessStream {
         })
     }
 
-    fn process_incoming(&mut self) -> io::Result<()> {
+    fn process_incoming_into(&mut self, dst: &mut ReadBuf<'_>, initial_filled: usize) -> io::Result<()> {
         if !self.resp_header_done {
             if self.resp_hdr_len.is_none() {
                 if self.raw_in.len() < 18 {
                     return Ok(());
                 }
-                let enc_len = self.raw_in.split_to(18);
                 let len_key = vmess_kdf(&self.resp_key, &[KDF_SALT_RESP_LEN_KEY]);
                 let len_iv = vmess_kdf(&self.resp_iv, &[KDF_SALT_RESP_LEN_IV]);
-                let cipher = Aes128Gcm::new_from_slice(&len_key[..16])
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                let cipher = LessSafeKey::new(
+                    UnboundKey::new(&AES_128_GCM, &len_key[..16])
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid AES key"))?,
+                );
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&len_iv[..12]);
                 let plain = cipher
-                    .decrypt(Nonce::from_slice(&len_iv[..12]), enc_len.as_ref())
+                    .open_in_place(
+                        RingNonce::assume_unique_for_key(nonce),
+                        Aad::empty(),
+                        &mut self.raw_in[..18],
+                    )
                     .map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -393,26 +392,37 @@ impl VmessStream {
                     ));
                 }
                 let hlen = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+                self.raw_in.advance(18);
                 self.resp_hdr_len = Some(hlen);
             }
             let hlen = self.resp_hdr_len.unwrap();
-            if self.raw_in.len() < hlen + TAG_LEN {
+            let need_hdr = hlen + TAG_LEN;
+            if self.raw_in.len() < need_hdr {
                 return Ok(());
             }
-            let enc_hdr = self.raw_in.split_to(hlen + TAG_LEN);
             let hdr_key = vmess_kdf(&self.resp_key, &[KDF_SALT_RESP_KEY]);
             let hdr_iv = vmess_kdf(&self.resp_iv, &[KDF_SALT_RESP_IV]);
-            let cipher = Aes128Gcm::new_from_slice(&hdr_key[..16])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let cipher = LessSafeKey::new(
+                UnboundKey::new(&AES_128_GCM, &hdr_key[..16])
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid AES key"))?,
+            );
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&hdr_iv[..12]);
             let plain = cipher
-                .decrypt(Nonce::from_slice(&hdr_iv[..12]), enc_hdr.as_ref())
+                .open_in_place(
+                    RingNonce::assume_unique_for_key(nonce),
+                    Aad::empty(),
+                    &mut self.raw_in[..need_hdr],
+                )
                 .map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "VMess AEAD response header payload decrypt failed",
                     )
                 })?;
-            if plain.len() < 4 || plain[0] != self.resp_v {
+            let valid = plain.len() >= 4 && plain[0] == self.resp_v;
+            self.raw_in.advance(need_hdr);
+            if !valid {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "VMess response auth byte mismatch",
@@ -422,38 +432,59 @@ impl VmessStream {
         }
 
         loop {
+            if !self.is_udp && dst.remaining() == 0 {
+                break;
+            }
             if let Some(clen) = self.pending_chunk_len {
                 if clen == 0 {
                     self.pending_chunk_len = None;
                     self.read_eof = true;
                     break;
                 }
+                let expected_plain = clen.saturating_sub(self.dec.overhead());
+                if !self.is_udp
+                    && expected_plain > 0
+                    && expected_plain > dst.remaining()
+                    && dst.filled().len() > initial_filled
+                {
+                    break;
+                }
                 if self.raw_in.len() < clen {
                     break;
                 }
-                let mut chunk = self.raw_in.split_to(clen);
                 let plain = self
                     .dec
-                    .open_in_place(self.dec_count, &self.resp_iv, &mut chunk)
+                    .open_in_place(self.dec_count, &self.resp_iv, &mut self.raw_in[..clen])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 self.dec_count = self.dec_count.wrapping_add(1);
                 self.pending_chunk_len = None;
                 if plain.is_empty() {
+                    self.raw_in.advance(clen);
                     // Empty AEAD chunk signals clean VMess stream EOF.
                     self.read_eof = true;
                     break;
                 }
                 if self.is_udp {
                     self.udp_packets.push_back(plain.to_vec());
+                    self.raw_in.advance(clen);
+                    // Stop after 1 packet if caller just wants the next UDP datagram
+                    break;
                 } else {
-                    self.plain_in.extend_from_slice(plain);
+                    let direct = plain.len().min(dst.remaining());
+                    if direct > 0 {
+                        dst.put_slice(&plain[..direct]);
+                    }
+                    if plain.len() > direct {
+                        self.plain_in.extend_from_slice(&plain[direct..]);
+                    }
+                    self.raw_in.advance(clen);
                 }
             } else {
                 if self.raw_in.len() < 2 {
                     break;
                 }
-                let len_bytes = self.raw_in.split_to(2);
-                let clen = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                let clen = u16::from_be_bytes([self.raw_in[0], self.raw_in[1]]) as usize;
+                self.raw_in.advance(2);
                 if clen == 0 {
                     self.read_eof = true;
                     break;
@@ -478,6 +509,10 @@ impl AsyncRead for VmessStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let initial_filled = buf.filled().len();
         if this.is_udp {
             if let Some(pkt) = this.udp_packets.pop_front() {
                 let n = pkt.len().min(buf.remaining());
@@ -486,15 +521,43 @@ impl AsyncRead for VmessStream {
             }
         } else if !this.plain_in.is_empty() {
             let n = this.plain_in.len().min(buf.remaining());
-            buf.put_slice(&this.plain_in.split_to(n));
+            buf.put_slice(&this.plain_in[..n]);
+            this.plain_in.advance(n);
+            if buf.remaining() > 0 && !this.raw_in.is_empty() {
+                this.process_incoming_into(buf, initial_filled)?;
+            }
             return Poll::Ready(Ok(()));
         }
         if this.read_eof {
             return Poll::Ready(Ok(()));
         }
 
+        if !this.raw_in.is_empty() {
+            this.process_incoming_into(buf, initial_filled)?;
+            if this.is_udp {
+                if let Some(pkt) = this.udp_packets.pop_front() {
+                    let n = pkt.len().min(buf.remaining());
+                    buf.put_slice(&pkt[..n]);
+                    return Poll::Ready(Ok(()));
+                }
+            } else if buf.filled().len() > initial_filled {
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_eof {
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        let target_reserve = buf
+            .remaining()
+            .clamp(MIN_READ_RESERVE_SIZE, MAX_READ_RESERVE_SIZE);
         loop {
-            this.raw_in.reserve(16 * 1024);
+            let need = this
+                .pending_chunk_len
+                .map(|l| l.saturating_sub(this.raw_in.len()))
+                .unwrap_or(0)
+                .max(target_reserve);
+            this.raw_in.reserve(need);
             match poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw_in) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -503,16 +566,14 @@ impl AsyncRead for VmessStream {
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(_)) => {
-                    this.process_incoming()?;
+                    this.process_incoming_into(buf, initial_filled)?;
                     if this.is_udp {
                         if let Some(pkt) = this.udp_packets.pop_front() {
                             let n = pkt.len().min(buf.remaining());
                             buf.put_slice(&pkt[..n]);
                             return Poll::Ready(Ok(()));
                         }
-                    } else if !this.plain_in.is_empty() {
-                        let n = this.plain_in.len().min(buf.remaining());
-                        buf.put_slice(&this.plain_in.split_to(n));
+                    } else if buf.filled().len() > initial_filled {
                         return Poll::Ready(Ok(()));
                     }
                     if this.read_eof {
@@ -542,7 +603,7 @@ impl AsyncWrite for VmessStream {
                     )))
                 }
                 Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
+                    this.write_buf.advance(n);
                 }
             }
         }
@@ -551,11 +612,21 @@ impl AsyncWrite for VmessStream {
             return Poll::Ready(Ok(0));
         }
         let max_plain = CHUNK_SIZE - this.enc.overhead();
-        let take = buf.len().min(max_plain);
-        this.enc
-            .seal_into(this.enc_count, &this.req_iv, &buf[..take], &mut this.write_buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        this.enc_count = this.enc_count.wrapping_add(1);
+        let take = if this.is_udp {
+            buf.len().min(max_plain)
+        } else {
+            buf.len().min(WRITE_BATCH_SIZE)
+        };
+        let n_chunks = (take + max_plain - 1) / max_plain;
+        let target_chunk = (take + n_chunks - 1) / n_chunks;
+        this.write_buf
+            .reserve(take + n_chunks * (2 + this.enc.overhead()));
+        for chunk in buf[..take].chunks(target_chunk) {
+            this.enc
+                .seal_into(this.enc_count, &this.req_iv, chunk, &mut this.write_buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            this.enc_count = this.enc_count.wrapping_add(1);
+        }
 
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
@@ -563,7 +634,7 @@ impl AsyncWrite for VmessStream {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => break,
                 Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
+                    this.write_buf.advance(n);
                 }
             }
         }
@@ -583,7 +654,7 @@ impl AsyncWrite for VmessStream {
                     )))
                 }
                 Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
+                    this.write_buf.advance(n);
                 }
             }
         }

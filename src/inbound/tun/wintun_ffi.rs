@@ -463,6 +463,44 @@ impl WintunSession {
         }
         Ok(())
     }
+
+    /// Injects an entire batch of L3 IP packets into Wintun under a single lock acquisition
+    /// and returns drained buffers straight back into the caller's local recycle pool.
+    pub fn send_packets_batch(
+        &self,
+        pkts: &mut std::collections::VecDeque<Vec<u8>>,
+        recycle: &mut Vec<Vec<u8>>,
+        max_recycle: usize,
+    ) {
+        if pkts.is_empty() {
+            return;
+        }
+        let _guard = self.send_lock.lock();
+        let mut ring_full = false;
+        while let Some(mut data) = pkts.pop_front() {
+            if !ring_full && !data.is_empty() && data.len() <= u32::MAX as usize {
+                let ptr = unsafe {
+                    (self.adapter.lib.allocate_send_packet)(self.handle, data.len() as u32)
+                };
+                if ptr.is_null() {
+                    let err = unsafe { GetLastError() };
+                    if err == 111 {
+                        // ERROR_BUFFER_OVERFLOW -> drop rest of burst cleanly, still recycle bufs
+                        ring_full = true;
+                    }
+                } else {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                        (self.adapter.lib.send_packet)(self.handle, ptr);
+                    }
+                }
+            }
+            if recycle.len() < max_recycle && data.capacity() <= 16_384 {
+                data.clear();
+                recycle.push(data);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

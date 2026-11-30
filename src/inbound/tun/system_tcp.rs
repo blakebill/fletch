@@ -471,6 +471,7 @@ impl SystemTcpNat {
         let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
         if is_unroutable_tun_src(IpAddr::V4(src_ip))
             || is_multicast_or_broadcast(IpAddr::V4(dst_ip))
+            || dst_ip.is_loopback()
         {
             return SystemTcpAction::Drop;
         }
@@ -508,8 +509,8 @@ impl SystemTcpNat {
             return SystemTcpAction::Inject;
         }
 
-        // Guard against stray packets sourcing from listener port or destined to TUN self IP
-        if src_ip == self.tun_v4 && src_port == self.listen_v4_port {
+        // Guard against stray packets sourcing from listener port, NAT peer IP, or destined to TUN self IP
+        if (src_ip == self.tun_v4 && src_port == self.listen_v4_port) || src_ip == self.nat_v4 {
             return SystemTcpAction::Drop;
         }
         let orig_src = SocketAddr::V4(SocketAddrV4::new(src_ip, src_port));
@@ -581,6 +582,7 @@ impl SystemTcpNat {
         let dst_ip = Ipv6Addr::from(dst_bytes);
         if is_unroutable_tun_src(IpAddr::V6(src_ip))
             || is_multicast_or_broadcast(IpAddr::V6(dst_ip))
+            || dst_ip.is_loopback()
         {
             return SystemTcpAction::Drop;
         }
@@ -614,7 +616,7 @@ impl SystemTcpNat {
             return SystemTcpAction::Inject;
         }
 
-        if src_ip == tun_v6 && src_port == listen_v6_port {
+        if (src_ip == tun_v6 && src_port == listen_v6_port) || src_ip == nat_v6 {
             return SystemTcpAction::Drop;
         }
         let orig_src = SocketAddr::V6(SocketAddrV6::new(src_ip, src_port, 0, 0));
@@ -1007,7 +1009,7 @@ fn spawn_accept_loop(
                 drop(stream);
                 continue;
             };
-            let _ = stream.set_nodelay(true);
+            crate::common::stream::tune_tcp_stream(&stream);
 
             // Handle live startup self-probe cleanly without entering Tunnel routing
             if nat.is_probe_dst(orig_dst) {

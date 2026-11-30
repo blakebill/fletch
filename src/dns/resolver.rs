@@ -1410,7 +1410,7 @@ pub async fn dial_physical_tcp(target: SocketAddr, timeout: Duration) -> Result<
     };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     sock.set_nonblocking(true)?;
-    let _ = sock.set_nodelay(true);
+    crate::common::stream::tune_tcp_socket(&sock);
     if !is_loopback {
         bind_egress_socket_options(&sock, target.is_ipv6());
     }
@@ -1425,7 +1425,7 @@ pub async fn dial_physical_tcp(target: SocketAddr, timeout: Duration) -> Result<
     let stream = tokio::time::timeout(timeout, tokio_sock.connect(target))
         .await
         .map_err(|_| anyhow!("TCP connect timeout to {target}"))??;
-    let _ = stream.set_nodelay(true);
+    crate::common::stream::tune_tcp_stream(&stream);
     Ok(stream)
 }
 

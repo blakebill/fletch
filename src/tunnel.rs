@@ -225,7 +225,7 @@ pub struct Tunnel {
     pub tun_mtu: Arc<AtomicU32>,
     tun_stack: RwLock<String>,
     tun_iface_ctl: RwLock<Option<(u64, bool)>>,
-    tun_wake: RwLock<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
+    tun_wakers: RwLock<Vec<tokio::sync::mpsc::UnboundedSender<()>>>,
     local_inbound_ports: std::collections::HashSet<u16>,
 }
 
@@ -416,7 +416,7 @@ impl Tunnel {
         }
 
         let initial_tun_stack = if cfg.tun.stack.trim().is_empty() {
-            "mixed".to_string()
+            "gvisor".to_string()
         } else {
             cfg.tun.stack.trim().to_ascii_lowercase()
         };
@@ -437,7 +437,7 @@ impl Tunnel {
             tun_mtu: Arc::new(AtomicU32::new(initial_tun_mtu)),
             tun_stack: RwLock::new(initial_tun_stack),
             tun_iface_ctl: RwLock::new(None),
-            tun_wake: RwLock::new(None),
+            tun_wakers: RwLock::new(Vec::new()),
             local_inbound_ports,
         }))
     }
@@ -461,7 +461,19 @@ impl Tunnel {
     }
 
     pub fn set_tun_stack_waker(&self, waker: Option<tokio::sync::mpsc::UnboundedSender<()>>) {
-        *self.tun_wake.write() = waker;
+        let mut guard = self.tun_wakers.write();
+        guard.clear();
+        if let Some(w) = waker {
+            guard.push(w);
+        }
+    }
+
+    pub fn add_tun_stack_waker(&self, waker: tokio::sync::mpsc::UnboundedSender<()>) {
+        self.tun_wakers.write().push(waker);
+    }
+
+    pub fn clear_tun_stack_wakers(&self) {
+        self.tun_wakers.write().clear();
     }
 
     pub fn get_tun_mtu(&self) -> u32 {
@@ -478,7 +490,7 @@ impl Tunnel {
             crate::inbound::tun::win_route::update_interface_mtu(luid, mtu, ipv6);
         }
         if prev != mtu {
-            if let Some(w) = self.tun_wake.read().as_ref() {
+            for w in self.tun_wakers.read().iter() {
                 let _ = w.send(());
             }
             crate::klog_info!("[TUN] Updated TUN MTU: {prev} -> {mtu}");

@@ -1107,7 +1107,7 @@ async fn aead_in_place_and_server_first_protocol_stress() {
                 }
                 let plain_len = dec.decrypt(Nonce::from_slice(&dnonce), &enc_len[..]).unwrap();
                 inc_nonce_le(&mut dnonce);
-                let clen = (u16::from_be_bytes([plain_len[0], plain_len[1]]) & 0x3fff) as usize;
+                let clen = u16::from_be_bytes([plain_len[0], plain_len[1]]) as usize;
                 body_buf.resize(clen + 16, 0);
                 if s.read_exact(&mut body_buf).await.is_err() {
                     break;
@@ -1581,12 +1581,12 @@ async fn quantitative_performance_and_memory_benchmark() {
         let mut recvd = var.len() - (off + 2 + pad_len);
 
         let mut enc_len = [0u8; 18];
-        let mut body = vec![0u8; 16384 + 16];
+        let mut body = vec![0u8; 65536 + 16];
         while recvd < XFER_BYTES {
             s.read_exact(&mut enc_len).await.unwrap();
             let pl = dec.decrypt(Nonce::from_slice(&dnonce), &enc_len[..]).unwrap();
             inc_nonce_le(&mut dnonce);
-            let clen = (u16::from_be_bytes([pl[0], pl[1]]) & 0x3fff) as usize;
+            let clen = u16::from_be_bytes([pl[0], pl[1]]) as usize;
             s.read_exact(&mut body[..clen + 16]).await.unwrap();
             let (ct, tag) = body[..clen + 16].split_at_mut(clen);
             dec.decrypt_in_place_detached(

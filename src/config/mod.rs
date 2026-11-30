@@ -219,7 +219,7 @@ impl Default for TunConfig {
         Self {
             enable: false,
             device: "Dart TUN".to_string(),
-            stack: "mixed".to_string(),
+            stack: "gvisor".to_string(),
             mtu: DEFAULT_TUN_MTU,
             inet4_address: vec!["198.18.0.1/30".to_string()],
             inet6_address: Vec::new(),

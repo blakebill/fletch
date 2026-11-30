@@ -232,12 +232,190 @@ pub fn build_udp_ip_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> 
     }
 }
 
+// ==================== Pooled Packet Buffers, Direct TX Sink, & Sharding ====================
+
+const MAX_POOLED_PKT_CAP: usize = 16_384;
+const LOCAL_TX_POOL_MAX: usize = 256;
+const LOCAL_RX_RECYCLE_FLUSH: usize = 32;
+
+/// Bounded reusable `Vec<u8>` packet buffer pool shared between the Wintun RX thread and
+/// `smoltcp`/UDP worker shards. Threads pop/push in batches so mutex traffic stays negligible.
+pub struct PacketPool {
+    max_cached: usize,
+    bufs: SyncMutex<Vec<Vec<u8>>>,
+}
+
+impl PacketPool {
+    pub fn new(max_cached: usize) -> Self {
+        Self {
+            max_cached,
+            bufs: SyncMutex::new(Vec::with_capacity(max_cached.min(256))),
+        }
+    }
+
+    pub fn pop_batch(&self, dst: &mut Vec<Vec<u8>>, count: usize) {
+        let mut guard = self.bufs.lock();
+        let take = count.min(guard.len());
+        if take > 0 {
+            let start = guard.len() - take;
+            dst.extend(guard.drain(start..));
+        }
+    }
+
+    pub fn push_batch(&self, src: &mut Vec<Vec<u8>>) {
+        if src.is_empty() {
+            return;
+        }
+        let mut guard = self.bufs.lock();
+        for mut b in src.drain(..) {
+            if guard.len() >= self.max_cached {
+                break;
+            }
+            if b.capacity() <= MAX_POOLED_PKT_CAP {
+                b.clear();
+                guard.push(b);
+            }
+        }
+    }
+
+    pub fn recycle_one(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_POOLED_PKT_CAP {
+            return;
+        }
+        let mut guard = self.bufs.lock();
+        if guard.len() < self.max_cached {
+            buf.clear();
+            guard.push(buf);
+        }
+    }
+}
+
+/// Output sink for L3 IP packets produced by `smoltcp` shards and UDP/DNS tasks.
+#[derive(Clone)]
+pub enum TunTxSink {
+    Channel(mpsc::Sender<Vec<u8>>),
+    #[cfg(windows)]
+    Wintun(Arc<crate::inbound::tun::wintun_ffi::WintunSession>),
+    #[cfg(windows)]
+    WintunWeak(std::sync::Weak<crate::inbound::tun::wintun_ffi::WintunSession>),
+}
+
+impl TunTxSink {
+    /// Returns a lightweight clone suitable for detached async UDP/DNS reply tasks.
+    /// On Windows Wintun this downgrades to `Weak<WintunSession>` so detached tasks can never
+    /// delay `WintunEndSession` during `TunHandle::close`.
+    pub fn for_detached_udp(&self) -> Self {
+        match self {
+            Self::Channel(tx) => Self::Channel(tx.clone()),
+            #[cfg(windows)]
+            Self::Wintun(s) => Self::WintunWeak(Arc::downgrade(s)),
+            #[cfg(windows)]
+            Self::WintunWeak(w) => Self::WintunWeak(w.clone()),
+        }
+    }
+
+    pub async fn send_one(&self, pkt: Vec<u8>) -> bool {
+        match self {
+            Self::Channel(tx) => tx.send(pkt).await.is_ok(),
+            #[cfg(windows)]
+            Self::Wintun(s) => s.send_packet(&pkt).is_ok(),
+            #[cfg(windows)]
+            Self::WintunWeak(w) => match w.upgrade() {
+                Some(s) => s.send_packet(&pkt).is_ok(),
+                None => false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunPacketRoute {
+    Tcp(usize),
+    Udp,
+    Drop,
+}
+
+#[inline]
+fn mix_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 32)
+}
+
+/// Classifies a raw L3 IP packet in O(1) time and hashes TCP 4-tuples deterministically across
+/// `num_shards` independent `smoltcp` workers so every packet of a connection hits the same shard.
+pub fn classify_tun_packet(pkt: &[u8], num_shards: usize) -> TunPacketRoute {
+    if pkt.is_empty() {
+        return TunPacketRoute::Drop;
+    }
+    let shards = num_shards.max(1);
+    match pkt[0] >> 4 {
+        4 => {
+            if pkt.len() < 20 {
+                return TunPacketRoute::Drop;
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl {
+                return TunPacketRoute::Drop;
+            }
+            match pkt[9] {
+                6 => {
+                    if pkt.len() < ihl + 4 {
+                        return TunPacketRoute::Drop;
+                    }
+                    let ips = u64::from_ne_bytes([
+                        pkt[12], pkt[13], pkt[14], pkt[15], pkt[16], pkt[17], pkt[18], pkt[19],
+                    ]);
+                    let ports = u32::from_ne_bytes([
+                        pkt[ihl],
+                        pkt[ihl + 1],
+                        pkt[ihl + 2],
+                        pkt[ihl + 3],
+                    ]) as u64;
+                    let h = mix_u64(mix_u64(0x9e37_79b9_7f4a_7c15, ips), ports);
+                    TunPacketRoute::Tcp((h as usize) % shards)
+                }
+                17 => TunPacketRoute::Udp,
+                _ => TunPacketRoute::Drop,
+            }
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return TunPacketRoute::Drop;
+            }
+            match pkt[6] {
+                6 => {
+                    if pkt.len() < 44 {
+                        return TunPacketRoute::Drop;
+                    }
+                    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+                    for chunk in pkt[8..40].chunks_exact(8) {
+                        let w = u64::from_ne_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                            chunk[7],
+                        ]);
+                        h = mix_u64(h, w);
+                    }
+                    let ports = u32::from_ne_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]) as u64;
+                    h = mix_u64(h, ports);
+                    TunPacketRoute::Tcp((h as usize) % shards)
+                }
+                17 => TunPacketRoute::Udp,
+                _ => TunPacketRoute::Drop,
+            }
+        }
+        _ => TunPacketRoute::Drop,
+    }
+}
+
 // ==================== smoltcp virtual L3 Device ====================
 
 struct VirtualIpDevice {
     mtu: Arc<AtomicU32>,
     rx_queue: VecDeque<Vec<u8>>,
+    rx_recycle: Vec<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
+    tx_pool: Vec<Vec<u8>>,
 }
 
 impl VirtualIpDevice {
@@ -245,47 +423,91 @@ impl VirtualIpDevice {
         Self {
             mtu,
             rx_queue: VecDeque::with_capacity(512),
+            rx_recycle: Vec::with_capacity(128),
             tx_queue: VecDeque::with_capacity(512),
+            tx_pool: Vec::with_capacity(LOCAL_TX_POOL_MAX),
+        }
+    }
+
+    #[inline]
+    fn flush_rx_recycle(&mut self, pool: Option<&PacketPool>) {
+        if self.rx_recycle.is_empty() {
+            return;
+        }
+        if let Some(p) = pool {
+            if self.rx_recycle.len() >= LOCAL_RX_RECYCLE_FLUSH {
+                p.push_batch(&mut self.rx_recycle);
+            }
+        } else {
+            self.rx_recycle.clear();
         }
     }
 }
 
-struct VirtualRxToken(Vec<u8>);
+struct VirtualRxToken<'a> {
+    pkt: Vec<u8>,
+    recycle: &'a mut Vec<Vec<u8>>,
+}
 
-impl RxToken for VirtualRxToken {
-    fn consume<R, F>(self, f: F) -> R
+impl<'a> RxToken for VirtualRxToken<'a> {
+    fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let r = f(&self.pkt);
+        if self.recycle.len() < 128 && self.pkt.capacity() <= MAX_POOLED_PKT_CAP {
+            self.pkt.clear();
+            self.recycle.push(self.pkt);
+        }
+        r
     }
 }
 
-struct VirtualTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+struct VirtualTxToken<'a> {
+    tx_queue: &'a mut VecDeque<Vec<u8>>,
+    tx_pool: &'a mut Vec<Vec<u8>>,
+}
 
 impl<'a> TxToken for VirtualTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = self
+            .tx_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(len.max(2048)));
+        buf.clear();
+        buf.resize(len, 0);
         let r = f(&mut buf);
-        self.0.push_back(buf);
+        self.tx_queue.push_back(buf);
         r
     }
 }
 
 impl Device for VirtualIpDevice {
-    type RxToken<'a> = VirtualRxToken where Self: 'a;
+    type RxToken<'a> = VirtualRxToken<'a> where Self: 'a;
     type TxToken<'a> = VirtualTxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
-        Some((VirtualRxToken(pkt), VirtualTxToken(&mut self.tx_queue)))
+        Some((
+            VirtualRxToken {
+                pkt,
+                recycle: &mut self.rx_recycle,
+            },
+            VirtualTxToken {
+                tx_queue: &mut self.tx_queue,
+                tx_pool: &mut self.tx_pool,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(VirtualTxToken(&mut self.tx_queue))
+        Some(VirtualTxToken {
+            tx_queue: &mut self.tx_queue,
+            tx_pool: &mut self.tx_pool,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -359,10 +581,20 @@ impl AsyncWrite for ChannelStream {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "tun tcp closed")))
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                // Register waker for immediate zero-spawn wakeup when pump_smoltcp drains from_app_rx
+                // Register waker BEFORE re-checking try_send so pump_smoltcp can never miss a wakeup
                 *this.tx_waker.lock() = Some(cx.waker().clone());
                 let _ = this.wake.send(());
-                Poll::Pending
+                match this.tx.try_send(Bytes::copy_from_slice(&data[..chunk_len])) {
+                    Ok(()) => {
+                        *this.tx_waker.lock() = None;
+                        let _ = this.wake.send(());
+                        Poll::Ready(Ok(chunk_len))
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "tun tcp closed")))
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+                }
             }
         }
     }
@@ -381,13 +613,26 @@ impl AsyncWrite for ChannelStream {
 
 const MAX_UDP_NAT_SESSIONS: usize = 2048;
 const MAX_TCP_TUN_CONNECTIONS: usize = 2048;
-const TUN_TCP_RX_BUF_BYTES: usize = 64 * 1024;
-const TUN_TCP_TX_BUF_BYTES: usize = 128 * 1024;
-const TUN_CHANNEL_CAPACITY: usize = 32;
+const TUN_CHANNEL_CAPACITY: usize = 48;
 const TUN_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Adaptive per-connection `smoltcp` TCP RX/TX ring sizes:
+/// - Low/normal concurrency (`< 32` active sockets in shard): 128 KiB RX / 256 KiB TX for multi-Gbps single-stream BDP.
+/// - Medium concurrency (`32..128`): 64 KiB RX / 128 KiB TX.
+/// - High concurrency (`>= 128`, e.g. 500+ total connections across 4 shards): 32 KiB RX / 64 KiB TX to keep RSS lean.
+#[inline]
+pub fn choose_tcp_buf_sizes(active_in_shard: usize) -> (usize, usize) {
+    if active_in_shard < 32 {
+        (128 * 1024, 256 * 1024)
+    } else if active_in_shard < 128 {
+        (64 * 1024, 128 * 1024)
+    } else {
+        (32 * 1024, 64 * 1024)
+    }
+}
+
 pub(crate) fn is_unroutable_tun_src(ip: IpAddr) -> bool {
-    ip.is_multicast() || ip.is_unspecified()
+    ip.is_multicast() || ip.is_unspecified() || ip.is_loopback()
 }
 
 pub(crate) fn is_multicast_or_broadcast(ip: IpAddr) -> bool {
@@ -461,27 +706,139 @@ fn refresh_iface_if_mtu_changed<F: Fn() -> SmolInstant>(
     }
 }
 
+fn parse_tun_self_ips(tun_cfg: &TunConfig) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let tun_v4 = tun_cfg.inet4_address.first().and_then(|s| {
+        s.parse::<ipnet::Ipv4Net>()
+            .ok()
+            .map(|n| n.addr())
+            .or_else(|| s.parse().ok())
+    });
+    let tun_v6 = tun_cfg.inet6_address.first().and_then(|s| {
+        s.parse::<ipnet::Ipv6Net>()
+            .ok()
+            .map(|n| n.addr())
+            .or_else(|| s.parse().ok())
+    });
+    (tun_v4, tun_v6)
+}
+
 /// Runs the pure-Rust L3 TUN stack (UDP fast-path + `dns-hijack` + `smoltcp` transparent TCP)
 /// over async L3 packet channels. Independently testable in memory without Wintun or Admin rights.
 pub async fn run_tun_stack(
     tun_cfg: TunConfig,
     tunnel: Arc<Tunnel>,
-    mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    shutdown: CancellationToken,
+) {
+    run_stack_loop(
+        tun_cfg,
+        tunnel,
+        inbound_rx,
+        TunTxSink::Channel(outbound_tx),
+        None,
+        true,
+        true,
+        shutdown,
+    )
+    .await;
+}
+
+/// Runs an independent pure-Rust `smoltcp` TCP shard worker over a pooled RX channel and direct
+/// `TunTxSink` (zero-hop batch writes into Wintun on Windows). Multiple shards execute in parallel
+/// across CPU cores with zero cross-shard lock contention.
+pub async fn run_tcp_shard(
+    tun_cfg: TunConfig,
+    tunnel: Arc<Tunnel>,
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
+    tx_sink: TunTxSink,
+    rx_pool: Arc<PacketPool>,
+    shutdown: CancellationToken,
+) {
+    run_stack_loop(
+        tun_cfg,
+        tunnel,
+        inbound_rx,
+        tx_sink,
+        Some(rx_pool),
+        false,
+        false,
+        shutdown,
+    )
+    .await;
+}
+
+/// Runs the dedicated pure-Rust UDP fast-path + `dns-hijack` worker completely decoupled from TCP
+/// `smoltcp` shards so DNS queries and UDP flows never queue behind bulk TCP downloads.
+pub async fn run_udp_worker(
+    tun_cfg: TunConfig,
+    tunnel: Arc<Tunnel>,
+    mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+    tx_sink: TunTxSink,
+    rx_pool: Arc<PacketPool>,
+    shutdown: CancellationToken,
+) {
+    let (tun_v4, tun_v6) = parse_tun_self_ips(&tun_cfg);
+    let hijack = DnsHijackMatcher::from_config(&tun_cfg.dns_hijack);
+    let mut udp_nat: HashMap<(SocketAddr, SocketAddr), UdpNatEntry> = HashMap::new();
+    let mut cleanup_tick = tokio::time::interval(Duration::from_secs(10));
+    let mut local_recycle: Vec<Vec<u8>> = Vec::with_capacity(64);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            pkt_opt = inbound_rx.recv() => {
+                let Some(pkt) = pkt_opt else { break; };
+                handle_udp_packet_raw(&pkt, &hijack, tun_v4, tun_v6, &tunnel, &tx_sink, &mut udp_nat);
+                if local_recycle.len() < 64 && pkt.capacity() <= MAX_POOLED_PKT_CAP {
+                    local_recycle.push(pkt);
+                }
+                for _ in 0..256 {
+                    match inbound_rx.try_recv() {
+                        Ok(more) => {
+                            handle_udp_packet_raw(&more, &hijack, tun_v4, tun_v6, &tunnel, &tx_sink, &mut udp_nat);
+                            if local_recycle.len() < 64 && more.capacity() <= MAX_POOLED_PKT_CAP {
+                                local_recycle.push(more);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if local_recycle.len() >= LOCAL_RX_RECYCLE_FLUSH {
+                    rx_pool.push_batch(&mut local_recycle);
+                }
+            }
+            _ = cleanup_tick.tick() => {
+                let now = Instant::now();
+                udp_nat.retain(|_, v| !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(60));
+                if !local_recycle.is_empty() {
+                    rx_pool.push_batch(&mut local_recycle);
+                }
+            }
+        }
+    }
+    if !local_recycle.is_empty() {
+        rx_pool.push_batch(&mut local_recycle);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stack_loop(
+    tun_cfg: TunConfig,
+    tunnel: Arc<Tunnel>,
+    mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+    tx_sink: TunTxSink,
+    rx_pool: Option<Arc<PacketPool>>,
+    handle_udp: bool,
+    exclusive_waker: bool,
     shutdown: CancellationToken,
 ) {
     let init_mtu = crate::config::normalize_tun_mtu(tun_cfg.mtu);
     tunnel.tun_mtu.store(init_mtu, Ordering::Release);
     tunnel.config.write().tun.mtu = init_mtu;
 
-    let tun_v4: Option<Ipv4Addr> = tun_cfg
-        .inet4_address
-        .first()
-        .and_then(|s| s.parse::<ipnet::Ipv4Net>().ok().map(|n| n.addr()).or_else(|| s.parse().ok()));
-    let tun_v6: Option<Ipv6Addr> = tun_cfg
-        .inet6_address
-        .first()
-        .and_then(|s| s.parse::<ipnet::Ipv6Net>().ok().map(|n| n.addr()).or_else(|| s.parse().ok()));
+    let (tun_v4, tun_v6) = parse_tun_self_ips(&tun_cfg);
     let hijack = DnsHijackMatcher::from_config(&tun_cfg.dns_hijack);
     let mut device = VirtualIpDevice::new(tunnel.tun_mtu.clone());
 
@@ -497,7 +854,11 @@ pub async fn run_tun_stack(
     let mut udp_nat: HashMap<(SocketAddr, SocketAddr), UdpNatEntry> = HashMap::new();
 
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
-    tunnel.set_tun_stack_waker(Some(wake_tx.clone()));
+    if exclusive_waker {
+        tunnel.set_tun_stack_waker(Some(wake_tx.clone()));
+    } else {
+        tunnel.add_tun_stack_waker(wake_tx.clone());
+    }
     let mut cleanup_tick = tokio::time::interval(Duration::from_secs(10));
 
     loop {
@@ -517,11 +878,13 @@ pub async fn run_tun_stack(
                 refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
                 handle_inbound_packet(
                     pkt,
+                    handle_udp,
                     &hijack,
                     tun_v4,
                     tun_v6,
                     &tunnel,
-                    &outbound_tx,
+                    &tx_sink,
+                    rx_pool.as_deref(),
                     &mut device,
                     &mut iface,
                     &mut sockets,
@@ -531,18 +894,19 @@ pub async fn run_tun_stack(
                     &wake_tx,
                     &now_smol,
                 );
-                // Drain any immediately queued packets without awaiting
+                // Drain queued burst before running batched smoltcp poll
                 for _ in 0..256 {
                     match inbound_rx.try_recv() {
                         Ok(more) => {
-                            refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
                             handle_inbound_packet(
                                 more,
+                                handle_udp,
                                 &hijack,
                                 tun_v4,
                                 tun_v6,
                                 &tunnel,
-                                &outbound_tx,
+                                &tx_sink,
+                                rx_pool.as_deref(),
                                 &mut device,
                                 &mut iface,
                                 &mut sockets,
@@ -562,37 +926,217 @@ pub async fn run_tun_stack(
             }
             _ = tokio::time::sleep(Duration::from_millis(next_poll_ms)) => {}
             _ = cleanup_tick.tick() => {
-                let now = Instant::now();
-                udp_nat.retain(|_, v| !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(60));
+                if handle_udp {
+                    let now = Instant::now();
+                    udp_nat.retain(|_, v| !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(60));
+                }
+                if let Some(ref pool) = rx_pool {
+                    pool.push_batch(&mut device.rx_recycle);
+                }
             }
         }
 
         // Apply any pending live MTU switch before pumping smoltcp egress segments
         refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
 
-        // Pump all active TCP bridges and advance smoltcp state machine
+        // Pump all active TCP bridges and advance smoltcp state machine in one batched pass
         pump_smoltcp(
             &mut device,
             &mut iface,
             &mut sockets,
             &mut tcp_bridges,
             &mut active_tcp_keys,
-            &outbound_tx,
+            &tx_sink,
             &now_smol,
         );
+        device.flush_rx_recycle(rx_pool.as_deref());
     }
 
-    tunnel.set_tun_stack_waker(None);
+    if let Some(ref pool) = rx_pool {
+        pool.push_batch(&mut device.rx_recycle);
+    }
+    if exclusive_waker {
+        tunnel.set_tun_stack_waker(None);
+    }
+}
+
+fn handle_udp_packet_raw(
+    pkt: &[u8],
+    hijack: &DnsHijackMatcher,
+    tun_v4: Option<Ipv4Addr>,
+    tun_v6: Option<Ipv6Addr>,
+    tunnel: &Arc<Tunnel>,
+    tx_sink: &TunTxSink,
+    udp_nat: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
+) {
+    let Some(parsed) = parse_ip_packet(pkt) else {
+        return;
+    };
+    if parsed.proto != 17
+        || is_unroutable_tun_src(parsed.src_ip)
+        || is_multicast_or_broadcast(parsed.dst_ip)
+    {
+        return;
+    }
+    handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, tunnel, tx_sink, udp_nat);
+}
+
+fn handle_udp_parsed(
+    parsed: ParsedIpPacket<'_>,
+    hijack: &DnsHijackMatcher,
+    tun_v4: Option<Ipv4Addr>,
+    tun_v6: Option<Ipv6Addr>,
+    tunnel: &Arc<Tunnel>,
+    tx_sink: &TunTxSink,
+    udp_nat: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
+) {
+    if parsed.payload.len() < 8 {
+        return;
+    }
+    let src_port = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
+    let dst_port = u16::from_be_bytes([parsed.payload[2], parsed.payload[3]]);
+    let udp_len = u16::from_be_bytes([parsed.payload[4], parsed.payload[5]]) as usize;
+    if udp_len < 8 || parsed.payload.len() < udp_len {
+        return;
+    }
+    let mut data = parsed.payload[8..udp_len].to_vec();
+    let src_addr = SocketAddr::new(parsed.src_ip, src_port);
+    let dst_addr = SocketAddr::new(parsed.dst_ip, dst_port);
+
+    if hijack.matches_udp(dst_addr) {
+        let tun = tunnel.clone();
+        let out_sink = tx_sink.for_detached_udp();
+        tokio::spawn(async move {
+            if let Ok(resp) = tun.dns.handle_dns_packet(&data).await {
+                if let Some(reply_pkt) = build_udp_ip_packet(dst_addr, src_addr, &resp) {
+                    let _ = out_sink.send_one(reply_pkt).await;
+                }
+            }
+        });
+        return;
+    }
+
+    if is_tun_self_ip(parsed.dst_ip, tun_v4, tun_v6) {
+        return;
+    }
+
+    let key = (src_addr, dst_addr);
+    if let Some(entry) = udp_nat.get_mut(&key) {
+        entry.last_active = Instant::now();
+        match entry.tx.try_send(data) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => return,
+            Err(mpsc::error::TrySendError::Closed(returned)) => {
+                data = returned;
+                udp_nat.remove(&key);
+            }
+        }
+    }
+
+    // Hard cap NAT table size with idle/LRU eviction so a burst can never exhaust memory or ports
+    if udp_nat.len() >= MAX_UDP_NAT_SESSIONS {
+        let now = Instant::now();
+        udp_nat.retain(|_, v| {
+            !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(15)
+        });
+        if udp_nat.len() >= MAX_UDP_NAT_SESSIONS {
+            if let Some(oldest_key) = udp_nat
+                .iter()
+                .min_by_key(|(_, v)| v.last_active)
+                .map(|(k, _)| *k)
+            {
+                udp_nat.remove(&oldest_key);
+            }
+        }
+    }
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+    let _ = tx.try_send(data);
+    udp_nat.insert(
+        key,
+        UdpNatEntry {
+            tx,
+            last_active: Instant::now(),
+        },
+    );
+
+    let tun = tunnel.clone();
+    let out_sink = tx_sink.for_detached_udp();
+    tokio::spawn(async move {
+        let Some(first_pkt) = rx.recv().await else {
+            return;
+        };
+        let mut meta = Metadata::from_target(
+            Network::Udp,
+            "tun",
+            Some(src_addr),
+            TargetAddr::Ip(dst_addr),
+        );
+
+        let Ok((dialed, active)) = tun.dial_udp_for_meta(&mut meta, Some(&first_pkt)).await else {
+            return;
+        };
+        let target = meta.target_addr();
+        let sock = dialed.conn;
+        if sock.send_to(&first_pkt, &target).await.is_err() {
+            tun.connections.unregister(&active.id);
+            return;
+        }
+        active
+            .upload
+            .fetch_add(first_pkt.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        tun.connections.traffic.add_upload(first_pkt.len() as u64);
+
+        let cancel = active.cancel.clone();
+        let cur_mtu = tun.tun_mtu.load(Ordering::Relaxed) as usize;
+        let udp_recv_buf_len = (cur_mtu + 256).clamp(16 * 1024, 65535);
+        let mut recv_buf = vec![0u8; udp_recv_buf_len];
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(Duration::from_secs(60), rx.recv()) => {
+                    match res {
+                        Ok(Some(pkt_data)) => {
+                            active.upload.fetch_add(pkt_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            tun.connections.traffic.add_upload(pkt_data.len() as u64);
+                            if sock.send_to(&pkt_data, &target).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                res = sock.recv_from(&mut recv_buf) => {
+                    match res {
+                        Ok((n, _from)) => {
+                            let resp_bytes = &recv_buf[..n];
+                            active.download.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                            tun.connections.traffic.add_download(n as u64);
+                            if let Some(reply_pkt) = build_udp_ip_packet(dst_addr, src_addr, resp_bytes) {
+                                if !out_sink.send_one(reply_pkt).await {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        tun.connections.unregister(&active.id);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_inbound_packet<F: Fn() -> SmolInstant>(
     pkt: Vec<u8>,
+    handle_udp: bool,
     hijack: &DnsHijackMatcher,
     tun_v4: Option<Ipv4Addr>,
     tun_v6: Option<Ipv6Addr>,
     tunnel: &Arc<Tunnel>,
-    outbound_tx: &mpsc::Sender<Vec<u8>>,
+    tx_sink: &TunTxSink,
+    rx_pool: Option<&PacketPool>,
     device: &mut VirtualIpDevice,
     iface: &mut Interface,
     sockets: &mut SocketSet<'_>,
@@ -603,158 +1147,34 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
     now_smol: &F,
 ) {
     let Some(parsed) = parse_ip_packet(&pkt) else {
+        if let Some(p) = rx_pool {
+            p.recycle_one(pkt);
+        }
         return;
     };
-    // Drop multicast (mDNS/SSDP/LLMNR), broadcast, link-local, and unspecified packets immediately
-    // to prevent Windows TUN multicast amplification loops.
+    // Drop multicast (mDNS/SSDP/LLMNR), broadcast, link-local, loopback-src, and unspecified packets
     if is_unroutable_tun_src(parsed.src_ip) || is_multicast_or_broadcast(parsed.dst_ip) {
+        if let Some(p) = rx_pool {
+            p.recycle_one(pkt);
+        }
         return;
     }
 
     match parsed.proto {
-        // UDP fast-path
-        17 => {
-            if parsed.payload.len() < 8 {
-                return;
+        // UDP fast-path (handled inline in run_tun_stack compatibility mode)
+        17 if handle_udp => {
+            handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, tunnel, tx_sink, udp_nat);
+            if let Some(p) = rx_pool {
+                p.recycle_one(pkt);
             }
-            let src_port = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
-            let dst_port = u16::from_be_bytes([parsed.payload[2], parsed.payload[3]]);
-            let udp_len = u16::from_be_bytes([parsed.payload[4], parsed.payload[5]]) as usize;
-            if udp_len < 8 || parsed.payload.len() < udp_len {
-                return;
-            }
-            let mut data = parsed.payload[8..udp_len].to_vec();
-            let src_addr = SocketAddr::new(parsed.src_ip, src_port);
-            let dst_addr = SocketAddr::new(parsed.dst_ip, dst_port);
-
-            if hijack.matches_udp(dst_addr) {
-                let tun = tunnel.clone();
-                let out_tx = outbound_tx.clone();
-                tokio::spawn(async move {
-                    if let Ok(resp) = tun.dns.handle_dns_packet(&data).await {
-                        if let Some(reply_pkt) = build_udp_ip_packet(dst_addr, src_addr, &resp) {
-                            let _ = out_tx.send(reply_pkt).await;
-                        }
-                    }
-                });
-                return;
-            }
-
-            if is_tun_self_ip(parsed.dst_ip, tun_v4, tun_v6) {
-                return;
-            }
-
-            let key = (src_addr, dst_addr);
-            if let Some(entry) = udp_nat.get_mut(&key) {
-                entry.last_active = Instant::now();
-                match entry.tx.try_send(data) {
-                    Ok(()) => return,
-                    Err(mpsc::error::TrySendError::Full(_)) => return,
-                    Err(mpsc::error::TrySendError::Closed(returned)) => {
-                        data = returned;
-                        udp_nat.remove(&key);
-                    }
-                }
-            }
-
-            // Hard cap NAT table size with idle/LRU eviction so a burst can never exhaust memory or ports
-            if udp_nat.len() >= MAX_UDP_NAT_SESSIONS {
-                let now = Instant::now();
-                udp_nat.retain(|_, v| {
-                    !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(15)
-                });
-                if udp_nat.len() >= MAX_UDP_NAT_SESSIONS {
-                    if let Some(oldest_key) = udp_nat
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_active)
-                        .map(|(k, _)| *k)
-                    {
-                        udp_nat.remove(&oldest_key);
-                    }
-                }
-            }
-
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-            let _ = tx.try_send(data);
-            udp_nat.insert(
-                key,
-                UdpNatEntry {
-                    tx,
-                    last_active: Instant::now(),
-                },
-            );
-
-            let tun = tunnel.clone();
-            let out_tx = outbound_tx.clone();
-            tokio::spawn(async move {
-                let Some(first_pkt) = rx.recv().await else {
-                    return;
-                };
-                let mut meta = Metadata::from_target(
-                    Network::Udp,
-                    "tun",
-                    Some(src_addr),
-                    TargetAddr::Ip(dst_addr),
-                );
-
-                let Ok((dialed, active)) = tun.dial_udp_for_meta(&mut meta, Some(&first_pkt)).await
-                else {
-                    return;
-                };
-                let target = meta.target_addr();
-                let sock = dialed.conn;
-                if sock.send_to(&first_pkt, &target).await.is_err() {
-                    tun.connections.unregister(&active.id);
-                    return;
-                }
-                active
-                    .upload
-                    .fetch_add(first_pkt.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                tun.connections.traffic.add_upload(first_pkt.len() as u64);
-
-                let cancel = active.cancel.clone();
-                let cur_mtu = tun.tun_mtu.load(Ordering::Relaxed) as usize;
-                let udp_recv_buf_len = (cur_mtu + 256).clamp(16 * 1024, 65535);
-                let mut recv_buf = vec![0u8; udp_recv_buf_len];
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        res = tokio::time::timeout(Duration::from_secs(60), rx.recv()) => {
-                            match res {
-                                Ok(Some(pkt_data)) => {
-                                    active.upload.fetch_add(pkt_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                                    tun.connections.traffic.add_upload(pkt_data.len() as u64);
-                                    if sock.send_to(&pkt_data, &target).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                _ => break,
-                            }
-                        }
-                        res = sock.recv_from(&mut recv_buf) => {
-                            match res {
-                                Ok((n, _from)) => {
-                                    let resp_bytes = &recv_buf[..n];
-                                    active.download.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                                    tun.connections.traffic.add_download(n as u64);
-                                    if let Some(reply_pkt) = build_udp_ip_packet(dst_addr, src_addr, resp_bytes) {
-                                        if out_tx.send(reply_pkt).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                }
-                tun.connections.unregister(&active.id);
-            });
         }
 
         // TCP via smoltcp transparent stack
         6 => {
             if parsed.payload.len() < 20 {
+                if let Some(p) = rx_pool {
+                    p.recycle_one(pkt);
+                }
                 return;
             }
             let src_port = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
@@ -766,17 +1186,45 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
             let key = (src_addr, dst_addr);
 
             if is_tun_self_ip(parsed.dst_ip, tun_v4, tun_v6) && !hijack.matches_tcp(dst_addr) {
+                if let Some(p) = rx_pool {
+                    p.recycle_one(pkt);
+                }
                 return;
             }
 
+            // If a fresh SYN arrives for a 4-tuple whose previous smoltcp socket is already in
+            // TimeWait/Closed, reclaim the stale bridge immediately so rapid port reuse never stalls.
+            if is_syn_only {
+                if let Some(&old_handle) = active_tcp_keys.get(&key) {
+                    let old_state = sockets.get::<TcpSocket>(old_handle).state();
+                    if matches!(old_state, TcpState::TimeWait | TcpState::Closed) {
+                        if let Some(pos) = tcp_bridges.iter().position(|b| b.handle == old_handle) {
+                            let br = tcp_bridges.swap_remove(pos);
+                            let waker = br.tx_waker.lock().take();
+                            if let Some(w) = waker {
+                                w.wake();
+                            }
+                        }
+                        active_tcp_keys.remove(&key);
+                        sockets.remove(old_handle);
+                    }
+                }
+            }
+
+            let mut created_listener = false;
             if is_syn_only && !active_tcp_keys.contains_key(&key) {
                 if tcp_bridges.len() >= MAX_TCP_TUN_CONNECTIONS {
+                    if let Some(p) = rx_pool {
+                        p.recycle_one(pkt);
+                    }
                     return;
                 }
-                let rx_buf = TcpSocketBuffer::new(vec![0u8; TUN_TCP_RX_BUF_BYTES]);
-                let tx_buf = TcpSocketBuffer::new(vec![0u8; TUN_TCP_TX_BUF_BYTES]);
+                let (rx_bytes, tx_bytes) = choose_tcp_buf_sizes(tcp_bridges.len());
+                let rx_buf = TcpSocketBuffer::new(vec![0u8; rx_bytes]);
+                let tx_buf = TcpSocketBuffer::new(vec![0u8; tx_bytes]);
                 let mut sock = TcpSocket::new(rx_buf, tx_buf);
                 sock.set_nagle_enabled(false);
+                sock.set_ack_delay(None);
                 let listen_ip = match dst_addr.ip() {
                     IpAddr::V4(v4) => IpAddress::Ipv4(v4),
                     IpAddr::V6(v6) => IpAddress::Ipv6(v6),
@@ -829,17 +1277,26 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                             let _ = tun.handle_tcp_stream(Box::new(app_stream), meta).await;
                         }
                     });
+                    created_listener = true;
                 }
             }
 
-            // Feed this single packet and immediately poll smoltcp so a newly-created Listen socket
-            // locks onto `src_addr` (SynReceived) before any subsequent SYN to the same dst_addr arrives!
             device.rx_queue.push_back(pkt);
-            let _ = iface.poll(now_smol(), device, sockets);
-            drain_device_tx(device, outbound_tx);
+            // Only flush immediately when a brand-new Listen socket was created so it locks onto
+            // `src_addr` (SynReceived) before any subsequent SYN to the same dst_addr arrives.
+            // All established data/ACK/FIN packets batch into `rx_queue` for a single `pump_smoltcp`
+            // pass, cutting SocketSet scans by 10-30x under burst traffic!
+            if created_listener {
+                let _ = iface.poll(now_smol(), device, sockets);
+                drain_device_tx(device, tx_sink);
+            }
         }
 
-        _ => {}
+        _ => {
+            if let Some(p) = rx_pool {
+                p.recycle_one(pkt);
+            }
+        }
     }
 }
 
@@ -849,11 +1306,11 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
     sockets: &mut SocketSet<'_>,
     tcp_bridges: &mut Vec<TcpBridge>,
     active_tcp_keys: &mut HashMap<(SocketAddr, SocketAddr), SocketHandle>,
-    outbound_tx: &mpsc::Sender<Vec<u8>>,
+    tx_sink: &TunTxSink,
     now_smol: &F,
 ) {
     let mut any_activity = true;
-    for _ in 0..4 {
+    for _ in 0..8 {
         if !any_activity {
             break;
         }
@@ -870,14 +1327,14 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
                 if sock.can_recv() {
                     if let Some(ref tx) = br.to_app_tx {
                         if let Ok(permit) = tx.try_reserve() {
-                            let mut chunk = Vec::new();
+                            let mut chunk = Bytes::new();
                             let _ = sock.recv(|data| {
                                 let n = data.len().min(TUN_STREAM_CHUNK_BYTES);
-                                chunk.extend_from_slice(&data[..n]);
+                                chunk = Bytes::copy_from_slice(&data[..n]);
                                 (n, ())
                             });
                             if !chunk.is_empty() {
-                                permit.send(Bytes::from(chunk));
+                                permit.send(chunk);
                                 any_activity = true;
                             }
                         }
@@ -949,7 +1406,11 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
                 // Reclaim TimeWait quickly (local TUN needs no 60s MSL) and bound stuck FIN states
                 if matches!(
                     state,
-                    TcpState::TimeWait | TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck
+                    TcpState::TimeWait
+                        | TcpState::FinWait1
+                        | TcpState::FinWait2
+                        | TcpState::Closing
+                        | TcpState::LastAck
                 ) {
                     let since = *br.closing_since.get_or_insert_with(Instant::now);
                     let max_wait = if state == TcpState::TimeWait {
@@ -970,7 +1431,8 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
 
             if remove {
                 let br = tcp_bridges.swap_remove(i);
-                if let Some(w) = br.tx_waker.lock().take() {
+                let waker = br.tx_waker.lock().take();
+                if let Some(w) = waker {
                     w.wake();
                 }
                 active_tcp_keys.remove(&br.key);
@@ -982,13 +1444,32 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
         }
 
         let _ = iface.poll(now_smol(), device, sockets);
-        drain_device_tx(device, outbound_tx);
+        drain_device_tx(device, tx_sink);
     }
 }
 
-fn drain_device_tx(device: &mut VirtualIpDevice, outbound_tx: &mpsc::Sender<Vec<u8>>) {
-    while let Some(pkt) = device.tx_queue.pop_front() {
-        let _ = outbound_tx.try_send(pkt);
+fn drain_device_tx(device: &mut VirtualIpDevice, tx_sink: &TunTxSink) {
+    if device.tx_queue.is_empty() {
+        return;
+    }
+    match tx_sink {
+        TunTxSink::Channel(outbound_tx) => {
+            while let Some(pkt) = device.tx_queue.pop_front() {
+                let _ = outbound_tx.try_send(pkt);
+            }
+        }
+        #[cfg(windows)]
+        TunTxSink::Wintun(session) => {
+            session.send_packets_batch(&mut device.tx_queue, &mut device.tx_pool, LOCAL_TX_POOL_MAX);
+        }
+        #[cfg(windows)]
+        TunTxSink::WintunWeak(weak) => {
+            if let Some(session) = weak.upgrade() {
+                session.send_packets_batch(&mut device.tx_queue, &mut device.tx_pool, LOCAL_TX_POOL_MAX);
+            } else {
+                device.tx_queue.clear();
+            }
+        }
     }
 }
 

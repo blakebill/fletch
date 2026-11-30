@@ -34,7 +34,7 @@ pub async fn start_mixed_listener(
                 res = listener.accept() => {
                     match res {
                         Ok((stream, peer)) => {
-                            let _ = stream.set_nodelay(true);
+                            crate::common::stream::tune_tcp_stream(&stream);
                             let t = tunnel.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = handle_mixed_client(stream, peer, t).await {

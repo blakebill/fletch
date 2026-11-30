@@ -1,11 +1,26 @@
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
+
+/// Applies low-latency TCP options without pinning `SO_SNDBUF`/`SO_RCVBUF`
+/// (explicitly setting those on Windows disables TCP Receive Window Auto-Tuning and
+/// Dynamic Send Buffering, capping peak throughput by ~10%).
+#[inline]
+pub fn tune_tcp_socket(sock: &socket2::Socket) {
+    let _ = sock.set_nodelay(true);
+}
+
+#[inline]
+pub fn tune_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + ?Sized> AsyncStream for T {}
@@ -68,26 +83,33 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePaddedAtomicU64(AtomicU64);
+
 /// Global traffic byte counters used by `/traffic` and `/connections`.
+/// Upload and download counters sit on separate 64-byte cache lines to avoid cross-core false sharing.
 #[derive(Default)]
 pub struct TrafficCounters {
-    pub upload_total: AtomicU64,
-    pub download_total: AtomicU64,
+    upload_total: CachePaddedAtomicU64,
+    download_total: CachePaddedAtomicU64,
 }
 
 impl TrafficCounters {
+    #[inline]
     pub fn add_upload(&self, n: u64) {
-        self.upload_total.fetch_add(n, Ordering::Relaxed);
+        self.upload_total.0.fetch_add(n, Ordering::Relaxed);
     }
 
+    #[inline]
     pub fn add_download(&self, n: u64) {
-        self.download_total.fetch_add(n, Ordering::Relaxed);
+        self.download_total.0.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn totals(&self) -> (u64, u64) {
         (
-            self.upload_total.load(Ordering::Relaxed),
-            self.download_total.load(Ordering::Relaxed),
+            self.upload_total.0.load(Ordering::Relaxed),
+            self.download_total.0.load(Ordering::Relaxed),
         )
     }
 }
@@ -352,9 +374,222 @@ impl AsyncWrite for FirstByteObserveStream {
     }
 }
 
-pub const RELAY_BUFFER_BYTES: usize = 32 * 1024;
+pub const RELAY_INIT_BUFFER_BYTES: usize = 8 * 1024;
+pub const RELAY_MID_BUFFER_BYTES: usize = 32 * 1024 - 128;
+/// Leave 256 B headroom below 64 KiB so full AEAD/TLS-framed batches (SS-2022, VMess, TLS 1.3)
+/// fit inside a single 64 KiB OS socket buffer without splitting trailing auth tags across writes.
+pub const RELAY_BUFFER_BYTES: usize = 64 * 1024 - 256;
 
-/// Lock-free bidirectional TCP stream relay (32 KiB buffers) with half-close propagation and cancellation.
+const RELAY_GROW_MID_THRESHOLD: u64 = 16 * 1024;
+const RELAY_GROW_MAX_THRESHOLD: u64 = 128 * 1024;
+const RELAY_MAX_CHUNKS_PER_POLL: usize = 64;
+
+enum CopyStep {
+    Pending,
+    Yield,
+    Done(u64),
+}
+
+struct AdaptiveCopyBuf {
+    buf: Vec<u8>,
+    pos: usize,
+    cap: usize,
+    amt: u64,
+    read_done: bool,
+    need_flush: bool,
+}
+
+impl AdaptiveCopyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            cap: 0,
+            amt: 0,
+            read_done: false,
+            need_flush: false,
+        }
+    }
+
+    #[inline]
+    fn ensure_buf(&mut self) {
+        let target = if self.amt >= RELAY_GROW_MAX_THRESHOLD {
+            RELAY_BUFFER_BYTES
+        } else if self.amt >= RELAY_GROW_MID_THRESHOLD {
+            RELAY_MID_BUFFER_BYTES
+        } else {
+            RELAY_INIT_BUFFER_BYTES
+        };
+        if self.buf.len() < target {
+            self.buf = vec![0u8; target];
+        }
+    }
+
+    fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut reader: Pin<&mut R>,
+        mut writer: Pin<&mut W>,
+    ) -> Poll<io::Result<CopyStep>>
+    where
+        R: AsyncRead + ?Sized,
+        W: AsyncWrite + ?Sized,
+    {
+        let mut chunks = 0usize;
+        loop {
+            if self.pos == self.cap && !self.read_done {
+                if chunks >= RELAY_MAX_CHUNKS_PER_POLL {
+                    return Poll::Ready(Ok(CopyStep::Yield));
+                }
+                self.ensure_buf();
+                let mut read_buf = ReadBuf::new(&mut self.buf);
+                match reader.as_mut().poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            self.read_done = true;
+                        } else {
+                            self.pos = 0;
+                            self.cap = n;
+                            chunks += 1;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        if self.need_flush {
+                            match writer.as_mut().poll_flush(cx) {
+                                Poll::Ready(Ok(())) => self.need_flush = false,
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        }
+                        return Poll::Ready(Ok(CopyStep::Pending));
+                    }
+                }
+            }
+
+            while self.pos < self.cap {
+                let n = ready!(writer.as_mut().poll_write(cx, &self.buf[self.pos..self.cap]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into writer",
+                    )));
+                }
+                self.pos += n;
+                self.amt += n as u64;
+                self.need_flush = true;
+            }
+
+            if self.pos == self.cap && self.read_done {
+                if self.need_flush {
+                    ready!(writer.as_mut().poll_flush(cx))?;
+                    self.need_flush = false;
+                }
+                self.buf = Vec::new();
+                return Poll::Ready(Ok(CopyStep::Done(self.amt)));
+            }
+        }
+    }
+}
+
+enum TransferState {
+    Running(AdaptiveCopyBuf),
+    ShuttingDown(u64),
+    Done(u64),
+}
+
+fn poll_transfer<R, W>(
+    cx: &mut Context<'_>,
+    state: &mut TransferState,
+    mut reader: Pin<&mut R>,
+    mut writer: Pin<&mut W>,
+) -> io::Result<CopyStep>
+where
+    R: AsyncRead + ?Sized,
+    W: AsyncWrite + ?Sized,
+{
+    loop {
+        match state {
+            TransferState::Running(buf) => match buf.poll_copy(cx, reader.as_mut(), writer.as_mut()) {
+                Poll::Pending => return Ok(CopyStep::Pending),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(CopyStep::Pending)) => return Ok(CopyStep::Pending),
+                Poll::Ready(Ok(CopyStep::Yield)) => return Ok(CopyStep::Yield),
+                Poll::Ready(Ok(CopyStep::Done(amt))) => {
+                    *state = TransferState::ShuttingDown(amt);
+                }
+            },
+            TransferState::ShuttingDown(amt) => {
+                let amt = *amt;
+                match writer.as_mut().poll_shutdown(cx) {
+                    Poll::Pending => return Ok(CopyStep::Pending),
+                    Poll::Ready(Err(e)) => return Err(e),
+                    Poll::Ready(Ok(())) => {
+                        *state = TransferState::Done(amt);
+                        return Ok(CopyStep::Done(amt));
+                    }
+                }
+            }
+            TransferState::Done(amt) => return Ok(CopyStep::Done(*amt)),
+        }
+    }
+}
+
+struct BidirectionalRelay<'a, A, B> {
+    a: &'a mut A,
+    b: &'a mut B,
+    a_to_b: TransferState,
+    b_to_a: TransferState,
+}
+
+impl<'a, A, B> BidirectionalRelay<'a, A, B> {
+    fn new(a: &'a mut A, b: &'a mut B) -> Self {
+        Self {
+            a,
+            b,
+            a_to_b: TransferState::Running(AdaptiveCopyBuf::new()),
+            b_to_a: TransferState::Running(AdaptiveCopyBuf::new()),
+        }
+    }
+}
+
+impl<A, B> Future for BidirectionalRelay<'_, A, B>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    type Output = io::Result<(u64, u64)>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let ab = poll_transfer(
+            cx,
+            &mut this.a_to_b,
+            Pin::new(&mut *this.a),
+            Pin::new(&mut *this.b),
+        )?;
+        let ba = poll_transfer(
+            cx,
+            &mut this.b_to_a,
+            Pin::new(&mut *this.b),
+            Pin::new(&mut *this.a),
+        )?;
+
+        match (ab, ba) {
+            (CopyStep::Done(a_amt), CopyStep::Done(b_amt)) => Poll::Ready(Ok((a_amt, b_amt))),
+            (CopyStep::Yield, _) | (_, CopyStep::Yield) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            _ => Poll::Pending,
+        }
+    }
+}
+
+/// Lock-free adaptive bidirectional TCP stream relay (lazy 8 KiB -> 32 KiB -> 64 KiB buffers)
+/// with half-close propagation and cancellation.
 pub async fn relay_bidirectional<A, B>(
     mut client: A,
     mut remote: B,
@@ -367,11 +602,6 @@ where
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Ok((0, 0)),
-        res = tokio::io::copy_bidirectional_with_sizes(
-            &mut client,
-            &mut remote,
-            RELAY_BUFFER_BYTES,
-            RELAY_BUFFER_BYTES,
-        ) => res,
+        res = BidirectionalRelay::new(&mut client, &mut remote) => res,
     }
 }

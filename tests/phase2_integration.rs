@@ -756,6 +756,307 @@ rules:
     assert!(after.records.is_empty());
 }
 
+#[test]
+fn tun_defaults_to_userspace_stack_and_drops_loopback_and_nat_peer_packets() {
+    use fletch::config::TunConfig;
+    use fletch::inbound::tun::should_use_system_tcp;
+    use fletch::inbound::tun::stack::DnsHijackMatcher;
+    use fletch::inbound::tun::system_tcp::{SystemTcpAction, SystemTcpNat};
+
+    assert_eq!(TunConfig::default().stack, "gvisor");
+    assert!(!should_use_system_tcp(""));
+    assert!(!should_use_system_tcp("gvisor"));
+    assert!(!should_use_system_tcp("smoltcp"));
+    assert!(!should_use_system_tcp("mixed"));
+    assert!(should_use_system_tcp("system"));
+    assert!(should_use_system_tcp(" SYSTEM "));
+
+    let nat = SystemTcpNat::new(
+        Ipv4Addr::new(198, 18, 0, 1),
+        Ipv4Addr::new(198, 18, 0, 2),
+        45000,
+        None,
+        DnsHijackMatcher::from_config(&["tcp://any:53".to_string()]),
+    );
+
+    let make_syn = |src: [u8; 4], dst: [u8; 4]| {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&443u16.to_be_bytes());
+        p[32] = 5 << 4;
+        p[33] = 0x02; // SYN
+        p
+    };
+
+    // Loopback source or destination must never enter TUN NAT
+    let mut lo_src = make_syn([127, 0, 0, 1], [1, 1, 1, 1]);
+    assert_eq!(nat.process_packet(&mut lo_src), SystemTcpAction::Drop);
+    let mut lo_dst = make_syn([198, 18, 0, 1], [127, 0, 0, 1]);
+    assert_eq!(nat.process_packet(&mut lo_dst), SystemTcpAction::Drop);
+
+    // Stray packet sourcing from nat_v4 (198.18.0.2) must Drop to prevent self-looping
+    let mut nat_src = make_syn([198, 18, 0, 2], [1, 1, 1, 1]);
+    assert_eq!(nat.process_packet(&mut nat_src), SystemTcpAction::Drop);
+}
+
+#[tokio::test]
+async fn sharded_smoltcp_tcp_and_dedicated_udp_worker_roundtrip_and_packet_pool() {
+    use fletch::inbound::tun::stack::{
+        choose_tcp_buf_sizes, classify_tun_packet, run_tcp_shard, run_udp_worker, PacketPool,
+        TunPacketRoute, TunTxSink,
+    };
+
+    // 1. Verify adaptive buffer sizing tiers
+    assert_eq!(choose_tcp_buf_sizes(0), (128 * 1024, 256 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(31), (128 * 1024, 256 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(64), (64 * 1024, 128 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(200), (32 * 1024, 64 * 1024));
+
+    // 2. Verify PacketPool bounded batch recycling
+    let pool = PacketPool::new(4);
+    let mut seed = vec![
+        Vec::with_capacity(2048),
+        Vec::with_capacity(2048),
+        Vec::with_capacity(2048),
+        Vec::with_capacity(2048),
+        Vec::with_capacity(2048),
+        Vec::with_capacity(32_768), // oversized, must not be retained
+    ];
+    pool.push_batch(&mut seed);
+    let mut popped = Vec::new();
+    pool.pop_batch(&mut popped, 8);
+    assert_eq!(popped.len(), 4);
+
+    // 3. Verify deterministic 4-tuple sharding + UDP classification
+    let make_tcp_hdr = |src_port: u16, dst_port: u16| {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&[198, 18, 0, 1]);
+        p[16..20].copy_from_slice(&[198, 18, 0, 50]);
+        p[20..22].copy_from_slice(&src_port.to_be_bytes());
+        p[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        p
+    };
+    let r1 = classify_tun_packet(&make_tcp_hdr(50001, 443), 4);
+    let r1_again = classify_tun_packet(&make_tcp_hdr(50001, 443), 4);
+    assert_eq!(r1, r1_again);
+    assert!(matches!(r1, TunPacketRoute::Tcp(idx) if idx < 4));
+
+    let mut seen_shards = std::collections::HashSet::new();
+    for sp in 50000u16..50064 {
+        if let TunPacketRoute::Tcp(idx) = classify_tun_packet(&make_tcp_hdr(sp, 443), 4) {
+            seen_shards.insert(idx);
+        }
+    }
+    assert_eq!(seen_shards.len(), 4, "expected 4-tuple hash to spread flows across all 4 shards");
+
+    let udp_probe = build_udp_ip_packet(
+        "198.18.0.1:53000".parse().unwrap(),
+        "198.18.0.2:53".parse().unwrap(),
+        b"ping",
+    )
+    .unwrap();
+    assert_eq!(classify_tun_packet(&udp_probe, 4), TunPacketRoute::Udp);
+    assert_eq!(classify_tun_packet(&[], 4), TunPacketRoute::Drop);
+
+    // 4. Live end-to-end test: 4 parallel `run_tcp_shard` workers + 1 dedicated `run_udp_worker`
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = tcp_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+hosts:
+  shard-target.example: 127.0.0.1
+tun:
+  enable: true
+  stack: gvisor
+  mtu: 1500
+  inet4-address:
+    - 198.18.0.1/30
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+rules:
+  - DOMAIN,shard-target.example,DIRECT
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg.clone(), tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let rx_pool = std::sync::Arc::new(PacketPool::new(256));
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let tx_sink = TunTxSink::Channel(out_tx);
+
+    let mut tcp_txs = Vec::new();
+    for _ in 0..4 {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
+        tcp_txs.push(tx);
+        tokio::spawn(run_tcp_shard(
+            cfg.tun.clone(),
+            tunnel.clone(),
+            rx,
+            tx_sink.clone(),
+            rx_pool.clone(),
+            shutdown.clone(),
+        ));
+    }
+    let (udp_tx, udp_rx) = mpsc::channel::<Vec<u8>>(512);
+    tokio::spawn(run_udp_worker(
+        cfg.tun.clone(),
+        tunnel.clone(),
+        udp_rx,
+        tx_sink.clone(),
+        rx_pool.clone(),
+        shutdown.clone(),
+    ));
+
+    // A) Dedicated UDP DNS hijack -> returns Fake-IP immediately
+    let client_ip = Ipv4Addr::new(198, 18, 0, 1);
+    let mut dns_req = Message::new();
+    dns_req.set_id(0x1337);
+    dns_req.set_recursion_desired(true);
+    dns_req.add_query(Query::query(
+        Name::from_str("shard-target.example.").unwrap(),
+        RecordType::A,
+    ));
+    let dns_query = dns_req.to_vec().unwrap();
+    let dns_pkt = build_udp_ip_packet(
+        SocketAddr::new(IpAddr::V4(client_ip), 54300),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 53),
+        &dns_query,
+    )
+    .unwrap();
+    udp_tx.send(dns_pkt).await.unwrap();
+    let dns_reply_pkt = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let parsed_dns = parse_ip_packet(&dns_reply_pkt).unwrap();
+    assert_eq!(parsed_dns.proto, 17);
+    let dns_msg = Message::from_vec(&parsed_dns.payload[8..]).unwrap();
+    let fake_ip = dns_msg
+        .answers()
+        .iter()
+        .find_map(|r| match r.data() {
+            Some(RData::A(a)) => Some(a.0),
+            _ => None,
+        })
+        .expect("expected Fake-IP A answer from dedicated UDP worker");
+
+    // B) 4 concurrent TCP connections hitting sharded smoltcp workers simultaneously
+    let mut client_dev = TestClientDevice {
+        rx: VecDeque::new(),
+        tx: VecDeque::new(),
+    };
+    let mut c_cfg = SmolConfig::new(HardwareAddress::Ip);
+    c_cfg.random_seed = 0x54a7_d001;
+    let start = Instant::now();
+    let now_smol = || SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+    let mut client_iface = Interface::new(c_cfg, &mut client_dev, now_smol());
+    client_iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 30)).unwrap();
+    });
+    client_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 2))
+        .unwrap();
+
+    let mut client_sockets = SocketSet::new(Vec::new());
+    let mut handles = Vec::new();
+    let payloads: Vec<Vec<u8>> = (0..4)
+        .map(|i| vec![b'A' + (i as u8); 32 * 1024])
+        .collect();
+    let mut sent = [0usize; 4];
+    let mut recvd: Vec<Vec<u8>> = vec![Vec::new(); 4];
+    let fo = fake_ip.octets();
+    for i in 0..4u16 {
+        let mut s = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+            TcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        s.set_nagle_enabled(false);
+        s.set_ack_delay(None);
+        s.connect(
+            client_iface.context(),
+            (IpAddress::v4(fo[0], fo[1], fo[2], fo[3]), target_port),
+            55000 + i,
+        )
+        .unwrap();
+        handles.push(client_sockets.add(s));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && recvd.iter().enumerate().any(|(i, r)| r.len() < payloads[i].len())
+    {
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        for (i, &h) in handles.iter().enumerate() {
+            let s = client_sockets.get_mut::<TcpSocket>(h);
+            if s.can_send() && sent[i] < payloads[i].len() {
+                if let Ok(n) = s.send_slice(&payloads[i][sent[i]..]) {
+                    sent[i] += n;
+                }
+            }
+            if s.can_recv() {
+                let _ = s.recv(|d| {
+                    recvd[i].extend_from_slice(d);
+                    (d.len(), ())
+                });
+            }
+        }
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        while let Some(out_pkt) = client_dev.tx.pop_front() {
+            match classify_tun_packet(&out_pkt, 4) {
+                TunPacketRoute::Tcp(idx) => tcp_txs[idx].send(out_pkt).await.unwrap(),
+                TunPacketRoute::Udp => udp_tx.send(out_pkt).await.unwrap(),
+                TunPacketRoute::Drop => {}
+            }
+        }
+        if let Ok(Some(in_pkt)) = tokio::time::timeout(Duration::from_millis(5), out_rx.recv()).await
+        {
+            client_dev.rx.push_back(in_pkt);
+            while let Ok(more) = out_rx.try_recv() {
+                client_dev.rx.push_back(more);
+            }
+        }
+    }
+
+    for i in 0..4 {
+        assert_eq!(recvd[i].len(), payloads[i].len(), "sharded TCP stream {i} incomplete");
+        assert_eq!(recvd[i], payloads[i], "sharded TCP stream {i} payload mismatch");
+    }
+
+    shutdown.cancel();
+}
+
 async fn http_get_json(addr: SocketAddr, path: &str) -> serde_json::Value {
     for attempt in 0..3 {
         let mut s = TcpStream::connect(addr).await.unwrap();

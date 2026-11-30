@@ -6,16 +6,18 @@ use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRe
 use crate::transport::tcp::dial_proxy_tcp;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
 use aes::{Aes128, Aes256};
-use aes_gcm::aead::{Aead, AeadInPlace};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce, Tag as GcmTag};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use base64::Engine;
-use bytes::{BufMut, BytesMut};
-use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305, XNonce};
+use bytes::{Buf, BufMut, BytesMut};
+use chacha20poly1305::aead::{Aead, AeadInPlace};
+use chacha20poly1305::{Tag as XTag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use md5::{Digest, Md5};
 use rand::RngCore;
+use ring::aead::{
+    Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+};
 use sha1::Sha1;
 use std::io;
 use std::net::SocketAddr;
@@ -29,7 +31,14 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tokio_util::io::poll_read_buf;
 
-const MAX_CHUNK_SIZE: usize = 0x3fff;
+const MAX_CHUNK_SIZE_CLASSIC: usize = 0x3fff;
+/// SIP022 Shadowsocks-2022 supports 16-bit chunk lengths; 32,640 B divides RELAY_BUFFER_BYTES
+/// (65,280 B) evenly into 2 chunks whose total ciphertext+tags (65,348 B) fits inside one 64 KiB
+/// OS socket send buffer without splitting trailing AEAD tags across TCP writes.
+const MAX_CHUNK_SIZE_2022: usize = 32_640;
+const WRITE_BATCH_SIZE: usize = 64 * 1024 - 256;
+const MIN_READ_RESERVE_SIZE: usize = 16 * 1024;
+const MAX_READ_RESERVE_SIZE: usize = 64 * 1024;
 const TAG_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,69 +86,74 @@ impl SsCipherKind {
     }
 }
 
-enum AeadBox {
-    Aes128(Aes128Gcm),
-    Aes256(Aes256Gcm),
-    ChaCha(ChaCha20Poly1305),
+/// Hardware-accelerated AEAD backed by BoringSSL/`ring` assembly (AES-NI + PCLMULQDQ / AVX2).
+struct AeadBox {
+    key: LessSafeKey,
 }
 
 impl AeadBox {
     fn new(kind: SsCipherKind, key: &[u8]) -> Result<Self> {
-        match kind {
-            SsCipherKind::Aes128Gcm | SsCipherKind::Ss2022Aes128Gcm => {
-                Ok(Self::Aes128(Aes128Gcm::new_from_slice(key)?))
-            }
-            SsCipherKind::Aes256Gcm | SsCipherKind::Ss2022Aes256Gcm => {
-                Ok(Self::Aes256(Aes256Gcm::new_from_slice(key)?))
-            }
+        let alg = match kind {
+            SsCipherKind::Aes128Gcm | SsCipherKind::Ss2022Aes128Gcm => &AES_128_GCM,
+            SsCipherKind::Aes256Gcm | SsCipherKind::Ss2022Aes256Gcm => &AES_256_GCM,
             SsCipherKind::ChaCha20Poly1305 | SsCipherKind::Ss2022ChaCha20Poly1305 => {
-                Ok(Self::ChaCha(ChaCha20Poly1305::new_from_slice(key)?))
+                &CHACHA20_POLY1305
             }
-        }
+        };
+        let unbound = UnboundKey::new(alg, key).map_err(|_| anyhow!("invalid AEAD key length"))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+        })
     }
 
+    #[inline]
     fn encrypt_in_place_append(
         &self,
         nonce: &[u8; 12],
         buf: &mut BytesMut,
         plain_offset: usize,
     ) -> Result<()> {
-        let n = GcmNonce::from_slice(nonce);
-        let tag = match self {
-            Self::Aes128(c) => c.encrypt_in_place_detached(n, b"", &mut buf[plain_offset..]),
-            Self::Aes256(c) => c.encrypt_in_place_detached(n, b"", &mut buf[plain_offset..]),
-            Self::ChaCha(c) => c.encrypt_in_place_detached(n, b"", &mut buf[plain_offset..]),
-        }
-        .map_err(|_| anyhow!("AEAD encrypt failed"))?;
-        buf.extend_from_slice(tag.as_slice());
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut buf[plain_offset..],
+            )
+            .map_err(|_| anyhow!("AEAD encrypt failed"))?;
+        buf.extend_from_slice(tag.as_ref());
         Ok(())
     }
 
+    #[inline]
     fn decrypt_in_place<'a>(&self, nonce: &[u8; 12], chunk: &'a mut [u8]) -> Result<&'a [u8]> {
         if chunk.len() < TAG_LEN {
             bail!("AEAD chunk shorter than tag");
         }
-        let ct_len = chunk.len() - TAG_LEN;
-        let (ct, tag_slice) = chunk.split_at_mut(ct_len);
-        let n = GcmNonce::from_slice(nonce);
-        let tag = GcmTag::from_slice(tag_slice);
-        match self {
-            Self::Aes128(c) => c.decrypt_in_place_detached(n, b"", ct, tag),
-            Self::Aes256(c) => c.decrypt_in_place_detached(n, b"", ct, tag),
-            Self::ChaCha(c) => c.decrypt_in_place_detached(n, b"", ct, tag),
-        }
-        .map_err(|_| anyhow!("AEAD decrypt failed"))?;
-        Ok(&chunk[..ct_len])
+        let plain = self
+            .key
+            .open_in_place(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                chunk,
+            )
+            .map_err(|_| anyhow!("AEAD decrypt failed"))?;
+        Ok(plain)
     }
 
     fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let n = GcmNonce::from_slice(nonce);
-        match self {
-            Self::Aes128(c) => c.encrypt(n, plaintext),
-            Self::Aes256(c) => c.encrypt(n, plaintext),
-            Self::ChaCha(c) => c.encrypt(n, plaintext),
-        }
-        .map_err(|_| anyhow!("AEAD encrypt failed"))
+        let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut out,
+            )
+            .map_err(|_| anyhow!("AEAD encrypt failed"))?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(out)
     }
 }
 
@@ -254,14 +268,14 @@ impl ShadowsocksStream {
             enc_cipher: None,
             enc_nonce: [0u8; 12],
             enc_salt: Vec::new(),
-            write_buf: BytesMut::with_capacity(8192),
+            write_buf: BytesMut::new(),
             header_sent: false,
             header_flush_by_read: false,
             dec_cipher: None,
             dec_nonce: [0u8; 12],
             dec_header_done: !kind.is_2022(),
-            raw_in: BytesMut::with_capacity(8192),
-            plain_in: BytesMut::with_capacity(8192),
+            raw_in: BytesMut::new(),
+            plain_in: BytesMut::new(),
             pending_chunk_len: None,
         }
     }
@@ -320,7 +334,7 @@ impl ShadowsocksStream {
                 .write_socks5(&mut first)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             first.extend_from_slice(initial_payload);
-            Self::seal_chunk_into(&cipher, &mut self.enc_nonce, &first, &mut self.write_buf)?;
+            Self::seal_chunk_into(self.kind, &cipher, &mut self.enc_nonce, &first, &mut self.write_buf)?;
         }
 
         self.enc_cipher = Some(cipher);
@@ -329,13 +343,25 @@ impl ShadowsocksStream {
     }
 
     fn seal_chunk_into(
+        kind: SsCipherKind,
         cipher: &AeadBox,
         nonce: &mut [u8; 12],
         plaintext: &[u8],
         out: &mut BytesMut,
     ) -> io::Result<()> {
-        for chunk in plaintext.chunks(MAX_CHUNK_SIZE) {
-            out.reserve(2 + TAG_LEN + chunk.len() + TAG_LEN);
+        if plaintext.is_empty() {
+            return Ok(());
+        }
+        let max_chunk = if kind.is_2022() {
+            MAX_CHUNK_SIZE_2022
+        } else {
+            MAX_CHUNK_SIZE_CLASSIC
+        };
+        // Balanced split avoids emitting tiny trailing runt chunks (e.g. a 4-byte chunk after 4x16383).
+        let n_chunks = (plaintext.len() + max_chunk - 1) / max_chunk;
+        let target_chunk = (plaintext.len() + n_chunks - 1) / n_chunks;
+        out.reserve(plaintext.len() + n_chunks * (2 + TAG_LEN + TAG_LEN));
+        for chunk in plaintext.chunks(target_chunk) {
             let len_off = out.len();
             out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
             cipher
@@ -353,21 +379,20 @@ impl ShadowsocksStream {
         Ok(())
     }
 
-    fn process_incoming(&mut self) -> io::Result<()> {
+    fn process_incoming_into(&mut self, dst: &mut ReadBuf<'_>, initial_filled: usize) -> io::Result<()> {
         let salt_len = self.kind.salt_len();
         if self.dec_cipher.is_none() {
             if self.raw_in.len() < salt_len {
                 return Ok(());
             }
-            let salt = self.raw_in.split_to(salt_len);
-            let subkey = derive_subkey(self.kind, &self.master_key, &salt)
+            let subkey = derive_subkey(self.kind, &self.master_key, &self.raw_in[..salt_len])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            self.raw_in.advance(salt_len);
             let cipher = AeadBox::new(self.kind, &subkey[..self.kind.key_len()])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             self.dec_cipher = Some(cipher);
         }
 
-        let cipher = self.dec_cipher.as_ref().unwrap();
         if !self.dec_header_done {
             // SS2022 server response fixed header: type(1) + ts(8) + req_salt(salt_len) + init_len(2) + tag(16)
             let fixed_plain_len = 1 + 8 + salt_len + 2;
@@ -375,48 +400,66 @@ impl ShadowsocksStream {
             if self.raw_in.len() < fixed_enc_len {
                 return Ok(());
             }
-            let mut enc_fixed = self.raw_in.split_to(fixed_enc_len);
+            let cipher = self.dec_cipher.as_ref().unwrap();
             let plain = cipher
-                .decrypt_in_place(&self.dec_nonce, &mut enc_fixed)
+                .decrypt_in_place(&self.dec_nonce, &mut self.raw_in[..fixed_enc_len])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             inc_nonce_le(&mut self.dec_nonce);
-            if plain[0] != 0x01 {
+            let hdr_type = plain[0];
+            let init_len =
+                u16::from_be_bytes([plain[fixed_plain_len - 2], plain[fixed_plain_len - 1]])
+                    as usize;
+            self.raw_in.advance(fixed_enc_len);
+            if hdr_type != 0x01 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid SS2022 response header type",
                 ));
             }
-            let init_len =
-                u16::from_be_bytes([plain[fixed_plain_len - 2], plain[fixed_plain_len - 1]])
-                    as usize;
             self.dec_header_done = true;
             if init_len > 0 {
                 self.pending_chunk_len = Some(init_len);
             }
         }
 
-        loop {
+        while dst.remaining() > 0 {
             if let Some(chunk_len) = self.pending_chunk_len {
-                if self.raw_in.len() < chunk_len + TAG_LEN {
+                // Avoid spilling a full chunk into `plain_in` when we already delivered data to `dst`;
+                // leave the ciphertext chunk in `raw_in` so the next `poll_read` decrypts directly into `dst`.
+                if chunk_len > dst.remaining() && dst.filled().len() > initial_filled {
                     break;
                 }
-                let mut enc_body = self.raw_in.split_to(chunk_len + TAG_LEN);
+                let need = chunk_len + TAG_LEN;
+                if self.raw_in.len() < need {
+                    break;
+                }
+                let cipher = self.dec_cipher.as_ref().unwrap();
                 let plain = cipher
-                    .decrypt_in_place(&self.dec_nonce, &mut enc_body)
+                    .decrypt_in_place(&self.dec_nonce, &mut self.raw_in[..need])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 inc_nonce_le(&mut self.dec_nonce);
-                self.plain_in.extend_from_slice(plain);
+                // Copy directly into caller's ReadBuf (zero intermediate plain_in copy on hot path)
+                let direct = plain.len().min(dst.remaining());
+                if direct > 0 {
+                    dst.put_slice(&plain[..direct]);
+                }
+                if plain.len() > direct {
+                    self.plain_in.extend_from_slice(&plain[direct..]);
+                }
+                self.raw_in.advance(need);
                 self.pending_chunk_len = None;
             } else {
-                if self.raw_in.len() < 2 + TAG_LEN {
+                let need = 2 + TAG_LEN;
+                if self.raw_in.len() < need {
                     break;
                 }
-                let mut enc_len = self.raw_in.split_to(2 + TAG_LEN);
+                let cipher = self.dec_cipher.as_ref().unwrap();
                 let plain_len = cipher
-                    .decrypt_in_place(&self.dec_nonce, &mut enc_len)
+                    .decrypt_in_place(&self.dec_nonce, &mut self.raw_in[..need])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 inc_nonce_le(&mut self.dec_nonce);
                 let raw_len = u16::from_be_bytes([plain_len[0], plain_len[1]]);
+                self.raw_in.advance(need);
                 // Classic Shadowsocks AEAD caps chunk length to 14 bits (0x3fff), whereas SIP022
                 // Shadowsocks-2022 uses full 16-bit chunk lengths (e.g. 0x4000 / 0x8000).
                 let len = if self.kind.is_2022() {
@@ -439,7 +482,7 @@ impl ShadowsocksStream {
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"))
                 }
                 Poll::Ready(Ok(n)) => {
-                    let _ = self.write_buf.split_to(n);
+                    self.write_buf.advance(n);
                 }
             }
         }
@@ -458,9 +501,17 @@ impl AsyncRead for ShadowsocksStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let initial_filled = buf.filled().len();
         if !this.plain_in.is_empty() {
             let n = this.plain_in.len().min(buf.remaining());
-            buf.put_slice(&this.plain_in.split_to(n));
+            buf.put_slice(&this.plain_in[..n]);
+            this.plain_in.advance(n);
+            if buf.remaining() > 0 && !this.raw_in.is_empty() {
+                this.process_incoming_into(buf, initial_filled)?;
+            }
             return Poll::Ready(Ok(()));
         }
 
@@ -477,17 +528,30 @@ impl AsyncRead for ShadowsocksStream {
             }
         }
 
+        if !this.raw_in.is_empty() {
+            this.process_incoming_into(buf, initial_filled)?;
+            if buf.filled().len() > initial_filled {
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        let target_reserve = buf
+            .remaining()
+            .clamp(MIN_READ_RESERVE_SIZE, MAX_READ_RESERVE_SIZE);
         loop {
-            this.raw_in.reserve(16 * 1024);
+            let need = this
+                .pending_chunk_len
+                .map(|l| (l + TAG_LEN).saturating_sub(this.raw_in.len()))
+                .unwrap_or(0)
+                .max(target_reserve);
+            this.raw_in.reserve(need);
             match poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw_in) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(_)) => {
-                    this.process_incoming()?;
-                    if !this.plain_in.is_empty() {
-                        let n = this.plain_in.len().min(buf.remaining());
-                        buf.put_slice(&this.plain_in.split_to(n));
+                    this.process_incoming_into(buf, initial_filled)?;
+                    if buf.filled().len() > initial_filled {
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -515,13 +579,14 @@ impl AsyncWrite for ShadowsocksStream {
                     )))
                 }
                 Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
+                    this.write_buf.advance(n);
                 }
             }
         }
 
         if !this.header_sent {
-            let take = buf.len().min(MAX_CHUNK_SIZE);
+            // Keep SS2022 initial variable header bounded to <= 16 KiB (addr + pad + initial payload <= u16::MAX)
+            let take = buf.len().min(MAX_CHUNK_SIZE_CLASSIC);
             this.init_write_header(&buf[..take])?;
             while !this.write_buf.is_empty() {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
@@ -529,7 +594,7 @@ impl AsyncWrite for ShadowsocksStream {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(0)) => break,
                     Poll::Ready(Ok(n)) => {
-                        let _ = this.write_buf.split_to(n);
+                        this.write_buf.advance(n);
                     }
                 }
             }
@@ -539,10 +604,12 @@ impl AsyncWrite for ShadowsocksStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = buf.len().min(MAX_CHUNK_SIZE);
+        // Batch up to 256 KiB of sealed chunks into one contiguous write_buf so bulk writes
+        // flush into the 512 KiB socket buffer in a single syscall with balanced chunk sizing.
+        let take = buf.len().min(WRITE_BATCH_SIZE);
         let cipher = this.enc_cipher.as_ref().unwrap();
         let mut nonce = this.enc_nonce;
-        Self::seal_chunk_into(cipher, &mut nonce, &buf[..take], &mut this.write_buf)?;
+        Self::seal_chunk_into(this.kind, cipher, &mut nonce, &buf[..take], &mut this.write_buf)?;
         this.enc_nonce = nonce;
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
@@ -550,7 +617,7 @@ impl AsyncWrite for ShadowsocksStream {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => break,
                 Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
+                    this.write_buf.advance(n);
                 }
             }
         }
@@ -573,7 +640,7 @@ impl AsyncWrite for ShadowsocksStream {
                     )))
                 }
                 Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
+                    this.write_buf.advance(n);
                 }
             }
         }
@@ -701,7 +768,7 @@ impl SsUdpRelay {
                 let (ct, tag_slice) = pkt[24..].split_at_mut(ct_len);
                 let cipher = XChaCha20Poly1305::new_from_slice(&self.master_key)?;
                 cipher
-                    .decrypt_in_place_detached(&nonce, b"", ct, GcmTag::from_slice(tag_slice))
+                    .decrypt_in_place_detached(&nonce, b"", ct, XTag::from_slice(tag_slice))
                     .map_err(|_| anyhow!("SS2022 XChaCha UDP decrypt failed"))?;
                 if ct.len() < 16 {
                     bail!("truncated SS2022 UDP header");
