@@ -1,0 +1,87 @@
+name: Build & Release Fletch
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release-windows:
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}".Trim() } else { "${{ github.ref_name }}".Trim() }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Release tag must match vX.Y.Z (got '$tag')."
+          }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_name=fletch-windows-amd64-v$ver.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build fletch.exe (release)
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo build --release --locked --target x86_64-pc-windows-msvc
+          } else {
+            cargo build --release --target x86_64-pc-windows-msvc
+          }
+          $exe = "target/x86_64-pc-windows-msvc/release/fletch.exe"
+          if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
+          & $exe --version
+
+      - name: Package zip and SHA256SUMS
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $stage = "dist/stage"
+          $outDir = "dist/release"
+          New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/fletch.exe" (Join-Path $stage "fletch.exe") -Force
+          foreach ($extra in @("LICENSE", "LICENSE.txt", "README.md")) {
+            if (Test-Path $extra) { Copy-Item $extra $stage -Force }
+          }
+          $zipPath = Join-Path $outDir "${{ steps.meta.outputs.zip_name }}"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ steps.meta.outputs.zip_name }}" | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+          Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/release/${{ steps.meta.outputs.zip_name }}
+            dist/release/SHA256SUMS.txt
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
