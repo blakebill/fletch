@@ -114,29 +114,41 @@ impl TrafficCounters {
     }
 }
 
+/// Per-connection atomic traffic counters and cancellation handle bundled into a single `Arc`.
+pub struct ConnCounters {
+    pub upload: AtomicU64,
+    pub download: AtomicU64,
+    pub cancel: CancellationToken,
+}
+
+impl ConnCounters {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            upload: AtomicU64::new(0),
+            download: AtomicU64::new(0),
+            cancel: CancellationToken::new(),
+        }
+    }
+}
+
 /// Wraps an outbound stream to track per-connection and global byte counts and support forced cancellation.
 pub struct TrackedStream {
     inner: BoxedStream,
-    conn_up: Arc<AtomicU64>,
-    conn_down: Arc<AtomicU64>,
+    conn: Arc<ConnCounters>,
     global: Arc<TrafficCounters>,
-    cancel: CancellationToken,
 }
 
 impl TrackedStream {
     pub fn new(
         inner: BoxedStream,
-        conn_up: Arc<AtomicU64>,
-        conn_down: Arc<AtomicU64>,
+        conn: Arc<ConnCounters>,
         global: Arc<TrafficCounters>,
-        cancel: CancellationToken,
     ) -> Self {
         Self {
             inner,
-            conn_up,
-            conn_down,
+            conn,
             global,
-            cancel,
         }
     }
 }
@@ -147,7 +159,7 @@ impl AsyncRead for TrackedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.cancel.is_cancelled() {
+        if self.conn.cancel.is_cancelled() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "connection closed by controller",
@@ -158,7 +170,7 @@ impl AsyncRead for TrackedStream {
             Poll::Ready(Ok(())) => {
                 let delta = (buf.filled().len() - before) as u64;
                 if delta > 0 {
-                    self.conn_down.fetch_add(delta, Ordering::Relaxed);
+                    self.conn.download.fetch_add(delta, Ordering::Relaxed);
                     self.global.add_download(delta);
                 }
                 Poll::Ready(Ok(()))
@@ -174,7 +186,7 @@ impl AsyncWrite for TrackedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.cancel.is_cancelled() {
+        if self.conn.cancel.is_cancelled() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "connection closed by controller",
@@ -184,7 +196,7 @@ impl AsyncWrite for TrackedStream {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
                     let delta = n as u64;
-                    self.conn_up.fetch_add(delta, Ordering::Relaxed);
+                    self.conn.upload.fetch_add(delta, Ordering::Relaxed);
                     self.global.add_upload(delta);
                 }
                 Poll::Ready(Ok(n))

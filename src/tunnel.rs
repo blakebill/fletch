@@ -1,6 +1,6 @@
 use crate::common::process_win::find_process_for_socket;
 use crate::common::stream::{
-    relay_bidirectional, BoxedStream, PrefixedStream, TrackedStream, TrafficCounters,
+    relay_bidirectional, BoxedStream, ConnCounters, PrefixedStream, TrackedStream, TrafficCounters,
 };
 use crate::common::{Metadata, Network, TargetAddr};
 use crate::config::RawConfig;
@@ -23,14 +23,12 @@ use parking_lot::RwLock;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelMode {
@@ -98,36 +96,59 @@ pub struct ConnectionsSnapshotJson {
     pub connections: Vec<ConnectionItemJson>,
 }
 
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct ActiveConnection {
-    pub id: String,
-    pub start: String,
-    pub upload: Arc<AtomicU64>,
-    pub download: Arc<AtomicU64>,
+    pub id: u64,
+    started_at: SystemTime,
+    pub stats: Arc<ConnCounters>,
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
-    pub metadata: ConnectionMetadataJson,
-    pub cancel: CancellationToken,
+    host: String,
+    dst_ip: Option<IpAddr>,
+    dst_port: u16,
+    network: Network,
+    inbound_type: String,
+    src_addr: Option<SocketAddr>,
+    process_name: Option<String>,
+    process_path: Option<String>,
 }
 
 impl ActiveConnection {
     pub fn to_json(&self) -> ConnectionItemJson {
+        let (source_ip, source_port) = self
+            .src_addr
+            .map(|sa| (sa.ip().to_string(), sa.port().to_string()))
+            .unwrap_or_default();
+        let destination_ip = self.dst_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        let start = chrono::DateTime::<chrono::Utc>::from(self.started_at).to_rfc3339();
         ConnectionItemJson {
-            id: self.id.clone(),
-            start: self.start.clone(),
-            upload: self.upload.load(Ordering::Relaxed),
-            download: self.download.load(Ordering::Relaxed),
+            id: self.id.to_string(),
+            start,
+            upload: self.stats.upload.load(Ordering::Relaxed),
+            download: self.stats.download.load(Ordering::Relaxed),
             rule: self.rule.clone(),
             rule_payload: self.rule_payload.clone(),
             chains: self.chains.clone(),
-            metadata: self.metadata.clone(),
+            metadata: ConnectionMetadataJson {
+                host: self.host.clone(),
+                destination_ip,
+                destination_port: self.dst_port.to_string(),
+                network: self.network.as_str().to_string(),
+                inbound_type: self.inbound_type.clone(),
+                source_ip,
+                source_port,
+                process: self.process_name.clone().unwrap_or_default(),
+                process_path: self.process_path.clone().unwrap_or_default(),
+            },
         }
     }
 }
 
 pub struct ConnectionManager {
     pub traffic: Arc<TrafficCounters>,
-    conns: DashMap<String, Arc<ActiveConnection>>,
+    conns: DashMap<u64, Arc<ActiveConnection>>,
 }
 
 impl ConnectionManager {
@@ -145,43 +166,37 @@ impl ConnectionManager {
         rule_payload: String,
         chains: Vec<String>,
     ) -> Arc<ActiveConnection> {
-        let id = Uuid::new_v4().to_string();
-        let (source_ip, source_port) = meta
-            .src_addr
-            .map(|sa| (sa.ip().to_string(), sa.port().to_string()))
-            .unwrap_or_default();
+        let id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let conn = Arc::new(ActiveConnection {
-            id: id.clone(),
-            start: chrono::Utc::now().to_rfc3339(),
-            upload: Arc::new(AtomicU64::new(0)),
-            download: Arc::new(AtomicU64::new(0)),
+            id,
+            started_at: SystemTime::now(),
+            stats: Arc::new(ConnCounters::new()),
             rule,
             rule_payload,
             chains,
-            metadata: ConnectionMetadataJson {
-                host: meta.effective_host().to_string(),
-                destination_ip: meta.destination_ip_string(),
-                destination_port: meta.dst_port.to_string(),
-                network: meta.network.as_str().to_string(),
-                inbound_type: meta.inbound_type.clone(),
-                source_ip,
-                source_port,
-                process: meta.process_name.clone().unwrap_or_default(),
-                process_path: meta.process_path.clone().unwrap_or_default(),
-            },
-            cancel: CancellationToken::new(),
+            host: meta.effective_host().to_string(),
+            dst_ip: meta.dst_ip,
+            dst_port: meta.dst_port,
+            network: meta.network,
+            inbound_type: meta.inbound_type.clone(),
+            src_addr: meta.src_addr,
+            process_name: meta.process_name.clone(),
+            process_path: meta.process_path.clone(),
         });
         self.conns.insert(id, conn.clone());
         conn
     }
 
-    pub fn unregister(&self, id: &str) {
-        self.conns.remove(id);
+    pub fn unregister(&self, id: u64) {
+        self.conns.remove(&id);
     }
 
     pub fn close_one(&self, id: &str) -> bool {
-        if let Some((_, conn)) = self.conns.remove(id) {
-            conn.cancel.cancel();
+        let Ok(num_id) = id.parse::<u64>() else {
+            return false;
+        };
+        if let Some((_, conn)) = self.conns.remove(&num_id) {
+            conn.stats.cancel.cancel();
             true
         } else {
             false
@@ -189,10 +204,10 @@ impl ConnectionManager {
     }
 
     pub fn close_all(&self) {
-        let keys: Vec<String> = self.conns.iter().map(|e| e.key().clone()).collect();
+        let keys: Vec<u64> = self.conns.iter().map(|e| *e.key()).collect();
         for k in keys {
             if let Some((_, conn)) = self.conns.remove(&k) {
-                conn.cancel.cancel();
+                conn.stats.cancel.cancel();
             }
         }
     }
@@ -238,6 +253,8 @@ impl Tunnel {
         let dns = DnsResolver::new(&cfg.dns, &cfg.hosts, geo.clone(), cfg.profile.store_fake_ip);
         let sniffer = Arc::new(Sniffer::from_config(&cfg.sniffer));
         let rules = Arc::new(RuleEngine::compile(&cfg.rules, geo.clone()));
+        // Release raw YAML rule strings immediately; RuleEngine owns compact indexed storage.
+        cfg.rules = Vec::new();
         let mode = TunnelMode::parse(&cfg.mode);
 
         let proxies_map: Arc<RwLock<HashMap<String, Arc<dyn OutboundHandler>>>> =
@@ -774,14 +791,12 @@ impl Tunnel {
             .register(&meta, rule_type, rule_payload, dialed.chain);
         let tracked = TrackedStream::new(
             dialed.stream,
-            active.upload.clone(),
-            active.download.clone(),
+            active.stats.clone(),
             self.connections.traffic.clone(),
-            active.cancel.clone(),
         );
 
-        let res = relay_bidirectional(client, tracked, active.cancel.clone()).await;
-        self.connections.unregister(&active.id);
+        let res = relay_bidirectional(client, tracked, active.stats.cancel.clone()).await;
+        self.connections.unregister(active.id);
         res.map(|_| ()).map_err(Into::into)
     }
 

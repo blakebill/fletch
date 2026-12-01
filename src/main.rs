@@ -150,7 +150,7 @@ async fn main() {
         return;
     }
 
-    let tunnel = match Tunnel::from_config(cfg.clone(), &workdir) {
+    let tunnel = match Tunnel::from_config(cfg, &workdir) {
         Ok(t) => t,
         Err(err) => {
             fletch::flog_event!(
@@ -165,36 +165,62 @@ async fn main() {
 
     let shutdown = CancellationToken::new();
 
-    let provider_mgr = ProviderManager::new(&cfg, &workdir, tunnel.clone());
+    let (
+        provider_mgr,
+        allow_lan,
+        mixed_port,
+        port,
+        socks_port,
+        tun_cfg,
+        ipv6,
+        external_controller,
+        external_ui,
+        secret,
+    ) = {
+        let cfg = tunnel.config.read();
+        let pm = ProviderManager::new(&cfg, &workdir, tunnel.clone());
+        (
+            pm,
+            cfg.allow_lan,
+            cfg.mixed_port,
+            cfg.port,
+            cfg.socks_port,
+            cfg.tun.clone(),
+            cfg.ipv6,
+            cfg.external_controller.clone(),
+            cfg.external_ui.clone(),
+            cfg.secret.clone(),
+        )
+    };
     provider_mgr.start(shutdown.clone()).await;
 
-    let bind_ip: IpAddr = if cfg.allow_lan {
+    let bind_ip: IpAddr = if allow_lan {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
 
-    if cfg.mixed_port > 0 {
+    if mixed_port > 0 {
         if let Err(err) =
-            start_mixed_listener(SocketAddr::new(bind_ip, cfg.mixed_port), tunnel.clone(), shutdown.clone())
+            start_mixed_listener(SocketAddr::new(bind_ip, mixed_port), tunnel.clone(), shutdown.clone())
                 .await
         {
             fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
             std::process::exit(1);
         }
     }
-    if cfg.port > 0 && cfg.port != cfg.mixed_port {
+    if port > 0 && port != mixed_port {
         if let Err(err) =
-            start_mixed_listener(SocketAddr::new(bind_ip, cfg.port), tunnel.clone(), shutdown.clone())
+            start_mixed_listener(SocketAddr::new(bind_ip, port), tunnel.clone(), shutdown.clone())
                 .await
         {
             fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
             std::process::exit(1);
         }
     }
-    if cfg.socks_port > 0 && cfg.socks_port != cfg.mixed_port && cfg.socks_port != cfg.port {
+    if socks_port > 0 && socks_port != mixed_port && socks_port != port {
         if let Err(err) =
-            start_mixed_listener(SocketAddr::new(bind_ip, cfg.socks_port), tunnel.clone(), shutdown.clone())
+            start_mixed_listener(SocketAddr::new(bind_ip, socks_port), tunnel.clone(), shutdown.clone())
                 .await
         {
             fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
@@ -202,10 +228,10 @@ async fn main() {
         }
     }
 
-    let tun_handle = if cfg.tun.enable {
+    let tun_handle = if tun_cfg.enable {
         match start_tun(
-            cfg.tun.clone(),
-            cfg.ipv6,
+            tun_cfg,
+            ipv6,
             &workdir,
             tunnel.clone(),
             shutdown.clone(),
@@ -222,15 +248,15 @@ async fn main() {
         None
     };
 
-    if !cfg.external_controller.trim().is_empty() {
-        let ui_dir = if cfg.external_ui.trim().is_empty() {
+    if !external_controller.trim().is_empty() {
+        let ui_dir = if external_ui.trim().is_empty() {
             None
         } else {
-            Some(PathBuf::from(cfg.external_ui.trim()))
+            Some(PathBuf::from(external_ui.trim()))
         };
         if let Err(err) = start_controller(
-            cfg.external_controller.trim(),
-            cfg.secret.clone(),
+            external_controller.trim(),
+            secret,
             ui_dir,
             tunnel.clone(),
             Some(provider_mgr.clone()),

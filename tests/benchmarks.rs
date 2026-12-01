@@ -1,0 +1,901 @@
+mod common;
+
+use aes_gcm::aead::{Aead, AeadInPlace};
+use aes_gcm::{Aes128Gcm, KeyInit, Nonce, Tag};
+use base64::Engine;
+use bytes::{BufMut, BytesMut};
+use common::{
+    build_geoip_dat, build_geosite_dat, inc_nonce_le, percentile_us, process_memory_bytes,
+    MockTunDevice,
+};
+use fletch::common::stream::relay_bidirectional;
+use fletch::common::{Metadata, Network, TargetAddr};
+use fletch::config::parse_and_validate_yaml;
+use fletch::dns::DnsResolver;
+use fletch::geodata::fgd::{compile_fgd_bytes, FgdFile, FgdGeoIpInput, FgdGeoSiteInput};
+use fletch::geodata::GeoDatabase;
+use fletch::inbound::tun::stack::{
+    build_udp_ip_packet, classify_tun_packet, parse_ip_packet, run_tcp_shard, run_udp_worker,
+    DnsHijackMatcher, PacketPool, TunPacketRoute, TunTxSink,
+};
+use fletch::inbound::tun::system_tcp::{SystemTcpAction, SystemTcpHandle, SystemTcpNat};
+use fletch::init_crypto_provider;
+use fletch::rules::RuleEngine;
+use fletch::tunnel::Tunnel;
+use ipnet::IpNet;
+use smoltcp::iface::{Config as SmolConfig, Interface, SocketSet};
+use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use std::collections::HashSet;
+use std::hint::black_box;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+// ==================== 6. Quantitative Performance & Memory Benchmark Suite ====================
+
+#[tokio::test]
+async fn quantitative_performance_and_memory_benchmark() {
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // ---- Benchmark A: Indexed RuleEngine (5,000 rules) vs Linear Reference ----
+    let geo_empty = Arc::new(GeoDatabase::open(tmp.path()));
+    let mut rules = Vec::with_capacity(5005);
+    for i in 0..2500 {
+        rules.push(format!("DOMAIN,node-{i}.edge.example.com,PROXY_A"));
+        rules.push(format!("DOMAIN-SUFFIX,service-{i}.global.net,PROXY_B"));
+    }
+    rules.push("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string());
+    rules.push("MATCH,DIRECT".to_string());
+    let engine = RuleEngine::compile(&rules, geo_empty);
+
+    let probe_meta = Metadata::from_target(
+        Network::Tcp,
+        "bench",
+        None,
+        TargetAddr::Domain("api.v2.service-2499.global.net".to_string(), 443),
+    );
+    assert_eq!(
+        engine.match_rule_sync(&probe_meta, None),
+        engine.match_rule_linear_reference(&probe_meta, None)
+    );
+
+    const RULE_ITERS: usize = 50_000;
+    let t_fast = Instant::now();
+    for _ in 0..RULE_ITERS {
+        let res = engine.match_rule_sync(black_box(&probe_meta), None);
+        black_box(res);
+    }
+    let fast_ns = t_fast.elapsed().as_nanos() as f64 / RULE_ITERS as f64;
+
+    const LINEAR_ITERS: usize = 2_000;
+    let t_lin = Instant::now();
+    for _ in 0..LINEAR_ITERS {
+        let res = engine.match_rule_linear_reference(black_box(&probe_meta), None);
+        black_box(res);
+    }
+    let lin_ns = t_lin.elapsed().as_nanos() as f64 / LINEAR_ITERS as f64;
+
+    // ---- Benchmark B: Fletch `.fgd` Mmap vs Legacy `.dat` + `HashSet<String>` ----
+    let mut domains_20k = Vec::with_capacity(20_000);
+    for i in 0..20_000usize {
+        domains_20k.push(format!("app-{i}.region-{}.example-cdn.com", i % 64));
+    }
+    let mut cidrs_10k: Vec<IpNet> = Vec::with_capacity(10_000);
+    for i in 0..10_000u32 {
+        let a = 11 + ((i >> 10) & 0x3f) as u8;
+        let b = ((i >> 2) & 0xff) as u8;
+        let c = ((i & 3) * 64) as u8;
+        cidrs_10k.push(format!("{a}.{b}.{c}.0/26").parse().unwrap());
+    }
+
+    // Build equivalent legacy `.dat` bytes to compare on-disk size
+    let dat_dom_refs: Vec<(u64, &str, &[&str])> =
+        domains_20k.iter().map(|s| (2u64, s.as_str(), &[][..])).collect();
+    let gs_dat = build_geosite_dat(&[("bench-cn", &dat_dom_refs)]);
+    let gi_dat = build_geoip_dat(&[("CN", &cidrs_10k, false)]);
+    let legacy_dat_total = gs_dat.len() + gi_dat.len();
+
+    let t_compile = Instant::now();
+    let (fgd_bytes, dom_cnt, ip_cnt) = compile_fgd_bytes(
+        &[(
+            "bench-cn".to_string(),
+            FgdGeoSiteInput {
+                suffixes: domains_20k.clone(),
+                ..Default::default()
+            },
+        )],
+        &[("cn".to_string(), FgdGeoIpInput::from_cidrs(&cidrs_10k, false))],
+    );
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+    let fgd_path = tmp.path().join("bench.fgd");
+    std::fs::write(&fgd_path, &fgd_bytes).unwrap();
+
+    let (ws_before_mmap, priv_before_mmap) = process_memory_bytes();
+    let t_open = Instant::now();
+    let fgd = FgdFile::open_mmap(&fgd_path).unwrap();
+    let open_us = t_open.elapsed().as_secs_f64() * 1_000_000.0;
+    let (ws_after_mmap, priv_after_mmap) = process_memory_bytes();
+
+    assert_eq!(
+        fgd.match_geosite("bench-cn", "sub.app-19999.region-31.example-cdn.com"),
+        Some(true)
+    );
+    assert_eq!(fgd.match_geosite("bench-cn", "miss.unrelated.org"), Some(false));
+    assert_eq!(
+        fgd.match_geoip("cn", IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))),
+        Some(true)
+    );
+
+    const GEO_ITERS: usize = 50_000;
+    let t_gs = Instant::now();
+    for _ in 0..GEO_ITERS {
+        black_box(fgd.match_geosite("bench-cn", "sub.app-12345.region-57.example-cdn.com"));
+    }
+    let fgd_gs_ns = t_gs.elapsed().as_nanos() as f64 / GEO_ITERS as f64;
+
+    let t_gi = Instant::now();
+    let test_ip = IpAddr::V4(Ipv4Addr::new(15, 120, 128, 42));
+    for _ in 0..GEO_ITERS {
+        black_box(fgd.match_geoip("cn", test_ip));
+    }
+    let fgd_gi_ns = t_gi.elapsed().as_nanos() as f64 / GEO_ITERS as f64;
+
+    // Compare PrivateUsage heap delta of storing 50,000 domains in legacy HashSet<String> vs `.fgd` mmap
+    let (ws_before_hs, priv_before_hs) = process_memory_bytes();
+    let mut legacy_set: HashSet<String> = HashSet::with_capacity(50_000);
+    for i in 0..50_000usize {
+        legacy_set.insert(format!("service-{i}.cluster-{}.legacy-geo.example.com", i % 97));
+    }
+    black_box(&legacy_set);
+    let (ws_after_hs, priv_after_hs) = process_memory_bytes();
+    let legacy_hs_priv_kb = priv_after_hs.saturating_sub(priv_before_hs) / 1024;
+    let fgd_mmap_priv_kb = priv_after_mmap.saturating_sub(priv_before_mmap) / 1024;
+    drop(legacy_set);
+
+    // ---- Benchmark C: Data-Plane Throughput (32 MiB Lock-Free Relay + In-Place Shadowsocks-2022) ----
+    const XFER_BYTES: usize = 32 * 1024 * 1024;
+    let psk = [0x5au8; 16];
+    let psk_b64 = base64::engine::general_purpose::STANDARD.encode(psk);
+    let ss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ss_addr = ss_listener.local_addr().unwrap();
+
+    // Sink server that decrypts 32 MiB of SS-2022 stream in-place and returns 1 byte ACK
+    tokio::spawn(async move {
+        let (mut s, _) = ss_listener.accept().await.unwrap();
+        let _ = s.set_nodelay(true);
+        let mut salt = [0u8; 16];
+        s.read_exact(&mut salt).await.unwrap();
+        let mut mat = Vec::with_capacity(32);
+        mat.extend_from_slice(&psk);
+        mat.extend_from_slice(&salt);
+        let sub = blake3::derive_key("shadowsocks 2022 session subkey", &mat);
+        let dec = Aes128Gcm::new_from_slice(&sub[..16]).unwrap();
+        let mut dnonce = [0u8; 12];
+
+        let mut enc_fixed = [0u8; 27];
+        s.read_exact(&mut enc_fixed).await.unwrap();
+        let fixed = dec.decrypt(Nonce::from_slice(&dnonce), &enc_fixed[..]).unwrap();
+        inc_nonce_le(&mut dnonce);
+        let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+        let mut enc_var = vec![0u8; vlen + 16];
+        s.read_exact(&mut enc_var).await.unwrap();
+        let var = dec.decrypt(Nonce::from_slice(&dnonce), &enc_var[..]).unwrap();
+        inc_nonce_le(&mut dnonce);
+        let (_, off) = TargetAddr::parse_socks5_slice(&var).unwrap();
+        let pad_len = u16::from_be_bytes([var[off], var[off + 1]]) as usize;
+        let mut recvd = var.len() - (off + 2 + pad_len);
+
+        let mut enc_len = [0u8; 18];
+        let mut body = vec![0u8; 65536 + 16];
+        while recvd < XFER_BYTES {
+            s.read_exact(&mut enc_len).await.unwrap();
+            let pl = dec.decrypt(Nonce::from_slice(&dnonce), &enc_len[..]).unwrap();
+            inc_nonce_le(&mut dnonce);
+            let clen = u16::from_be_bytes([pl[0], pl[1]]) as usize;
+            s.read_exact(&mut body[..clen + 16]).await.unwrap();
+            let (ct, tag) = body[..clen + 16].split_at_mut(clen);
+            dec.decrypt_in_place_detached(
+                Nonce::from_slice(&dnonce),
+                b"",
+                ct,
+                Tag::from_slice(tag),
+            )
+            .unwrap();
+            inc_nonce_le(&mut dnonce);
+            recvd += clen;
+        }
+        assert_eq!(recvd, XFER_BYTES);
+
+        // Reply 1 byte ACK
+        let rsalt = [0x11u8; 16];
+        let mut rmat = Vec::with_capacity(32);
+        rmat.extend_from_slice(&psk);
+        rmat.extend_from_slice(&rsalt);
+        let rsub = blake3::derive_key("shadowsocks 2022 session subkey", &rmat);
+        let enc = Aes128Gcm::new_from_slice(&rsub[..16]).unwrap();
+        let mut rfixed = BytesMut::new();
+        rfixed.put_u8(0x01);
+        rfixed.put_u64(0);
+        rfixed.put_slice(&salt);
+        rfixed.put_u16(2);
+        let ef = enc.encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref()).unwrap();
+        let mut n1 = [0u8; 12];
+        n1[0] = 1;
+        let eb = enc.encrypt(Nonce::from_slice(&n1), b"OK".as_ref()).unwrap();
+        s.write_all(&rsalt).await.unwrap();
+        s.write_all(&ef).await.unwrap();
+        s.write_all(&eb).await.unwrap();
+        let _ = s.flush().await;
+        let _ = s.shutdown().await;
+        let mut drain = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_millis(100), s.read(&mut drain)).await;
+    });
+
+    let dns = DnsResolver::new(
+        &Default::default(),
+        &Default::default(),
+        Arc::new(GeoDatabase::open(tmp.path())),
+        false,
+    );
+    let ss_cfg = serde_yaml::from_str(&format!(
+        "name: ss-bench\ntype: ss\nserver: 127.0.0.1\nport: {}\ncipher: 2022-blake3-aes-128-gcm\npassword: {psk_b64}",
+        ss_addr.port()
+    ))
+    .unwrap();
+    let ss_ob = fletch::proxy::outbound::build_outbound(&ss_cfg, dns, true).unwrap();
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "bench",
+        None,
+        TargetAddr::Domain("sink.local".to_string(), 443),
+    );
+
+    // Relay through `relay_bidirectional` using an in-memory duplex client pipe
+    let (mut cli_end, relay_end) = tokio::io::duplex(256 * 1024);
+    let dialed = ss_ob.dial_tcp(&meta).await.unwrap();
+    let cancel = CancellationToken::new();
+    let relay_task = tokio::spawn(relay_bidirectional(relay_end, dialed.stream, cancel));
+
+    let chunk = vec![0xABu8; 64 * 1024];
+    let t_xfer = Instant::now();
+    let mut sent = 0usize;
+    while sent < XFER_BYTES {
+        let n = chunk.len().min(XFER_BYTES - sent);
+        cli_end.write_all(&chunk[..n]).await.unwrap();
+        sent += n;
+    }
+    cli_end.flush().await.unwrap();
+    let mut ack = [0u8; 2];
+    cli_end.read_exact(&mut ack).await.unwrap();
+    assert_eq!(&ack, b"OK");
+    let xfer_secs = t_xfer.elapsed().as_secs_f64();
+    let throughput_mbs = (XFER_BYTES as f64 / (1024.0 * 1024.0)) / xfer_secs;
+    drop(cli_end);
+    let _ = relay_task.await;
+
+    let (final_ws, final_priv) = process_memory_bytes();
+
+    println!("================ FLETCH BENCHMARK RESULTS ================");
+    println!(
+        "[RuleEngine 5,002 rules] Indexed: {fast_ns:.1} ns/op ({:.2}M ops/s) | Linear: {lin_ns:.1} ns/op | Speedup: {:.1}x",
+        1_000.0 / fast_ns,
+        lin_ns / fast_ns.max(0.1)
+    );
+    println!(
+        "[GeoData .fgd (20k domains + 10k CIDRs -> {ip_cnt} merged)] .dat: {} KB -> .fgd: {} KB ({:.2}x smaller) | Compile: {compile_ms:.1} ms | Mmap mount: {open_us:.1} us",
+        legacy_dat_total / 1024,
+        fgd_bytes.len() / 1024,
+        legacy_dat_total as f64 / fgd_bytes.len().max(1) as f64
+    );
+    println!(
+        "[GeoData .fgd Lookup] GeoSite LOUDS: {fgd_gs_ns:.1} ns/op ({:.2}M ops/s) | GeoIP Binary: {fgd_gi_ns:.1} ns/op ({:.2}M ops/s)",
+        1_000.0 / fgd_gs_ns,
+        1_000.0 / fgd_gi_ns
+    );
+    println!(
+        "[Memory Win32 PrivateUsage] .fgd mmap mount delta: {fgd_mmap_priv_kb} KB (WS {}->{}) | Legacy 50k HashSet<String> delta: {legacy_hs_priv_kb} KB (WS {}->{}) | Test Proc Final: WS={:.2} MB, Private={:.2} MB",
+        ws_before_mmap / 1024,
+        ws_after_mmap / 1024,
+        ws_before_hs / 1024,
+        ws_after_hs / 1024,
+        final_ws as f64 / (1024.0 * 1024.0),
+        final_priv as f64 / (1024.0 * 1024.0),
+    );
+    println!(
+        "[Data Plane SS-2022 AES-128-GCM + relay_bidirectional] 32 MiB in {:.3}s => {throughput_mbs:.1} MB/s ({:.2} Gbps)",
+        xfer_secs,
+        throughput_mbs * 8.0 / 1024.0
+    );
+    println!("==========================================================");
+
+    // Sanity assertions (conservative so even debug builds pass; real numbers come from `--release`)
+    assert!(dom_cnt == 20_000);
+    assert!(fast_ns < lin_ns, "indexed RuleEngine must beat linear scan");
+    assert!(fgd_bytes.len() < legacy_dat_total, ".fgd must be smaller than protobuf .dat");
+}
+
+#[test]
+fn rule_engine_50k_equivalence_and_speed_benchmark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let mut rules = Vec::with_capacity(50_010);
+    for i in 0..25_000 {
+        rules.push(format!("DOMAIN,exact-host-{i:05}.blocked-bench.example,REJECT"));
+    }
+    for i in 0..15_000 {
+        rules.push(format!("DOMAIN-SUFFIX,suffix-{i:05}.blocked-bench.example,REJECT"));
+    }
+    for i in 0..500 {
+        rules.push(format!("DOMAIN-KEYWORD,kw-bench-nomatch-{i:04},REJECT"));
+    }
+    for i in 0..9_500 {
+        rules.push(format!(
+            "IP-CIDR,10.{}.{}.0/24,REJECT,no-resolve",
+            (i / 250) + 1,
+            i % 250
+        ));
+    }
+    // Mixed-case & overlapping rules to verify strict priority equivalence
+    rules.push("DOMAIN,MixedCase.Test.Example,PROXY-UPPER".to_string());
+    rules.push("IP-CIDR,10.1.0.0/16,PROXY-WIDE,no-resolve".to_string());
+    rules.push("DOMAIN-SUFFIX,ruletest.bench,dummy-socks".to_string());
+    rules.push("MATCH,DIRECT".to_string());
+
+    let t_compile = Instant::now();
+    let engine = RuleEngine::compile(&rules, geo);
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(engine.rule_count(), rules.len());
+    assert_eq!(engine.summaries().len(), rules.len());
+
+    // 1. Verify 100% priority equivalence across diverse domain, IPv4 hit/overlap/miss, and mixed-case probes
+    let mut probes = Vec::new();
+    for i in 0..100 {
+        probes.push(Metadata::from_target(
+            Network::Tcp,
+            "Socks5",
+            None,
+            TargetAddr::Domain(format!("exact-host-{:05}.blocked-bench.example", i * 240), 443),
+        ));
+        probes.push(Metadata::from_target(
+            Network::Tcp,
+            "Socks5",
+            None,
+            TargetAddr::Domain(format!("sub.suffix-{:05}.blocked-bench.example", i * 140), 443),
+        ));
+        probes.push(Metadata::from_target(
+            Network::Tcp,
+            "Socks5",
+            None,
+            TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, ((i * 90) / 250 + 1) as u8, ((i * 90) % 250) as u8, 42)),
+                443,
+            )),
+        ));
+        probes.push(Metadata::from_target(
+            Network::Tcp,
+            "Socks5",
+            None,
+            TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, (i % 200) as u8, 10)),
+                443,
+            )),
+        ));
+    }
+    probes.push(Metadata::from_target(
+        Network::Tcp,
+        "Socks5",
+        None,
+        TargetAddr::Domain("mixedcase.test.example".to_string(), 443),
+    ));
+    probes.push(Metadata::from_target(
+        Network::Tcp,
+        "Socks5",
+        None,
+        TargetAddr::Ip("10.1.252.9:443".parse().unwrap()),
+    ));
+    probes.push(Metadata::from_target(
+        Network::Tcp,
+        "Socks5",
+        None,
+        TargetAddr::Domain("miss-0001.ruletest.bench".to_string(), 80),
+    ));
+
+    for meta in &probes {
+        let fast = engine.match_rule_sync(meta, None);
+        let linear = engine.match_rule_linear_reference(meta, None);
+        assert_eq!(fast, linear, "priority mismatch for {:?}", meta);
+    }
+
+    // 2. Benchmark O(1) indexed IPv4 CIDR & Domain speed vs Linear Reference on 50,000 rules
+    let ip_hit = Metadata::from_target(
+        Network::Tcp,
+        "Socks5",
+        None,
+        TargetAddr::Ip("10.30.120.77:443".parse().unwrap()),
+    );
+    let ip_miss = Metadata::from_target(
+        Network::Tcp,
+        "Socks5",
+        None,
+        TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
+    );
+    let dom_hit = Metadata::from_target(
+        Network::Tcp,
+        "Socks5",
+        None,
+        TargetAddr::Domain("miss-0099.ruletest.bench".to_string(), 80),
+    );
+
+    const N_FAST: usize = 50_000;
+    const N_LIN: usize = 200;
+
+    let t0 = Instant::now();
+    for _ in 0..N_FAST {
+        black_box(engine.match_rule_sync(black_box(&ip_hit), None));
+    }
+    let ip_hit_ns = t0.elapsed().as_nanos() as f64 / N_FAST as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..N_FAST {
+        black_box(engine.match_rule_sync(black_box(&ip_miss), None));
+    }
+    let ip_miss_ns = t1.elapsed().as_nanos() as f64 / N_FAST as f64;
+
+    let t2 = Instant::now();
+    for _ in 0..N_FAST {
+        black_box(engine.match_rule_sync(black_box(&dom_hit), None));
+    }
+    let dom_hit_ns = t2.elapsed().as_nanos() as f64 / N_FAST as f64;
+
+    let t3 = Instant::now();
+    for _ in 0..N_LIN {
+        black_box(engine.match_rule_linear_reference(black_box(&ip_miss), None));
+    }
+    let lin_ns = t3.elapsed().as_nanos() as f64 / N_LIN as f64;
+
+    println!(
+        "[v0.6.1 RuleEngine 50k] compile={compile_ms:.2}ms | IPv4-hit={ip_hit_ns:.0}ns | IPv4-miss={ip_miss_ns:.0}ns | Domain-50k={dom_hit_ns:.0}ns | Linear={lin_ns:.0}ns ({:.0}x speedup)",
+        lin_ns / ip_miss_ns.max(1.0)
+    );
+    assert!(ip_miss_ns < lin_ns / 10.0, "50k indexed IPv4 match should be >10x faster than linear");
+}
+
+async fn bench_sharded_smoltcp_download(
+    mtu: u16,
+    streams: usize,
+    bytes_per_stream: usize,
+) -> (f64, Duration) {
+    // Local bulk TCP source server: sends `bytes_per_stream` per accepted connection
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let srv_cancel = CancellationToken::new();
+    let srv_cancel_c = srv_cancel.clone();
+    tokio::spawn(async move {
+        let chunk = Arc::new(vec![0x5Au8; 64 * 1024]);
+        loop {
+            tokio::select! {
+                _ = srv_cancel_c.cancelled() => break,
+                res = listener.accept() => {
+                    let Ok((mut s, _)) = res else { break };
+                    let _ = s.set_nodelay(true);
+                    let chunk_c = chunk.clone();
+                    tokio::spawn(async move {
+                        let mut rem = bytes_per_stream;
+                        while rem > 0 {
+                            let w = rem.min(chunk_c.len());
+                            if s.write_all(&chunk_c[..w]).await.is_err() {
+                                break;
+                            }
+                            rem -= w;
+                        }
+                        let _ = s.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+dns:
+  enable: false
+tun:
+  enable: true
+  stack: gvisor
+  mtu: {mtu}
+  inet4-address:
+    - 198.18.0.1/30
+rules:
+  - MATCH,DIRECT
+"#
+    );
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tun_cfg = cfg.tun.clone();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let rx_pool = Arc::new(PacketPool::new(512));
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let tx_sink = TunTxSink::Channel(out_tx);
+
+    const SHARDS: usize = 4;
+    let mut tcp_txs = Vec::with_capacity(SHARDS);
+    for _ in 0..SHARDS {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
+        tcp_txs.push(tx);
+        tokio::spawn(run_tcp_shard(
+            tun_cfg.clone(),
+            tunnel.clone(),
+            rx,
+            tx_sink.clone(),
+            rx_pool.clone(),
+            shutdown.clone(),
+        ));
+    }
+
+    let mut client_dev = MockTunDevice::new(mtu as usize);
+    let mut c_cfg = SmolConfig::new(HardwareAddress::Ip);
+    c_cfg.random_seed = 0x0610_0001 ^ (mtu as u64);
+    let start = Instant::now();
+    let now_smol = || SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+    let mut client_iface = Interface::new(c_cfg, &mut client_dev, now_smol());
+    client_iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 30)).unwrap();
+    });
+    client_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 2))
+        .unwrap();
+
+    let mut client_sockets = SocketSet::new(Vec::new());
+    let mut handles = Vec::with_capacity(streams);
+    let mut recvd = vec![0usize; streams];
+    for i in 0..streams {
+        let mut s = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 512 * 1024]),
+            TcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        s.set_nagle_enabled(false);
+        s.set_ack_delay(None);
+        // Connect to 127.0.0.1:target_port directly through TUN (no Fake-IP needed)
+        s.connect(
+            client_iface.context(),
+            (IpAddress::v4(127, 0, 0, 1), target_port),
+            44000 + (i as u16),
+        )
+        .unwrap();
+        handles.push(client_sockets.add(s));
+    }
+
+    let t_xfer = Instant::now();
+    let deadline = t_xfer + Duration::from_secs(20);
+    while Instant::now() < deadline && recvd.iter().any(|&r| r < bytes_per_stream) {
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        for (i, &h) in handles.iter().enumerate() {
+            let s = client_sockets.get_mut::<TcpSocket>(h);
+            while s.can_recv() {
+                let n = s
+                    .recv(|d| (d.len(), d.len()))
+                    .unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                recvd[i] += n;
+            }
+        }
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        while let Some(out_pkt) = client_dev.tx.pop_front() {
+            if let TunPacketRoute::Tcp(idx) = classify_tun_packet(&out_pkt, SHARDS) {
+                let _ = tcp_txs[idx].send(out_pkt).await;
+            }
+        }
+        if recvd.iter().all(|&r| r >= bytes_per_stream) {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await {
+            Ok(Some(in_pkt)) => {
+                client_dev.rx.push_back(in_pkt);
+                while let Ok(more) = out_rx.try_recv() {
+                    client_dev.rx.push_back(more);
+                }
+            }
+            _ => {}
+        }
+    }
+    let elapsed = t_xfer.elapsed();
+    let total_bytes: usize = recvd.iter().sum();
+    for (i, &r) in recvd.iter().enumerate() {
+        assert_eq!(
+            r, bytes_per_stream,
+            "sharded smoltcp stream {i} (MTU {mtu}) incomplete: {r}/{bytes_per_stream}"
+        );
+    }
+
+    shutdown.cancel();
+    srv_cancel.cancel();
+    let mbs = (total_bytes as f64) / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+    (mbs, elapsed)
+}
+
+#[tokio::test]
+async fn tun_sharded_tcp_udp_and_system_nat_benchmark() {
+    fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);
+    println!("\n========== Fletch v0.6.1 TUN & UDP Quantitative Benchmark (5.5) ==========");
+
+    // ---- 5.5A: Userspace TUN Sharded smoltcp TCP (MTU 1500 vs 9000, 1x & 4x) ----
+    let (tcp_1x_1500, d1) = bench_sharded_smoltcp_download(1500, 1, 8 * 1024 * 1024).await;
+    let (tcp_4x_1500, d2) = bench_sharded_smoltcp_download(1500, 4, 4 * 1024 * 1024).await;
+    let (tcp_1x_9000, d3) = bench_sharded_smoltcp_download(9000, 1, 16 * 1024 * 1024).await;
+    let (tcp_4x_9000, d4) = bench_sharded_smoltcp_download(9000, 4, 8 * 1024 * 1024).await;
+    println!(
+        "[5.5A Sharded smoltcp 4-Shard TCP]\n  MTU 1500 1-Stream : {:6.1} MB/s ({:6.0} Mbps, {:?})\n  MTU 1500 4-Stream : {:6.1} MB/s ({:6.0} Mbps, {:?})\n  MTU 9000 1-Stream : {:6.1} MB/s ({:6.0} Mbps, {:?})\n  MTU 9000 4-Stream : {:6.1} MB/s ({:6.0} Mbps, {:?})",
+        tcp_1x_1500, tcp_1x_1500 * 8.0, d1,
+        tcp_4x_1500, tcp_4x_1500 * 8.0, d2,
+        tcp_1x_9000, tcp_1x_9000 * 8.0, d3,
+        tcp_4x_9000, tcp_4x_9000 * 8.0, d4
+    );
+
+    // ---- 5.5B: Dedicated TUN UDP Worker (64B Game/DNS & 1,200B QUIC-sized Echo) ----
+    let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp_srv.local_addr().unwrap().port();
+    let udp_cancel = CancellationToken::new();
+    let udp_cancel_c = udp_cancel.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = udp_cancel_c.cancelled() => break,
+                res = udp_srv.recv_from(&mut buf) => {
+                    if let Ok((n, from)) = res {
+                        let _ = udp_srv.send_to(&buf[..n], from).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+dns:
+  enable: false
+tun:
+  enable: true
+  stack: gvisor
+  mtu: 9000
+  inet4-address:
+    - 198.18.0.1/30
+rules:
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    let tun_cfg = cfg.tun.clone();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let rx_pool = Arc::new(PacketPool::new(512));
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let tx_sink = TunTxSink::Channel(out_tx);
+    let (udp_tx, udp_rx) = mpsc::channel::<Vec<u8>>(1024);
+    tokio::spawn(run_udp_worker(
+        tun_cfg.clone(),
+        tunnel.clone(),
+        udp_rx,
+        tx_sink.clone(),
+        rx_pool.clone(),
+        shutdown.clone(),
+    ));
+
+    let client_udp = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 54001);
+    let dst_udp = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port);
+    for (label, pkt_size, count) in [("64B Game/DNS", 64usize, 1000usize), ("1200B QUIC", 1200usize, 1000usize)] {
+        let mut payload = vec![0x42u8; pkt_size];
+        let mut lats_us = Vec::with_capacity(count);
+        let t_all = Instant::now();
+        for seq in 0..count {
+            payload[0..4].copy_from_slice(&(seq as u32).to_be_bytes());
+            let pkt = build_udp_ip_packet(client_udp, dst_udp, &payload).unwrap();
+            let t0 = Instant::now();
+            udp_tx.send(pkt).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let dt = t0.elapsed().as_micros() as u64;
+            let parsed = parse_ip_packet(&reply).unwrap();
+            assert_eq!(parsed.proto, 17);
+            assert_eq!(parsed.payload.len() - 8, pkt_size);
+            lats_us.push(dt);
+        }
+        let wall = t_all.elapsed().as_secs_f64();
+        lats_us.sort_unstable();
+        let p50 = percentile_us(&lats_us, 0.50);
+        let p95 = percentile_us(&lats_us, 0.95);
+        let p99 = percentile_us(&lats_us, 0.99);
+        let pps = (count as f64) / wall;
+        let mbs = ((count * pkt_size * 2) as f64) / (1024.0 * 1024.0) / wall;
+        println!(
+            "[5.5B Dedicated UDP Worker {label:<12}] ok={count}/{count} (0% loss) | {:.0} PPS | {:.1} MB/s bi-dir | P50={p50:.3}ms P95={p95:.3}ms P99={p99:.3}ms (jitter={:.3}ms)",
+            pps, mbs, p99 - p50
+        );
+    }
+
+    // ---- 5.5C: Dedicated UDP Worker Isolation Under 4x Sharded TCP Bulk Saturation ----
+    let tcp_stop = Arc::new(AtomicBool::new(false));
+    let tcp_stop_bg = tcp_stop.clone();
+    let tcp_bg = tokio::spawn(async move {
+        let mut runs = 0u32;
+        while !tcp_stop_bg.load(Ordering::Relaxed) {
+            let _ = bench_sharded_smoltcp_download(9000, 4, 4 * 1024 * 1024).await;
+            runs += 1;
+        }
+        runs
+    });
+    // Give TCP shards a brief moment to ramp up
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut coex_lats_us = Vec::with_capacity(400);
+    let mut payload64 = vec![0x77u8; 64];
+    for seq in 0..400u32 {
+        payload64[0..4].copy_from_slice(&seq.to_be_bytes());
+        let pkt = build_udp_ip_packet(client_udp, dst_udp, &payload64).unwrap();
+        let t0 = Instant::now();
+        udp_tx.send(pkt).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let dt = t0.elapsed().as_micros() as u64;
+        let parsed = parse_ip_packet(&reply).unwrap();
+        assert_eq!(parsed.proto, 17);
+        coex_lats_us.push(dt);
+    }
+    tcp_stop.store(true, Ordering::Relaxed);
+    let tcp_bg_runs = tcp_bg.await.unwrap();
+    coex_lats_us.sort_unstable();
+    let c_p50 = percentile_us(&coex_lats_us, 0.50);
+    let c_p95 = percentile_us(&coex_lats_us, 0.95);
+    let c_p99 = percentile_us(&coex_lats_us, 0.99);
+    println!(
+        "[5.5C UDP Under 4x Sharded TCP Load] ok=400/400 (0% loss, bg_4x_tcp_rounds={tcp_bg_runs}) | P50={c_p50:.3}ms P95={c_p95:.3}ms P99={c_p99:.3}ms (jitter={:.3}ms)",
+        c_p99 - c_p50
+    );
+
+    shutdown.cancel();
+    udp_cancel.cancel();
+
+    // ---- 5.5D: Mixed-Stack SystemTcpNat L3 In-Place Rewrite Rate + OS TCP Relay Throughput ----
+    let nat = SystemTcpNat::new(
+        Ipv4Addr::new(198, 18, 0, 1),
+        Ipv4Addr::new(198, 18, 0, 2),
+        45000,
+        None,
+        DnsHijackMatcher::from_config(&[]),
+    );
+    // Construct a valid 1,500B IPv4 TCP data packet from 198.18.0.1:51234 -> 1.1.1.1:443
+    let mut pkt1500 = vec![0u8; 1500];
+    pkt1500[0] = 0x45;
+    pkt1500[2..4].copy_from_slice(&(1500u16).to_be_bytes());
+    pkt1500[8] = 64;
+    pkt1500[9] = 6;
+    pkt1500[12..16].copy_from_slice(&[198, 18, 0, 1]);
+    pkt1500[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    pkt1500[20..22].copy_from_slice(&51234u16.to_be_bytes());
+    pkt1500[22..24].copy_from_slice(&443u16.to_be_bytes());
+    pkt1500[32] = 0x50; // data offset = 5 (20B)
+    pkt1500[33] = 0x02; // SYN first to register session
+    assert_eq!(nat.process_packet(&mut pkt1500), SystemTcpAction::Inject);
+    let nat_port = u16::from_be_bytes([pkt1500[20], pkt1500[21]]);
+
+    let mut p = vec![0u8; 1500];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(1500u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 6;
+    p[32] = 0x50;
+    p[33] = 0x10; // ACK
+
+    const NAT_ITERS: usize = 500_000;
+    let t_nat = Instant::now();
+    for _ in 0..NAT_ITERS {
+        // Forward path: client 198.18.0.1:51234 -> 1.1.1.1:443
+        p[12..16].copy_from_slice(&[198, 18, 0, 1]);
+        p[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        p[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        p[22..24].copy_from_slice(&443u16.to_be_bytes());
+        black_box(nat.process_packet(&mut p));
+        // Reverse path: local listener 198.18.0.1:45000 -> 198.18.0.2:nat_port
+        p[12..16].copy_from_slice(&[198, 18, 0, 1]);
+        p[16..20].copy_from_slice(&[198, 18, 0, 2]);
+        p[20..22].copy_from_slice(&45000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&nat_port.to_be_bytes());
+        black_box(nat.process_packet(&mut p));
+    }
+    let nat_sec = t_nat.elapsed().as_secs_f64();
+    let total_pkts = (NAT_ITERS * 2) as f64;
+    let mpps = total_pkts / nat_sec / 1_000_000.0;
+    let gbps_1500 = (total_pkts * 1500.0 * 8.0) / nat_sec / 1_000_000_000.0;
+
+    // Live OS TcpStream through SystemTcpHandle -> Tunnel (DIRECT) -> sink (128 MiB)
+    let sink_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_port = sink_ln.local_addr().unwrap().port();
+    const SYS_BYTES: usize = 128 * 1024 * 1024;
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = sink_ln.accept().await {
+            let _ = s.set_nodelay(true);
+            let chunk = vec![0x33u8; 64 * 1024];
+            let mut rem = SYS_BYTES;
+            while rem > 0 {
+                let w = rem.min(chunk.len());
+                if s.write_all(&chunk[..w]).await.is_err() {
+                    break;
+                }
+                rem -= w;
+            }
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let sys_shutdown = CancellationToken::new();
+    let lo = Ipv4Addr::LOCALHOST;
+    let sys_handle = SystemTcpHandle::start(
+        lo,
+        lo,
+        None,
+        DnsHijackMatcher::from_config(&[]),
+        tunnel.clone(),
+        sys_shutdown.clone(),
+    )
+    .unwrap();
+    let listen_addr = SocketAddr::V4(SocketAddrV4::new(lo, sys_handle.nat.listen_v4_port));
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    sock.set_nonblocking(true).unwrap();
+    let _ = sock.set_nodelay(true);
+    sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, 0)).into()).unwrap();
+    let cli_addr = sock.local_addr().unwrap().as_socket().unwrap();
+    sys_handle.nat.insert_test_session_v4_port(
+        cli_addr.port(),
+        cli_addr,
+        SocketAddr::V4(SocketAddrV4::new(lo, sink_port)),
+    );
+    let ts = tokio::net::TcpSocket::from_std_stream(sock.into());
+    let mut sys_stream = ts.connect(listen_addr).await.unwrap();
+    let _ = sys_stream.set_nodelay(true);
+    let t_sys = Instant::now();
+    let mut rbuf = vec![0u8; 64 * 1024];
+    let mut got = 0usize;
+    while got < SYS_BYTES {
+        let n = sys_stream.read(&mut rbuf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let sys_sec = t_sys.elapsed().as_secs_f64();
+    assert_eq!(got, SYS_BYTES);
+    let sys_mbs = (got as f64) / (1024.0 * 1024.0) / sys_sec;
+    sys_handle.disable_and_stop();
+    sys_shutdown.cancel();
+
+    println!(
+        "[5.5D Mixed-Stack SystemTcpNat & OS Relay]\n  L3 NAT + Checksum Rewrite : {mpps:.2} Mpps (equiv {gbps_1500:.1} Gbps @ 1500B MTU)\n  OS SystemTcpHandle Relay  : {sys_mbs:.1} MB/s ({:.1} Gbps, 128 MiB verified)",
+        sys_mbs * 8.0 / 1000.0
+    );
+    println!("==========================================================================\n");
+}

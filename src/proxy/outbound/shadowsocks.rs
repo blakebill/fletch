@@ -32,13 +32,18 @@ use tokio::sync::Mutex;
 use tokio_util::io::poll_read_buf;
 
 const MAX_CHUNK_SIZE_CLASSIC: usize = 0x3fff;
-/// SIP022 Shadowsocks-2022 supports 16-bit chunk lengths; 32,640 B divides RELAY_BUFFER_BYTES
-/// (65,280 B) evenly into 2 chunks whose total ciphertext+tags (65,348 B) fits inside one 64 KiB
-/// OS socket send buffer without splitting trailing AEAD tags across TCP writes.
-const MAX_CHUNK_SIZE_2022: usize = 32_640;
+/// SIP022 Shadowsocks-2022 supports full 16-bit chunk lengths (up to 65,535 B).
+/// Sealing one 65,280 B chunk per 64 KiB relay batch yields 65,314 B wire size (<= 65,536 B OS
+/// socket buffer) while cutting AEAD length-tag encryptions and nonce steps in half.
+const MAX_CHUNK_SIZE_2022: usize = 65_280;
 const WRITE_BATCH_SIZE: usize = 64 * 1024 - 256;
+/// Pipelined write coalescing high-water mark: allows sealing the next batch while a partial
+/// previous write is draining so `WSASend` coalesces tail bytes instead of blocking per-remnant.
+const WRITE_HIGH_WATER: usize = 64 * 1024;
 const MIN_READ_RESERVE_SIZE: usize = 16 * 1024;
 const MAX_READ_RESERVE_SIZE: usize = 64 * 1024;
+const BULK_READ_RESERVE_SIZE: usize = 128 * 1024;
+const BULK_READ_THRESHOLD: u64 = 256 * 1024;
 const TAG_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +256,7 @@ pub struct ShadowsocksStream {
     raw_in: BytesMut,
     plain_in: BytesMut,
     pending_chunk_len: Option<usize>,
+    bytes_read_total: u64,
 }
 
 impl ShadowsocksStream {
@@ -277,6 +283,7 @@ impl ShadowsocksStream {
             raw_in: BytesMut::new(),
             plain_in: BytesMut::new(),
             pending_chunk_len: None,
+            bytes_read_total: 0,
         }
     }
 
@@ -535,9 +542,12 @@ impl AsyncRead for ShadowsocksStream {
             }
         }
 
-        let target_reserve = buf
-            .remaining()
-            .clamp(MIN_READ_RESERVE_SIZE, MAX_READ_RESERVE_SIZE);
+        let target_reserve = if this.bytes_read_total >= BULK_READ_THRESHOLD {
+            BULK_READ_RESERVE_SIZE
+        } else {
+            buf.remaining()
+                .clamp(MIN_READ_RESERVE_SIZE, MAX_READ_RESERVE_SIZE)
+        };
         loop {
             let need = this
                 .pending_chunk_len
@@ -549,7 +559,8 @@ impl AsyncRead for ShadowsocksStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
-                Poll::Ready(Ok(_)) => {
+                Poll::Ready(Ok(n)) => {
+                    this.bytes_read_total += n as u64;
                     this.process_incoming_into(buf, initial_filled)?;
                     if buf.filled().len() > initial_filled {
                         return Poll::Ready(Ok(()));
@@ -570,7 +581,12 @@ impl AsyncWrite for ShadowsocksStream {
         this.header_flush_by_read = false;
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if this.write_buf.len() >= WRITE_HIGH_WATER || !this.header_sent {
+                        return Poll::Pending;
+                    }
+                    break;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -604,8 +620,6 @@ impl AsyncWrite for ShadowsocksStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // Batch up to 256 KiB of sealed chunks into one contiguous write_buf so bulk writes
-        // flush into the 512 KiB socket buffer in a single syscall with balanced chunk sizing.
         let take = buf.len().min(WRITE_BATCH_SIZE);
         let cipher = this.enc_cipher.as_ref().unwrap();
         let mut nonce = this.enc_nonce;

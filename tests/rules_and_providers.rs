@@ -1,0 +1,928 @@
+mod common;
+
+use base64::Engine;
+use common::{build_geoip_dat, build_geosite_dat, http_get_json};
+use fletch::common::{Metadata, Network, TargetAddr};
+use fletch::config::parse_and_validate_yaml;
+use fletch::geodata::fgd::FgdFile;
+use fletch::geodata::GeoDatabase;
+use fletch::hub::start_controller;
+use fletch::init_crypto_provider;
+use fletch::provider::mrs::{
+    encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd, parse_mrs, MrsBehavior, MrsRuleSet,
+};
+use fletch::provider::proxy_provider::parse_proxy_provider_payload;
+use fletch::provider::ProviderManager;
+use fletch::rules::RuleEngine;
+use fletch::tunnel::Tunnel;
+use ipnet::IpNet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+#[test]
+fn mrs_v1_zstd_domain_and_ipcidr_roundtrip_and_share_link_parsing() {
+    // 1. MRSv1 zstd DomainSet
+    let dom_bytes = encode_mrs_domain_set_zstd(&[
+        "+.google.com".to_string(),
+        ".github.io".to_string(),
+        "exact.only.dev".to_string(),
+    ]);
+    match parse_mrs(&dom_bytes, MrsBehavior::Domain).unwrap() {
+        MrsRuleSet::Domain(ds) => {
+            assert!(ds.matches("google.com"));
+            assert!(ds.matches("www.google.com"));
+            assert!(ds.matches("docs.github.io"));
+            assert!(!ds.matches("github.io"));
+            assert!(ds.matches("exact.only.dev"));
+            assert!(!ds.matches("sub.exact.only.dev"));
+            assert!(!ds.matches("evilgoogle.com"));
+        }
+        _ => panic!("expected DomainSet"),
+    }
+
+    // 2. MRSv1 zstd IpCidrSet
+    let cidrs: Vec<IpNet> = vec![
+        "10.20.0.0/16".parse().unwrap(),
+        "203.0.113.0/24".parse().unwrap(),
+        "2001:db8::/32".parse().unwrap(),
+    ];
+    let ip_bytes = encode_mrs_ipcidr_set_zstd(&cidrs);
+    match parse_mrs(&ip_bytes, MrsBehavior::IpCidr).unwrap() {
+        MrsRuleSet::IpCidr(set) => {
+            assert_eq!(set.count(), 3);
+            assert!(set.matches(IpAddr::V4(Ipv4Addr::new(10, 20, 5, 9))));
+            assert!(set.matches(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))));
+            assert!(!set.matches(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+            assert!(set.matches("2001:db8::1".parse().unwrap()));
+        }
+        _ => panic!("expected IpCidrSet"),
+    }
+
+    // 3. Base64 multi-protocol share links parser
+    let ss_creds = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pass123");
+    let vmess_json = r#"{"v":"2","ps":"VMess-JP","add":"1.2.3.4","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","net":"ws","host":"cdn.example.com","path":"/ws","tls":"tls"}"#;
+    let vmess_b64 = base64::engine::general_purpose::STANDARD.encode(vmess_json);
+    let raw_links = format!(
+        "ss://{ss_creds}@10.0.0.1:8388#SS-HK\n\
+         vmess://{vmess_b64}\n\
+         vless://22222222-2222-2222-2222-222222222222@10.0.0.2:443?security=tls&type=ws&path=%2Fvless&sni=vl.example.com#VLESS-SG\n\
+         trojan://secretpw@10.0.0.3:443?sni=tr.example.com#Trojan-US\n\
+         hy2://hy2pw@10.0.0.4:443?sni=hy.example.com&obfs=salamander&obfs-password=obfspw#Hy2-TW\n\
+         tuic://33333333-3333-3333-3333-333333333333:tuicpw@10.0.0.5:443?sni=tu.example.com#TUIC-KR\n\
+         anytls://anypw@10.0.0.6:443?sni=any.example.com#AnyTLS-EU\n"
+    );
+    let sub_b64 = base64::engine::general_purpose::STANDARD.encode(raw_links);
+    let parsed = parse_proxy_provider_payload(&sub_b64).unwrap();
+    assert_eq!(parsed.len(), 7);
+    assert_eq!(parsed[0].proto, "ss");
+    assert_eq!(parsed[0].name, "SS-HK");
+    assert_eq!(parsed[1].proto, "vmess");
+    assert_eq!(parsed[1].name, "VMess-JP");
+    assert_eq!(parsed[2].proto, "vless");
+    assert_eq!(parsed[2].network.as_deref(), Some("ws"));
+    assert_eq!(parsed[3].proto, "trojan");
+    assert_eq!(parsed[4].proto, "hysteria2");
+    assert_eq!(parsed[4].obfs.as_deref(), Some("salamander"));
+    assert_eq!(parsed[5].proto, "tuic");
+    assert_eq!(parsed[6].proto, "anytls");
+}
+
+#[tokio::test]
+async fn proxy_and_rule_providers_http_file_mrs_and_rest_api() {
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Local HTTP server serving a Base64 proxy-provider and a zstd MRSv1 rule-provider
+    let ss_creds = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:http-pass");
+    let http_proxy_body = base64::engine::general_purpose::STANDARD
+        .encode(format!("ss://{ss_creds}@127.0.0.1:18388#HTTP-SS-Node\ntrojan://tpw@127.0.0.1:18443#HTTP-Trojan-Node\n"));
+    let http_mrs_body = encode_mrs_domain_set_zstd(&["+.remote-mrs.example".to_string()]);
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let p_body = http_proxy_body.into_bytes();
+    let m_body = http_mrs_body.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = http_listener.accept().await {
+            let pb = p_body.clone();
+            let mb = m_body.clone();
+            tokio::spawn(async move {
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let payload = if text.contains("GET /proxies") { &pb } else { &mb };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(payload).await;
+                let _ = s.flush().await;
+                let _ = tokio::time::timeout(Duration::from_millis(150), s.read(&mut req)).await;
+            });
+        }
+    });
+
+    // Write local file proxy provider (YAML) + local file rule providers (YAML text + MRS IP-CIDR)
+    std::fs::write(
+        tmp.path().join("local_proxies.yaml"),
+        "proxies:\n  - name: File-Direct-Node\n    type: direct\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("local_domain_rules.yaml"),
+        "payload:\n  - '+.local-yaml.example'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("local_ip_rules.mrs"),
+        encode_mrs_ipcidr_set_zstd(&["198.51.100.0/24".parse().unwrap()]),
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+proxy-providers:
+  file-prov:
+    type: file
+    path: local_proxies.yaml
+  http-prov:
+    type: http
+    url: http://{http_addr}/proxies
+    path: proxies/http_prov.txt
+    interval: 3600
+rule-providers:
+  yaml-dom:
+    type: file
+    behavior: domain
+    format: yaml
+    path: local_domain_rules.yaml
+  mrs-ip:
+    type: file
+    behavior: ipcidr
+    format: mrs
+    path: local_ip_rules.mrs
+  mrs-remote:
+    type: http
+    behavior: domain
+    format: mrs
+    url: http://{http_addr}/rules.mrs
+    path: rules/remote.mrs
+    interval: 3600
+proxy-groups:
+  - name: "🧠 Smart"
+    type: smart
+    mode: balanced
+    use:
+      - file-prov
+      - http-prov
+rules:
+  - RULE-SET,yaml-dom,REJECT
+  - RULE-SET,mrs-ip,REJECT
+  - RULE-SET,mrs-remote,🧠 Smart
+  - MATCH,DIRECT
+"#
+    );
+
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg.clone(), tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let provider_mgr = ProviderManager::new(&cfg, tmp.path(), tunnel.clone());
+    provider_mgr.start(shutdown.clone()).await;
+
+    // Verify dynamic provider proxies were synced into Smart group
+    let smart_info = tunnel.get_proxy("🧠 Smart").unwrap().info_json();
+    let members = smart_info.all.unwrap_or_default();
+    assert!(members.contains(&"File-Direct-Node".to_string()));
+    assert!(members.contains(&"HTTP-SS-Node".to_string()));
+    assert!(members.contains(&"HTTP-Trojan-Node".to_string()));
+
+    // Verify RULE-SET routing across YAML, MRS IpCidr, and HTTP MRS Domain
+    let mut m1 = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Domain("sub.local-yaml.example".to_string(), 443),
+    );
+    let (ob1, rt1, rp1) = tunnel.resolve_route(&mut m1).await;
+    assert_eq!(ob1.name(), "REJECT");
+    assert_eq!(rt1, "RULE-SET");
+    assert_eq!(rp1, "yaml-dom");
+
+    let mut m2 = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), 443)),
+    );
+    let (ob2, _, rp2) = tunnel.resolve_route(&mut m2).await;
+    assert_eq!(ob2.name(), "REJECT");
+    assert_eq!(rp2, "mrs-ip");
+
+    let mut m3 = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Domain("api.remote-mrs.example".to_string(), 443),
+    );
+    let (ob3, _, rp3) = tunnel.resolve_route(&mut m3).await;
+    assert_eq!(ob3.name(), "🧠 Smart");
+    assert_eq!(rp3, "mrs-remote");
+
+    // Verify REST /providers/proxies and /providers/rules endpoints
+    let api_addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tunnel.clone(),
+        Some(provider_mgr.clone()),
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+
+    let pp_json = http_get_json(api_addr, "/providers/proxies").await;
+    assert_eq!(pp_json["providers"]["http-prov"]["proxies"].as_array().unwrap().len(), 2);
+    assert_eq!(pp_json["providers"]["file-prov"]["proxies"].as_array().unwrap().len(), 1);
+
+    let rp_json = http_get_json(api_addr, "/providers/rules").await;
+    assert_eq!(rp_json["providers"]["mrs-remote"]["format"], "MrsRule");
+    assert_eq!(rp_json["providers"]["mrs-remote"]["ruleCount"], 1);
+    assert_eq!(rp_json["providers"]["mrs-ip"]["behavior"], "IPCIDR");
+
+    shutdown.cancel();
+}
+
+// ==================== 1. FGD Compile, Win32 Mmap, Hot-Reload & Integrity Guard ====================
+
+#[test]
+fn fgd_compile_mmap_roundtrip_and_corruption_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geosite_dat = build_geosite_dat(&[
+        (
+            "google",
+            &[
+                (2, "google.com", &[]),
+                (2, "google.cn", &["cn"]),
+                (3, "exact.google.dev", &["cn"]),
+                (0, "gvt-keyword", &[]),
+                (1, r"^play-\d+\.gstatic\.com$", &[]),
+            ],
+        ),
+        (
+            "cn",
+            &[(2, "baidu.com", &[]), (3, "only.cn.local", &[])],
+        ),
+    ]);
+    let geoip_dat = build_geoip_dat(&[
+        (
+            "CN",
+            &[
+                // Adjacent /24s that MUST coalesce into a single range [1.0.1.0, 1.0.3.255]
+                "1.0.1.0/24".parse().unwrap(),
+                "1.0.2.0/24".parse().unwrap(),
+                "1.0.3.0/24".parse().unwrap(),
+                // Overlapping CIDR
+                "1.0.2.0/23".parse().unwrap(),
+                // IPv6 block
+                "2400:3200::/32".parse().unwrap(),
+            ],
+            false,
+        ),
+        ("US", &["8.8.8.0/24".parse().unwrap()], false),
+    ]);
+
+    let gs_path = tmp.path().join("geosite.dat");
+    let gi_path = tmp.path().join("geoip.dat");
+    let fgd_path = tmp.path().join("fletch.fgd");
+    std::fs::write(&gs_path, &geosite_dat).unwrap();
+    std::fs::write(&gi_path, &geoip_dat).unwrap();
+
+    // 1. Open GeoDatabase in legacy `.dat` mode first and verify compact LOUDS fallback works
+    let geo = GeoDatabase::open(tmp.path());
+    assert_eq!(geo.backend_info().0, "dat-lazy");
+    assert!(geo.match_geosite("google", "www.google.com"));
+    assert!(geo.match_geosite("google@cn", "maps.google.cn"));
+    assert!(!geo.match_geosite("google@cn", "www.google.com"));
+    assert!(geo.match_geosite("google@!cn", "www.google.com"));
+    assert!(!geo.match_geosite("google@!cn", "maps.google.cn"));
+
+    // 2. Compile & hot-activate `fletch.fgd` (v2) via Win32 mmap
+    // In v2, `@cn` and `@!cn` are merged into the single base `google` Trie via bitsets!
+    let stats = geo.compile_and_activate_fgd(None).unwrap();
+    assert!(fgd_path.exists());
+    assert_eq!(stats.geosite_categories, 2); // google (with @cn bitset) + cn
+    assert_eq!(stats.geoip_categories, 2);
+    // 4 overlapping/adjacent IPv4 CIDRs merged into 1 + 1 IPv6 + 1 US IPv4 = 3 total ranges!
+    assert_eq!(stats.total_ip_ranges, 3);
+    assert!(!geo.has_country_mmdb_loaded());
+
+    let (backend, gs_cnt, gi_cnt) = geo.backend_info();
+    #[cfg(windows)]
+    assert_eq!(backend, "fgd-mmap");
+    assert_eq!(gs_cnt, stats.geosite_categories);
+    assert_eq!(gi_cnt, 2);
+
+    // 3. Exhaustive GeoSite matching via zero-copy mmap
+    assert!(geo.match_geosite("google", "google.com"));
+    assert!(geo.match_geosite("google", "WWW.GOOGLE.COM."));
+    assert!(geo.match_geosite("google", "a.b.c.google.com"));
+    assert!(!geo.match_geosite("google", "evilgoogle.com"));
+    assert!(geo.match_geosite("google", "exact.google.dev"));
+    assert!(!geo.match_geosite("google", "sub.exact.google.dev"));
+    assert!(geo.match_geosite("google", "cdn-gvt-keyword-01.net"));
+    assert!(geo.match_geosite("google", "play-42.gstatic.com"));
+    assert!(!geo.match_geosite("google", "play-abc.gstatic.com"));
+    assert!(geo.match_geosite("google@cn", "news.google.cn"));
+    assert!(!geo.match_geosite("google@cn", "www.google.com"));
+    assert!(geo.match_geosite("google@!cn", "www.google.com"));
+    assert!(!geo.match_geosite("google@!cn", "news.google.cn"));
+    assert!(geo.match_geosite("cn", "only.cn.local"));
+    assert!(!geo.match_geosite("cn", "sub.only.cn.local"));
+
+    // 4. Exhaustive GeoIP matching via zero-copy mmap (including IPv4-mapped IPv6!)
+    assert!(geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(1, 0, 1, 1))));
+    assert!(geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(1, 0, 3, 254))));
+    assert!(!geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(1, 0, 4, 1))));
+    assert!(geo.match_geoip(
+        "CN",
+        IpAddr::V6(Ipv4Addr::new(1, 0, 2, 99).to_ipv6_mapped())
+    ));
+    assert!(geo.match_geoip(
+        "CN",
+        IpAddr::V6("2400:3200::1".parse::<Ipv6Addr>().unwrap())
+    ));
+    assert!(!geo.match_geoip(
+        "CN",
+        IpAddr::V6("2400:3201::1".parse::<Ipv6Addr>().unwrap())
+    ));
+    assert!(geo.match_geoip("US", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(geo.match_geoip("PRIVATE", IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+
+    // 5. Verify live hot-recompile over an ALREADY-MAPPED Windows `.fgd` file succeeds cleanly!
+    let stats2 = geo.compile_and_activate_fgd(None).unwrap();
+    assert_eq!(stats2.file_size, stats.file_size);
+    assert!(geo.match_geosite("google", "api.google.com"));
+
+    // 6. Inspect + Corruption CRC32 Guard
+    let fgd_ro = FgdFile::open_mmap(&fgd_path).unwrap();
+    let report = fgd_ro.inspect();
+    assert!(report.crc32_ok);
+    #[cfg(windows)]
+    assert!(report.is_mmap);
+    drop(fgd_ro);
+
+    let mut corrupted = std::fs::read(&fgd_path).unwrap();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0x55;
+    let corrupt_fgd = FgdFile::from_bytes(corrupted).unwrap();
+    assert!(
+        corrupt_fgd.verify_checksum().is_err(),
+        "corrupted .fgd must fail CRC32 verification"
+    );
+}
+
+// ==================== 2. Indexed RuleEngine 100% Priority Equivalence ====================
+
+#[test]
+fn indexed_rule_engine_priority_equivalence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let mut rules: Vec<String> = Vec::with_capacity(5100);
+    // Interleave non-indexed and indexed rules at multiple priority boundaries
+    rules.push("PROCESS-NAME,special.exe,SPECIAL_PROC".to_string());
+    rules.push("DOMAIN,exact-first.example.com,EXACT_FIRST".to_string());
+    rules.push("DOMAIN-SUFFIX,example.com,SUFFIX_EXAMPLE".to_string());
+    rules.push("DOMAIN,shadowed.example.com,NEVER_REACHED".to_string());
+    for i in 0..2400 {
+        rules.push(format!("DOMAIN,host-{i}.corp.internal,PROXY_A"));
+        rules.push(format!("DOMAIN-SUFFIX,svc-{i}.cloud.net,PROXY_B"));
+    }
+    rules.push("DOMAIN-KEYWORD,secret-kw,KEYWORD_HIT".to_string());
+    rules.push("DOMAIN-SUFFIX,late-override.test,LATE_SUFFIX".to_string());
+    rules.push("IP-CIDR,10.99.0.0/16,LAN_DIRECT,no-resolve".to_string());
+    rules.push("DST-PORT,8443,PORT_RULE".to_string());
+    rules.push("AND,((NETWORK,udp),(DST-PORT,443)),QUIC_BLOCK".to_string());
+    rules.push("MATCH,FALLBACK_DIRECT".to_string());
+
+    let engine = RuleEngine::compile(&rules, geo);
+    assert!(engine.rule_count() > 4800);
+
+    let mut cases: Vec<Metadata> = Vec::new();
+    let mk = |host: &str, ip: Option<Ipv4Addr>, port: u16, net: Network, proc: Option<&str>| {
+        let mut m = Metadata::from_target(
+            net,
+            "test",
+            None,
+            if host.is_empty() {
+                TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(ip.unwrap_or(Ipv4Addr::LOCALHOST)),
+                    port,
+                ))
+            } else {
+                TargetAddr::Domain(host.to_string(), port)
+            },
+        );
+        if let Some(v4) = ip {
+            m.dst_ip = Some(IpAddr::V4(v4));
+        }
+        m.process_name = proc.map(|s| s.to_string());
+        m
+    };
+
+    // High-priority process override even when domain matches indexed rules
+    cases.push(mk(
+        "exact-first.example.com",
+        None,
+        443,
+        Network::Tcp,
+        Some("SPECIAL.EXE"),
+    ));
+    // Exact domain wins over later suffix
+    cases.push(mk("EXACT-FIRST.EXAMPLE.COM.", None, 443, Network::Tcp, None));
+    // Earlier suffix wins over shadowed later exact domain
+    cases.push(mk("shadowed.example.com", None, 443, Network::Tcp, None));
+    // Non-matching suffix prefix (`notexample.com` must NOT match `example.com`)
+    cases.push(mk("notexample.com", None, 443, Network::Tcp, None));
+    // Earlier indexed suffix beats later keyword
+    cases.push(mk("secret-kw.svc-500.cloud.net", None, 443, Network::Tcp, None));
+    // Earlier keyword beats later suffix
+    cases.push(mk("secret-kw.late-override.test", None, 443, Network::Tcp, None));
+    // Later suffix beats even later port/CIDR rules
+    cases.push(mk(
+        "api.late-override.test",
+        Some(Ipv4Addr::new(10, 99, 1, 2)),
+        8443,
+        Network::Tcp,
+        None,
+    ));
+    // Pure IP hits CIDR
+    cases.push(mk("", Some(Ipv4Addr::new(10, 99, 5, 6)), 80, Network::Tcp, None));
+    // Logical AND(UDP, 443)
+    cases.push(mk("unmatched.org", None, 443, Network::Udp, None));
+    // Port rule
+    cases.push(mk("unmatched.org", None, 8443, Network::Tcp, None));
+    // Sweep 200 indexed entries
+    for i in (0..2400).step_by(12) {
+        cases.push(mk(
+            &format!("host-{i}.corp.internal"),
+            None,
+            443,
+            Network::Tcp,
+            None,
+        ));
+        cases.push(mk(
+            &format!("a.b.svc-{i}.cloud.net"),
+            None,
+            443,
+            Network::Tcp,
+            None,
+        ));
+    }
+
+    for meta in &cases {
+        let fast = engine.match_rule_sync(meta, None);
+        let linear = engine.match_rule_linear_reference(meta, None);
+        assert_eq!(
+            fast, linear,
+            "Mismatch for host='{}' ip={:?} port={} proc={:?}",
+            meta.dst_host, meta.dst_ip, meta.dst_port, meta.process_name
+        );
+    }
+}
+
+// ==================== 7. .fgd v2 Merged Attrs, CategoryId Binding & Mmap Rule-Providers ====================
+
+#[test]
+fn fgd_v2_merged_attrs_category_id_binding_and_hot_reload() {
+    use fletch::geodata::fgd::{
+        compile_fgd_v2_bytes, FgdGeoSiteV2Entry, FgdGeoSiteV2Input,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Build synthetic geosite.dat with overlapping attrs, multi-attr, and duplicate domain with different attrs
+    let gs_v1 = build_geosite_dat(&[
+        (
+            "google",
+            &[
+                (2, "google.com", &[]),
+                (2, "google.cn", &["cn"]),
+                (2, "adservice.cn", &["cn", "ads"]),
+                // Same domain listed twice: once unattributed, once with @cn (tests overflow exactness!)
+                (3, "dual.google.test", &[]),
+                (3, "dual.google.test", &["cn"]),
+                (0, "gvt-cn-kw", &["cn"]),
+                (1, r"^play-\d+\.gstatic\.cn$", &["cn"]),
+            ],
+        ),
+        ("cn", &[(2, "qq.com", &[])]),
+        ("zzz-cold", &[(2, "cold.example", &[])]),
+    ]);
+    let gi_v1 = build_geoip_dat(&[
+        ("CN", &["1.0.1.0/24".parse().unwrap()], false),
+        ("US", &["8.8.8.0/24".parse().unwrap()], false),
+    ]);
+    std::fs::write(tmp.path().join("geosite.dat"), &gs_v1).unwrap();
+    std::fs::write(tmp.path().join("geoip.dat"), &gi_v1).unwrap();
+
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let stats = geo.compile_and_activate_fgd(None).unwrap();
+    assert_eq!(stats.geosite_categories, 3);
+    assert_eq!(stats.geoip_categories, 2);
+    let gen1 = geo.fgd_generation();
+    assert!(gen1 > 0);
+
+    let fgd_file = FgdFile::open_mmap(&tmp.path().join("fletch.fgd")).unwrap();
+    let report = fgd_file.inspect();
+    assert_eq!(report.format_version, 2);
+    assert!(report.crc32_ok);
+
+    // Verify merged @attr, @!attr, multi-attr, nonexistent attr, and duplicate-domain overflow
+    assert!(geo.match_geosite("google", "www.google.com"));
+    assert!(geo.match_geosite("google@cn", "maps.google.cn"));
+    assert!(!geo.match_geosite("google@cn", "www.google.com"));
+    assert!(geo.match_geosite("google@!cn", "www.google.com"));
+    assert!(!geo.match_geosite("google@!cn", "maps.google.cn"));
+    assert!(geo.match_geosite("google@cn@ads", "x.adservice.cn"));
+    assert!(!geo.match_geosite("google@cn@!ads", "x.adservice.cn"));
+    // Subdomain of google.cn matches google@cn@!ads (`google.cn` has @cn without @ads)
+    assert!(geo.match_geosite("google@cn@!ads", "maps.google.cn"));
+    // Duplicate domain `dual.google.test` has BOTH `[]` and `["cn"]` entries!
+    assert!(geo.match_geosite("google@cn", "dual.google.test"));
+    assert!(geo.match_geosite("google@!cn", "dual.google.test"));
+    // Keywords & regexes respect @attr masks
+    assert!(geo.match_geosite("google@cn", "cdn-gvt-cn-kw-01.net"));
+    assert!(!geo.match_geosite("google@!cn", "cdn-gvt-cn-kw-01.net"));
+    assert!(geo.match_geosite("google@cn", "play-99.gstatic.cn"));
+    assert!(!geo.match_geosite("google@!cn", "play-99.gstatic.cn"));
+    // Unknown attr positive fails; unknown attr negative passes
+    assert!(!geo.match_geosite("google@doesnotexist", "www.google.com"));
+    assert!(geo.match_geosite("google@!doesnotexist", "www.google.com"));
+    assert!(!geo.match_geosite("google@cn@!cn", "maps.google.cn"));
+
+    // Verify RuleEngine CategoryId pre-binding (including inside logical AND rules)
+    let rules = vec![
+        "GEOSITE,google@cn,DIRECT".to_string(),
+        "AND,((GEOSITE,google@!cn),(DST-PORT,443)),PROXY-HTTPS".to_string(),
+        "GEOIP,CN,DIRECT".to_string(),
+        "MATCH,PROXY".to_string(),
+    ];
+    let engine = RuleEngine::compile(&rules, geo.clone());
+
+    let m_cn = Metadata::from_target(
+        Network::Tcp,
+        "mixed",
+        None,
+        TargetAddr::Domain("maps.google.cn".to_string(), 443),
+    );
+    assert_eq!(engine.match_rule_sync(&m_cn, None).0, "DIRECT");
+
+    let m_overseas = Metadata::from_target(
+        Network::Tcp,
+        "mixed",
+        None,
+        TargetAddr::Domain("www.google.com".to_string(), 443),
+    );
+    assert_eq!(engine.match_rule_sync(&m_overseas, None).0, "PROXY-HTTPS");
+
+    let mut m_ip = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 1, 9)), 80)),
+    );
+    m_ip.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(1, 0, 1, 9)));
+    assert_eq!(engine.match_rule_sync(&m_ip, None).0, "DIRECT");
+
+    // Hot-reload geosite.dat with a brand new domain `fresh.google.cn` (@cn) and confirm CategoryId rebinds!
+    let gs_v2 = build_geosite_dat(&[
+        ("aaa-new-cat", &[(2, "aaa.test", &[])]),
+        (
+            "google",
+            &[
+                (2, "google.com", &[]),
+                (2, "fresh.google.cn", &["cn"]),
+            ],
+        ),
+        ("cn", &[(2, "qq.com", &[])]),
+    ]);
+    std::fs::write(tmp.path().join("geosite.dat"), &gs_v2).unwrap();
+    geo.compile_and_activate_fgd(None).unwrap();
+    assert!(geo.fgd_generation() > gen1);
+
+    let m_fresh = Metadata::from_target(
+        Network::Tcp,
+        "mixed",
+        None,
+        TargetAddr::Domain("sub.fresh.google.cn".to_string(), 443),
+    );
+    assert_eq!(engine.match_rule_sync(&m_fresh, None).0, "DIRECT");
+    // Old `maps.google.cn` is no longer in `google@cn` after reload
+    assert_eq!(engine.match_rule_sync(&m_cn, None).0, "PROXY");
+
+    // Verify subonly (`.example.com`) vs suffix (`+.example.com`) vs exact (`example.com`) in v2 trie
+    let mut sub_in = FgdGeoSiteV2Input::default();
+    sub_in.subonly.push("subonly.org".to_string());
+    sub_in.suffixes.push(FgdGeoSiteV2Entry {
+        value: "both.org".to_string(),
+        attr_mask: 0,
+    });
+    sub_in.full.push(FgdGeoSiteV2Entry {
+        value: "exact.org".to_string(),
+        attr_mask: 0,
+    });
+    let (raw_fgd, _, _) = compile_fgd_v2_bytes(&[("test".to_string(), sub_in)], &[]);
+    let f = FgdFile::from_bytes(raw_fgd).unwrap();
+    assert_eq!(f.match_geosite("test", "subonly.org"), Some(false));
+    assert_eq!(f.match_geosite("test", "a.subonly.org"), Some(true));
+    assert_eq!(f.match_geosite("test", "a.b.subonly.org"), Some(true));
+    assert_eq!(f.match_geosite("test", "both.org"), Some(true));
+    assert_eq!(f.match_geosite("test", "a.both.org"), Some(true));
+    assert_eq!(f.match_geosite("test", "exact.org"), Some(true));
+    assert_eq!(f.match_geosite("test", "a.exact.org"), Some(false));
+}
+
+#[test]
+fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
+    use fletch::config::RuleProviderConfig;
+    use fletch::provider::mrs::{encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd};
+    use fletch::provider::rule_provider::RuleProviderEntry;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    // 1. MRS Domain provider -> zero-copy mmap `<cache>.fgd` + instant cold reload + hot refresh
+    let mrs_path = tmp.path().join("rules").join("ads.mrs");
+    std::fs::create_dir_all(mrs_path.parent().unwrap()).unwrap();
+    let mrs_bytes = encode_mrs_domain_set_zstd(&[
+        "+.adtrack.example".to_string(),
+        ".subonly-ad.example".to_string(),
+        "exact-ad.example".to_string(),
+    ]);
+    std::fs::write(&mrs_path, &mrs_bytes).unwrap();
+
+    let cfg_mrs_dom = RuleProviderConfig {
+        provider_type: "file".to_string(),
+        behavior: "domain".to_string(),
+        format: Some("mrs".to_string()),
+        path: Some(mrs_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let entry = RuleProviderEntry::new("ads".to_string(), cfg_mrs_dom.clone(), tmp.path());
+    assert_eq!(entry.load_from_disk(&geo).unwrap(), 3);
+    assert!(entry.fgd_cache_path().exists());
+    #[cfg(windows)]
+    assert!(entry.is_fgd_mmap());
+
+    let mk_dom = |h: &str| {
+        Metadata::from_target(
+            Network::Tcp,
+            "mixed",
+            None,
+            TargetAddr::Domain(h.to_string(), 443),
+        )
+    };
+    assert!(entry.data.read().matches(&mk_dom("adtrack.example"), &geo));
+    assert!(entry.data.read().matches(&mk_dom("x.y.adtrack.example"), &geo));
+    assert!(!entry.data.read().matches(&mk_dom("subonly-ad.example"), &geo));
+    assert!(entry.data.read().matches(&mk_dom("a.subonly-ad.example"), &geo));
+    assert!(entry.data.read().matches(&mk_dom("exact-ad.example"), &geo));
+    assert!(!entry.data.read().matches(&mk_dom("a.exact-ad.example"), &geo));
+
+    // Cold reload in a fresh entry mounts `.fgd` cache directly
+    let entry2 = RuleProviderEntry::new("ads".to_string(), cfg_mrs_dom, tmp.path());
+    assert_eq!(entry2.load_from_disk(&geo).unwrap(), 3);
+    #[cfg(windows)]
+    assert!(entry2.is_fgd_mmap());
+    assert!(entry2.data.read().matches(&mk_dom("x.adtrack.example"), &geo));
+
+    // Hot-refresh over an ALREADY-MAPPED Windows `.fgd` file succeeds cleanly!
+    let mrs_bytes2 = encode_mrs_domain_set_zstd(&["+.brandnew.example".to_string()]);
+    assert_eq!(entry2.apply_bytes(&mrs_bytes2, &geo).unwrap(), 1);
+    assert!(entry2.data.read().matches(&mk_dom("a.brandnew.example"), &geo));
+    assert!(!entry2.data.read().matches(&mk_dom("adtrack.example"), &geo));
+
+    // 2. MRS IpCidr provider -> zero-copy mmap `.fgd`
+    let mrs_ip_path = tmp.path().join("rules").join("cnip.mrs");
+    let mrs_ip_bytes =
+        encode_mrs_ipcidr_set_zstd(&["10.20.0.0/16".parse().unwrap(), "2001:db8::/32".parse().unwrap()]);
+    std::fs::write(&mrs_ip_path, &mrs_ip_bytes).unwrap();
+    let ip_entry = RuleProviderEntry::new(
+        "cnip".to_string(),
+        RuleProviderConfig {
+            provider_type: "file".to_string(),
+            behavior: "ipcidr".to_string(),
+            format: Some("mrs".to_string()),
+            path: Some(mrs_ip_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        tmp.path(),
+    );
+    assert_eq!(ip_entry.load_from_disk(&geo).unwrap(), 2);
+    #[cfg(windows)]
+    assert!(ip_entry.is_fgd_mmap());
+    let mut m_ip = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4)), 443)),
+    );
+    m_ip.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4)));
+    assert!(ip_entry.data.read().matches(&m_ip, &geo));
+
+    // 3. Classical YAML provider -> DOMAIN/IP-CIDR offloaded to mmap `.fgd`, DST-PORT kept in tiny fallback
+    let cls_path = tmp.path().join("rules").join("mixed.yaml");
+    std::fs::write(
+        &cls_path,
+        "payload:\n  - DOMAIN-SUFFIX,classical.org\n  - IP-CIDR,203.0.113.0/24,no-resolve\n  - DST-PORT,8443\n",
+    )
+    .unwrap();
+    let cls_entry = RuleProviderEntry::new(
+        "mixed".to_string(),
+        RuleProviderConfig {
+            provider_type: "file".to_string(),
+            behavior: "classical".to_string(),
+            format: Some("yaml".to_string()),
+            path: Some(cls_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        tmp.path(),
+    );
+    assert_eq!(cls_entry.load_from_disk(&geo).unwrap(), 3);
+    #[cfg(windows)]
+    assert!(cls_entry.is_fgd_mmap());
+    assert!(!cls_entry.data.read().needs_ip()); // IP-CIDR had no-resolve!
+    assert!(cls_entry.data.read().matches(&mk_dom("api.classical.org"), &geo));
+    let m_port = Metadata::from_target(
+        Network::Tcp,
+        "mixed",
+        None,
+        TargetAddr::Domain("other.net".to_string(), 8443),
+    );
+    assert!(cls_entry.data.read().matches(&m_port, &geo));
+    let mut m_cls_ip = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 80)),
+    );
+    m_cls_ip.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
+    assert!(cls_entry.data.read().matches(&m_cls_ip, &geo));
+}
+
+// ==================== 8. Lazy On-Demand MMDB (`country.mmdb` & `ASN.mmdb`) ====================
+
+fn mmdb_utf8(s: &str, out: &mut Vec<u8>) {
+    assert!(s.len() < 29);
+    out.push((2u8 << 5) | (s.len() as u8));
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn mmdb_u16(v: u16, out: &mut Vec<u8>) {
+    let raw = v.to_be_bytes();
+    let start = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+    let slice = &raw[start..];
+    out.push((5u8 << 5) | (slice.len() as u8));
+    out.extend_from_slice(slice);
+}
+
+fn mmdb_u32(v: u32, out: &mut Vec<u8>) {
+    let raw = v.to_be_bytes();
+    let start = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+    let slice = &raw[start..];
+    out.push((6u8 << 5) | (slice.len() as u8));
+    out.extend_from_slice(slice);
+}
+
+fn mmdb_u64(v: u64, out: &mut Vec<u8>) {
+    let raw = v.to_be_bytes();
+    let start = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+    let slice = &raw[start..];
+    // Extended type 9 (uint64): control = (0 << 5) | len, ext_byte = 9 - 7 = 2
+    out.push(slice.len() as u8);
+    out.push(2u8);
+    out.extend_from_slice(slice);
+}
+
+fn mmdb_empty_array(out: &mut Vec<u8>) {
+    // Extended type 11 (array): control = (0 << 5) | 0, ext_byte = 11 - 7 = 4
+    out.push(0u8);
+    out.push(4u8);
+}
+
+fn mmdb_map_header(count: usize, out: &mut Vec<u8>) {
+    assert!(count < 29);
+    out.push((7u8 << 5) | (count as u8));
+}
+
+/// Synthesizes a valid minimal MaxMind DB v2.0 binary where `0.0.0.0/1` maps to `data_record`
+/// and `128.0.0.0/1` is unmapped.
+fn build_minimal_mmdb(db_type: &str, data_record: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // 1-node 24-bit IPv4 search tree:
+    // left record (bit 0 -> 0.0.0.0/1) = node_count(1) + 16 + 0 = 17 (0x000011)
+    // right record (bit 1 -> 128.0.0.0/1) = node_count(1) = not found (0x000001)
+    out.extend_from_slice(&[0x00, 0x00, 0x11, 0x00, 0x00, 0x01]);
+    // 16-byte DATA_SECTION_SEPARATOR
+    out.extend_from_slice(&[0u8; 16]);
+    // Data section starting at offset 0
+    out.extend_from_slice(data_record);
+    // Metadata marker
+    out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    // Metadata map (9 entries)
+    mmdb_map_header(9, &mut out);
+    mmdb_utf8("node_count", &mut out);
+    mmdb_u32(1, &mut out);
+    mmdb_utf8("record_size", &mut out);
+    mmdb_u16(24, &mut out);
+    mmdb_utf8("ip_version", &mut out);
+    mmdb_u16(4, &mut out);
+    mmdb_utf8("database_type", &mut out);
+    mmdb_utf8(db_type, &mut out);
+    mmdb_utf8("languages", &mut out);
+    mmdb_empty_array(&mut out);
+    mmdb_utf8("binary_format_major_version", &mut out);
+    mmdb_u16(2, &mut out);
+    mmdb_utf8("binary_format_minor_version", &mut out);
+    mmdb_u16(0, &mut out);
+    mmdb_utf8("build_epoch", &mut out);
+    mmdb_u64(1_700_000_000, &mut out);
+    mmdb_utf8("description", &mut out);
+    mmdb_map_header(0, &mut out);
+    out
+}
+
+#[test]
+fn lazy_mmdb_zero_startup_and_dynamic_on_demand_load() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Build valid minimal country.mmdb (`0.0.0.0/1` -> "JP") and ASN.mmdb (`0.0.0.0/1` -> AS13335)
+    let mut country_rec = Vec::new();
+    mmdb_map_header(1, &mut country_rec);
+    mmdb_utf8("country", &mut country_rec);
+    mmdb_map_header(1, &mut country_rec);
+    mmdb_utf8("iso_code", &mut country_rec);
+    mmdb_utf8("JP", &mut country_rec);
+    std::fs::write(
+        tmp.path().join("country.mmdb"),
+        build_minimal_mmdb("GeoLite2-Country", &country_rec),
+    )
+    .unwrap();
+
+    let mut asn_rec = Vec::new();
+    mmdb_map_header(1, &mut asn_rec);
+    mmdb_utf8("autonomous_system_number", &mut asn_rec);
+    mmdb_u32(13335, &mut asn_rec);
+    std::fs::write(
+        tmp.path().join("ASN.mmdb"),
+        build_minimal_mmdb("GeoLite2-ASN", &asn_rec),
+    )
+    .unwrap();
+
+    // Also place geoip.dat (`CN` -> 1.0.1.0/24)
+    let gi_dat = build_geoip_dat(&[("CN", &["1.0.1.0/24".parse().unwrap()], false)]);
+    std::fs::write(tmp.path().join("geoip.dat"), &gi_dat).unwrap();
+
+    // 1. Startup must NOT eagerly open or map either country.mmdb or ASN.mmdb
+    let geo = GeoDatabase::open(tmp.path());
+    assert!(!geo.has_country_mmdb_loaded());
+    assert!(!geo.has_asn_mmdb_loaded());
+
+    // 2. Queries served by geoip.dat must keep BOTH mmdb files completely unloaded
+    assert!(geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(1, 0, 1, 5))));
+    assert!(!geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(!geo.has_country_mmdb_loaded());
+    assert!(!geo.has_asn_mmdb_loaded());
+
+    // 3. Querying an ISO country missing from geoip.dat dynamically mounts country.mmdb on demand
+    assert!(geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(!geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1))));
+    assert!(geo.has_country_mmdb_loaded());
+    assert!(!geo.has_asn_mmdb_loaded());
+
+    // 4. Querying IP-ASN dynamically mounts ASN.mmdb on demand
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        Some(13335)
+    );
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1))), None);
+    assert!(geo.has_asn_mmdb_loaded());
+
+    // 5. Compiling & activating fletch.fgd unmounts country.mmdb back to Unloaded
+    geo.compile_and_activate_fgd(None).unwrap();
+    assert!(!geo.has_country_mmdb_loaded());
+    assert!(geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(1, 0, 1, 5))));
+    // Still unloaded when served by fletch.fgd!
+    assert!(!geo.has_country_mmdb_loaded());
+    // And if an unindexed country code is queried later, country.mmdb can still dynamically re-mount!
+    assert!(geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(geo.has_country_mmdb_loaded());
+}

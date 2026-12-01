@@ -1,0 +1,272 @@
+#![allow(dead_code)]
+
+use fletch::init_crypto_provider;
+use ipnet::IpNet;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::time::Instant as SmolInstant;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+// ==================== Virtual smoltcp L3 Device ====================
+
+pub struct MockTunDevice {
+    pub mtu: usize,
+    pub rx: VecDeque<Vec<u8>>,
+    pub tx: VecDeque<Vec<u8>>,
+}
+
+impl MockTunDevice {
+    pub fn new(mtu: usize) -> Self {
+        Self {
+            mtu,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        }
+    }
+}
+
+pub struct MockRxToken(pub Vec<u8>);
+
+impl RxToken for MockRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+pub struct MockTxToken<'a>(pub &'a mut VecDeque<Vec<u8>>);
+
+impl<'a> TxToken for MockTxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let r = f(&mut buf);
+        self.0.push_back(buf);
+        r
+    }
+}
+
+impl Device for MockTunDevice {
+    type RxToken<'a> = MockRxToken where Self: 'a;
+    type TxToken<'a> = MockTxToken<'a> where Self: 'a;
+
+    fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let pkt = self.rx.pop_front()?;
+        Some((MockRxToken(pkt), MockTxToken(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _ts: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(MockTxToken(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps
+    }
+}
+
+// ==================== TLS, Crypto & Echo Servers ====================
+
+pub fn generate_self_signed_tls() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    init_crypto_provider();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+    (cert_der, key_der)
+}
+
+pub fn inc_nonce_le(nonce: &mut [u8; 12]) {
+    for b in nonce.iter_mut() {
+        let (next, ov) = b.overflowing_add(1);
+        *b = next;
+        if !ov {
+            break;
+        }
+    }
+}
+
+pub async fn start_tcp_echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+pub async fn start_udp_echo_server() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let _ = sock.send_to(&buf[..n], peer).await;
+        }
+    });
+    addr
+}
+
+pub async fn http_get_json(addr: SocketAddr, path: &str) -> serde_json::Value {
+    for attempt in 0..3 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {
+                    break;
+                }
+                Err(_) if attempt < 2 => {
+                    raw.clear();
+                    break;
+                }
+                Err(e) => panic!("http_get_json failed: {e}"),
+            }
+        }
+        if !raw.is_empty() {
+            let text = String::from_utf8_lossy(&raw);
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            return serde_json::from_str(body).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("http_get_json failed after retries for {path}");
+}
+
+// ==================== Protobuf `.dat` Builder Helpers ====================
+
+fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_len_delim(field_num: u64, payload: &[u8], out: &mut Vec<u8>) {
+    pb_varint((field_num << 3) | 2, out);
+    pb_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn pb_varint_field(field_num: u64, val: u64, out: &mut Vec<u8>) {
+    pb_varint(field_num << 3, out);
+    pb_varint(val, out);
+}
+
+pub fn build_geosite_dat(entries: &[(&str, &[(u64, &str, &[&str])])]) -> Vec<u8> {
+    let mut root = Vec::new();
+    for &(code, domains) in entries {
+        let mut entry = Vec::new();
+        pb_len_delim(1, code.as_bytes(), &mut entry);
+        for &(dtype, val, attrs) in domains {
+            let mut dom = Vec::new();
+            pb_varint_field(1, dtype, &mut dom);
+            pb_len_delim(2, val.as_bytes(), &mut dom);
+            for &attr in attrs {
+                let mut ab = Vec::new();
+                pb_len_delim(1, attr.as_bytes(), &mut ab);
+                pb_len_delim(3, &ab, &mut dom);
+            }
+            pb_len_delim(2, &dom, &mut entry);
+        }
+        pb_len_delim(1, &entry, &mut root);
+    }
+    root
+}
+
+pub fn build_geoip_dat(entries: &[(&str, &[IpNet], bool)]) -> Vec<u8> {
+    let mut root = Vec::new();
+    for &(code, cidrs, reverse) in entries {
+        let mut entry = Vec::new();
+        pb_len_delim(1, code.as_bytes(), &mut entry);
+        for net in cidrs {
+            let mut cb = Vec::new();
+            match net {
+                IpNet::V4(v4) => {
+                    pb_len_delim(1, &v4.network().octets(), &mut cb);
+                    pb_varint_field(2, v4.prefix_len() as u64, &mut cb);
+                }
+                IpNet::V6(v6) => {
+                    pb_len_delim(1, &v6.network().octets(), &mut cb);
+                    pb_varint_field(2, v6.prefix_len() as u64, &mut cb);
+                }
+            }
+            pb_len_delim(2, &cb, &mut entry);
+        }
+        if reverse {
+            pb_varint_field(3, 1, &mut entry);
+        }
+        pb_len_delim(1, &entry, &mut root);
+    }
+    root
+}
+
+// ==================== Benchmark / Process Telemetry Helpers ====================
+
+#[cfg(windows)]
+pub fn process_memory_bytes() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut _ as *mut _,
+            pmc.cb,
+        );
+        if ok != 0 {
+            (pmc.WorkingSetSize as u64, pmc.PrivateUsage as u64)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_memory_bytes() -> (u64, u64) {
+    (0, 0)
+}
+
+pub fn percentile_us(sorted_us: &[u64], pct: f64) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted_us.len() - 1) as f64) * pct) as usize;
+    sorted_us[idx] as f64 / 1000.0
+}

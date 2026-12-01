@@ -1079,15 +1079,16 @@ fn handle_udp_parsed(
         let target = meta.target_addr();
         let sock = dialed.conn;
         if sock.send_to(&first_pkt, &target).await.is_err() {
-            tun.connections.unregister(&active.id);
+            tun.connections.unregister(active.id);
             return;
         }
         active
+            .stats
             .upload
             .fetch_add(first_pkt.len() as u64, std::sync::atomic::Ordering::Relaxed);
         tun.connections.traffic.add_upload(first_pkt.len() as u64);
 
-        let cancel = active.cancel.clone();
+        let cancel = active.stats.cancel.clone();
         let cur_mtu = tun.tun_mtu.load(Ordering::Relaxed) as usize;
         let udp_recv_buf_len = (cur_mtu + 256).clamp(16 * 1024, 65535);
         let mut recv_buf = vec![0u8; udp_recv_buf_len];
@@ -1097,7 +1098,7 @@ fn handle_udp_parsed(
                 res = tokio::time::timeout(Duration::from_secs(60), rx.recv()) => {
                     match res {
                         Ok(Some(pkt_data)) => {
-                            active.upload.fetch_add(pkt_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            active.stats.upload.fetch_add(pkt_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
                             tun.connections.traffic.add_upload(pkt_data.len() as u64);
                             if sock.send_to(&pkt_data, &target).await.is_err() {
                                 break;
@@ -1110,7 +1111,7 @@ fn handle_udp_parsed(
                     match res {
                         Ok((n, _from)) => {
                             let resp_bytes = &recv_buf[..n];
-                            active.download.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                            active.stats.download.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                             tun.connections.traffic.add_download(n as u64);
                             if let Some(reply_pkt) = build_udp_ip_packet(dst_addr, src_addr, resp_bytes) {
                                 if !out_sink.send_one(reply_pkt).await {
@@ -1123,7 +1124,7 @@ fn handle_udp_parsed(
                 }
             }
         }
-        tun.connections.unregister(&active.id);
+        tun.connections.unregister(active.id);
     });
 }
 

@@ -4,6 +4,6 @@ pub mod stream;
 
 pub use metadata::{Metadata, Network, TargetAddr};
 pub use stream::{
-    relay_bidirectional, AsyncStream, FirstByteObserveStream, FirstWriteCallbackStream,
-    PrefixedStream, TrackedStream, TrafficCounters,
+    relay_bidirectional, AsyncStream, ConnCounters, FirstByteObserveStream,
+    FirstWriteCallbackStream, PrefixedStream, TrackedStream, TrafficCounters,
 };

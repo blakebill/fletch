@@ -1,4 +1,4 @@
-use crate::common::stream::PrefixedStream;
+use crate::common::stream::{BoxedStream, PrefixedStream};
 use crate::common::{Metadata, Network, TargetAddr};
 use crate::tunnel::Tunnel;
 use anyhow::{bail, Result};
@@ -60,22 +60,27 @@ async fn handle_mixed_client(
     peer: SocketAddr,
     tunnel: Arc<Tunnel>,
 ) -> Result<()> {
-    let mut first = [0u8; 1];
-    let n = stream.read(&mut first).await?;
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).await?;
     if n == 0 {
         return Ok(());
     }
-    if first[0] == 0x05 {
-        handle_socks5(stream, peer, tunnel).await
-    } else if first[0] == 0x04 {
-        handle_socks4(stream, peer, tunnel).await
+    if buf[0] == 0x05 {
+        handle_socks5(stream, &buf[..n], peer, tunnel).await
+    } else if buf[0] == 0x04 {
+        let client: BoxedStream = if n > 1 {
+            Box::new(PrefixedStream::new(buf[1..n].to_vec(), stream))
+        } else {
+            Box::new(stream)
+        };
+        handle_socks4(client, peer, tunnel).await
     } else {
-        handle_http(stream, first[0], peer, tunnel).await
+        handle_http(stream, &buf[..n], peer, tunnel).await
     }
 }
 
 async fn handle_socks4(
-    mut stream: TcpStream,
+    mut stream: BoxedStream,
     peer: SocketAddr,
     tunnel: Arc<Tunnel>,
 ) -> Result<()> {
@@ -119,27 +124,67 @@ async fn handle_socks4(
     }
     stream.write_all(&[0x00, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
     let meta = Metadata::from_target(Network::Tcp, "Socks4", Some(peer), target);
-    tunnel.handle_tcp_stream(Box::new(stream), meta).await
+    tunnel.handle_tcp_stream(stream, meta).await
+}
+
+async fn read_at_least(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    filled: &mut usize,
+    need: usize,
+) -> Result<()> {
+    while *filled < need {
+        let n = stream.read(&mut buf[*filled..]).await?;
+        if n == 0 {
+            bail!("unexpected EOF during SOCKS5 handshake");
+        }
+        *filled += n;
+    }
+    Ok(())
 }
 
 async fn handle_socks5(
     mut stream: TcpStream,
+    initial: &[u8],
     peer: SocketAddr,
     tunnel: Arc<Tunnel>,
 ) -> Result<()> {
-    let nmethods = stream.read_u8().await? as usize;
-    let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods).await?;
+    let mut buf = [0u8; 512];
+    let mut filled = initial.len();
+    buf[..filled].copy_from_slice(initial);
+
+    read_at_least(&mut stream, &mut buf, &mut filled, 2).await?;
+    let nmethods = buf[1] as usize;
+    let greet_len = 2 + nmethods;
+    read_at_least(&mut stream, &mut buf, &mut filled, greet_len).await?;
+
     // Select No-Auth (0x00)
     stream.write_all(&[0x05, 0x00]).await?;
 
-    let mut req_head = [0u8; 3];
-    stream.read_exact(&mut req_head).await?;
-    if req_head[0] != 0x05 {
+    // Shift any pipelined request bytes that arrived together with the greeting
+    if filled > greet_len {
+        buf.copy_within(greet_len..filled, 0);
+        filled -= greet_len;
+    } else {
+        filled = 0;
+    }
+
+    read_at_least(&mut stream, &mut buf, &mut filled, 4).await?;
+    if buf[0] != 0x05 {
         bail!("invalid SOCKS5 request version");
     }
-    let cmd = req_head[1];
-    let target = TargetAddr::read_socks5(&mut stream).await?;
+    let cmd = buf[1];
+    let req_len = match buf[3] {
+        0x01 => 4 + 4 + 2,
+        0x04 => 4 + 16 + 2,
+        0x03 => {
+            read_at_least(&mut stream, &mut buf, &mut filled, 5).await?;
+            5 + (buf[4] as usize) + 2
+        }
+        other => bail!("invalid SOCKS5 address type: 0x{other:02x}"),
+    };
+    read_at_least(&mut stream, &mut buf, &mut filled, req_len).await?;
+    let (target, _) = TargetAddr::parse_socks5_slice(&buf[3..req_len])?;
 
     match cmd {
         0x01 => {
@@ -148,7 +193,12 @@ async fn handle_socks5(
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
             let meta = Metadata::from_target(Network::Tcp, "Socks5", Some(peer), target);
-            tunnel.handle_tcp_stream(Box::new(stream), meta).await
+            let client: BoxedStream = if filled > req_len {
+                Box::new(PrefixedStream::new(buf[req_len..filled].to_vec(), stream))
+            } else {
+                Box::new(stream)
+            };
+            tunnel.handle_tcp_stream(client, meta).await
         }
         0x03 => {
             // UDP ASSOCIATE
@@ -223,7 +273,7 @@ async fn handle_socks5_udp_associate(
     }
 
     if let Ok(sent) = relay.send_to(first_payload, &first_resolved_target).await {
-        active.upload.fetch_add(sent as u64, Ordering::Relaxed);
+        active.stats.upload.fetch_add(sent as u64, Ordering::Relaxed);
         tunnel.connections.traffic.add_upload(sent as u64);
     }
 
@@ -231,7 +281,7 @@ async fn handle_socks5_udp_associate(
     let relay_recv = relay.clone();
     let active_recv = active.clone();
     let traffic_recv = tunnel.connections.traffic.clone();
-    let cancel = active.cancel.clone();
+    let cancel = active.stats.cancel.clone();
     let tunnel_c2r = tunnel.clone();
     let fake_rev_c2r = fake_reverse.clone();
     let fake_rev_r2c = fake_reverse.clone();
@@ -260,7 +310,7 @@ async fn handle_socks5_udp_associate(
                 }
                 let payload = &rbuf[3 + off..n];
                 if let Ok(sent) = relay.send_to(payload, &tgt).await {
-                    active.upload.fetch_add(sent as u64, Ordering::Relaxed);
+                    active.stats.upload.fetch_add(sent as u64, Ordering::Relaxed);
                     tunnel.connections.traffic.add_upload(sent as u64);
                 }
             }
@@ -283,7 +333,7 @@ async fn handle_socks5_udp_associate(
             src_target.write_socks5(&mut pkt)?;
             pkt.put_slice(&rbuf[..n]);
             udp_recv.send_to(&pkt, client_udp).await?;
-            active_recv.download.fetch_add(n as u64, Ordering::Relaxed);
+            active_recv.stats.download.fetch_add(n as u64, Ordering::Relaxed);
             traffic_recv.add_download(n as u64);
         }
         #[allow(unreachable_code)]
@@ -307,22 +357,25 @@ async fn handle_socks5_udp_associate(
         _ = r2c => {}
     }
 
-    tunnel.connections.unregister(&active.id);
+    tunnel.connections.unregister(active.id);
     Ok(())
 }
 
 async fn handle_http(
     mut stream: TcpStream,
-    first_byte: u8,
+    initial: &[u8],
     peer: SocketAddr,
     tunnel: Arc<Tunnel>,
 ) -> Result<()> {
     let mut header_bytes = Vec::with_capacity(1024);
-    header_bytes.push(first_byte);
+    header_bytes.extend_from_slice(initial);
     let mut tmp = [0u8; 1024];
-    let mut header_end = None;
+    let mut header_end = header_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4);
 
-    while header_bytes.len() < 32 * 1024 {
+    while header_end.is_none() && header_bytes.len() < 32 * 1024 {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
             break;

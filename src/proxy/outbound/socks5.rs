@@ -1,4 +1,4 @@
-use crate::common::stream::BoxedStream;
+use crate::common::stream::{BoxedStream, PrefixedStream};
 use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
 use crate::dns::{create_udp_socket_for_ip, DnsResolver};
@@ -154,24 +154,88 @@ impl OutboundHandler for Socks5Outbound {
             dial_proxy_tcp(&self.dns, &self.server, self.port, true, Duration::from_secs(8))
                 .await?;
         let target = meta.target_addr();
-        tokio::time::timeout(Duration::from_secs(8), async {
+        let leftover = tokio::time::timeout(Duration::from_secs(8), async {
             self.handshake_auth(&mut stream).await?;
-            let mut req = BytesMut::with_capacity(64);
-            req.put_slice(&[0x05, 0x01, 0x00]);
-            target.write_socks5(&mut req)?;
-            stream.write_all(&req).await?;
+            let mut req = [0u8; 300];
+            req[0] = 0x05;
+            req[1] = 0x01;
+            req[2] = 0x00;
+            let req_len = match &target {
+                TargetAddr::Ip(SocketAddr::V4(v4)) => {
+                    req[3] = 0x01;
+                    req[4..8].copy_from_slice(&v4.ip().octets());
+                    req[8..10].copy_from_slice(&v4.port().to_be_bytes());
+                    10
+                }
+                TargetAddr::Domain(domain, port) => {
+                    let b = domain.as_bytes();
+                    if b.is_empty() || b.len() > 255 {
+                        bail!("domain length out of range for SOCKS5 address: {}", domain);
+                    }
+                    req[3] = 0x03;
+                    req[4] = b.len() as u8;
+                    req[5..5 + b.len()].copy_from_slice(b);
+                    req[5 + b.len()..7 + b.len()].copy_from_slice(&port.to_be_bytes());
+                    7 + b.len()
+                }
+                TargetAddr::Ip(SocketAddr::V6(v6)) => {
+                    req[3] = 0x04;
+                    req[4..20].copy_from_slice(&v6.ip().octets());
+                    req[20..22].copy_from_slice(&v6.port().to_be_bytes());
+                    22
+                }
+            };
+            stream.write_all(&req[..req_len]).await?;
 
-            let mut head = [0u8; 3];
-            stream.read_exact(&mut head).await?;
-            if head[0] != 0x05 || head[1] != 0x00 {
-                bail!("SOCKS5 CONNECT failed with code 0x{:02x}", head[1]);
+            // Batched SOCKS5 reply read (1 syscall instead of 4 separate read_exact calls)
+            let mut rep = [0u8; 300];
+            let mut filled = 0usize;
+            while filled < 4 {
+                let n = stream.read(&mut rep[filled..]).await?;
+                if n == 0 {
+                    bail!("unexpected EOF reading SOCKS5 CONNECT reply");
+                }
+                filled += n;
             }
-            let _bound = TargetAddr::read_socks5(&mut stream).await?;
-            Ok::<(), anyhow::Error>(())
+            if rep[0] != 0x05 || rep[1] != 0x00 {
+                bail!("SOCKS5 CONNECT failed with code 0x{:02x}", rep[1]);
+            }
+            let rep_len = match rep[3] {
+                0x01 => 4 + 4 + 2,
+                0x04 => 4 + 16 + 2,
+                0x03 => {
+                    while filled < 5 {
+                        let n = stream.read(&mut rep[filled..]).await?;
+                        if n == 0 {
+                            bail!("unexpected EOF reading SOCKS5 CONNECT domain length");
+                        }
+                        filled += n;
+                    }
+                    5 + (rep[4] as usize) + 2
+                }
+                other => bail!("invalid SOCKS5 reply address type: 0x{other:02x}"),
+            };
+            while filled < rep_len {
+                let n = stream.read(&mut rep[filled..]).await?;
+                if n == 0 {
+                    bail!("unexpected EOF reading SOCKS5 CONNECT bound address");
+                }
+                filled += n;
+            }
+            let trailing = if filled > rep_len {
+                Some(rep[rep_len..filled].to_vec())
+            } else {
+                None
+            };
+            Ok::<Option<Vec<u8>>, anyhow::Error>(trailing)
         })
         .await
         .map_err(|_| anyhow!("SOCKS5 TCP handshake timeout"))??;
-        Ok(DialedTcp::simple(Box::new(stream), &self.name))
+        let boxed: BoxedStream = match leftover {
+            Some(prefix) => Box::new(PrefixedStream::new(prefix, stream)),
+            None => Box::new(stream),
+        };
+        Ok(DialedTcp::simple(boxed, &self.name))
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
