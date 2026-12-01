@@ -64,7 +64,7 @@ impl VmessSecurity {
     }
 }
 
-/// Nested HMAC-SHA256 KDF matching `d:\WorkFiles\mihomo\transport\vmess\header.go`.
+/// Standard VMess AEAD nested HMAC-SHA256 header KDF.
 pub fn vmess_kdf(key: &[u8], path: &[&[u8]]) -> [u8; 32] {
     fn nested_hmac(keys: &[&[u8]], data: &[u8]) -> [u8; 32] {
         let k = keys[keys.len() - 1];
@@ -680,7 +680,7 @@ impl AsyncWrite for VmessStream {
             let this = self.as_mut().get_mut();
             if !this.eof_sent {
                 // Emit VMess protocol EOF chunk (empty payload) before closing the write half
-                // so V2Ray/Xray/Mihomo servers recognize clean client half-close.
+                // so standard VMess servers recognize clean client half-close.
                 this.enc
                     .seal_into(this.enc_count, &this.req_iv, &[], &mut this.write_buf)
                     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;

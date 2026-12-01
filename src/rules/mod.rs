@@ -83,6 +83,7 @@ pub enum RuleMatcher {
     IpCidr(IpNet),
     SrcIpCidr(IpNet),
     IpAsn(u32),
+    SrcIpAsn(u32),
     GeoIp {
         code: String,
         is_private: bool,
@@ -204,6 +205,11 @@ fn eval_matcher_fast(
         RuleMatcher::IpAsn(asn) => meta
             .dst_ip
             .and_then(|ip| geo.lookup_asn(ip))
+            .map(|found| found == *asn)
+            .unwrap_or(false),
+        RuleMatcher::SrcIpAsn(asn) => meta
+            .src_addr
+            .and_then(|sa| geo.lookup_asn(sa.ip()))
             .map(|found| found == *asn)
             .unwrap_or(false),
         RuleMatcher::GeoIp {
@@ -446,6 +452,7 @@ fn parse_simple_matcher(rule_type: &str, payload: &str) -> Result<RuleMatcher> {
         "IP-CIDR" | "IP-CIDR6" => Ok(RuleMatcher::IpCidr(p.parse()?)),
         "SRC-IP-CIDR" => Ok(RuleMatcher::SrcIpCidr(p.parse()?)),
         "IP-ASN" => Ok(RuleMatcher::IpAsn(p.parse()?)),
+        "SRC-IP-ASN" => Ok(RuleMatcher::SrcIpAsn(p.parse()?)),
         "GEOIP" => {
             let code = p.to_ascii_uppercase();
             let is_private = code == "PRIVATE";

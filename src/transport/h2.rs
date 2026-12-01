@@ -169,7 +169,7 @@ impl AsyncWrite for H2ByteStream {
     }
 }
 
-/// V2Ray/Mihomo Gun gRPC stream over HTTP/2 (`POST /{service_name}/Tun`).
+/// Gun gRPC stream over HTTP/2 (`POST /{service_name}/Tun`).
 /// Wire chunk format: `[0x00][4B BE grpc_len][0x0a][protobuf varint payload_len][payload]`.
 pub struct GrpcGunStream {
     send: h2::SendStream<Bytes>,

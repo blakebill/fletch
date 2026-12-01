@@ -16,6 +16,8 @@ pub enum GeodataCommand {
         country_ipv6_csv: Option<PathBuf>,
         apnic_file: Option<PathBuf>,
         geoip_dir: Option<PathBuf>,
+        asn_ipv4_csv: Option<PathBuf>,
+        asn_ipv6_csv: Option<PathBuf>,
         output: PathBuf,
     },
     Inspect {
@@ -177,6 +179,8 @@ where
             let mut country_ipv6_csv: Option<PathBuf> = None;
             let mut apnic_file: Option<PathBuf> = None;
             let mut geoip_dir: Option<PathBuf> = None;
+            let mut asn_ipv4_csv: Option<PathBuf> = None;
+            let mut asn_ipv6_csv: Option<PathBuf> = None;
             let mut output = PathBuf::from("fletch.fgd");
             while let Some(raw) = it.next() {
                 let arg = raw.as_ref();
@@ -217,6 +221,18 @@ where
                             .ok_or_else(|| format!("missing value for {arg}"))?;
                         geoip_dir = Some(PathBuf::from(v.as_ref()));
                     }
+                    "--asn-ipv4-csv" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        asn_ipv4_csv = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "--asn-ipv6-csv" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        asn_ipv6_csv = Some(PathBuf::from(v.as_ref()));
+                    }
                     "-o" | "--output" => {
                         let v = it
                             .next()
@@ -234,6 +250,8 @@ where
                 country_ipv6_csv,
                 apnic_file,
                 geoip_dir,
+                asn_ipv4_csv,
+                asn_ipv6_csv,
                 output,
             })
         }

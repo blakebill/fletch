@@ -86,7 +86,7 @@ impl MrsIpCidrSet {
     }
 }
 
-/// LOUDS succinct trie parsed from MRSv1 `DomainSet` (exact port of `mihomo/component/trie/domain_set.go`).
+/// LOUDS succinct trie parsed from MRSv1 `DomainSet` binary format.
 #[derive(Debug, Default)]
 pub struct MrsDomainSet {
     leaves: Vec<u64>,

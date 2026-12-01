@@ -46,7 +46,7 @@ impl DnsHijackMatcher {
             } else if let Some(r) = s.strip_prefix("udp://") {
                 (false, true, r)
             } else {
-                // Clash/Mihomo `any:53` without scheme hijacks UDP (and standard port 53)
+                // Plain `any:53` without scheme hijacks UDP (and standard port 53)
                 (false, true, s.as_str())
             };
             if let Some((host, port_s)) = rest.rsplit_once(':') {

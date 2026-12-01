@@ -289,7 +289,7 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Supports Clash/Mihomo domain wildcards:
+/// Supports standard rule domain wildcards:
 /// `+.example.com` (apex + any subdomain), `.example.com` (any subdomain),
 /// `**.example.com` (one or more subdomain labels), `*.example.com` (single label),
 /// partial-label `*` (`time*.com`, `ad-*.example.com`), `?` (single non-dot char), and exact match.

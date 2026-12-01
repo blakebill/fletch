@@ -294,7 +294,7 @@ impl AsyncWrite for FirstWriteCallbackStream {
     }
 }
 
-/// Exact port of `d:\WorkFiles\mihomo\adapter\outboundgroup\smart_first_byte.go`:
+/// Tracks time-to-first-response-byte for adaptive routing telemetry:
 /// Arms request timestamp on first write (or first read if server-first) and fires callback
 /// once on the first received payload byte or read error.
 /// Zero-lock steady state: relies on `Pin<&mut Self>` exclusivity for `AsyncRead`/`AsyncWrite`.

@@ -36,10 +36,10 @@ async fn main() {
             GeodataCommand::Help => {
                 println!("Fletch GeoData (.fgd) CLI:");
                 println!("  fletch geodata compile [-d <workdir>] [-o <output.fgd>]");
-                println!("  fletch geodata build-raw [--dlc-dir <dir>] [--extra-geosite-dir <dir>] [--country-ipv4-csv <csv>] [--country-ipv6-csv <csv>] [--apnic-file <file>] [--geoip-dir <dir>] [-o <output.fgd>]");
+                println!("  fletch geodata build-raw [--dlc-dir <dir>] [--extra-geosite-dir <dir>] [--country-ipv4-csv <csv>] [--country-ipv6-csv <csv>] [--apnic-file <file>] [--geoip-dir <dir>] [--asn-ipv4-csv <csv>] [--asn-ipv6-csv <csv>] [-o <output.fgd>]");
                 println!("  fletch geodata inspect <path.fgd>");
                 println!("  fletch geodata unpack <path.fgd.zst> [-o <output.fgd>]");
-                println!("  fletch geodata verify-asn <ASN.mmdb>");
+                println!("  fletch geodata verify-asn <fletch.fgd | ASN.mmdb>");
             }
             GeodataCommand::BuildRaw {
                 dlc_dir,
@@ -48,6 +48,8 @@ async fn main() {
                 country_ipv6_csv,
                 apnic_file,
                 geoip_dir,
+                asn_ipv4_csv,
+                asn_ipv6_csv,
                 output,
             } => {
                 let opts = RawBuildOptions {
@@ -57,6 +59,8 @@ async fn main() {
                     country_ipv6_csv,
                     apnic_file,
                     geoip_dir,
+                    asn_ipv4_csv,
+                    asn_ipv6_csv,
                     output_path: output,
                 };
                 match compile_fgd_from_raw(&opts) {

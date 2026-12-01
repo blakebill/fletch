@@ -12,9 +12,9 @@
 //! - **Shared `MmapBuf`**: exposes zero-heap Win32 read-only memory mapping for `.fgd`, `ASN.mmdb`, `country.mmdb`,
 //!   and compiled `rule-providers` `.fgd` caches.
 //!
-//! # File Header Layout (64 bytes, Little-Endian, identical offsets across v1 & v2)
+//! - **File Header Layout (64 bytes, Little-Endian, identical offsets across v1 & v2)**
 //! - `[0..4]`   magic = `b"FGD\x02"` (v1: `b"FGD\x01"`)
-//! - `[4..8]`   flags (`u32`, currently 0)
+//! - `[4..8]`   flags (`u32`, bit 0 `FGD_FLAG_HAS_ASN` = embedded zero-copy ASN section present)
 //! - `[8..12]`  geosite_count (`u32`)
 //! - `[12..16]` geoip_count (`u32`)
 //! - `[16..24]` geosite_dir_off (`u64`)
@@ -22,7 +22,8 @@
 //! - `[32..40]` file_size (`u64`)
 //! - `[40..48]` build_unix_sec (`u64`)
 //! - `[48..52]` body_crc32 (`u32`, CRC32 of `[64..file_size]`)
-//! - `[52..64]` reserved (`[0; 12]`)
+//! - `[52..60]` asn_section_off (`u64`, 4096-byte page-aligned offset, 0 if absent)
+//! - `[60..64]` asn_section_len (`u32`, byte length of ASN section, 0 if absent)
 
 use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
@@ -30,7 +31,8 @@ use parking_lot::RwLock;
 use regex::Regex;
 use ruzstd::StreamingDecoder;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::net::IpAddr;
@@ -41,12 +43,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const FGD_MAGIC_V1: [u8; 4] = *b"FGD\x01";
 pub const FGD_MAGIC_V2: [u8; 4] = *b"FGD\x02";
 pub const FGD_MAGIC: [u8; 4] = FGD_MAGIC_V2;
+pub const FGD_FLAG_HAS_ASN: u32 = 1 << 0;
+pub const FASN_MAGIC: [u8; 4] = *b"FASN";
 
 const HEADER_LEN: usize = 64;
 const DIR_ENTRY_LEN: usize = 32;
 const GEOSITE_HDR_LEN_V1: usize = 64;
 const GEOSITE_HDR_LEN_V2: usize = 128;
 const GEOIP_HDR_LEN: usize = 16;
+const FASN_HDR_LEN: usize = 32;
+const FASN_V4_L1_COUNT: usize = 65_537;
+const FASN_V4_REC_LEN: usize = 12;
+const FASN_V6_REC_LEN: usize = 36;
 
 const KIND_GEOSITE: u16 = 1;
 const KIND_GEOIP: u16 = 2;
@@ -289,6 +297,11 @@ fn rd_u128(buf: &[u8], off: usize) -> u128 {
 #[inline]
 fn align8(n: usize) -> usize {
     (n + 7) & !7
+}
+
+#[inline]
+fn align4096(n: usize) -> usize {
+    (n + 4095) & !4095
 }
 
 fn pad_to_8(buf: &mut Vec<u8>) {
@@ -2262,6 +2275,223 @@ pub struct FgdGeoIpHandle {
 
 // ==================== Unified `.fgd v2` Archive Compiler & Reader ====================
 
+#[derive(Debug, Clone, Default)]
+pub struct FgdAsnInput {
+    pub v4: Vec<(u32, u32, u32)>,
+    pub v6: Vec<(u128, u128, u32)>,
+}
+
+/// Normalizes IPv4 `(start, end, asn)` ranges into strictly sorted, disjoint, coalesced intervals.
+/// Overlapping ranges are resolved by longest-prefix match (narrower span wins).
+pub fn normalize_asn_v4_ranges(mut ranges: Vec<(u32, u32, u32)>) -> Vec<(u32, u32, u32)> {
+    ranges.retain(|&(s, e, asn)| s <= e && asn != 0);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| (a.1 - a.0).cmp(&(b.1 - b.0))).then_with(|| a.2.cmp(&b.2)));
+
+    let has_overlap = ranges.windows(2).any(|w| w[1].0 <= w[0].1);
+    if !has_overlap {
+        let mut out: Vec<(u32, u32, u32)> = Vec::with_capacity(ranges.len());
+        for (s, e, asn) in ranges {
+            if let Some(last) = out.last_mut() {
+                if last.2 == asn && last.1 < u32::MAX && last.1 + 1 == s {
+                    last.1 = e;
+                    continue;
+                }
+            }
+            out.push((s, e, asn));
+        }
+        return out;
+    }
+
+    let mut out: Vec<(u32, u32, u32)> = Vec::with_capacity(ranges.len());
+    let mut heap: BinaryHeap<Reverse<(u32, u32, usize, u32)>> = BinaryHeap::new();
+    let mut idx = 0usize;
+    let mut cursor = ranges[0].0;
+
+    while idx < ranges.len() || !heap.is_empty() {
+        while let Some(&Reverse((_, end, _, _))) = heap.peek() {
+            if end < cursor {
+                heap.pop();
+            } else {
+                break;
+            }
+        }
+        if heap.is_empty() {
+            if idx >= ranges.len() {
+                break;
+            }
+            cursor = ranges[idx].0;
+        }
+        while idx < ranges.len() && ranges[idx].0 <= cursor {
+            let (s, e, asn) = ranges[idx];
+            heap.push(Reverse((e - s, e, idx, asn)));
+            idx += 1;
+        }
+        while let Some(&Reverse((_, end, _, _))) = heap.peek() {
+            if end < cursor {
+                heap.pop();
+            } else {
+                break;
+            }
+        }
+        let Some(&Reverse((_, top_end, _, top_asn))) = heap.peek() else {
+            continue;
+        };
+        let seg_end = if idx < ranges.len() && ranges[idx].0 - 1 < top_end {
+            ranges[idx].0 - 1
+        } else {
+            top_end
+        };
+        if let Some(last) = out.last_mut() {
+            if last.2 == top_asn && last.1 < u32::MAX && last.1 + 1 == cursor {
+                last.1 = seg_end;
+            } else {
+                out.push((cursor, seg_end, top_asn));
+            }
+        } else {
+            out.push((cursor, seg_end, top_asn));
+        }
+        if seg_end == u32::MAX {
+            break;
+        }
+        cursor = seg_end + 1;
+    }
+    out
+}
+
+/// Normalizes IPv6 `(start, end, asn)` ranges into strictly sorted, disjoint, coalesced intervals.
+/// Overlapping ranges are resolved by longest-prefix match (narrower span wins).
+pub fn normalize_asn_v6_ranges(mut ranges: Vec<(u128, u128, u32)>) -> Vec<(u128, u128, u32)> {
+    ranges.retain(|&(s, e, asn)| s <= e && asn != 0);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| (a.1 - a.0).cmp(&(b.1 - b.0))).then_with(|| a.2.cmp(&b.2)));
+
+    let has_overlap = ranges.windows(2).any(|w| w[1].0 <= w[0].1);
+    if !has_overlap {
+        let mut out: Vec<(u128, u128, u32)> = Vec::with_capacity(ranges.len());
+        for (s, e, asn) in ranges {
+            if let Some(last) = out.last_mut() {
+                if last.2 == asn && last.1 < u128::MAX && last.1 + 1 == s {
+                    last.1 = e;
+                    continue;
+                }
+            }
+            out.push((s, e, asn));
+        }
+        return out;
+    }
+
+    let mut out: Vec<(u128, u128, u32)> = Vec::with_capacity(ranges.len());
+    let mut heap: BinaryHeap<Reverse<(u128, u128, usize, u32)>> = BinaryHeap::new();
+    let mut idx = 0usize;
+    let mut cursor = ranges[0].0;
+
+    while idx < ranges.len() || !heap.is_empty() {
+        while let Some(&Reverse((_, end, _, _))) = heap.peek() {
+            if end < cursor {
+                heap.pop();
+            } else {
+                break;
+            }
+        }
+        if heap.is_empty() {
+            if idx >= ranges.len() {
+                break;
+            }
+            cursor = ranges[idx].0;
+        }
+        while idx < ranges.len() && ranges[idx].0 <= cursor {
+            let (s, e, asn) = ranges[idx];
+            heap.push(Reverse((e - s, e, idx, asn)));
+            idx += 1;
+        }
+        while let Some(&Reverse((_, end, _, _))) = heap.peek() {
+            if end < cursor {
+                heap.pop();
+            } else {
+                break;
+            }
+        }
+        let Some(&Reverse((_, top_end, _, top_asn))) = heap.peek() else {
+            continue;
+        };
+        let seg_end = if idx < ranges.len() && ranges[idx].0 - 1 < top_end {
+            ranges[idx].0 - 1
+        } else {
+            top_end
+        };
+        if let Some(last) = out.last_mut() {
+            if last.2 == top_asn && last.1 < u128::MAX && last.1 + 1 == cursor {
+                last.1 = seg_end;
+            } else {
+                out.push((cursor, seg_end, top_asn));
+            }
+        } else {
+            out.push((cursor, seg_end, top_asn));
+        }
+        if seg_end == u128::MAX {
+            break;
+        }
+        cursor = seg_end + 1;
+    }
+    out
+}
+
+/// Encodes zero-copy `FASN` section: 32B header + 65,537-entry `/16` IPv4 jump table + sorted IPv4/IPv6 ASN records.
+pub fn encode_asn_section(input: &FgdAsnInput) -> (Vec<u8>, u64) {
+    let v4 = normalize_asn_v4_ranges(input.v4.clone());
+    let v6 = normalize_asn_v6_ranges(input.v6.clone());
+    if v4.is_empty() && v6.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let v4_records_rel_off = align8(FASN_HDR_LEN + FASN_V4_L1_COUNT * 4);
+    let v6_records_rel_off = align8(v4_records_rel_off + v4.len() * FASN_V4_REC_LEN);
+    let total_len = align8(v6_records_rel_off + v6.len() * FASN_V6_REC_LEN);
+
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&FASN_MAGIC);
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&(v4.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(v6.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(v4_records_rel_off as u64).to_le_bytes());
+    buf.extend_from_slice(&(v6_records_rel_off as u64).to_le_bytes());
+    debug_assert_eq!(buf.len(), FASN_HDR_LEN);
+
+    // Emit /16 L1 jump table: l1[b] = first index i with v4[i].end >= (b << 16).
+    let mut scan_idx = 0usize;
+    for b in 0..65_536usize {
+        let b_min = (b as u32) << 16;
+        while scan_idx < v4.len() && v4[scan_idx].1 < b_min {
+            scan_idx += 1;
+        }
+        buf.extend_from_slice(&(scan_idx as u32).to_le_bytes());
+    }
+    buf.extend_from_slice(&(v4.len() as u32).to_le_bytes());
+    buf.resize(v4_records_rel_off, 0);
+
+    for (s, e, asn) in &v4 {
+        buf.extend_from_slice(&s.to_le_bytes());
+        buf.extend_from_slice(&e.to_le_bytes());
+        buf.extend_from_slice(&asn.to_le_bytes());
+    }
+    buf.resize(v6_records_rel_off, 0);
+
+    for (s, e, asn) in &v6 {
+        buf.extend_from_slice(&s.to_le_bytes());
+        buf.extend_from_slice(&e.to_le_bytes());
+        buf.extend_from_slice(&asn.to_le_bytes());
+    }
+    pad_to_8(&mut buf);
+    debug_assert_eq!(buf.len(), total_len);
+
+    (buf, (v4.len() + v6.len()) as u64)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FgdCompileStats {
     pub output_path: String,
@@ -2270,6 +2500,7 @@ pub struct FgdCompileStats {
     pub geoip_categories: usize,
     pub total_domain_rules: u64,
     pub total_ip_ranges: u64,
+    pub asn_ranges: u64,
     pub compile_ms: u64,
 }
 
@@ -2282,6 +2513,8 @@ pub struct FgdInspectReport {
     pub build_unix_sec: u64,
     pub geosite_categories: usize,
     pub geoip_categories: usize,
+    pub has_asn: bool,
+    pub asn_ranges: u64,
     pub sample_geosites: Vec<(String, u64)>,
     pub sample_geoips: Vec<(String, u64)>,
 }
@@ -2293,9 +2526,21 @@ fn hot_priority(name: &str, hot_list: &[&str]) -> Option<usize> {
 /// Assembles pre-encoded `(name, payload, rule_count)` GeoSite & GeoIP entries into a single
 /// 8-byte aligned `.fgd v2` image with hot-category physical clustering and sorted directories.
 pub fn assemble_fgd_v2_bytes(
+    gs_entries: Vec<(String, Vec<u8>, u64)>,
+    gi_entries: Vec<(String, Vec<u8>, u64)>,
+) -> (Vec<u8>, u64, u64) {
+    let (bytes, total_domain_rules, total_ip_ranges, _) =
+        assemble_fgd_v2_bytes_with_asn(gs_entries, gi_entries, None);
+    (bytes, total_domain_rules, total_ip_ranges)
+}
+
+/// Assembles GeoSite + GeoIP entries plus an optional 4096-byte page-aligned embedded `FASN` section
+/// into a single unified 4-in-1 `.fgd v2` image.
+pub fn assemble_fgd_v2_bytes_with_asn(
     mut gs_entries: Vec<(String, Vec<u8>, u64)>,
     mut gi_entries: Vec<(String, Vec<u8>, u64)>,
-) -> (Vec<u8>, u64, u64) {
+    asn_input: Option<&FgdAsnInput>,
+) -> (Vec<u8>, u64, u64, u64) {
     gs_entries.sort_by(|a, b| a.0.cmp(&b.0));
     gs_entries.dedup_by(|a, b| a.0 == b.0);
     gi_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2412,7 +2657,22 @@ pub fn assemble_fgd_v2_bytes(
         gi_dir_bytes.extend_from_slice(&cnt.to_le_bytes());
     }
 
-    let file_size = (data_start + payload_blob.len()) as u64;
+    let (asn_bytes, asn_ranges) = asn_input
+        .map(encode_asn_section)
+        .unwrap_or_else(|| (Vec::new(), 0));
+    let base_end = data_start + payload_blob.len();
+    let (asn_section_off, asn_section_len, file_size, flags) = if !asn_bytes.is_empty() {
+        let aligned_off = align4096(base_end);
+        let total = (aligned_off + asn_bytes.len()) as u64;
+        (
+            aligned_off as u64,
+            asn_bytes.len() as u32,
+            total,
+            FGD_FLAG_HAS_ASN,
+        )
+    } else {
+        (0u64, 0u32, base_end as u64, 0u32)
+    };
     let build_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2425,11 +2685,15 @@ pub fn assemble_fgd_v2_bytes(
     file.extend_from_slice(&str_pool);
     file.resize(data_start, 0);
     file.extend_from_slice(&payload_blob);
+    if !asn_bytes.is_empty() {
+        file.resize(asn_section_off as usize, 0);
+        file.extend_from_slice(&asn_bytes);
+    }
     debug_assert_eq!(file.len() as u64, file_size);
 
     let body_crc32 = crc32fast::hash(&file[HEADER_LEN..]);
     file[0..4].copy_from_slice(&FGD_MAGIC_V2);
-    file[4..8].copy_from_slice(&0u32.to_le_bytes());
+    file[4..8].copy_from_slice(&flags.to_le_bytes());
     file[8..12].copy_from_slice(&(gs_entries.len() as u32).to_le_bytes());
     file[12..16].copy_from_slice(&(gi_entries.len() as u32).to_le_bytes());
     file[16..24].copy_from_slice(&(gs_dir_off as u64).to_le_bytes());
@@ -2437,15 +2701,18 @@ pub fn assemble_fgd_v2_bytes(
     file[32..40].copy_from_slice(&file_size.to_le_bytes());
     file[40..48].copy_from_slice(&build_ts.to_le_bytes());
     file[48..52].copy_from_slice(&body_crc32.to_le_bytes());
+    file[52..60].copy_from_slice(&asn_section_off.to_le_bytes());
+    file[60..64].copy_from_slice(&asn_section_len.to_le_bytes());
 
-    (file, total_domain_rules, total_ip_ranges)
+    (file, total_domain_rules, total_ip_ranges, asn_ranges)
 }
 
-/// Compiles v2 GeoSite (with `@attr` bitsets) + GeoIP category maps into `.fgd v2`.
-pub fn compile_fgd_v2_bytes(
+/// Compiles v2 GeoSite (with `@attr` bitsets) + GeoIP + optional embedded ASN table into 4-in-1 `.fgd v2`.
+pub fn compile_fgd_v2_with_asn_bytes(
     geosites: &[(String, FgdGeoSiteV2Input)],
     geoips: &[(String, FgdGeoIpInput)],
-) -> (Vec<u8>, u64, u64) {
+    asn: Option<&FgdAsnInput>,
+) -> (Vec<u8>, u64, u64, u64) {
     let gs_entries: Vec<(String, Vec<u8>, u64)> = geosites
         .iter()
         .filter(|(k, _)| !k.trim().is_empty())
@@ -2462,7 +2729,17 @@ pub fn compile_fgd_v2_bytes(
             (k.trim().to_ascii_lowercase(), payload, cnt)
         })
         .collect();
-    assemble_fgd_v2_bytes(gs_entries, gi_entries)
+    assemble_fgd_v2_bytes_with_asn(gs_entries, gi_entries, asn)
+}
+
+/// Compiles v2 GeoSite (with `@attr` bitsets) + GeoIP category maps into `.fgd v2`.
+pub fn compile_fgd_v2_bytes(
+    geosites: &[(String, FgdGeoSiteV2Input)],
+    geoips: &[(String, FgdGeoIpInput)],
+) -> (Vec<u8>, u64, u64) {
+    let (bytes, total_domain_rules, total_ip_ranges, _) =
+        compile_fgd_v2_with_asn_bytes(geosites, geoips, None);
+    (bytes, total_domain_rules, total_ip_ranges)
 }
 
 /// Compiles simple `FgdGeoSiteInput` + `FgdGeoIpInput` category maps into `.fgd v2`.
@@ -2512,7 +2789,18 @@ pub fn unpack_fgd_zst(zst_path: &Path, output_path: &Path) -> Result<FgdInspectR
     Ok(mapped.inspect())
 }
 
-/// Memory-mapped read-only Fletch GeoData archive (supports both `FGD\x01` and `FGD\x02`).
+#[derive(Debug, Clone, Copy)]
+struct FgdAsnMeta {
+    section_off: usize,
+    section_len: usize,
+    v4_count: usize,
+    v6_count: usize,
+    v4_rel_off: usize,
+    v6_rel_off: usize,
+}
+
+/// Memory-mapped read-only Fletch GeoData archive (supports both `FGD\x01` and `FGD\x02`,
+/// including optional page-aligned embedded `FASN` table).
 pub struct FgdFile {
     backing: MmapBuf,
     version: u8,
@@ -2522,6 +2810,7 @@ pub struct FgdFile {
     geoip_dir_off: usize,
     build_unix_sec: u64,
     body_crc32: u32,
+    asn_meta: Option<FgdAsnMeta>,
     /// Lazily compiled `(attr_mask, Regex)` lists only for categories containing regex rules.
     regex_cache: RwLock<HashMap<usize, Arc<Vec<(u64, Regex)>>>>,
 }
@@ -2549,6 +2838,7 @@ impl FgdFile {
         } else {
             bail!("invalid FGD magic header");
         };
+        let flags = rd_u32(data, 4);
         let geosite_count = rd_u32(data, 8) as usize;
         let geoip_count = rd_u32(data, 12) as usize;
         let geosite_dir_off = rd_u64(data, 16) as usize;
@@ -2581,6 +2871,57 @@ impl FgdFile {
             bail!("FGD directory tables out of bounds");
         }
 
+        let asn_meta = if version >= 2 && (flags & FGD_FLAG_HAS_ASN) != 0 {
+            let section_off = rd_u64(data, 52) as usize;
+            let section_len = rd_u32(data, 60) as usize;
+            let section_end = section_off
+                .checked_add(section_len)
+                .ok_or_else(|| anyhow!("FGD ASN section overflow"))?;
+            if section_off < HEADER_LEN || section_len < FASN_HDR_LEN || section_end > data.len() {
+                bail!("FGD ASN section out of bounds");
+            }
+            let sec = &data[section_off..section_end];
+            if sec[0..4] != FASN_MAGIC {
+                bail!("invalid FASN magic header inside FGD");
+            }
+            let asn_ver = rd_u32(sec, 4);
+            if asn_ver != 1 {
+                bail!("unsupported FASN section version: {asn_ver}");
+            }
+            let v4_count = rd_u32(sec, 8) as usize;
+            let v6_count = rd_u32(sec, 12) as usize;
+            let v4_rel_off = rd_u64(sec, 16) as usize;
+            let v6_rel_off = rd_u64(sec, 24) as usize;
+            let l1_end = FASN_HDR_LEN + FASN_V4_L1_COUNT * 4;
+            let v4_end = v4_rel_off
+                .checked_add(
+                    v4_count
+                        .checked_mul(FASN_V4_REC_LEN)
+                        .ok_or_else(|| anyhow!("FASN v4 table overflow"))?,
+                )
+                .ok_or_else(|| anyhow!("FASN v4 end overflow"))?;
+            let v6_end = v6_rel_off
+                .checked_add(
+                    v6_count
+                        .checked_mul(FASN_V6_REC_LEN)
+                        .ok_or_else(|| anyhow!("FASN v6 table overflow"))?,
+                )
+                .ok_or_else(|| anyhow!("FASN v6 end overflow"))?;
+            if l1_end > sec.len() || v4_rel_off < l1_end || v4_end > sec.len() || v6_end > sec.len() {
+                bail!("FASN internal tables out of bounds");
+            }
+            Some(FgdAsnMeta {
+                section_off,
+                section_len,
+                v4_count,
+                v6_count,
+                v4_rel_off,
+                v6_rel_off,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             backing,
             version,
@@ -2590,6 +2931,7 @@ impl FgdFile {
             geoip_dir_off,
             build_unix_sec,
             body_crc32,
+            asn_meta,
             regex_cache: RwLock::new(HashMap::new()),
         })
     }
@@ -2834,6 +3176,76 @@ impl FgdFile {
         Some(self.match_geoip_handle(handle, ip))
     }
 
+    #[inline]
+    pub fn has_asn(&self) -> bool {
+        self.asn_meta.is_some()
+    }
+
+    #[inline]
+    pub fn asn_range_count(&self) -> u64 {
+        self.asn_meta
+            .map(|m| (m.v4_count + m.v6_count) as u64)
+            .unwrap_or(0)
+    }
+
+    /// Zero-copy `O(1)` `/16`-indexed IPv4 + binary-search IPv6 ASN lookup directly inside mmap.
+    #[inline]
+    pub fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {
+        let meta = self.asn_meta?;
+        let sec = &self.backing.as_slice()[meta.section_off..meta.section_off + meta.section_len];
+        match ip {
+            IpAddr::V4(v4) => {
+                if meta.v4_count == 0 {
+                    return None;
+                }
+                let q = u32::from(v4);
+                let bucket = (q >> 16) as usize;
+                let mut lo = rd_u32(sec, FASN_HDR_LEN + bucket * 4) as usize;
+                let next_lo = rd_u32(sec, FASN_HDR_LEN + (bucket + 1) * 4) as usize;
+                let mut hi = next_lo.saturating_add(1).min(meta.v4_count);
+                if lo > hi {
+                    return None;
+                }
+                while lo < hi {
+                    let mid = (lo + hi) >> 1;
+                    let off = meta.v4_rel_off + mid * FASN_V4_REC_LEN;
+                    let start = rd_u32(sec, off);
+                    let end = rd_u32(sec, off + 4);
+                    if q < start {
+                        hi = mid;
+                    } else if q > end {
+                        lo = mid + 1;
+                    } else {
+                        return Some(rd_u32(sec, off + 8));
+                    }
+                }
+                None
+            }
+            IpAddr::V6(v6) => {
+                if meta.v6_count == 0 {
+                    return None;
+                }
+                let q = u128::from(v6);
+                let mut lo = 0usize;
+                let mut hi = meta.v6_count;
+                while lo < hi {
+                    let mid = (lo + hi) >> 1;
+                    let off = meta.v6_rel_off + mid * FASN_V6_REC_LEN;
+                    let start = rd_u128(sec, off);
+                    let end = rd_u128(sec, off + 16);
+                    if q < start {
+                        hi = mid;
+                    } else if q > end {
+                        lo = mid + 1;
+                    } else {
+                        return Some(rd_u32(sec, off + 32));
+                    }
+                }
+                None
+            }
+        }
+    }
+
     pub fn inspect(&self) -> FgdInspectReport {
         let crc32_ok = self.verify_checksum().is_ok();
         let mut sample_geosites = Vec::new();
@@ -2856,6 +3268,8 @@ impl FgdFile {
             build_unix_sec: self.build_unix_sec,
             geosite_categories: self.geosite_count,
             geoip_categories: self.geoip_count,
+            has_asn: self.has_asn(),
+            asn_ranges: self.asn_range_count(),
             sample_geosites,
             sample_geoips,
         }

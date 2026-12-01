@@ -1,19 +1,19 @@
 use crate::geodata::fgd::{
-    self, merge_u128_ranges, merge_u32_ranges, FgdCompileStats, FgdGeoIpInput,
-    FgdGeoSiteV2Entry, FgdGeoSiteV2Input, MmapBuf,
+    self, merge_u128_ranges, merge_u32_ranges, FgdAsnInput, FgdCompileStats, FgdFile,
+    FgdGeoIpInput, FgdGeoSiteV2Entry, FgdGeoSiteV2Input, MmapBuf, FGD_MAGIC_V1, FGD_MAGIC_V2,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use ipnet::{IpNet, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Inputs for compiling a zero-copy `fletch.fgd` (`FGD\x02`) archive directly from raw authoritative
-/// upstream sources (e.g. `v2fly/domain-list-community`, RIR/BGP country CSVs, APNIC delegated list,
-/// and CIDR override files) without any intermediate `.dat` files.
+/// Inputs for compiling a unified 4-in-1 zero-copy `fletch.fgd` (`FGD\x02`) archive directly from raw
+/// upstream sources (GeoSite `domain-list-community`, RIR/BGP Country CSVs, APNIC delegated list,
+/// CIDR override files, and raw IPv4/IPv6 ASN CSV/TSV datasets) without intermediate `.dat`/`.mmdb` files.
 #[derive(Debug, Clone, Default)]
 pub struct RawBuildOptions {
     pub dlc_dir: Option<PathBuf>,
@@ -22,6 +22,8 @@ pub struct RawBuildOptions {
     pub country_ipv6_csv: Option<PathBuf>,
     pub apnic_file: Option<PathBuf>,
     pub geoip_dir: Option<PathBuf>,
+    pub asn_ipv4_csv: Option<PathBuf>,
+    pub asn_ipv6_csv: Option<PathBuf>,
     pub output_path: PathBuf,
 }
 
@@ -600,8 +602,121 @@ fn load_geoip_override_dir(
     Ok(())
 }
 
-/// Compiles authoritative raw upstream GeoSite (`v2fly/domain-list-community`) and GeoIP (RIR CSVs,
-/// APNIC delegated list, and CIDR override files) directly into a unified zero-copy `fletch.fgd` (v2).
+fn parse_asn_number(raw: &str) -> Option<u32> {
+    let cleaned = raw.trim().trim_matches('"').trim();
+    let num = cleaned
+        .strip_prefix("AS")
+        .or_else(|| cleaned.strip_prefix("as"))
+        .unwrap_or(cleaned)
+        .trim();
+    let val = num.parse::<u32>().ok()?;
+    if val == 0 {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn split_asn_row(line: &str) -> Vec<&str> {
+    let delim = if line.contains('\t') { '\t' } else { ',' };
+    line.split(delim)
+        .map(|c| c.trim().trim_matches('"').trim())
+        .collect()
+}
+
+fn parse_asn_csv_v4(path: &Path, out: &mut Vec<(u32, u32, u32)>) -> Result<()> {
+    let f = File::open(path).with_context(|| format!("failed to open ASN IPv4 CSV {}", path.display()))?;
+    let reader = BufReader::with_capacity(128 * 1024, f);
+    for line_res in reader.lines() {
+        let raw = line_res?;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols = split_asn_row(line);
+        if cols.len() < 2 {
+            continue;
+        }
+        // Variant A: CIDR CSV (`cidr,asn[,org]`)
+        if cols[0].contains('/') {
+            if let (Ok(net), Some(asn)) = (cols[0].parse::<Ipv4Net>(), parse_asn_number(cols[1])) {
+                out.push((u32::from(net.network()), u32::from(net.broadcast()), asn));
+            }
+            continue;
+        }
+        if cols.len() < 3 {
+            continue;
+        }
+        let Some(asn) = parse_asn_number(cols[2]) else {
+            continue;
+        };
+        // Variant B: Range CSV/TSV (`start_ip,end_ip,asn[,org]` or numeric `start_u32,end_u32,asn`)
+        let start = cols[0]
+            .parse::<Ipv4Addr>()
+            .map(u32::from)
+            .ok()
+            .or_else(|| cols[0].parse::<u32>().ok());
+        let end = cols[1]
+            .parse::<Ipv4Addr>()
+            .map(u32::from)
+            .ok()
+            .or_else(|| cols[1].parse::<u32>().ok());
+        if let (Some(s), Some(e)) = (start, end) {
+            if s <= e {
+                out.push((s, e, asn));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_asn_csv_v6(path: &Path, out: &mut Vec<(u128, u128, u32)>) -> Result<()> {
+    let f = File::open(path).with_context(|| format!("failed to open ASN IPv6 CSV {}", path.display()))?;
+    let reader = BufReader::with_capacity(128 * 1024, f);
+    for line_res in reader.lines() {
+        let raw = line_res?;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols = split_asn_row(line);
+        if cols.len() < 2 {
+            continue;
+        }
+        if cols[0].contains('/') {
+            if let (Ok(net), Some(asn)) = (cols[0].parse::<Ipv6Net>(), parse_asn_number(cols[1])) {
+                out.push((u128::from(net.network()), u128::from(net.broadcast()), asn));
+            }
+            continue;
+        }
+        if cols.len() < 3 {
+            continue;
+        }
+        let Some(asn) = parse_asn_number(cols[2]) else {
+            continue;
+        };
+        let start = cols[0]
+            .parse::<Ipv6Addr>()
+            .map(u128::from)
+            .ok()
+            .or_else(|| cols[0].parse::<u128>().ok());
+        let end = cols[1]
+            .parse::<Ipv6Addr>()
+            .map(u128::from)
+            .ok()
+            .or_else(|| cols[1].parse::<u128>().ok());
+        if let (Some(s), Some(e)) = (start, end) {
+            if s <= e {
+                out.push((s, e, asn));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compiles authoritative raw upstream GeoSite (`v2fly/domain-list-community`), GeoIP (RIR CSVs,
+/// APNIC delegated list, CIDR overrides), and optional IPv4/IPv6 ASN CSV/TSV datasets directly
+/// into a unified 4-in-1 zero-copy `fletch.fgd` (`FGD\x02`) archive.
 pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
     let start = Instant::now();
 
@@ -659,14 +774,28 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
         }
     }
 
-    if geosites.is_empty() && geoips.is_empty() {
-        bail!("no raw geodata inputs produced any GeoSite or GeoIP categories");
+    // 3. Optional raw IPv4/IPv6 ASN datasets (4-in-1 embedded FASN section)
+    let mut asn_input = FgdAsnInput::default();
+    if let Some(ref v4_asn) = opts.asn_ipv4_csv {
+        parse_asn_csv_v4(v4_asn, &mut asn_input.v4)?;
+    }
+    if let Some(ref v6_asn) = opts.asn_ipv6_csv {
+        parse_asn_csv_v6(v6_asn, &mut asn_input.v6)?;
+    }
+    let asn_opt = if !asn_input.v4.is_empty() || !asn_input.v6.is_empty() {
+        Some(&asn_input)
+    } else {
+        None
+    };
+
+    if geosites.is_empty() && geoips.is_empty() && asn_opt.is_none() {
+        bail!("no raw geodata inputs produced any GeoSite, GeoIP, or ASN data");
     }
 
     let gs_count = geosites.len();
     let gi_count = geoips.len();
-    let (bytes, total_domain_rules, total_ip_ranges) =
-        fgd::compile_fgd_v2_bytes(&geosites, &geoips);
+    let (bytes, total_domain_rules, total_ip_ranges, asn_ranges) =
+        fgd::compile_fgd_v2_with_asn_bytes(&geosites, &geoips, asn_opt);
 
     if let Some(parent) = opts.output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -687,15 +816,51 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
         geoip_categories: gi_count,
         total_domain_rules,
         total_ip_ranges,
+        asn_ranges,
         compile_ms: start.elapsed().as_millis() as u64,
     })
 }
 
-/// Verifies an `ASN.mmdb` database using Fletch's actual mmap `maxminddb` reader and probes
-/// well-known public IPv4 resolvers (`1.1.1.1` Cloudflare / `8.8.8.8` Google).
+/// Verifies ASN resolution on either a 4-in-1 `fletch.fgd` archive (embedded zero-copy `FASN` section)
+/// or a legacy `ASN.mmdb` database by probing well-known public IPv4 resolvers (`1.1.1.1` / `8.8.8.8`).
 pub fn verify_asn_mmdb(path: &Path) -> Result<serde_json::Value> {
     let meta = std::fs::metadata(path)
-        .with_context(|| format!("failed to stat ASN MMDB {}", path.display()))?;
+        .with_context(|| format!("failed to stat ASN database {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    {
+        let mut f = File::open(path)
+            .with_context(|| format!("failed to open ASN database {}", path.display()))?;
+        let _ = f.read(&mut magic)?;
+    }
+
+    if magic == FGD_MAGIC_V2 || magic == FGD_MAGIC_V1 {
+        let fgd = FgdFile::open_mmap(path)
+            .with_context(|| format!("failed to mmap FGD archive {}", path.display()))?;
+        fgd.verify_checksum()?;
+        if !fgd.has_asn() {
+            bail!(
+                "FGD archive {} does not contain an embedded ASN section",
+                path.display()
+            );
+        }
+        let cf_asn = fgd.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        let gg_asn = fgd.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+        if cf_asn.unwrap_or(0) == 0 && gg_asn.unwrap_or(0) == 0 {
+            bail!(
+                "FGD embedded ASN verification failed: neither 1.1.1.1 nor 8.8.8.8 resolved an ASN"
+            );
+        }
+        return Ok(serde_json::json!({
+            "valid": true,
+            "format": "fgd",
+            "path": path.to_string_lossy(),
+            "file_size": meta.len(),
+            "asn_ranges": fgd.asn_range_count(),
+            "cloudflare_asn": cf_asn,
+            "google_asn": gg_asn,
+        }));
+    }
+
     let mapped = MmapBuf::open(path)
         .with_context(|| format!("failed to mmap ASN MMDB {}", path.display()))?;
     let reader = maxminddb::Reader::from_source(mapped)
@@ -717,6 +882,7 @@ pub fn verify_asn_mmdb(path: &Path) -> Result<serde_json::Value> {
 
     Ok(serde_json::json!({
         "valid": true,
+        "format": "mmdb",
         "path": path.to_string_lossy(),
         "file_size": meta.len(),
         "cloudflare_asn": cf_asn,

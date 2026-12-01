@@ -52,7 +52,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let scheme = if is_tls { "wss" } else { "ws" };
-    // Strip ?ed=... early-data query parameter for compatibility with V2Ray/Mihomo WS servers
+    // Strip ?ed=... early-data query parameter for compatibility with standard WS servers
     let clean_path = strip_ws_ed_query(path);
     let uri_host = if host.contains(':')
         && !host.starts_with('[')

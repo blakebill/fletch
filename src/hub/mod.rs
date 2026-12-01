@@ -179,6 +179,7 @@ async fn fletch_info_handler(State(state): State<HubState>) -> impl IntoResponse
     let tun_mtu = state.tunnel.get_tun_mtu();
     let tun_stack = state.tunnel.get_tun_stack();
     let (geodata_backend, fgd_geosite, fgd_geoip) = state.tunnel.geo.backend_info();
+    let (fgd_has_asn, fgd_asn_ranges) = state.tunnel.geo.backend_asn_info();
     Json(json!({
         "engine": "fletch",
         "version": FLETCH_VERSION,
@@ -192,7 +193,9 @@ async fn fletch_info_handler(State(state): State<HubState>) -> impl IntoResponse
         "fgd": true,
         "geodataBackend": geodata_backend,
         "fgdGeositeCategories": fgd_geosite,
-        "fgdGeoipCategories": fgd_geoip
+        "fgdGeoipCategories": fgd_geoip,
+        "fgdHasAsn": fgd_has_asn,
+        "fgdAsnRanges": fgd_asn_ranges
     }))
 }
 

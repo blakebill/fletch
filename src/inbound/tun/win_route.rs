@@ -208,7 +208,7 @@ fn discover_best_v4_interface(skip_luid: u64) -> u32 {
             return best_route.InterfaceIndex;
         }
     }
-    // Fallback: scan routing table when residual TUN routes still win GetBestRoute2 (e.g. fast restart / Mihomo -> Fletch switch)
+    // Fallback: scan routing table when residual TUN routes still win GetBestRoute2 (e.g. fast restart / core switch)
     discover_physical_interface_from_table(AF_INET, skip_luid)
 }
 

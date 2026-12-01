@@ -737,7 +737,7 @@ impl Tunnel {
             }
         }
 
-        // Handle stale Fake-IP from previous session/Mihomo cache: if sniffing recovered a real domain,
+        // Handle stale Fake-IP from a previous session cache: if sniffing recovered a real domain,
         // mark as fake_ip and clear dst_ip so IP rules never match 198.18.x.x; otherwise reject immediately.
         if is_in_fake_range {
             if !meta.dst_host.is_empty() {

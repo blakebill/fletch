@@ -45,7 +45,7 @@ fn encode_frame(cmd: u8, sid: u32, data: &[u8]) -> Bytes {
     buf.freeze()
 }
 
-/// Encodes a `TargetAddr` using sing-box / mihomo UoT address family bytes:
+/// Encodes a `TargetAddr` using standard UoT address family bytes:
 /// `0x00` = IPv4, `0x01` = IPv6, `0x02` = FQDN (1-byte len + bytes), followed by 2-byte BE port.
 pub fn write_uot_addr(target: &TargetAddr, out: &mut BytesMut) -> Result<()> {
     match target {

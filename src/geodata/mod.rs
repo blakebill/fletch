@@ -252,6 +252,13 @@ impl GeoDatabase {
         ("none", 0, 0)
     }
 
+    pub fn backend_asn_info(&self) -> (bool, u64) {
+        if let Some((_, ref f)) = *self.fgd.read() {
+            return (f.has_asn(), f.asn_range_count());
+        }
+        (false, 0)
+    }
+
     /// Compiles `geoip.dat` + `geosite.dat` in `workdir` into `fletch.fgd` (or `output`)
     /// and hot-mounts the memory-mapped `.fgd v2` image while clearing legacy heap caches
     /// and releasing any previously mapped `country.mmdb` view.
@@ -569,6 +576,11 @@ impl GeoDatabase {
     }
 
     pub fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {
+        if let Some((_, ref fgd_file)) = *self.fgd.read() {
+            if fgd_file.has_asn() {
+                return fgd_file.lookup_asn(ip);
+            }
+        }
         let reader = self.get_or_load_asn_mmdb()?;
         let asn: maxminddb::geoip2::Asn = reader.lookup(ip).ok()?;
         asn.autonomous_system_number
@@ -617,7 +629,7 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
 
 // ==================== `.dat` -> `.fgd v2` Compiler ====================
 
-/// Compiles V2Ray/Mihomo `geoip.dat` + `geosite.dat` into a unified zero-copy `fletch.fgd` (v2) image.
+/// Compiles legacy `geoip.dat` + `geosite.dat` into a unified zero-copy `fletch.fgd` (v2) image.
 /// All `@attr` / `@!attr` variants are merged into each category's single base Trie via compact bitsets.
 pub fn compile_fgd_from_dat(
     geoip_path: &Path,
@@ -685,6 +697,7 @@ pub fn compile_fgd_from_dat(
         geoip_categories: gi_count,
         total_domain_rules,
         total_ip_ranges,
+        asn_ranges: 0,
         compile_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -857,7 +870,7 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<()> {
     Ok(())
 }
 
-/// Lazy-seeks a V2Ray/Mihomo `.dat` file (`GeoIPList` or `GeoSiteList`) and extracts
+/// Lazy-seeks a legacy protobuf `.dat` file (`GeoIPList` or `GeoSiteList`) and extracts
 /// the exact serialized bytes of the entry matching `code` without loading the full file.
 pub fn emit_geodata_entry(path: &Path, code: &str) -> Result<Vec<u8>> {
     let file = File::open(path)?;

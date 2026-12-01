@@ -1010,6 +1010,7 @@ fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
         apnic_file: Some(apnic.clone()),
         geoip_dir: Some(geoip_dir.clone()),
         output_path: fgd_path.clone(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -1066,6 +1067,7 @@ fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
         apnic_file: Some(apnic),
         geoip_dir: Some(geoip_dir),
         output_path: stage_fgd.clone(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -1093,4 +1095,147 @@ fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
         Some(15169)
     );
     assert!(geo.has_asn_mmdb_loaded());
+}
+
+#[test]
+fn four_in_one_fgd_embedded_asn_and_hot_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dlc = tmp.path().join("dlc");
+    let geoip_dir = tmp.path().join("geoip");
+    std::fs::create_dir_all(&dlc).unwrap();
+    std::fs::create_dir_all(&geoip_dir).unwrap();
+
+    std::fs::write(dlc.join("cn"), "domain:baidu.com\n").unwrap();
+    std::fs::write(geoip_dir.join("cn.txt"), "223.5.5.0/24\n").unwrap();
+
+    // Test overlapping narrow-over-wide override, /16 boundary straddling, /8 multi-bucket block,
+    // adjacent coalescing, TSV format, CIDR format, and ASN=0 skipping.
+    let asn_v4 = tmp.path().join("asn-ipv4.csv");
+    std::fs::write(
+        &asn_v4,
+        "ip_range_start,ip_range_end,asn,org\n\
+         1.1.0.0,1.1.255.255,9999,WideISP\n\
+         1.1.1.0,1.1.1.255,AS13335,\"Cloudflare, Inc.\"\n\
+         1.2.255.0\t1.3.0.255\t12345\tStraddleNet\n\
+         8.8.8.0/24,15169,Google LLC\n\
+         8.8.9.0/24,15169,Google LLC\n\
+         17.0.0.0,17.255.255.255,714,Apple Inc.\n\
+         192.0.2.0,192.0.2.255,0,Not routed\n",
+    )
+    .unwrap();
+    let asn_v6 = tmp.path().join("asn-ipv6.csv");
+    std::fs::write(
+        &asn_v6,
+        "2606:4700:4700::,2606:4700:4700::ffff,13335,Cloudflare\n\
+         2001:4860:4860::/48,AS15169,Google\n",
+    )
+    .unwrap();
+
+    let workdir = tmp.path().join("runtime");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let fgd_path = workdir.join("fletch.fgd");
+
+    let stats = compile_fgd_from_raw(&RawBuildOptions {
+        dlc_dir: Some(dlc.clone()),
+        geoip_dir: Some(geoip_dir.clone()),
+        asn_ipv4_csv: Some(asn_v4.clone()),
+        asn_ipv6_csv: Some(asn_v6.clone()),
+        output_path: fgd_path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(stats.asn_ranges >= 7, "expected normalized v4+v6 ASN ranges, got {}", stats.asn_ranges);
+
+    // Verify `verify_asn_mmdb` works directly on 4-in-1 `fletch.fgd`
+    let verify_json = verify_asn_mmdb(&fgd_path).unwrap();
+    assert_eq!(verify_json["valid"], true);
+    assert_eq!(verify_json["format"], "fgd");
+    assert_eq!(verify_json["cloudflare_asn"], 13335);
+    assert_eq!(verify_json["google_asn"], 15169);
+
+    let fgd = FgdFile::open_mmap(&fgd_path).unwrap();
+    let report = fgd.inspect();
+    assert!(report.crc32_ok);
+    assert!(report.has_asn);
+    assert_eq!(report.asn_ranges, stats.asn_ranges);
+    drop(fgd);
+
+    // Mount GeoDatabase with ZERO ASN.mmdb on disk
+    let geo = Arc::new(GeoDatabase::open(&workdir));
+    assert_eq!(geo.backend_info().0, "fgd-mmap");
+    assert_eq!(geo.backend_asn_info(), (true, stats.asn_ranges));
+    assert!(!geo.has_asn_mmdb_loaded());
+
+    // Narrow /24 (AS13335) wins over enclosing /16 (AS9999), while sibling IPs stay AS9999
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 0, 5))), Some(9999));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), Some(13335));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 2, 1))), Some(9999));
+    // /16 boundary straddling (`1.2.255.0 - 1.3.0.255`)
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 2, 254, 255))), None);
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 2, 255, 10))), Some(12345));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 3, 0, 200))), Some(12345));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 3, 1, 0))), None);
+    // Coalesced adjacent /24s (8.8.8.0/24 + 8.8.9.0/24)
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), Some(15169));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 9, 9))), Some(15169));
+    // Multi-bucket /8 block (17.0.0.0/8 across 256 /16 buckets)
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 0, 0, 1))), Some(714));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 128, 42, 7))), Some(714));
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 255, 255, 254))), Some(714));
+    // ASN=0 skipped
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))), None);
+    // IPv6 ASN
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap())),
+        Some(13335)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap())),
+        Some(15169)
+    );
+    assert!(!geo.has_asn_mmdb_loaded());
+
+    // RuleEngine IP-ASN & SRC-IP-ASN matching powered exclusively by 4-in-1 fletch.fgd
+    let engine = RuleEngine::compile(
+        &[
+            "IP-ASN,13335,CF_PROXY".to_string(),
+            "SRC-IP-ASN,714,APPLE_SRC".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ],
+        geo.clone(),
+    );
+    let mut meta_cf = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443)),
+    );
+    meta_cf.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+    assert_eq!(engine.match_rule_sync(&meta_cf, None).0, "CF_PROXY");
+
+    let mut meta_src = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(17, 42, 1, 2)), 54321)),
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443)),
+    );
+    meta_src.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+    assert_eq!(engine.match_rule_sync(&meta_src, None).0, "APPLE_SRC");
+
+    // Hot-reload staged 4-in-1 fletch.fgd.stage with updated ASN mapping
+    std::fs::write(&asn_v4, "1.1.1.0,1.1.1.255,4134,ChinaNet\n").unwrap();
+    let stage_fgd = workdir.join("fletch.fgd.stage");
+    compile_fgd_from_raw(&RawBuildOptions {
+        dlc_dir: Some(dlc),
+        geoip_dir: Some(geoip_dir),
+        asn_ipv4_csv: Some(asn_v4),
+        output_path: stage_fgd.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let reloaded = geo.reload_staged_or_active_fgd().unwrap();
+    assert!(reloaded.has_asn);
+    assert_eq!(reloaded.asn_ranges, 1);
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), Some(4134));
+    assert!(!geo.has_asn_mmdb_loaded());
 }
