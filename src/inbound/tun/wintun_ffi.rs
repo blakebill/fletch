@@ -11,9 +11,11 @@ use std::ffi::c_void;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(windows)]
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HANDLE, HMODULE};
 #[cfg(windows)]
@@ -361,6 +363,23 @@ unsafe impl Send for WintunAdapter {}
 unsafe impl Sync for WintunAdapter {}
 
 #[cfg(windows)]
+#[inline]
+fn mono_millis_now() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+#[cfg(windows)]
+struct UdpWaitGuard<'a>(&'a AtomicU32);
+
+#[cfg(windows)]
+impl Drop for UdpWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
 impl WintunAdapter {
     pub fn luid(&self) -> u64 {
         self.luid
@@ -378,6 +397,8 @@ impl WintunAdapter {
             handle: session,
             read_event,
             send_lock: Mutex::new(()),
+            udp_waiting: AtomicU32::new(0),
+            last_udp_ms: AtomicU64::new(0),
         }))
     }
 }
@@ -399,6 +420,8 @@ pub struct WintunSession {
     handle: WintunSessionHandle,
     read_event: HANDLE,
     send_lock: Mutex<()>,
+    udp_waiting: AtomicU32,
+    last_udp_ms: AtomicU64,
 }
 
 #[cfg(windows)]
@@ -410,6 +433,22 @@ unsafe impl Sync for WintunSession {}
 impl WintunSession {
     pub fn read_wait_event(&self) -> HANDLE {
         self.read_event
+    }
+
+    #[inline]
+    pub fn mark_udp_active(&self) {
+        self.last_udp_ms.store(mono_millis_now(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_udp_active(&self) -> bool {
+        let last = self.last_udp_ms.load(Ordering::Relaxed);
+        last != 0 && mono_millis_now().saturating_sub(last) <= 200
+    }
+
+    #[inline]
+    pub fn has_udp_waiting(&self) -> bool {
+        self.udp_waiting.load(Ordering::Acquire) > 0
     }
 
     /// Attempts to receive a single L3 IP packet without blocking into a reusable caller buffer.
@@ -462,6 +501,68 @@ impl WintunSession {
             (self.adapter.lib.send_packet)(self.handle, ptr);
         }
         Ok(())
+    }
+
+    /// Priority UDP/DNS TX path: signals `udp_waiting` before acquiring `send_lock` so concurrent
+    /// bulk TCP shards briefly yield the ring lock instead of starving low-latency UDP replies.
+    pub fn send_udp_packet(&self, data: &[u8]) -> Result<()> {
+        if data.is_empty() || data.len() > u32::MAX as usize {
+            return Ok(());
+        }
+        self.mark_udp_active();
+        self.udp_waiting.fetch_add(1, Ordering::AcqRel);
+        let _wait_guard = UdpWaitGuard(&self.udp_waiting);
+        let _guard = self.send_lock.lock();
+        let ptr = unsafe { (self.adapter.lib.allocate_send_packet)(self.handle, data.len() as u32) };
+        if ptr.is_null() {
+            let err = unsafe { GetLastError() };
+            if err == 111 {
+                return Ok(());
+            }
+            bail!("WintunAllocateSendPacket failed with Win32 error 0x{err:08X}");
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            (self.adapter.lib.send_packet)(self.handle, ptr);
+        }
+        Ok(())
+    }
+
+    /// Zero-copy direct TX: allocates a slot straight inside the Wintun ring buffer, invokes `f`
+    /// to serialize the L3 packet directly into ring memory (eliminating intermediate `Vec<u8>`,
+    /// zero-fill `memset`, and extra `memcpy`), and commits it immediately. Holds `send_lock` for
+    /// a single packet only and yields briefly when `udp_waiting > 0` so UDP replies cut ahead.
+    pub fn transmit_in_place<R, F>(&self, len: usize, scratch: &mut Vec<u8>, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        if len > 0 && len <= u32::MAX as usize {
+            if self.udp_waiting.load(Ordering::Acquire) > 0 {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                    if self.udp_waiting.load(Ordering::Relaxed) == 0 {
+                        break;
+                    }
+                }
+                if self.udp_waiting.load(Ordering::Acquire) > 0 {
+                    std::thread::yield_now();
+                }
+            }
+            let _guard = self.send_lock.lock();
+            let ptr =
+                unsafe { (self.adapter.lib.allocate_send_packet)(self.handle, len as u32) };
+            if !ptr.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+                let r = f(slice);
+                unsafe { (self.adapter.lib.send_packet)(self.handle, ptr) };
+                return r;
+            }
+        }
+        // Ring temporarily full (ERROR_BUFFER_OVERFLOW) or invalid length: serialize into scratch & drop cleanly
+        if scratch.len() < len {
+            scratch.resize(len, 0);
+        }
+        f(&mut scratch[..len])
     }
 
     /// Injects an entire batch of L3 IP packets into Wintun under a single lock acquisition

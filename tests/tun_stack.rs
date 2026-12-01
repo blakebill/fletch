@@ -536,9 +536,9 @@ async fn sharded_smoltcp_tcp_and_dedicated_udp_worker_roundtrip_and_packet_pool(
     };
 
     // 1. Verify adaptive buffer sizing tiers
-    assert_eq!(choose_tcp_buf_sizes(0), (128 * 1024, 256 * 1024));
-    assert_eq!(choose_tcp_buf_sizes(31), (128 * 1024, 256 * 1024));
-    assert_eq!(choose_tcp_buf_sizes(64), (64 * 1024, 128 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(0), (512 * 1024, 512 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(31), (512 * 1024, 512 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(64), (128 * 1024, 128 * 1024));
     assert_eq!(choose_tcp_buf_sizes(200), (32 * 1024, 64 * 1024));
 
     // 2. Verify PacketPool bounded batch recycling

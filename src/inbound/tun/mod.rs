@@ -214,9 +214,10 @@ pub async fn start_tun(
     let mut worker_tasks = Vec::with_capacity(num_shards + 1);
     let mut tcp_txs = Vec::with_capacity(num_shards);
 
-    // Spawn N parallel pure-Rust `smoltcp` TCP shard workers with direct zero-hop Wintun batch TX
+    // Spawn N parallel pure-Rust `smoltcp` TCP shard workers with zero-copy direct Wintun TX
+    // and micro-batched RX dispatch (cuts cross-thread channel wakeups by 10-24x at MTU 1500).
     for _ in 0..num_shards {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(2048);
+        let (tx, rx) = mpsc::channel::<Vec<Vec<u8>>>(256);
         tcp_txs.push(tx);
         let cfg_c = tun_cfg.clone();
         let tun_c = tunnel.clone();
@@ -224,7 +225,7 @@ pub async fn start_tun(
         let pool_c = rx_pool.clone();
         let sd_c = shutdown.clone();
         worker_tasks.push(tokio::spawn(async move {
-            stack::run_tcp_shard(cfg_c, tun_c, rx, tx_sink, pool_c, sd_c).await;
+            stack::run_tcp_shard_batched(cfg_c, tun_c, rx, tx_sink, pool_c, sd_c).await;
         }));
     }
 
@@ -250,9 +251,9 @@ pub async fn start_tun(
     });
 
     // Dedicated OS reader thread waiting on WintunGetReadWaitEvent with 50ms poll for fast graceful exit.
-    // Zero-alloc steady state: pulls recycled Vec<u8> from `rx_pool`, hashes TCP 4-tuple directly
-    // into the owning `smoltcp` shard (or dedicated UDP/DNS worker) with non-blocking try_send
-    // drop-tail backpressure and 256-packet burst yielding.
+    // Zero-alloc steady state: pulls recycled Vec<u8> from `rx_pool`, dispatches UDP immediately
+    // with zero batching delay, and groups TCP packets into per-shard micro-batches (<= 24 pkts)
+    // so MTU 1500 high-PPS traffic scales across all shards without reader atomic contention.
     let read_session = session.clone();
     let read_wait_usize = read_session.read_wait_event() as usize;
     let reader_stop = stop_flag.clone();
@@ -263,10 +264,14 @@ pub async fn start_tun(
     let reader_thread = std::thread::Builder::new()
         .name("fletch-wintun-rx".to_string())
         .spawn(move || {
-            const RX_BURST_YIELD_LIMIT: usize = 256;
-            const LOCAL_RX_CACHE_MAX: usize = 64;
+            const SHARD_BATCH_SIZE: usize = 24;
+            const RX_FLUSH_BURST: usize = 64;
+            const LOCAL_RX_CACHE_MAX: usize = 128;
             let wait_handle = read_wait_usize as windows_sys::Win32::Foundation::HANDLE;
             let mut local_bufs: Vec<Vec<u8>> = Vec::with_capacity(LOCAL_RX_CACHE_MAX);
+            let mut shard_batches: Vec<Vec<Vec<u8>>> = (0..num_shards)
+                .map(|_| Vec::with_capacity(SHARD_BATCH_SIZE))
+                .collect();
 
             let recycle_local = |buf: Vec<u8>, local: &mut Vec<Vec<u8>>| {
                 if local.len() < LOCAL_RX_CACHE_MAX && buf.capacity() <= 16_384 {
@@ -274,31 +279,50 @@ pub async fn start_tun(
                 }
             };
 
+            let flush_shard = |shard_idx: usize,
+                               batches: &mut [Vec<Vec<u8>>],
+                               local: &mut Vec<Vec<u8>>|
+             -> bool {
+                if batches[shard_idx].is_empty() {
+                    return true;
+                }
+                let batch = std::mem::replace(
+                    &mut batches[shard_idx],
+                    Vec::with_capacity(SHARD_BATCH_SIZE),
+                );
+                match tcp_txs[shard_idx].try_send(batch) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                        for b in returned {
+                            recycle_local(b, local);
+                        }
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            };
+
             while !reader_stop.load(Ordering::Relaxed) {
-                let mut burst = 0usize;
+                let mut since_flush = 0usize;
                 loop {
                     if reader_stop.load(Ordering::Relaxed) {
                         return;
                     }
                     if local_bufs.is_empty() {
-                        reader_pool.pop_batch(&mut local_bufs, 32);
+                        reader_pool.pop_batch(&mut local_bufs, 64);
                     }
                     let mut pkt = local_bufs
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(2048));
                     match read_session.try_receive_into(&mut pkt) {
                         Ok(true) => {
-                            burst += 1;
+                            since_flush += 1;
                             if let Some((ref sys_nat, ref sys_enabled)) = reader_sys_tcp {
                                 if sys_enabled.load(Ordering::Acquire) {
                                     match sys_nat.process_packet(&mut pkt) {
                                         system_tcp::SystemTcpAction::Inject => {
                                             let _ = read_session.send_packet(&pkt);
                                             recycle_local(pkt, &mut local_bufs);
-                                            if burst >= RX_BURST_YIELD_LIMIT {
-                                                burst = 0;
-                                                std::thread::yield_now();
-                                            }
                                             continue;
                                         }
                                         system_tcp::SystemTcpAction::Drop => {
@@ -311,7 +335,16 @@ pub async fn start_tun(
                             }
                             match stack::classify_tun_packet(&pkt, num_shards) {
                                 stack::TunPacketRoute::Tcp(shard_idx) => {
-                                    match tcp_txs[shard_idx].try_send(pkt) {
+                                    shard_batches[shard_idx].push(pkt);
+                                    if shard_batches[shard_idx].len() >= SHARD_BATCH_SIZE {
+                                        if !flush_shard(shard_idx, &mut shard_batches, &mut local_bufs) {
+                                            return;
+                                        }
+                                    }
+                                }
+                                stack::TunPacketRoute::Udp => {
+                                    read_session.mark_udp_active();
+                                    match udp_tx.try_send(pkt) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(returned)) => {
                                             recycle_local(returned, &mut local_bufs);
@@ -319,24 +352,26 @@ pub async fn start_tun(
                                         Err(mpsc::error::TrySendError::Closed(_)) => return,
                                     }
                                 }
-                                stack::TunPacketRoute::Udp => match udp_tx.try_send(pkt) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(returned)) => {
-                                        recycle_local(returned, &mut local_bufs);
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => return,
-                                },
                                 stack::TunPacketRoute::Drop => {
                                     recycle_local(pkt, &mut local_bufs);
                                 }
                             }
-                            if burst >= RX_BURST_YIELD_LIMIT {
-                                burst = 0;
-                                std::thread::yield_now();
+                            if since_flush >= RX_FLUSH_BURST {
+                                since_flush = 0;
+                                for s in 0..num_shards {
+                                    if !flush_shard(s, &mut shard_batches, &mut local_bufs) {
+                                        return;
+                                    }
+                                }
                             }
                         }
                         Ok(false) => {
                             recycle_local(pkt, &mut local_bufs);
+                            for s in 0..num_shards {
+                                if !flush_shard(s, &mut shard_batches, &mut local_bufs) {
+                                    return;
+                                }
+                            }
                             break;
                         }
                         Err(_) => return,

@@ -705,6 +705,9 @@ impl Hysteria2Outbound {
         client_cfg.transport_config(Arc::new(transport));
 
         let std_udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+        let sock_ref = socket2::SockRef::from(&std_udp);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
         let endpoint = if let Some(ref pw) = self.obfs_salamander_pw {
             let base_sock = runtime.wrap_udp_socket(std_udp)?;

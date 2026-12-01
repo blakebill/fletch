@@ -1,21 +1,31 @@
 use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
 use crate::dns::{create_std_udp_socket_for_ip, DnsResolver};
-use crate::proxy::outbound::hysteria2::{QuicBiStream, SalamanderUdpSocket};
+use crate::proxy::outbound::hysteria2::SalamanderUdpSocket;
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
 use crate::transport::tls::{build_rustls_client_config, TlsOptions};
 use anyhow::{anyhow, bail, Result};
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{Endpoint, EndpointConfig, TransportConfig};
-use quinn_proto::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
+use quinn::{Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use quinn_proto::congestion::{
+    Bbr, BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
+};
+use quinn_proto::RttEstimator;
+use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
@@ -24,6 +34,245 @@ const CMD_AUTHENTICATE: u8 = 0x00;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_PACKET: u8 = 0x02;
 const CMD_DISSOCIATE: u8 = 0x03;
+
+/// BBR wrapper that preserves full `quinn_proto::congestion::Bbr` dynamics on WAN links while
+/// enforcing a multiplex-safe congestion window floor so 16+ concurrent short QUIC streams never
+/// stall behind `4 * MTU` during `ProbeRtt` or sub-millisecond loopback `min_rtt` truncation.
+struct TuicBbrFactory {
+    inner: Arc<BbrConfig>,
+}
+
+impl TuicBbrFactory {
+    fn new() -> Self {
+        let mut cfg = BbrConfig::default();
+        cfg.initial_window(256 * 1024);
+        Self {
+            inner: Arc::new(cfg),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TuicBbrController {
+    inner: Bbr,
+    min_floor: u64,
+}
+
+impl Controller for TuicBbrController {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        let mtu = new_mtu.max(1200);
+        self.min_floor = 64 * (mtu as u64);
+        self.inner.on_mtu_update(mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window().max(self.min_floor)
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut m = self.inner.metrics();
+        m.congestion_window = m.congestion_window.max(self.min_floor);
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window().max(self.min_floor)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for TuicBbrFactory {
+    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let mtu = current_mtu.max(1200);
+        Box::new(TuicBbrController {
+            inner: Bbr::new(self.inner.clone(), mtu),
+            min_floor: 64 * (mtu as u64),
+        })
+    }
+}
+
+/// Lazy header-coalescing TUIC v5 TCP stream: combines `CMD_CONNECT + target_addr` with the
+/// client's first `poll_write` payload into a single QUIC `STREAM` frame via cancel-safe
+/// `SendStream::write_chunks`, while still supporting server-speaks-first protocols via a 5ms timer.
+struct TuicTcpStream {
+    send: SendStream,
+    recv: RecvStream,
+    pending_hdr: Bytes,
+    read_flush_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl TuicTcpStream {
+    fn new(send: SendStream, recv: RecvStream, pending_hdr: Bytes) -> Self {
+        Self {
+            send,
+            recv,
+            pending_hdr,
+            read_flush_timer: None,
+        }
+    }
+
+    fn flush_pending_hdr(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.pending_hdr.is_empty() {
+            let mut chunks = [self.pending_hdr.clone()];
+            let res = {
+                let mut fut = std::pin::pin!(self.send.write_chunks(&mut chunks));
+                fut.as_mut().poll(cx)
+            };
+            match res {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )));
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.pending_hdr = chunks[0].clone();
+                }
+            }
+        }
+        self.read_flush_timer = None;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for TuicTcpStream {
+    fn drop(&mut self) {
+        let _ = self.recv.stop(0u32.into());
+    }
+}
+
+impl AsyncRead for TuicTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.pending_hdr.is_empty() {
+            let timer = self
+                .read_flush_timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(5))));
+            if timer.as_mut().poll(cx).is_ready() {
+                let _ = self.flush_pending_hdr(cx);
+            }
+        }
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TuicTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.pending_hdr.is_empty() {
+            return Pin::new(&mut self.send)
+                .poll_write(cx, buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(32768);
+        let hdr_len = self.pending_hdr.len();
+        let mut chunks = [
+            self.pending_hdr.clone(),
+            Bytes::copy_from_slice(&buf[..take]),
+        ];
+        let res = {
+            let mut fut = std::pin::pin!(self.send.write_chunks(&mut chunks));
+            fut.as_mut().poll(cx)
+        };
+        match res {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())))
+            }
+            Poll::Ready(Ok(written)) => {
+                self.pending_hdr = chunks[0].clone();
+                self.read_flush_timer = None;
+                let payload_written = written.bytes.saturating_sub(hdr_len);
+                if payload_written > 0 {
+                    return Poll::Ready(Ok(payload_written));
+                }
+                if self.pending_hdr.is_empty() {
+                    return Pin::new(&mut self.send)
+                        .poll_write(cx, buf)
+                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()));
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.pending_hdr.is_empty() {
+            match self.flush_pending_hdr(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.pending_hdr.is_empty() {
+            match self.flush_pending_hdr(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
 
 struct TuicUdpRelay {
     conn: quinn::Connection,
@@ -186,7 +435,8 @@ pub struct TuicOutbound {
     congestion: String,
     native_udp: bool,
     dns: Arc<DnsResolver>,
-    conn: Mutex<Option<Arc<TuicConnState>>>,
+    conn: ArcSwapOption<TuicConnState>,
+    connect_lock: Mutex<()>,
     next_assoc_id: AtomicU16,
     history: DelayHistory,
 }
@@ -235,17 +485,25 @@ impl TuicOutbound {
                 .unwrap_or_else(|| "bbr".to_string()),
             native_udp,
             dns,
-            conn: Mutex::new(None),
+            conn: ArcSwapOption::empty(),
+            connect_lock: Mutex::new(()),
             next_assoc_id: AtomicU16::new(1),
             history: DelayHistory::default(),
         }))
     }
 
     async fn get_connection(&self) -> Result<Arc<TuicConnState>> {
-        let mut guard = self.conn.lock().await;
-        if let Some(st) = guard.as_ref() {
+        // Lock-free hot path: zero async mutex contention across concurrent dial_tcp/dial_udp calls
+        if let Some(st) = self.conn.load_full() {
             if st.conn.close_reason().is_none() {
-                return Ok(st.clone());
+                return Ok(st);
+            }
+        }
+
+        let _guard = self.connect_lock.lock().await;
+        if let Some(st) = self.conn.load_full() {
+            if st.conn.close_reason().is_none() {
+                return Ok(st);
             }
         }
 
@@ -267,6 +525,13 @@ impl TuicOutbound {
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport.max_concurrent_bidi_streams(512u32.into());
+        transport.max_concurrent_uni_streams(512u32.into());
+        transport.stream_receive_window((8u32 * 1024 * 1024).into());
+        transport.receive_window((32u32 * 1024 * 1024).into());
+        transport.send_window(32 * 1024 * 1024);
+        transport.initial_rtt(Duration::from_millis(20));
+        transport.send_fairness(false);
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         match self.congestion.trim().to_ascii_lowercase().as_str() {
             "cubic" => {
@@ -276,12 +541,15 @@ impl TuicOutbound {
                 transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
             }
             _ => {
-                transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+                transport.congestion_controller_factory(Arc::new(TuicBbrFactory::new()));
             }
         }
         client_cfg.transport_config(Arc::new(transport));
 
         let std_udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+        let sock_ref = socket2::SockRef::from(&std_udp);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
         let endpoint = if let Some(ref pw) = self.obfs_salamander_pw {
             let base_sock = runtime.wrap_udp_socket(std_udp)?;
@@ -364,18 +632,18 @@ impl TuicOutbound {
             conn,
             udp_sessions,
         });
-        *guard = Some(st.clone());
+        self.conn.store(Some(st.clone()));
         Ok(st)
     }
 
-    async fn invalidate_connection(&self, failed: &Arc<TuicConnState>) {
-        let mut guard = self.conn.lock().await;
-        if guard
+    fn invalidate_connection(&self, failed: &Arc<TuicConnState>) {
+        let cur = self.conn.load();
+        if cur
             .as_ref()
-            .map(|cur| Arc::ptr_eq(cur, failed))
+            .map(|c| Arc::ptr_eq(c, failed))
             .unwrap_or(false)
         {
-            *guard = None;
+            self.conn.compare_and_swap(&cur, None);
         }
         failed.conn.close(0u32.into(), b"evict");
     }
@@ -409,10 +677,10 @@ impl OutboundHandler for TuicOutbound {
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..2 {
             let st = self.get_connection().await?;
-            let (mut send, recv) = match st.conn.open_bi().await {
+            let (send, recv) = match st.conn.open_bi().await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    self.invalidate_connection(&st).await;
+                    self.invalidate_connection(&st);
                     last_err = Some(e.into());
                     if attempt == 0 {
                         continue;
@@ -420,16 +688,8 @@ impl OutboundHandler for TuicOutbound {
                     break;
                 }
             };
-            if let Err(e) = send.write_all(&hdr_bytes).await {
-                self.invalidate_connection(&st).await;
-                last_err = Some(e.into());
-                if attempt == 0 {
-                    continue;
-                }
-                break;
-            }
             return Ok(DialedTcp::simple(
-                Box::new(QuicBiStream { send, recv }),
+                Box::new(TuicTcpStream::new(send, recv, hdr_bytes)),
                 &self.name,
             ));
         }
@@ -439,7 +699,7 @@ impl OutboundHandler for TuicOutbound {
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
         let mut st = self.get_connection().await?;
         if st.conn.close_reason().is_some() {
-            self.invalidate_connection(&st).await;
+            self.invalidate_connection(&st);
             st = self.get_connection().await?;
         }
         let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
