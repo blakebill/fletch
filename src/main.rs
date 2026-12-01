@@ -1,7 +1,7 @@
 use fletch::cli::{CliArgs, GeodataCommand, FLETCH_VERSION};
 use fletch::config::load_config_from_file;
-use fletch::geodata::compile_fgd_from_dat;
 use fletch::geodata::fgd::{unpack_fgd_zst, FgdFile};
+use fletch::geodata::{compile_fgd_from_dat, compile_fgd_from_raw, verify_asn_mmdb, RawBuildOptions};
 use fletch::hub::start_controller;
 use fletch::inbound::mixed::start_mixed_listener;
 use fletch::inbound::tun::start_tun;
@@ -36,9 +36,54 @@ async fn main() {
             GeodataCommand::Help => {
                 println!("Fletch GeoData (.fgd) CLI:");
                 println!("  fletch geodata compile [-d <workdir>] [-o <output.fgd>]");
+                println!("  fletch geodata build-raw [--dlc-dir <dir>] [--extra-geosite-dir <dir>] [--country-ipv4-csv <csv>] [--country-ipv6-csv <csv>] [--apnic-file <file>] [--geoip-dir <dir>] [-o <output.fgd>]");
                 println!("  fletch geodata inspect <path.fgd>");
                 println!("  fletch geodata unpack <path.fgd.zst> [-o <output.fgd>]");
+                println!("  fletch geodata verify-asn <ASN.mmdb>");
             }
+            GeodataCommand::BuildRaw {
+                dlc_dir,
+                extra_geosite_dir,
+                country_ipv4_csv,
+                country_ipv6_csv,
+                apnic_file,
+                geoip_dir,
+                output,
+            } => {
+                let opts = RawBuildOptions {
+                    dlc_dir,
+                    extra_geosite_dir,
+                    country_ipv4_csv,
+                    country_ipv6_csv,
+                    apnic_file,
+                    geoip_dir,
+                    output_path: output,
+                };
+                match compile_fgd_from_raw(&opts) {
+                    Ok(stats) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&stats).unwrap_or_default()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("geodata build-raw failed: {err:#}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            GeodataCommand::VerifyAsn { path } => match verify_asn_mmdb(&path) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("geodata verify-asn failed: {err:#}");
+                    std::process::exit(1);
+                }
+            },
             GeodataCommand::Compile { workdir, output } => {
                 let geoip = workdir.join("geoip.dat");
                 let geosite = workdir.join("geosite.dat");

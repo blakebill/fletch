@@ -85,6 +85,7 @@ pub async fn start_controller(
         .route("/fletch/info", get(fletch_info_handler))
         .route("/fletch/dns/records", get(get_dns_records).delete(clear_dns_records))
         .route("/fletch/geodata/compile", post(compile_geodata_handler))
+        .route("/fletch/geodata/reload", post(reload_geodata_handler))
         .route("/fletch/dial-feedback", get(get_dial_feedback))
         .route("/dart/dial-feedback", get(get_dial_feedback))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -208,6 +209,24 @@ async fn compile_geodata_handler(State(state): State<HubState>) -> Response {
         Err(join_err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "message": format!("geodata compile task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn reload_geodata_handler(State(state): State<HubState>) -> Response {
+    let geo = state.tunnel.geo.clone();
+    let res = tokio::task::spawn_blocking(move || geo.reload_staged_or_active_fgd()).await;
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(json!(report))).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": format!("{err:#}") })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": format!("geodata reload task failed: {join_err}") })),
         )
             .into_response(),
     }

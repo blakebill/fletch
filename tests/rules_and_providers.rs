@@ -5,7 +5,7 @@ use common::{build_geoip_dat, build_geosite_dat, http_get_json};
 use fletch::common::{Metadata, Network, TargetAddr};
 use fletch::config::parse_and_validate_yaml;
 use fletch::geodata::fgd::FgdFile;
-use fletch::geodata::GeoDatabase;
+use fletch::geodata::{compile_fgd_from_raw, verify_asn_mmdb, GeoDatabase, RawBuildOptions};
 use fletch::hub::start_controller;
 use fletch::init_crypto_provider;
 use fletch::provider::mrs::{
@@ -925,4 +925,172 @@ fn lazy_mmdb_zero_startup_and_dynamic_on_demand_load() {
     // And if an unindexed country code is queried later, country.mmdb can still dynamically re-mount!
     assert!(geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
     assert!(geo.has_country_mmdb_loaded());
+}
+
+#[test]
+fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dlc = tmp.path().join("dlc");
+    let extra_gs = tmp.path().join("extra_gs");
+    let geoip_dir = tmp.path().join("geoip_overrides");
+    std::fs::create_dir_all(&dlc).unwrap();
+    std::fs::create_dir_all(&extra_gs).unwrap();
+    std::fs::create_dir_all(&geoip_dir).unwrap();
+
+    // 1. Authoritative v2fly/domain-list-community syntax: @attr, &affiliation, include @attr / @-attr, full, keyword, regexp
+    std::fs::write(
+        dlc.join("google"),
+        "# Google list\n\
+         domain:google.com\n\
+         google.cn @cn # inline comment\n\
+         full:dl.google.com @cn\n\
+         domain:doubleclick-ad.net @ads &category-ads-all\n\
+         keyword:gstatic-test\n\
+         regexp:^g[0-9]+\\.example\\.org$\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dlc.join("geolocation-cn"),
+        "include:google @cn\n\
+         domain:baidu.com\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dlc.join("geolocation-!cn"),
+        "include:google @-cn @-ads\n\
+         domain:openai.com\n",
+    )
+    .unwrap();
+    std::fs::write(
+        extra_gs.join("custom-cn.txt"),
+        "+.my-corp.cn\nDOMAIN,exact.my-corp.cn\n",
+    )
+    .unwrap();
+
+    // 2. Authoritative raw GeoIP: IPv4/IPv6 CSV + APNIC delegated + high-precision cn.txt & cloudflare.txt overrides
+    let v4_csv = tmp.path().join("ipv4.csv");
+    std::fs::write(
+        &v4_csv,
+        "1.0.0.0,1.0.0.255,AU\n\
+         8.8.8.0,8.8.8.255,US\n\
+         114.114.114.0,114.114.114.255,CN\n",
+    )
+    .unwrap();
+    let v6_csv = tmp.path().join("ipv6.csv");
+    std::fs::write(&v6_csv, "2606:4700::,2606:4700::ffff,US\n").unwrap();
+    let apnic = tmp.path().join("delegated-apnic-latest");
+    std::fs::write(
+        &apnic,
+        "# APNIC sample\n\
+         apnic|JP|ipv4|133.1.0.0|256|20100101|allocated\n\
+         apnic|CN|ipv6|2400:3200::|32|20120101|allocated\n",
+    )
+    .unwrap();
+    // Override `cn` with exact BGP CIDRs + service `cloudflare`
+    std::fs::write(
+        geoip_dir.join("cn.txt"),
+        "223.5.5.0/24\n2400:3200::/32\n",
+    )
+    .unwrap();
+    std::fs::write(
+        geoip_dir.join("cloudflare.txt"),
+        "1.1.1.0/24\n2606:4700:4700::/48\n",
+    )
+    .unwrap();
+
+    let workdir = tmp.path().join("runtime");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let fgd_path = workdir.join("fletch.fgd");
+
+    let stats = compile_fgd_from_raw(&RawBuildOptions {
+        dlc_dir: Some(dlc.clone()),
+        extra_geosite_dir: Some(extra_gs.clone()),
+        country_ipv4_csv: Some(v4_csv.clone()),
+        country_ipv6_csv: Some(v6_csv.clone()),
+        apnic_file: Some(apnic.clone()),
+        geoip_dir: Some(geoip_dir.clone()),
+        output_path: fgd_path.clone(),
+    })
+    .unwrap();
+
+    assert!(stats.geosite_categories >= 5);
+    assert!(stats.geoip_categories >= 5);
+
+    // Write initial ASN.mmdb (`0.0.0.0/1` -> AS13335) and verify with `verify_asn_mmdb`
+    let mut asn_v1 = Vec::new();
+    mmdb_map_header(1, &mut asn_v1);
+    mmdb_utf8("autonomous_system_number", &mut asn_v1);
+    mmdb_u32(13335, &mut asn_v1);
+    let asn_path = workdir.join("ASN.mmdb");
+    std::fs::write(&asn_path, build_minimal_mmdb("GeoLite2-ASN", &asn_v1)).unwrap();
+    let asn_report = verify_asn_mmdb(&asn_path).unwrap();
+    assert_eq!(asn_report["valid"], true);
+    assert_eq!(asn_report["cloudflare_asn"], 13335);
+
+    // Mount live GeoDatabase (active mmap on fletch.fgd + demand-mounted ASN.mmdb)
+    let geo = GeoDatabase::open(&workdir);
+    assert_eq!(geo.backend_info().0, "fgd-mmap");
+    assert!(geo.match_geosite("google@cn", "maps.google.cn"));
+    assert!(geo.match_geosite("google@cn", "dl.google.com"));
+    assert!(!geo.match_geosite("google@cn", "www.google.com"));
+    assert!(geo.match_geosite("geolocation-cn", "maps.google.cn"));
+    assert!(geo.match_geosite("geolocation-cn", "www.baidu.com"));
+    assert!(!geo.match_geosite("geolocation-cn", "www.google.com"));
+    assert!(geo.match_geosite("geolocation-!cn", "www.google.com"));
+    assert!(geo.match_geosite("geolocation-!cn", "api.openai.com"));
+    assert!(!geo.match_geosite("geolocation-!cn", "maps.google.cn"));
+    assert!(!geo.match_geosite("geolocation-!cn", "doubleclick-ad.net"));
+    assert!(geo.match_geosite("category-ads-all", "sub.doubleclick-ad.net"));
+    assert!(geo.match_geosite("google", "g42.example.org"));
+    assert!(geo.match_geosite("custom-cn", "api.my-corp.cn"));
+    // CN override replaced 114.114.114.0/24 with 223.5.5.0/24
+    assert!(geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))));
+    assert!(!geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))));
+    assert!(geo.match_geoip("US", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    assert!(geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(133, 1, 0, 10))));
+    assert!(geo.match_geoip("cloudflare", IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        Some(13335)
+    );
+    assert!(geo.has_asn_mmdb_loaded());
+
+    // 3. Hot-reload staged `fletch.fgd.stage` + `ASN.mmdb.stage` while BOTH are actively memory-mapped on Windows!
+    std::fs::write(dlc.join("github"), "domain:github.com\n").unwrap();
+    let stage_fgd = workdir.join("fletch.fgd.stage");
+    compile_fgd_from_raw(&RawBuildOptions {
+        dlc_dir: Some(dlc),
+        extra_geosite_dir: Some(extra_gs),
+        country_ipv4_csv: Some(v4_csv),
+        country_ipv6_csv: Some(v6_csv),
+        apnic_file: Some(apnic),
+        geoip_dir: Some(geoip_dir),
+        output_path: stage_fgd.clone(),
+    })
+    .unwrap();
+
+    let mut asn_v2 = Vec::new();
+    mmdb_map_header(1, &mut asn_v2);
+    mmdb_utf8("autonomous_system_number", &mut asn_v2);
+    mmdb_u32(15169, &mut asn_v2);
+    std::fs::write(
+        workdir.join("ASN.mmdb.stage"),
+        build_minimal_mmdb("GeoLite2-ASN", &asn_v2),
+    )
+    .unwrap();
+
+    let old_gen = geo.fgd_generation();
+    let reload_report = geo.reload_staged_or_active_fgd().unwrap();
+    assert!(reload_report.crc32_ok);
+    assert!(geo.fgd_generation() > old_gen);
+    assert!(!stage_fgd.exists());
+    assert!(!workdir.join("ASN.mmdb.stage").exists());
+    assert!(geo.match_geosite("github", "api.github.com"));
+    // ASN was unloaded during swap and dynamically re-mounts the new ASN.mmdb on demand!
+    assert!(!geo.has_asn_mmdb_loaded());
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+        Some(15169)
+    );
+    assert!(geo.has_asn_mmdb_loaded());
 }

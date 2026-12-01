@@ -9,12 +9,24 @@ pub enum GeodataCommand {
         workdir: PathBuf,
         output: Option<PathBuf>,
     },
+    BuildRaw {
+        dlc_dir: Option<PathBuf>,
+        extra_geosite_dir: Option<PathBuf>,
+        country_ipv4_csv: Option<PathBuf>,
+        country_ipv6_csv: Option<PathBuf>,
+        apnic_file: Option<PathBuf>,
+        geoip_dir: Option<PathBuf>,
+        output: PathBuf,
+    },
     Inspect {
         path: PathBuf,
     },
     Unpack {
         input: PathBuf,
         output: Option<PathBuf>,
+    },
+    VerifyAsn {
+        path: PathBuf,
     },
     Help,
 }
@@ -158,6 +170,96 @@ where
             }
             Ok(GeodataCommand::Compile { workdir, output })
         }
+        "build-raw" => {
+            let mut dlc_dir: Option<PathBuf> = None;
+            let mut extra_geosite_dir: Option<PathBuf> = None;
+            let mut country_ipv4_csv: Option<PathBuf> = None;
+            let mut country_ipv6_csv: Option<PathBuf> = None;
+            let mut apnic_file: Option<PathBuf> = None;
+            let mut geoip_dir: Option<PathBuf> = None;
+            let mut output = PathBuf::from("fletch.fgd");
+            while let Some(raw) = it.next() {
+                let arg = raw.as_ref();
+                match arg {
+                    "--dlc-dir" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        dlc_dir = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "--extra-geosite-dir" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        extra_geosite_dir = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "--country-ipv4-csv" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        country_ipv4_csv = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "--country-ipv6-csv" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        country_ipv6_csv = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "--apnic-file" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        apnic_file = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "--geoip-dir" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        geoip_dir = Some(PathBuf::from(v.as_ref()));
+                    }
+                    "-o" | "--output" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        output = PathBuf::from(v.as_ref());
+                    }
+                    "-h" | "--help" => return Ok(GeodataCommand::Help),
+                    other => return Err(format!("unknown geodata build-raw flag: {other}")),
+                }
+            }
+            Ok(GeodataCommand::BuildRaw {
+                dlc_dir,
+                extra_geosite_dir,
+                country_ipv4_csv,
+                country_ipv6_csv,
+                apnic_file,
+                geoip_dir,
+                output,
+            })
+        }
+        "verify-asn" => {
+            let mut path: Option<PathBuf> = None;
+            while let Some(raw) = it.next() {
+                let arg = raw.as_ref();
+                match arg {
+                    "-h" | "--help" => return Ok(GeodataCommand::Help),
+                    "-f" | "--file" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| format!("missing value for {arg}"))?;
+                        path = Some(PathBuf::from(v.as_ref()));
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown geodata verify-asn flag: {other}"));
+                    }
+                    positional => {
+                        path = Some(PathBuf::from(positional));
+                    }
+                }
+            }
+            let path = path.unwrap_or_else(|| PathBuf::from("ASN.mmdb"));
+            Ok(GeodataCommand::VerifyAsn { path })
+        }
         "inspect" => {
             let mut path: Option<PathBuf> = None;
             while let Some(raw) = it.next() {
@@ -212,7 +314,7 @@ where
             Ok(GeodataCommand::Unpack { input, output })
         }
         other => Err(format!(
-            "unknown geodata subcommand '{other}' (expected 'compile', 'inspect', or 'unpack')"
+            "unknown geodata subcommand '{other}' (expected 'compile', 'build-raw', 'inspect', 'unpack', or 'verify-asn')"
         )),
     }
 }

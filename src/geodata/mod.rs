@@ -1,4 +1,7 @@
 pub mod fgd;
+pub mod raw_compile;
+
+pub use raw_compile::{compile_fgd_from_raw, verify_asn_mmdb, RawBuildOptions};
 
 use anyhow::{bail, Result};
 use fgd::{
@@ -299,6 +302,101 @@ impl GeoDatabase {
         }
         stats.output_path = out_path.to_string_lossy().into_owned();
         Ok(stats)
+    }
+
+    /// Atomically activates staged `fletch.fgd.stage` (or `fletch.fgd.zst.stage`) and optional
+    /// `ASN.mmdb.stage` in `workdir`, releasing active Windows memory-mapped views before renaming
+    /// and hot-remapping the new `.fgd` image with zero downtime.
+    pub fn reload_staged_or_active_fgd(&self) -> Result<fgd::FgdInspectReport> {
+        let zst_stage = self.workdir.join("fletch.fgd.zst.stage");
+        let fgd_stage = self.workdir.join("fletch.fgd.stage");
+        let asn_stage = self.workdir.join("ASN.mmdb.stage");
+
+        if zst_stage.exists() {
+            fgd::unpack_fgd_zst(&zst_stage, &fgd_stage)?;
+            let _ = std::fs::remove_file(&zst_stage);
+        }
+
+        let staged_fgd_bytes = if fgd_stage.exists() {
+            let bytes = std::fs::read(&fgd_stage)?;
+            let check = FgdFile::from_bytes(bytes.clone())?;
+            check.verify_checksum()?;
+            Some(bytes)
+        } else {
+            None
+        };
+
+        let has_asn_stage = if asn_stage.exists() {
+            if load_mmdb_mmap(&asn_stage).is_none() {
+                bail!("invalid staged ASN.mmdb at {}", asn_stage.display());
+            }
+            true
+        } else {
+            false
+        };
+
+        if staged_fgd_bytes.is_none() && !self.fgd_path.exists() {
+            bail!(
+                "no fletch.fgd or fletch.fgd.stage found in {}",
+                self.workdir.display()
+            );
+        }
+
+        // Hold both write locks across Windows mmap release + rename + remap so concurrent lookups
+        // never lose GeoData or encounter sharing violations mid-swap.
+        let mut fgd_guard = self.fgd.write();
+        let mut asn_guard = self.asn_mmdb.write();
+        let old_fgd = fgd_guard.take();
+        drop(old_fgd);
+        *asn_guard = LazyMmdbState::Unloaded;
+
+        if has_asn_stage {
+            let asn_dest = self.workdir.join("ASN.mmdb");
+            if asn_dest.exists() {
+                let _ = std::fs::remove_file(&asn_dest);
+            }
+            std::fs::rename(&asn_stage, &asn_dest)?;
+        }
+
+        let mapped = if let Some(bytes) = staged_fgd_bytes {
+            if self.fgd_path.exists() {
+                let _ = std::fs::remove_file(&self.fgd_path);
+            }
+            match std::fs::rename(&fgd_stage, &self.fgd_path)
+                .ok()
+                .and_then(|_| FgdFile::open_mmap(&self.fgd_path).ok())
+            {
+                Some(m) => Arc::new(m),
+                None => {
+                    let _ = std::fs::remove_file(&fgd_stage);
+                    Arc::new(FgdFile::from_bytes(bytes)?)
+                }
+            }
+        } else {
+            Arc::new(FgdFile::open_mmap(&self.fgd_path)?)
+        };
+
+        let report = mapped.inspect();
+        let has_geoip = report.geoip_categories > 0;
+        let new_gen = self.next_fgd_gen.fetch_add(1, Ordering::AcqRel);
+        *fgd_guard = Some((new_gen, mapped));
+        drop(asn_guard);
+        drop(fgd_guard);
+
+        self.geosite_cache.write().clear();
+        self.geoip_cache.write().clear();
+        if has_geoip {
+            *self.country_mmdb.write() = LazyMmdbState::Unloaded;
+        }
+        crate::klog_info!(
+            "Hot-reloaded Fletch GeoData v{} (geosite={}, geoip={}, size={}B, asn_swapped={})",
+            report.format_version,
+            report.geosite_categories,
+            report.geoip_categories,
+            report.file_size,
+            has_asn_stage
+        );
+        Ok(report)
     }
 
     /// Pre-binds a GeoSite rule code (including `@attr` / `@!attr`) to an `O(1)` `.fgd` handle.
