@@ -73,6 +73,7 @@ jobs:
           $ErrorActionPreference = "Continue"
           gh release view $tag --repo "${{ github.repository }}" *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
           $PSNativeCommandUseErrorActionPreference = $prevNative
 
@@ -89,6 +90,7 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_name=fletch-windows-amd64-v$ver.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_release=$($shouldRelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
