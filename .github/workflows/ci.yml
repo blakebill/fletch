@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fletch-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-windows:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build fletch.exe (release)
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo build --release --locked --target x86_64-pc-windows-msvc
+          } else {
+            cargo build --release --target x86_64-pc-windows-msvc
+          }
+          $exe = "target/x86_64-pc-windows-msvc/release/fletch.exe"
+          if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
+          & $exe --version
+          & $exe geodata --help
+
+      - name: Run full release test suite
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo test --release --locked --target x86_64-pc-windows-msvc
+          } else {
+            cargo test --release --target x86_64-pc-windows-msvc
+          }

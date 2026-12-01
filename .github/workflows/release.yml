@@ -1,17 +1,29 @@
-name: Build & Release Fletch
+name: Build, Test & Release Fletch
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.1.0)'
-        required: true
+        description: 'Release tag to publish (leave empty to use v<Cargo.toml version>)'
+        required: false
+        default: ''
         type: string
+      force_release:
+        description: 'Force publish even if a release for this version already exists'
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
+
+concurrency:
+  group: fletch-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release-windows:
@@ -24,18 +36,59 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve release version
+      - name: Resolve version and release decision
         id: meta
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}".Trim() } else { "${{ github.ref_name }}".Trim() }
+          $cargoToml = Get-Content -Path "Cargo.toml" -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+            throw "Failed to parse package version from Cargo.toml."
+          }
+          $cargoVer = $Matches[1]
+
+          $eventName = "${{ github.event_name }}"
+          $refType = "${{ github.ref_type }}"
+          $refName = "${{ github.ref_name }}".Trim()
+          $inputTag = "${{ inputs.tag }}".Trim()
+          $forceRel = "${{ inputs.force_release }}" -eq "true"
+
+          $tag = if ($eventName -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($inputTag)) {
+            $inputTag
+          } elseif ($refType -eq "tag") {
+            $refName
+          } else {
+            "v$cargoVer"
+          }
+
           if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
             throw "Release tag must match vX.Y.Z (got '$tag')."
           }
           $ver = $tag.TrimStart('v')
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "zip_name=fletch-windows-amd64-v$ver.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $prevEap = $ErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+
+          $shouldRelease = if ($eventName -eq "workflow_dispatch" -or $refType -eq "tag") {
+            (-not $releaseExists) -or $forceRel -or ($eventName -eq "workflow_dispatch") -or ($refType -eq "tag")
+          } else {
+            -not $releaseExists
+          }
+
+          Write-Host "Cargo.toml version : $cargoVer"
+          Write-Host "Resolved tag       : $tag (exists=$releaseExists, should_release=$shouldRelease)"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=fletch-windows-amd64-v$ver.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_release=$($shouldRelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -56,8 +109,19 @@ jobs:
           $exe = "target/x86_64-pc-windows-msvc/release/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           & $exe --version
+          & $exe geodata --help
+
+      - name: Run full release test suite
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo test --release --locked --target x86_64-pc-windows-msvc
+          } else {
+            cargo test --release --target x86_64-pc-windows-msvc
+          }
 
       - name: Package zip and SHA256SUMS
+        if: steps.meta.outputs.should_release == 'true'
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -69,16 +133,19 @@ jobs:
             if (Test-Path $extra) { Copy-Item $extra $stage -Force }
           }
           $zipPath = Join-Path $outDir "${{ steps.meta.outputs.zip_name }}"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ${{ steps.meta.outputs.zip_name }}" | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
           Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          make_latest: true
           files: |
             dist/release/${{ steps.meta.outputs.zip_name }}
             dist/release/SHA256SUMS.txt
