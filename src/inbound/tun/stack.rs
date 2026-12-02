@@ -257,6 +257,120 @@ pub fn build_udp_ip_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> 
     }
 }
 
+/// Builds a valid RFC 792 `ICMPv4 Destination Port Unreachable` (Type 3, Code 3) or RFC 4443
+/// `ICMPv6 Destination Port Unreachable` (Type 1, Code 4) packet in response to a rejected
+/// unicast L3 IP packet (e.g. QUIC `UDP 443 -> REJECT`) so browsers fall back to TCP in <1ms.
+pub fn build_icmp_port_unreachable_packet(orig_ip_pkt: &[u8]) -> Option<Vec<u8>> {
+    if orig_ip_pkt.is_empty() {
+        return None;
+    }
+    match orig_ip_pkt[0] >> 4 {
+        4 => {
+            if orig_ip_pkt.len() < 28 {
+                return None;
+            }
+            let ihl = ((orig_ip_pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || orig_ip_pkt.len() < ihl + 8 {
+                return None;
+            }
+            let orig_total_len = u16::from_be_bytes([orig_ip_pkt[2], orig_ip_pkt[3]]) as usize;
+            if orig_total_len < ihl + 8 || orig_total_len > orig_ip_pkt.len() {
+                return None;
+            }
+            // Never generate ICMP error messages in response to ICMP packets
+            if orig_ip_pkt[9] == 1 {
+                return None;
+            }
+            let orig_src = Ipv4Addr::new(
+                orig_ip_pkt[12],
+                orig_ip_pkt[13],
+                orig_ip_pkt[14],
+                orig_ip_pkt[15],
+            );
+            let orig_dst = Ipv4Addr::new(
+                orig_ip_pkt[16],
+                orig_ip_pkt[17],
+                orig_ip_pkt[18],
+                orig_ip_pkt[19],
+            );
+            if is_unroutable_tun_src(IpAddr::V4(orig_src))
+                || is_multicast_or_broadcast(IpAddr::V4(orig_dst))
+            {
+                return None;
+            }
+            let quote_len = orig_total_len.min(576 - 20 - 8);
+            let total_len = 20 + 8 + quote_len;
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x45; // IPv4, IHL=5
+            pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            pkt[8] = 64; // TTL
+            pkt[9] = 1; // ICMPv4
+            pkt[12..16].copy_from_slice(&orig_dst.octets());
+            pkt[16..20].copy_from_slice(&orig_src.octets());
+            let ip_cksum = internet_checksum(0, &pkt[0..20]);
+            pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+            pkt[20] = 3; // Destination Unreachable
+            pkt[21] = 3; // Port Unreachable
+            pkt[28..28 + quote_len].copy_from_slice(&orig_ip_pkt[..quote_len]);
+            let icmp_cksum = internet_checksum(0, &pkt[20..]);
+            pkt[22..24].copy_from_slice(&icmp_cksum.to_be_bytes());
+            Some(pkt)
+        }
+        6 => {
+            if orig_ip_pkt.len() < 48 {
+                return None;
+            }
+            let orig_payload_len = u16::from_be_bytes([orig_ip_pkt[4], orig_ip_pkt[5]]) as usize;
+            if orig_payload_len < 8 || 40 + orig_payload_len > orig_ip_pkt.len() {
+                return None;
+            }
+            // Never generate ICMPv6 error messages in response to ICMPv6 packets
+            if orig_ip_pkt[6] == 58 {
+                return None;
+            }
+            let mut src_b = [0u8; 16];
+            let mut dst_b = [0u8; 16];
+            src_b.copy_from_slice(&orig_ip_pkt[8..24]);
+            dst_b.copy_from_slice(&orig_ip_pkt[24..40]);
+            let orig_src = Ipv6Addr::from(src_b);
+            let orig_dst = Ipv6Addr::from(dst_b);
+            if is_unroutable_tun_src(IpAddr::V6(orig_src))
+                || is_multicast_or_broadcast(IpAddr::V6(orig_dst))
+            {
+                return None;
+            }
+            let quote_len = (40 + orig_payload_len).min(1280 - 40 - 8);
+            let icmp_len = 8 + quote_len;
+            let mut pkt = vec![0u8; 40 + icmp_len];
+            pkt[0] = 0x60; // IPv6
+            pkt[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+            pkt[6] = 58; // ICMPv6
+            pkt[7] = 64; // Hop Limit
+            pkt[8..24].copy_from_slice(&orig_dst.octets());
+            pkt[24..40].copy_from_slice(&orig_src.octets());
+
+            pkt[40] = 1; // Destination Unreachable
+            pkt[41] = 4; // Port Unreachable
+            pkt[48..48 + quote_len].copy_from_slice(&orig_ip_pkt[..quote_len]);
+
+            let mut pseudo = 0u32;
+            for c in orig_dst.octets().chunks_exact(2) {
+                pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+            }
+            for c in orig_src.octets().chunks_exact(2) {
+                pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+            }
+            pseudo += icmp_len as u32;
+            pseudo += 58u32;
+            let icmp_cksum = internet_checksum(pseudo, &pkt[40..]);
+            pkt[42..44].copy_from_slice(&icmp_cksum.to_be_bytes());
+            Some(pkt)
+        }
+        _ => None,
+    }
+}
+
 // ==================== Pooled Packet Buffers, Direct TX Sink, & Sharding ====================
 
 const MAX_POOLED_PKT_CAP: usize = 16_384;
@@ -347,6 +461,21 @@ impl TunTxSink {
             Self::Wintun(s) => s.is_udp_active(),
             #[cfg(windows)]
             Self::WintunWeak(w) => w.upgrade().map(|s| s.is_udp_active()).unwrap_or(false),
+        }
+    }
+
+    #[inline]
+    pub fn mark_udp_active(&self) {
+        match self {
+            Self::Channel(_) => {}
+            #[cfg(windows)]
+            Self::Wintun(s) => s.mark_udp_active(),
+            #[cfg(windows)]
+            Self::WintunWeak(w) => {
+                if let Some(s) = w.upgrade() {
+                    s.mark_udp_active();
+                }
+            }
         }
     }
 
@@ -1306,11 +1435,12 @@ fn handle_udp_packet_raw(
     {
         return;
     }
-    handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, dns_sem, tunnel, tx_sink, udp_nat);
+    handle_udp_parsed(pkt, parsed, hijack, tun_v4, tun_v6, dns_sem, tunnel, tx_sink, udp_nat);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_udp_parsed(
+    raw_pkt: &[u8],
     parsed: ParsedIpPacket<'_>,
     hijack: &DnsHijackMatcher,
     tun_v4: Option<Ipv4Addr>,
@@ -1398,6 +1528,7 @@ fn handle_udp_parsed(
 
     let tun = tunnel.clone();
     let out_sink = tx_sink.for_detached_udp();
+    let icmp_quote = raw_pkt[..raw_pkt.len().min(1280)].to_vec();
     tokio::spawn(async move {
         let Some(first_pkt) = rx.recv().await else {
             return;
@@ -1409,8 +1540,19 @@ fn handle_udp_parsed(
             TargetAddr::Ip(dst_addr),
         );
 
-        let Ok((dialed, active)) = tun.dial_udp_for_meta(&mut meta, Some(&first_pkt)).await else {
-            return;
+        let (dialed, active) = match tun.dial_udp_for_meta(&mut meta, Some(&first_pkt)).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if err
+                    .downcast_ref::<crate::proxy::outbound::direct::UdpRejectedActive>()
+                    .is_some()
+                {
+                    if let Some(icmp_pkt) = build_icmp_port_unreachable_packet(&icmp_quote) {
+                        let _ = out_sink.send_one(icmp_pkt).await;
+                    }
+                }
+                return;
+            }
         };
         let target = meta.target_addr();
         let sock = dialed.conn;
@@ -1418,6 +1560,7 @@ fn handle_udp_parsed(
             tun.connections.unregister(active.id);
             return;
         }
+        out_sink.mark_udp_active();
         last_active_ms.store(stack_mono_ms(), Ordering::Relaxed);
         active
             .stats
@@ -1437,6 +1580,7 @@ fn handle_udp_parsed(
                 res = rx.recv() => {
                     match res {
                         Some(pkt_data) => {
+                            out_sink.mark_udp_active();
                             last_active_ms.store(stack_mono_ms(), Ordering::Relaxed);
                             idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
                             idle_sleep.as_mut().reset(idle_deadline);
@@ -1452,6 +1596,7 @@ fn handle_udp_parsed(
                 res = sock.recv_from(&mut recv_buf) => {
                     match res {
                         Ok((n, _from)) => {
+                            out_sink.mark_udp_active();
                             last_active_ms.store(stack_mono_ms(), Ordering::Relaxed);
                             idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
                             idle_sleep.as_mut().reset(idle_deadline);
@@ -1525,7 +1670,7 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
     match parsed.proto {
         // UDP fast-path (handled inline in run_tun_stack compatibility mode)
         17 if handle_udp => {
-            handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, dns_sem, tunnel, tx_sink, udp_nat);
+            handle_udp_parsed(&pkt, parsed, hijack, tun_v4, tun_v6, dns_sem, tunnel, tx_sink, udp_nat);
             if let Some(p) = rx_pool {
                 p.recycle_one(pkt);
             }
@@ -1694,11 +1839,7 @@ fn compute_max_inflight_tx(tx_sink: &TunTxSink, mtu: u32, udp_hot: bool) -> usiz
         return usize::MAX;
     }
     if udp_hot {
-        if mtu <= 2000 {
-            16 * 1024
-        } else {
-            64 * 1024
-        }
+        64 * 1024
     } else if mtu <= 2000 {
         128 * 1024
     } else {
@@ -1999,3 +2140,115 @@ where
 /// Keeps `TargetAddr` imported cleanly in case future cone-NAT rewrites reference it.
 #[allow(dead_code)]
 fn _use_target_addr(_: TargetAddr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RawConfig;
+
+    #[test]
+    fn icmp_port_unreachable_ipv4_and_ipv6_have_valid_headers_and_checksums() {
+        let v4_udp = build_udp_ip_packet(
+            "198.18.0.1:54321".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            b"quic-initial-payload",
+        )
+        .unwrap();
+        let icmp4 = build_icmp_port_unreachable_packet(&v4_udp).unwrap();
+        assert_eq!(icmp4[0] >> 4, 4);
+        assert_eq!(icmp4[9], 1); // ICMPv4
+        assert_eq!(&icmp4[12..16], &[1, 1, 1, 1]);
+        assert_eq!(&icmp4[16..20], &[198, 18, 0, 1]);
+        assert_eq!(internet_checksum(0, &icmp4[0..20]), 0);
+        assert_eq!(icmp4[20], 3); // Destination Unreachable
+        assert_eq!(icmp4[21], 3); // Port Unreachable
+        assert_eq!(internet_checksum(0, &icmp4[20..]), 0);
+        assert_eq!(&icmp4[28..], v4_udp.as_slice());
+        // Never send ICMP in response to ICMP
+        assert!(build_icmp_port_unreachable_packet(&icmp4).is_none());
+
+        let v6_udp = build_udp_ip_packet(
+            "[fdfe:dcba:9876::1]:54321".parse().unwrap(),
+            "[2606:4700:4700::1111]:443".parse().unwrap(),
+            b"quic-v6-initial",
+        )
+        .unwrap();
+        let icmp6 = build_icmp_port_unreachable_packet(&v6_udp).unwrap();
+        assert_eq!(icmp6[0] >> 4, 6);
+        assert_eq!(icmp6[6], 58); // ICMPv6
+        assert_eq!(icmp6[40], 1); // Destination Unreachable
+        assert_eq!(icmp6[41], 4); // Port Unreachable
+        assert_eq!(&icmp6[48..], v6_udp.as_slice());
+        let icmp_len = u16::from_be_bytes([icmp6[4], icmp6[5]]) as u32;
+        let mut pseudo = 0u32;
+        for c in icmp6[8..24].chunks_exact(2) {
+            pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        for c in icmp6[24..40].chunks_exact(2) {
+            pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        pseudo += icmp_len + 58;
+        assert_eq!(internet_checksum(pseudo, &icmp6[40..]), 0);
+        assert!(build_icmp_port_unreachable_packet(&icmp6).is_none());
+    }
+
+    #[tokio::test]
+    async fn tun_stack_udp_reject_sends_icmp_and_reject_drop_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = RawConfig::default();
+        cfg.rules = vec![
+            "DST-PORT,443,REJECT".to_string(),
+            "DST-PORT,444,REJECT-DROP".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ];
+        let tun_cfg = TunConfig::default();
+        let tunnel = Tunnel::from_config(cfg, dir.path()).unwrap();
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let shutdown = CancellationToken::new();
+
+        let stack_task = tokio::spawn(run_tun_stack(
+            tun_cfg,
+            tunnel,
+            in_rx,
+            out_tx,
+            shutdown.clone(),
+        ));
+
+        // 1. UDP 443 hits REJECT -> must receive ICMPv4 Destination Port Unreachable
+        let quic_pkt = build_udp_ip_packet(
+            "198.18.0.1:50001".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            b"quic-init",
+        )
+        .unwrap();
+        in_tx.send(quic_pkt).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("expected ICMP Port Unreachable within 2s")
+            .expect("outbound channel closed");
+        assert_eq!(reply[0] >> 4, 4);
+        assert_eq!(reply[9], 1);
+        assert_eq!(reply[20], 3);
+        assert_eq!(reply[21], 3);
+        assert_eq!(&reply[12..16], &[1, 1, 1, 1]);
+        assert_eq!(&reply[16..20], &[198, 18, 0, 1]);
+
+        // 2. UDP 444 hits REJECT-DROP -> must remain silent (no ICMP injected)
+        let drop_pkt = build_udp_ip_packet(
+            "198.18.0.1:50002".parse().unwrap(),
+            "1.1.1.1:444".parse().unwrap(),
+            b"drop-init",
+        )
+        .unwrap();
+        in_tx.send(drop_pkt).await.unwrap();
+        let silent = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await;
+        assert!(
+            silent.is_err(),
+            "REJECT-DROP must not inject ICMP Port Unreachable"
+        );
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stack_task).await;
+    }
+}

@@ -9,12 +9,32 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-/// Applies low-latency TCP options without pinning `SO_SNDBUF`/`SO_RCVBUF`
-/// (explicitly setting those on Windows disables TCP Receive Window Auto-Tuning and
-/// Dynamic Send Buffering, capping peak throughput by ~10%).
+static TCP_KEEPALIVE_IDLE_SECS: AtomicU64 = AtomicU64::new(15);
+static TCP_KEEPALIVE_INTERVAL_SECS: AtomicU64 = AtomicU64::new(15);
+
+/// Configures OS-level TCP keep-alive timings (`keep-alive-idle` / `keep-alive-interval`)
+/// applied to newly dialed outbound sockets. Setting `idle_secs == 0` disables keep-alive.
+pub fn set_tcp_keepalive_config(idle_secs: u64, interval_secs: u64) {
+    TCP_KEEPALIVE_IDLE_SECS.store(idle_secs, Ordering::Relaxed);
+    TCP_KEEPALIVE_INTERVAL_SECS.store(interval_secs, Ordering::Relaxed);
+}
+
+/// Applies low-latency TCP options and configured OS keep-alive probes without pinning
+/// `SO_SNDBUF`/`SO_RCVBUF` (explicitly setting those on Windows disables TCP Receive Window
+/// Auto-Tuning and Dynamic Send Buffering, capping peak throughput by ~10%).
 #[inline]
 pub fn tune_tcp_socket(sock: &socket2::Socket) {
     let _ = sock.set_nodelay(true);
+    let idle_secs = TCP_KEEPALIVE_IDLE_SECS.load(Ordering::Relaxed);
+    if idle_secs > 0 {
+        let mut ka =
+            socket2::TcpKeepalive::new().with_time(Duration::from_secs(idle_secs.clamp(5, 7200)));
+        let interval_secs = TCP_KEEPALIVE_INTERVAL_SECS.load(Ordering::Relaxed);
+        if interval_secs > 0 {
+            ka = ka.with_interval(Duration::from_secs(interval_secs.clamp(1, 600)));
+        }
+        let _ = sock.set_tcp_keepalive(&ka);
+    }
 }
 
 #[inline]

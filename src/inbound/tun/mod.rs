@@ -409,7 +409,6 @@ pub async fn start_tun(
                                     }
                                 }
                                 stack::TunPacketRoute::Udp => {
-                                    read_session.mark_udp_active();
                                     match udp_tx.try_send(pkt) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(returned)) => {

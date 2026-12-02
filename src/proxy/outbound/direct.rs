@@ -333,6 +333,19 @@ impl OutboundHandler for DirectOutbound {
     }
 }
 
+/// Typed marker error returned by active `REJECT` outbound on UDP so TUN stacks can immediately
+/// inject `ICMP Destination Port Unreachable` (distinct from silent `REJECT-DROP`).
+#[derive(Debug, Clone, Copy)]
+pub struct UdpRejectedActive;
+
+impl std::fmt::Display for UdpRejectedActive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UDP rejected by REJECT outbound")
+    }
+}
+
+impl std::error::Error for UdpRejectedActive {}
+
 pub struct RejectOutbound {
     name: String,
     history: DelayHistory,
@@ -370,6 +383,9 @@ impl OutboundHandler for RejectOutbound {
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
-        bail!("UDP rejected by REJECT outbound")
+        if self.name.eq_ignore_ascii_case("REJECT-DROP") {
+            bail!("UDP silently dropped by REJECT-DROP outbound")
+        }
+        Err(anyhow::Error::new(UdpRejectedActive))
     }
 }

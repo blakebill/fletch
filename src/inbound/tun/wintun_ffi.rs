@@ -543,7 +543,6 @@ impl WintunSession {
         if data.is_empty() || data.len() > u32::MAX as usize {
             return Ok(());
         }
-        self.mark_udp_active();
         self.udp_waiting.fetch_add(1, Ordering::AcqRel);
         let _wait_guard = UdpWaitGuard(&self.udp_waiting);
         let _guard = self.send_lock.lock();

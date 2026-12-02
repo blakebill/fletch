@@ -571,6 +571,10 @@ fn needs_more_sniff_bytes(buf: &[u8]) -> bool {
 impl Tunnel {
     pub fn from_config(mut cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
         crate::init_crypto_provider();
+        crate::common::stream::set_tcp_keepalive_config(
+            cfg.keep_alive_idle,
+            cfg.keep_alive_interval,
+        );
         let initial_tun_mtu = crate::config::normalize_tun_mtu(cfg.tun.mtu);
         cfg.tun.mtu = initial_tun_mtu;
         let geo = Arc::new(GeoDatabase::open(workdir));
@@ -718,6 +722,10 @@ impl Tunnel {
             .store(next_find_process, Ordering::Relaxed);
         self.unified_delay
             .store(next_unified_delay, Ordering::Relaxed);
+        crate::common::stream::set_tcp_keepalive_config(
+            cfg.keep_alive_idle,
+            cfg.keep_alive_interval,
+        );
         LogHub::global().set_level(next_log_level);
 
         {

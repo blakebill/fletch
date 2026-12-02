@@ -3360,6 +3360,14 @@ mod tests {
                             framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
                             framed.extend_from_slice(&resp);
                             let _ = stream.write_all(&framed).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            let mut drain = [0u8; 8];
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                stream.read(&mut drain),
+                            )
+                            .await;
                         }
                     }
                 });
@@ -3419,6 +3427,14 @@ mod tests {
                             framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
                             framed.extend_from_slice(&resp);
                             let _ = stream.write_all(&framed).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            let mut drain = [0u8; 8];
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                stream.read(&mut drain),
+                            )
+                            .await;
                         }
                     }
                 });
