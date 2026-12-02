@@ -1,11 +1,6 @@
 name: Build, Test & Release Fletch
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
@@ -13,6 +8,11 @@ on:
         required: false
         default: ''
         type: string
+      draft:
+        description: 'Create as draft release (review and click Publish manually)'
+        required: false
+        default: false
+        type: boolean
       force_release:
         description: 'Force publish even if a release for this version already exists'
         required: false
@@ -158,7 +158,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          make_latest: true
+          draft: ${{ inputs.draft == true }}
+          make_latest: ${{ inputs.draft == true && 'false' || 'true' }}
           files: |
             dist/release/${{ steps.meta.outputs.zip_name }}
             dist/release/SHA256SUMS.txt

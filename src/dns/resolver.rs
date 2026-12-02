@@ -8,6 +8,7 @@ use crate::rules::RuleSetLookup;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -32,10 +33,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 
+tokio::task_local! {
+    static IN_DNS_DETOUR: bool;
+}
+
+#[inline]
+fn in_dns_detour() -> bool {
+    IN_DNS_DETOUR.try_with(|v| *v).unwrap_or(false)
+}
+
 /// Weakly-held callback used by `DnsResolver` to dial `#Proxy` DNS upstream detours without
 /// introducing a strong reference cycle between `Tunnel` and `DnsResolver`.
 #[async_trait]
 pub trait DnsDetourDialer: Send + Sync {
+    fn resolve_dns_detour(&self, network: Network, host: &str, port: u16) -> Option<String> {
+        let _ = (network, host, port);
+        None
+    }
     async fn dial_dns_tcp(&self, proxy_name: &str, host: &str, port: u16) -> Result<BoxedStream>;
     async fn dial_dns_udp(
         &self,
@@ -71,6 +85,16 @@ pub struct DnsServerSpec {
 }
 
 impl DnsServerSpec {
+    pub fn upstream_endpoint(&self) -> Option<(Network, &str, u16)> {
+        match &self.kind {
+            UpstreamKind::System => None,
+            UpstreamKind::Udp(h, p) => Some((Network::Udp, h.as_str(), *p)),
+            UpstreamKind::Tcp(h, p) => Some((Network::Tcp, h.as_str(), *p)),
+            UpstreamKind::Tls { host, port, .. } => Some((Network::Tcp, host.as_str(), *port)),
+            UpstreamKind::Doh { host, port, .. } => Some((Network::Tcp, host.as_str(), *port)),
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -229,6 +253,85 @@ struct CacheEntry {
     ips: Vec<IpAddr>,
     rcode: ResponseCode,
     expires_at: Instant,
+    stale_until: Instant,
+}
+
+enum ProxyCacheLookup {
+    Fresh(Vec<IpAddr>),
+    Stale(Vec<IpAddr>),
+    NxDomain,
+    Miss,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UpstreamHealth {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    ewma_rtt_ms: Option<u32>,
+}
+
+struct PooledDohH2 {
+    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    created_at: Instant,
+    last_used: Instant,
+}
+
+const DOH_POOL_MAX_AGE: Duration = Duration::from_secs(90);
+const DOH_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
+const DOH_POOL_MAX_ENTRIES: usize = 32;
+const DNS_RACE_STAGGER: Duration = Duration::from_millis(180);
+const DNS_RACE_MAX_IN_FLIGHT: usize = 3;
+
+#[derive(Debug, Clone)]
+struct FlightOutcome {
+    ips: Vec<IpAddr>,
+    upstream: String,
+    rcode: ResponseCode,
+    ttl: u32,
+}
+
+type FlightResult = std::result::Result<FlightOutcome, String>;
+
+struct FlightGuard<'a> {
+    map: &'a Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<FlightResult>>>>,
+    key: String,
+    tx: Option<tokio::sync::watch::Sender<Option<FlightResult>>>,
+}
+
+impl<'a> FlightGuard<'a> {
+    fn complete(mut self, result: FlightResult) {
+        self.map.lock().remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.map.lock().remove(&self.key);
+        }
+    }
+}
+
+enum FlightSlot<'a> {
+    Leader(FlightGuard<'a>),
+    Follower(tokio::sync::watch::Receiver<Option<FlightResult>>),
+}
+
+async fn wait_for_flight(
+    mut rx: tokio::sync::watch::Receiver<Option<FlightResult>>,
+) -> Option<FlightResult> {
+    if let Some(res) = rx.borrow().clone() {
+        return Some(res);
+    }
+    while rx.changed().await.is_ok() {
+        if let Some(res) = rx.borrow_and_update().clone() {
+            return Some(res);
+        }
+    }
+    rx.borrow().clone()
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +342,7 @@ struct PolicyEntry {
 
 struct DnsMutableConfig {
     ipv6: bool,
+    respect_rules: bool,
     hosts: HashMap<String, Vec<IpAddr>>,
     wildcard_hosts: Vec<(String, Vec<IpAddr>)>,
     host_aliases: HashMap<String, String>,
@@ -445,6 +549,7 @@ fn build_mutable_config(
 
     Arc::new(DnsMutableConfig {
         ipv6: cfg.ipv6,
+        respect_rules: cfg.respect_rules,
         hosts,
         wildcard_hosts,
         host_aliases,
@@ -480,7 +585,11 @@ pub struct DnsResolver {
     pub fakeip: Arc<FakeIpPool>,
     rule_sets: RwLock<Option<Arc<dyn RuleSetLookup>>>,
     detour_dialer: RwLock<Option<Weak<dyn DnsDetourDialer>>>,
+    self_weak: RwLock<Weak<Self>>,
     cache: Mutex<LruCache<String, CacheEntry>>,
+    upstream_health: Mutex<HashMap<String, UpstreamHealth>>,
+    inflight: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<FlightResult>>>>,
+    doh_h2_pool: Mutex<HashMap<String, PooledDohH2>>,
     history: Mutex<DnsHistoryState>,
     tls_config: Arc<rustls::ClientConfig>,
     doh_tls_config: Arc<rustls::ClientConfig>,
@@ -531,18 +640,24 @@ impl DnsResolver {
             fake_store,
         ));
 
-        Arc::new(Self {
+        let resolver = Arc::new(Self {
             ipv6: cfg.ipv6,
             cfg: RwLock::new(mutable_cfg),
             geo,
             fakeip,
             rule_sets: RwLock::new(None),
             detour_dialer: RwLock::new(None),
+            self_weak: RwLock::new(Weak::new()),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
+            upstream_health: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            doh_h2_pool: Mutex::new(HashMap::new()),
             history: Mutex::new(DnsHistoryState::default()),
             tls_config,
             doh_tls_config,
-        })
+        });
+        *resolver.self_weak.write() = Arc::downgrade(&resolver);
+        resolver
     }
 
     pub fn reload_from_config(&self, cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) {
@@ -600,6 +715,145 @@ impl DnsResolver {
 
     pub fn flush_cache(&self) {
         self.cache.lock().clear();
+        self.upstream_health.lock().clear();
+        self.doh_h2_pool.lock().clear();
+    }
+
+    fn acquire_flight(&self, key: &str) -> FlightSlot<'_> {
+        let mut map = self.inflight.lock();
+        if let Some(rx) = map.get(key) {
+            return FlightSlot::Follower(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        map.insert(key.to_string(), rx);
+        FlightSlot::Leader(FlightGuard {
+            map: &self.inflight,
+            key: key.to_string(),
+            tx: Some(tx),
+        })
+    }
+
+    fn order_servers(&self, servers: &[DnsServerSpec]) -> Vec<DnsServerSpec> {
+        if servers.len() <= 1 {
+            return servers.to_vec();
+        }
+        let now = Instant::now();
+        let health = self.upstream_health.lock();
+        let mut keyed: Vec<(bool, u32, usize)> = servers
+            .iter()
+            .enumerate()
+            .map(|(idx, srv)| {
+                let (in_cooldown, score_ms) = if let Some(h) = health.get(&srv.raw) {
+                    let cd = h.cooldown_until.is_some_and(|t| t > now);
+                    let base = h.ewma_rtt_ms.unwrap_or(150);
+                    let score = base.saturating_add(h.consecutive_failures.saturating_mul(500));
+                    (cd, score)
+                } else {
+                    (false, 150)
+                };
+                (in_cooldown, score_ms, idx)
+            })
+            .collect();
+        drop(health);
+        keyed.sort_unstable_by_key(|&(cd, score, idx)| (cd, score, idx));
+        keyed
+            .into_iter()
+            .map(|(_, _, idx)| servers[idx].clone())
+            .collect()
+    }
+
+    fn record_upstream_success(&self, raw: &str, rtt_ms: u32) {
+        let clamped = rtt_ms.clamp(1, 10_000);
+        let mut health = self.upstream_health.lock();
+        if health.len() >= 128 && !health.contains_key(raw) {
+            let now = Instant::now();
+            health.retain(|_, h| h.cooldown_until.is_some_and(|t| t > now));
+        }
+        let entry = health.entry(raw.to_string()).or_default();
+        entry.consecutive_failures = 0;
+        entry.cooldown_until = None;
+        entry.ewma_rtt_ms = Some(match entry.ewma_rtt_ms {
+            Some(prev) => ((prev as u64 * 3 + clamped as u64) / 4).clamp(1, 10_000) as u32,
+            None => clamped,
+        });
+    }
+
+    fn record_upstream_failure(&self, raw: &str) {
+        let mut health = self.upstream_health.lock();
+        if health.len() >= 128 && !health.contains_key(raw) {
+            let now = Instant::now();
+            health.retain(|_, h| h.cooldown_until.is_some_and(|t| t > now));
+        }
+        let entry = health.entry(raw.to_string()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.min(3).saturating_sub(1);
+        let backoff_secs = (10u64 << shift).min(60);
+        entry.cooldown_until = Some(Instant::now() + Duration::from_secs(backoff_secs));
+        entry.ewma_rtt_ms = Some(entry.ewma_rtt_ms.unwrap_or(1500).max(1500));
+    }
+
+    fn note_upstream_slow(&self, raw: &str) {
+        let mut health = self.upstream_health.lock();
+        let entry = health.entry(raw.to_string()).or_default();
+        entry.ewma_rtt_ms = Some(entry.ewma_rtt_ms.unwrap_or(400).max(400));
+    }
+
+    fn take_pooled_doh_h2(
+        &self,
+        key: &str,
+    ) -> Option<hyper::client::conn::http2::SendRequest<Full<Bytes>>> {
+        let now = Instant::now();
+        let mut pool = self.doh_h2_pool.lock();
+        if let Some(entry) = pool.get_mut(key) {
+            if entry.sender.is_closed()
+                || now.saturating_duration_since(entry.created_at) > DOH_POOL_MAX_AGE
+                || now.saturating_duration_since(entry.last_used) > DOH_POOL_MAX_IDLE
+            {
+                pool.remove(key);
+                return None;
+            }
+            entry.last_used = now;
+            return Some(entry.sender.clone());
+        }
+        None
+    }
+
+    fn put_pooled_doh_h2(
+        &self,
+        key: String,
+        sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    ) {
+        if sender.is_closed() {
+            return;
+        }
+        let now = Instant::now();
+        let mut pool = self.doh_h2_pool.lock();
+        pool.retain(|_, e| {
+            !e.sender.is_closed()
+                && now.saturating_duration_since(e.created_at) <= DOH_POOL_MAX_AGE
+                && now.saturating_duration_since(e.last_used) <= DOH_POOL_MAX_IDLE
+        });
+        if pool.len() >= DOH_POOL_MAX_ENTRIES && !pool.contains_key(&key) {
+            if let Some(oldest_key) = pool
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                pool.remove(&oldest_key);
+            }
+        }
+        pool.insert(
+            key,
+            PooledDohH2 {
+                sender,
+                created_at: now,
+                last_used: now,
+            },
+        );
+    }
+
+    fn evict_pooled_doh_h2(&self, key: &str) {
+        self.doh_h2_pool.lock().remove(key);
     }
 
     pub fn clear_records(&self) {
@@ -758,8 +1012,6 @@ impl DnsResolver {
         if let Ok(ip) = clean_ip.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        let cfg = self.snapshot_cfg();
-        let started = Instant::now();
         if let Some(ips) = self.lookup_hosts(host) {
             self.record_query(
                 host,
@@ -774,8 +1026,8 @@ impl DnsResolver {
         }
         let host_lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
         let cache_key = format!("proxy:{host_lower}");
-        if let Some((ips, rcode, _)) = self.get_cached_entry(&cache_key) {
-            if !ips.is_empty() {
+        match self.peek_proxy_cached_entry(&cache_key) {
+            ProxyCacheLookup::Fresh(ips) => {
                 self.record_query(
                     host,
                     "HOST",
@@ -787,98 +1039,211 @@ impl DnsResolver {
                 );
                 return Ok(ips);
             }
-            if rcode == ResponseCode::NXDomain {
+            ProxyCacheLookup::Stale(ips) => {
+                self.record_query(
+                    host,
+                    "HOST",
+                    "cache",
+                    ips.iter().map(ToString::to_string).collect(),
+                    "proxy-server-stale",
+                    0,
+                    true,
+                );
+                if let Some(this) = self.self_weak.read().upgrade() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let host_owned = host.to_string();
+                        let host_lower_owned = host_lower.clone();
+                        handle.spawn(async move {
+                            let _ = this
+                                .resolve_proxy_server_uncached(&host_owned, &host_lower_owned, false)
+                                .await;
+                        });
+                    }
+                }
+                return Ok(ips);
+            }
+            ProxyCacheLookup::NxDomain => {
                 bail!("cached NXDomain for proxy server {host}");
             }
+            ProxyCacheLookup::Miss => {}
         }
-        let query_host = Self::resolve_host_alias_in(&cfg, &host_lower);
 
-        let filter_self = |list: &[DnsServerSpec]| -> Vec<DnsServerSpec> {
-            list.iter()
-                .filter(|s| !Self::server_host_equals(s, &host_lower, &query_host))
-                .cloned()
-                .collect()
-        };
+        self.resolve_proxy_server_uncached(host, &host_lower, true)
+            .await
+    }
 
-        let (chosen_servers, matched_src): (Vec<DnsServerSpec>, &'static str) =
-            if let Some(p) = self
-                .match_policy_in(&cfg.proxy_server_policies, &host_lower, true)
-                .or_else(|| {
-                    (query_host != host_lower)
-                        .then(|| self.match_policy_in(&cfg.proxy_server_policies, &query_host, true))
-                        .flatten()
-                })
-                .map(filter_self)
-                .filter(|v| !v.is_empty())
-            {
-                (p, "proxy-policy")
-            } else if let Some(p) = self
-                .match_policy_in(&cfg.policies, &host_lower, false)
-                .or_else(|| {
-                    (query_host != host_lower)
-                        .then(|| self.match_policy_in(&cfg.policies, &query_host, false))
-                        .flatten()
-                })
-                .map(filter_self)
-                .filter(|v| !v.is_empty())
-            {
-                (p, "policy")
-            } else {
-                let fallback = filter_self(&cfg.proxy_server_nameservers);
-                if fallback.is_empty() {
-                    (cfg.default_nameservers.clone(), "default")
-                } else {
-                    (fallback, "proxy-server")
+    async fn resolve_proxy_server_uncached(
+        &self,
+        host: &str,
+        host_lower: &str,
+        record_history: bool,
+    ) -> Result<Vec<IpAddr>> {
+        let cache_key = format!("proxy:{host_lower}");
+        for _attempt in 0..2 {
+            match self.acquire_flight(&cache_key) {
+                FlightSlot::Follower(rx) => {
+                    if let Some(res) = wait_for_flight(rx).await {
+                        return match res {
+                            Ok(outcome) => {
+                                if record_history {
+                                    self.record_query(
+                                        host,
+                                        "HOST",
+                                        "cache",
+                                        outcome.ips.iter().map(ToString::to_string).collect(),
+                                        "proxy-server-coalesced",
+                                        0,
+                                        true,
+                                    );
+                                }
+                                Ok(outcome.ips)
+                            }
+                            Err(msg) => Err(anyhow!(msg)),
+                        };
+                    }
+                    continue;
                 }
-            };
+                FlightSlot::Leader(guard) => {
+                    if let Some((ips, rcode, _)) = self.get_cached_entry(&cache_key) {
+                        if !ips.is_empty() {
+                            if record_history {
+                                self.record_query(
+                                    host,
+                                    "HOST",
+                                    "cache",
+                                    ips.iter().map(ToString::to_string).collect(),
+                                    "proxy-server-cache",
+                                    0,
+                                    true,
+                                );
+                            }
+                            guard.complete(Ok(FlightOutcome {
+                                ips: ips.clone(),
+                                upstream: "proxy-server-cache".to_string(),
+                                rcode,
+                                ttl: 60,
+                            }));
+                            return Ok(ips);
+                        }
+                        if rcode == ResponseCode::NXDomain {
+                            let msg = format!("cached NXDomain for proxy server {host}");
+                            guard.complete(Err(msg.clone()));
+                            bail!(msg);
+                        }
+                    }
 
-        let qres = self
-            .query_server_group(&cfg, &query_host, &chosen_servers, true)
-            .await;
-        let (ips, ttl_opt) = match qres {
-            Ok((v, _, ttl)) => (v, ttl),
-            Err(_) => (Vec::new(), None),
-        };
-        let (final_ips, source, upstream, ttl_for_cache) = if ips.is_empty() {
-            match system_lookup(&query_host, cfg.ipv6).await {
-                Ok(v) => (v, "system", "system".to_string(), Some(120)),
-                Err(err) => {
-                    self.record_query(
-                        host,
-                        "HOST",
-                        "error",
-                        vec![],
-                        &Self::format_servers_label(&chosen_servers),
-                        started.elapsed().as_millis() as u64,
-                        false,
+                    let cfg = self.snapshot_cfg();
+                    let started = Instant::now();
+                    let query_host = Self::resolve_host_alias_in(&cfg, host_lower);
+
+                    let filter_self = |list: &[DnsServerSpec]| -> Vec<DnsServerSpec> {
+                        list.iter()
+                            .filter(|s| !Self::server_host_equals(s, host_lower, &query_host))
+                            .cloned()
+                            .collect()
+                    };
+
+                    let (chosen_servers, matched_src): (Vec<DnsServerSpec>, &'static str) =
+                        if let Some(p) = self
+                            .match_policy_in(&cfg.proxy_server_policies, host_lower, true)
+                            .or_else(|| {
+                                (query_host != host_lower)
+                                    .then(|| {
+                                        self.match_policy_in(
+                                            &cfg.proxy_server_policies,
+                                            &query_host,
+                                            true,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .map(filter_self)
+                            .filter(|v| !v.is_empty())
+                        {
+                            (p, "proxy-policy")
+                        } else if let Some(p) = self
+                            .match_policy_in(&cfg.policies, host_lower, false)
+                            .or_else(|| {
+                                (query_host != host_lower)
+                                    .then(|| self.match_policy_in(&cfg.policies, &query_host, false))
+                                    .flatten()
+                            })
+                            .map(filter_self)
+                            .filter(|v| !v.is_empty())
+                        {
+                            (p, "policy")
+                        } else {
+                            let fallback = filter_self(&cfg.proxy_server_nameservers);
+                            if fallback.is_empty() {
+                                (cfg.default_nameservers.clone(), "default")
+                            } else {
+                                (fallback, "proxy-server")
+                            }
+                        };
+
+                    let qres = self
+                        .query_server_group(&cfg, &query_host, &chosen_servers, true)
+                        .await;
+                    let (ips, ttl_opt) = match qres {
+                        Ok((v, _, ttl)) => (v, ttl),
+                        Err(_) => (Vec::new(), None),
+                    };
+                    let (final_ips, source, upstream, ttl_for_cache) = if ips.is_empty() {
+                        match system_lookup(&query_host, cfg.ipv6).await {
+                            Ok(v) => (v, "system", "system".to_string(), Some(120)),
+                            Err(err) => {
+                                if record_history {
+                                    self.record_query(
+                                        host,
+                                        "HOST",
+                                        "error",
+                                        vec![],
+                                        &Self::format_servers_label(&chosen_servers),
+                                        started.elapsed().as_millis() as u64,
+                                        false,
+                                    );
+                                }
+                                let msg = format!("{err:#}");
+                                guard.complete(Err(msg));
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        (
+                            ips,
+                            matched_src,
+                            Self::format_servers_label(&chosen_servers),
+                            ttl_opt,
+                        )
+                    };
+                    if record_history {
+                        self.record_query(
+                            host,
+                            "HOST",
+                            source,
+                            final_ips.iter().map(ToString::to_string).collect(),
+                            &upstream,
+                            started.elapsed().as_millis() as u64,
+                            false,
+                        );
+                    }
+                    self.put_cached_with_ttl(
+                        cache_key,
+                        final_ips.clone(),
+                        ResponseCode::NoError,
+                        ttl_for_cache,
                     );
-                    return Err(err);
+                    guard.complete(Ok(FlightOutcome {
+                        ips: final_ips.clone(),
+                        upstream,
+                        rcode: ResponseCode::NoError,
+                        ttl: ttl_for_cache.unwrap_or(60),
+                    }));
+                    return Ok(final_ips);
                 }
             }
-        } else {
-            (
-                ips,
-                matched_src,
-                Self::format_servers_label(&chosen_servers),
-                ttl_opt,
-            )
-        };
-        self.record_query(
-            host,
-            "HOST",
-            source,
-            final_ips.iter().map(ToString::to_string).collect(),
-            &upstream,
-            started.elapsed().as_millis() as u64,
-            false,
-        );
-        self.put_cached_with_ttl(
-            cache_key,
-            final_ips.clone(),
-            ResponseCode::NoError,
-            ttl_for_cache,
-        );
-        Ok(final_ips)
+        }
+        bail!("proxy server DNS lookup interrupted for {host}")
     }
 
     /// Resolves direct outbound destinations using `direct-nameserver` / policy / system.
@@ -887,8 +1252,6 @@ impl DnsResolver {
         if let Ok(ip) = clean_ip.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        let cfg = self.snapshot_cfg();
-        let started = Instant::now();
         if let Some(ips) = self.lookup_hosts(host) {
             self.record_query(
                 host,
@@ -920,65 +1283,128 @@ impl DnsResolver {
                 bail!("cached NXDomain for direct host {host}");
             }
         }
-        let query_host = Self::resolve_host_alias_in(&cfg, &host_lower);
-        let (direct_servers, direct_src) = if cfg.direct_nameserver_follow_policy {
-            if let Some(policy) = self
-                .match_policy_in(&cfg.policies, &host_lower, true)
-                .or_else(|| {
-                    (query_host != host_lower)
-                        .then(|| self.match_policy_in(&cfg.policies, &query_host, true))
-                        .flatten()
-                })
-            {
-                (policy, "policy")
-            } else {
-                (cfg.direct_nameservers.as_slice(), "direct")
-            }
-        } else {
-            (cfg.direct_nameservers.as_slice(), "direct")
-        };
-        let (ips, source, upstream, ttl_for_cache) = match self
-            .query_server_group(&cfg, &query_host, direct_servers, false)
-            .await
-        {
-            Ok((v, _, ttl)) if !v.is_empty() => (
-                v,
-                direct_src,
-                Self::format_servers_label(direct_servers),
-                ttl,
-            ),
-            _ => match system_lookup(&query_host, cfg.ipv6).await {
-                Ok(v) => (v, "system", "system".to_string(), Some(120)),
-                Err(err) => {
+        for _attempt in 0..2 {
+            match self.acquire_flight(&cache_key) {
+                FlightSlot::Follower(rx) => {
+                    if let Some(res) = wait_for_flight(rx).await {
+                        return match res {
+                            Ok(outcome) => {
+                                self.record_query(
+                                    host,
+                                    "HOST",
+                                    "cache",
+                                    outcome.ips.iter().map(ToString::to_string).collect(),
+                                    "direct-coalesced",
+                                    0,
+                                    true,
+                                );
+                                Ok(outcome.ips)
+                            }
+                            Err(msg) => Err(anyhow!(msg)),
+                        };
+                    }
+                    continue;
+                }
+                FlightSlot::Leader(guard) => {
+                    if let Some((ips, rcode, _)) = self.get_cached_entry(&cache_key) {
+                        if !ips.is_empty() {
+                            self.record_query(
+                                host,
+                                "HOST",
+                                "cache",
+                                ips.iter().map(ToString::to_string).collect(),
+                                "direct-cache",
+                                0,
+                                true,
+                            );
+                            guard.complete(Ok(FlightOutcome {
+                                ips: ips.clone(),
+                                upstream: "direct-cache".to_string(),
+                                rcode,
+                                ttl: 60,
+                            }));
+                            return Ok(ips);
+                        }
+                        if rcode == ResponseCode::NXDomain {
+                            let msg = format!("cached NXDomain for direct host {host}");
+                            guard.complete(Err(msg.clone()));
+                            bail!(msg);
+                        }
+                    }
+
+                    let cfg = self.snapshot_cfg();
+                    let started = Instant::now();
+                    let query_host = Self::resolve_host_alias_in(&cfg, &host_lower);
+                    let (direct_servers, direct_src) = if cfg.direct_nameserver_follow_policy {
+                        if let Some(policy) = self
+                            .match_policy_in(&cfg.policies, &host_lower, true)
+                            .or_else(|| {
+                                (query_host != host_lower)
+                                    .then(|| self.match_policy_in(&cfg.policies, &query_host, true))
+                                    .flatten()
+                            })
+                        {
+                            (policy, "policy")
+                        } else {
+                            (cfg.direct_nameservers.as_slice(), "direct")
+                        }
+                    } else {
+                        (cfg.direct_nameservers.as_slice(), "direct")
+                    };
+                    let (ips, source, upstream, ttl_for_cache) = match self
+                        .query_server_group(&cfg, &query_host, direct_servers, false)
+                        .await
+                    {
+                        Ok((v, _, ttl)) if !v.is_empty() => (
+                            v,
+                            direct_src,
+                            Self::format_servers_label(direct_servers),
+                            ttl,
+                        ),
+                        _ => match system_lookup(&query_host, cfg.ipv6).await {
+                            Ok(v) => (v, "system", "system".to_string(), Some(120)),
+                            Err(err) => {
+                                self.record_query(
+                                    host,
+                                    "HOST",
+                                    "error",
+                                    vec![],
+                                    &Self::format_servers_label(direct_servers),
+                                    started.elapsed().as_millis() as u64,
+                                    false,
+                                );
+                                let msg = format!("{err:#}");
+                                guard.complete(Err(msg));
+                                return Err(err);
+                            }
+                        },
+                    };
                     self.record_query(
                         host,
                         "HOST",
-                        "error",
-                        vec![],
-                        &Self::format_servers_label(direct_servers),
+                        source,
+                        ips.iter().map(ToString::to_string).collect(),
+                        &upstream,
                         started.elapsed().as_millis() as u64,
                         false,
                     );
-                    return Err(err);
+                    self.put_cached_with_ttl(
+                        cache_key,
+                        ips.clone(),
+                        ResponseCode::NoError,
+                        ttl_for_cache,
+                    );
+                    guard.complete(Ok(FlightOutcome {
+                        ips: ips.clone(),
+                        upstream,
+                        rcode: ResponseCode::NoError,
+                        ttl: ttl_for_cache.unwrap_or(60),
+                    }));
+                    return Ok(ips);
                 }
-            },
-        };
-        self.record_query(
-            host,
-            "HOST",
-            source,
-            ips.iter().map(ToString::to_string).collect(),
-            &upstream,
-            started.elapsed().as_millis() as u64,
-            false,
-        );
-        self.put_cached_with_ttl(
-            cache_key,
-            ips.clone(),
-            ResponseCode::NoError,
-            ttl_for_cache,
-        );
-        Ok(ips)
+            }
+        }
+        bail!("direct DNS lookup interrupted for {host}")
     }
 
     /// Full split-DNS resolution (hosts -> nameserver-policy -> nameserver + fallback-filter).
@@ -1051,6 +1477,54 @@ impl DnsResolver {
             return Ok((ips, "cache", "cache".to_string(), true, rcode, rem_ttl));
         }
 
+        let flight_key = format!("std:{h}");
+        for _attempt in 0..2 {
+            match self.acquire_flight(&flight_key) {
+                FlightSlot::Follower(rx) => {
+                    if let Some(res) = wait_for_flight(rx).await {
+                        return match res {
+                            Ok(o) => Ok((o.ips, "cache", o.upstream, true, o.rcode, o.ttl)),
+                            Err(msg) => Err(anyhow!(msg)),
+                        };
+                    }
+                    continue;
+                }
+                FlightSlot::Leader(guard) => {
+                    if let Some((ips, rcode, rem_ttl)) = self.get_cached_entry(h) {
+                        guard.complete(Ok(FlightOutcome {
+                            ips: ips.clone(),
+                            upstream: "cache".to_string(),
+                            rcode,
+                            ttl: rem_ttl,
+                        }));
+                        return Ok((ips, "cache", "cache".to_string(), true, rcode, rem_ttl));
+                    }
+                    let res = self.resolve_with_meta_uncached(cfg, h).await;
+                    match &res {
+                        Ok((ips, _source, upstream, _cached, rcode, ttl)) => {
+                            guard.complete(Ok(FlightOutcome {
+                                ips: ips.clone(),
+                                upstream: upstream.clone(),
+                                rcode: *rcode,
+                                ttl: *ttl,
+                            }));
+                        }
+                        Err(e) => {
+                            guard.complete(Err(format!("{e:#}")));
+                        }
+                    }
+                    return res;
+                }
+            }
+        }
+        bail!("DNS resolution interrupted for {h}")
+    }
+
+    async fn resolve_with_meta_uncached(
+        &self,
+        cfg: &DnsMutableConfig,
+        h: &str,
+    ) -> Result<(Vec<IpAddr>, &'static str, String, bool, ResponseCode, u32)> {
         let query_host = Self::resolve_host_alias_in(cfg, h);
 
         // Check nameserver-policy first
@@ -1396,30 +1870,28 @@ impl DnsResolver {
                 let servers = self
                     .match_policy_in(&cfg.policies, &domain.to_ascii_lowercase(), true)
                     .unwrap_or(&cfg.nameservers);
-                for srv in servers {
-                    if let Ok(mut raw_resp) = self.exchange_wire_single(&cfg, srv, &fwd_req, false).await {
-                        if let Ok(parsed) = validate_dns_response_bytes(&fwd_req, &raw_resp) {
-                            let ans: Vec<String> = parsed
-                                .answers()
-                                .iter()
-                                .filter_map(|r| r.data().map(|d| d.to_string()))
-                                .take(4)
-                                .collect();
-                            if raw_resp.len() >= 2 {
-                                raw_resp[0..2].copy_from_slice(&req.id().to_be_bytes());
-                            }
-                            self.record_query(
-                                domain,
-                                &qtype_str,
-                                "nameserver",
-                                ans,
-                                &srv.raw,
-                                started.elapsed().as_millis() as u64,
-                                false,
-                            );
-                            return Ok(raw_resp);
-                        }
+                if let Some((mut raw_resp, parsed, winner_raw)) =
+                    self.exchange_wire_group(&cfg, servers, &fwd_req, false).await
+                {
+                    let ans: Vec<String> = parsed
+                        .answers()
+                        .iter()
+                        .filter_map(|r| r.data().map(|d| d.to_string()))
+                        .take(4)
+                        .collect();
+                    if raw_resp.len() >= 2 {
+                        raw_resp[0..2].copy_from_slice(&req.id().to_be_bytes());
                     }
+                    self.record_query(
+                        domain,
+                        &qtype_str,
+                        "nameserver",
+                        ans,
+                        &winner_raw,
+                        started.elapsed().as_millis() as u64,
+                        false,
+                    );
+                    return Ok(raw_resp);
                 }
                 self.record_query(
                     domain,
@@ -1501,9 +1973,32 @@ impl DnsResolver {
                     .clamp(1, 3600) as u32;
                 return Some((entry.ips.clone(), entry.rcode, rem));
             }
-            cache.pop(key);
+            if entry.stale_until <= now {
+                cache.pop(key);
+            }
         }
         None
+    }
+
+    fn peek_proxy_cached_entry(&self, key: &str) -> ProxyCacheLookup {
+        let mut cache = self.cache.lock();
+        if let Some(entry) = cache.get(key) {
+            let now = Instant::now();
+            if entry.expires_at > now {
+                if !entry.ips.is_empty() {
+                    return ProxyCacheLookup::Fresh(entry.ips.clone());
+                }
+                if entry.rcode == ResponseCode::NXDomain {
+                    return ProxyCacheLookup::NxDomain;
+                }
+                return ProxyCacheLookup::Miss;
+            }
+            if entry.stale_until > now && !entry.ips.is_empty() {
+                return ProxyCacheLookup::Stale(entry.ips.clone());
+            }
+            cache.pop(key);
+        }
+        ProxyCacheLookup::Miss
     }
 
     fn put_cached_with_ttl(
@@ -1526,14 +2021,123 @@ impl DnsResolver {
         } else {
             ttl_secs.map(|t| (t as u64).clamp(1, 3600)).unwrap_or(120)
         };
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(secs);
+        let stale_until = if !ips.is_empty() && rcode == ResponseCode::NoError && secs >= 30 {
+            expires_at + Duration::from_secs(300)
+        } else {
+            expires_at
+        };
         self.cache.lock().put(
             key,
             CacheEntry {
                 ips,
                 rcode,
-                expires_at: Instant::now() + Duration::from_secs(secs),
+                expires_at,
+                stale_until,
             },
         );
+    }
+
+    async fn exchange_wire_group(
+        &self,
+        cfg: &DnsMutableConfig,
+        servers: &[DnsServerSpec],
+        wire_req: &[u8],
+        is_bootstrap: bool,
+    ) -> Option<(Vec<u8>, Message, String)> {
+        let ordered = self.order_servers(servers);
+        if ordered.is_empty() {
+            return None;
+        }
+        if ordered.len() == 1 {
+            let srv = &ordered[0];
+            let started = Instant::now();
+            match self.exchange_wire_single(cfg, srv, wire_req, is_bootstrap).await {
+                Ok(raw_resp) => {
+                    if let Ok(parsed) = validate_dns_response_bytes(wire_req, &raw_resp) {
+                        self.record_upstream_success(
+                            &srv.raw,
+                            started.elapsed().as_millis().clamp(1, 10_000) as u32,
+                        );
+                        return Some((raw_resp, parsed, srv.raw.clone()));
+                    }
+                    self.record_upstream_failure(&srv.raw);
+                }
+                Err(_) => self.record_upstream_failure(&srv.raw),
+            }
+            return None;
+        }
+
+        let make_fut = |idx: usize| {
+            let srv = &ordered[idx];
+            async move {
+                let started = Instant::now();
+                let res = self
+                    .exchange_wire_single(cfg, srv, wire_req, is_bootstrap)
+                    .await
+                    .and_then(|raw_resp| {
+                        let parsed = validate_dns_response_bytes(wire_req, &raw_resp)?;
+                        Ok((raw_resp, parsed))
+                    });
+                (idx, started, res)
+            }
+        };
+
+        let mut in_flight = FuturesUnordered::new();
+        let mut pending_indices = Vec::with_capacity(DNS_RACE_MAX_IN_FLIGHT);
+        let mut next_idx = 1usize;
+        pending_indices.push(0);
+        in_flight.push(make_fut(0));
+
+        let stagger_sleep = tokio::time::sleep(DNS_RACE_STAGGER);
+        tokio::pin!(stagger_sleep);
+
+        loop {
+            let can_launch_more = next_idx < ordered.len() && in_flight.len() < DNS_RACE_MAX_IN_FLIGHT;
+            tokio::select! {
+                maybe_done = in_flight.next() => {
+                    let Some((idx, started, res)) = maybe_done else {
+                        break;
+                    };
+                    pending_indices.retain(|&p| p != idx);
+                    match res {
+                        Ok((raw_resp, parsed)) => {
+                            self.record_upstream_success(
+                                &ordered[idx].raw,
+                                started.elapsed().as_millis().clamp(1, 10_000) as u32,
+                            );
+                            return Some((raw_resp, parsed, ordered[idx].raw.clone()));
+                        }
+                        Err(_) => {
+                            self.record_upstream_failure(&ordered[idx].raw);
+                            if next_idx < ordered.len() && in_flight.len() < DNS_RACE_MAX_IN_FLIGHT {
+                                let launch_idx = next_idx;
+                                next_idx += 1;
+                                pending_indices.push(launch_idx);
+                                in_flight.push(make_fut(launch_idx));
+                                stagger_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + DNS_RACE_STAGGER);
+                            }
+                        }
+                    }
+                }
+                _ = &mut stagger_sleep, if can_launch_more => {
+                    for &slow_idx in &pending_indices {
+                        self.note_upstream_slow(&ordered[slow_idx].raw);
+                    }
+                    let launch_idx = next_idx;
+                    next_idx += 1;
+                    pending_indices.push(launch_idx);
+                    in_flight.push(make_fut(launch_idx));
+                    stagger_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + DNS_RACE_STAGGER);
+                }
+            }
+        }
+        None
     }
 
     async fn query_server_group(
@@ -1548,19 +2152,105 @@ impl DnsResolver {
                 .await
                 .map(|ips| (ips, ResponseCode::NoError, Some(60)));
         }
+        let ordered = self.order_servers(servers);
+        if ordered.len() == 1 {
+            let srv = &ordered[0];
+            let started = Instant::now();
+            return match self.query_single_server(cfg, host, srv, is_bootstrap).await {
+                Ok(ok) => {
+                    self.record_upstream_success(
+                        &srv.raw,
+                        started.elapsed().as_millis().clamp(1, 10_000) as u32,
+                    );
+                    Ok(ok)
+                }
+                Err(e) => {
+                    self.record_upstream_failure(&srv.raw);
+                    Err(e)
+                }
+            };
+        }
+
+        let make_fut = |idx: usize| {
+            let srv = &ordered[idx];
+            async move {
+                let started = Instant::now();
+                let res = self.query_single_server(cfg, host, srv, is_bootstrap).await;
+                (idx, started, res)
+            }
+        };
+
         let mut last_err = anyhow!("no dns servers succeeded");
         let mut authoritative_empty: Option<(ResponseCode, Option<u32>)> = None;
-        for srv in servers {
-            match self.query_single_server(cfg, host, srv, is_bootstrap).await {
-                Ok((ips, rcode, ttl)) if !ips.is_empty() => return Ok((ips, rcode, ttl)),
-                Ok((_, rcode, ttl)) => {
-                    if authoritative_empty.is_none() || rcode == ResponseCode::NXDomain {
-                        authoritative_empty = Some((rcode, ttl));
+        let mut in_flight = FuturesUnordered::new();
+        let mut pending_indices = Vec::with_capacity(DNS_RACE_MAX_IN_FLIGHT);
+        let mut next_idx = 1usize;
+        pending_indices.push(0);
+        in_flight.push(make_fut(0));
+
+        let stagger_sleep = tokio::time::sleep(DNS_RACE_STAGGER);
+        tokio::pin!(stagger_sleep);
+
+        loop {
+            let can_launch_more = next_idx < ordered.len() && in_flight.len() < DNS_RACE_MAX_IN_FLIGHT;
+            tokio::select! {
+                maybe_done = in_flight.next() => {
+                    let Some((idx, started, res)) = maybe_done else {
+                        break;
+                    };
+                    pending_indices.retain(|&p| p != idx);
+                    match res {
+                        Ok((ips, rcode, ttl)) => {
+                            self.record_upstream_success(
+                                &ordered[idx].raw,
+                                started.elapsed().as_millis().clamp(1, 10_000) as u32,
+                            );
+                            if !ips.is_empty() {
+                                return Ok((ips, rcode, ttl));
+                            }
+                            if authoritative_empty.is_none() || rcode == ResponseCode::NXDomain {
+                                authoritative_empty = Some((rcode, ttl));
+                            }
+                            if in_flight.is_empty() && next_idx < ordered.len() {
+                                let launch_idx = next_idx;
+                                next_idx += 1;
+                                pending_indices.push(launch_idx);
+                                in_flight.push(make_fut(launch_idx));
+                                stagger_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + DNS_RACE_STAGGER);
+                            }
+                        }
+                        Err(e) => {
+                            self.record_upstream_failure(&ordered[idx].raw);
+                            last_err = e;
+                            if next_idx < ordered.len() && in_flight.len() < DNS_RACE_MAX_IN_FLIGHT {
+                                let launch_idx = next_idx;
+                                next_idx += 1;
+                                pending_indices.push(launch_idx);
+                                in_flight.push(make_fut(launch_idx));
+                                stagger_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + DNS_RACE_STAGGER);
+                            }
+                        }
                     }
                 }
-                Err(e) => last_err = e,
+                _ = &mut stagger_sleep, if can_launch_more => {
+                    for &slow_idx in &pending_indices {
+                        self.note_upstream_slow(&ordered[slow_idx].raw);
+                    }
+                    let launch_idx = next_idx;
+                    next_idx += 1;
+                    pending_indices.push(launch_idx);
+                    in_flight.push(make_fut(launch_idx));
+                    stagger_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + DNS_RACE_STAGGER);
+                }
             }
         }
+
         if let Some((rcode, ttl)) = authoritative_empty {
             return Ok((Vec::new(), rcode, ttl));
         }
@@ -1732,15 +2422,10 @@ impl DnsResolver {
                         ..
                     } => {
                         match h.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-                            Ok(ip) => exchange_doh(
-                                SocketAddr::new(ip, *port),
-                                h,
-                                path,
-                                req,
-                                self.doh_tls_config.clone(),
-                            )
-                            .await
-                            .ok(),
+                            Ok(ip) => self
+                                .exchange_doh_direct(SocketAddr::new(ip, *port), h, path, req)
+                                .await
+                                .ok(),
                             Err(_) => None,
                         }
                     }
@@ -1771,6 +2456,75 @@ impl DnsResolver {
         Ok(first)
     }
 
+    async fn exchange_doh_direct(
+        &self,
+        server: SocketAddr,
+        host: &str,
+        path: &str,
+        wire_req: &[u8],
+    ) -> Result<Vec<u8>> {
+        let host_hdr = format_doh_host_header(host, server.port());
+        let pool_key = format!("direct|{server}|{host}");
+        if let Some(mut sender) = self.take_pooled_doh_h2(&pool_key) {
+            match send_doh_h2_request(&mut sender, &host_hdr, path, wire_req).await {
+                Ok(resp) => return Ok(resp),
+                Err(_) => self.evict_pooled_doh_h2(&pool_key),
+            }
+        }
+        let tcp = dial_physical_tcp(server, Duration::from_millis(2500)).await?;
+        let (resp, h2_sender) = exchange_doh_stream_pooled(
+            tcp,
+            server.port(),
+            host,
+            path,
+            wire_req,
+            self.doh_tls_config.clone(),
+        )
+        .await?;
+        if let Some(sender) = h2_sender {
+            self.put_pooled_doh_h2(pool_key, sender);
+        }
+        Ok(resp)
+    }
+
+    async fn exchange_doh_via_detour(
+        &self,
+        dialer: &dyn DnsDetourDialer,
+        detour_name: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+        wire_req: &[u8],
+    ) -> Result<Vec<u8>> {
+        let host_hdr = format_doh_host_header(host, port);
+        let pool_key = format!("detour:{detour_name}|{host}:{port}");
+        if let Some(mut sender) = self.take_pooled_doh_h2(&pool_key) {
+            match send_doh_h2_request(&mut sender, &host_hdr, path, wire_req).await {
+                Ok(resp) => return Ok(resp),
+                Err(_) => self.evict_pooled_doh_h2(&pool_key),
+            }
+        }
+        let stream = tokio::time::timeout(
+            Duration::from_millis(3000),
+            dialer.dial_dns_tcp(detour_name, host, port),
+        )
+        .await
+        .map_err(|_| anyhow!("detoured DoH dial timeout via '{detour_name}'"))??;
+        let (resp, h2_sender) = exchange_doh_stream_pooled(
+            stream,
+            port,
+            host,
+            path,
+            wire_req,
+            self.doh_tls_config.clone(),
+        )
+        .await?;
+        if let Some(sender) = h2_sender {
+            self.put_pooled_doh_h2(pool_key, sender);
+        }
+        Ok(resp)
+    }
+
     async fn exchange_wire_single(
         &self,
         cfg: &DnsMutableConfig,
@@ -1778,14 +2532,24 @@ impl DnsResolver {
         wire_req: &[u8],
         is_bootstrap: bool,
     ) -> Result<Vec<u8>> {
-        if !is_bootstrap {
-            if let Some(ref detour_name) = srv.detour {
-                if !detour_name.eq_ignore_ascii_case("DIRECT") {
-                    if let Some(dialer) = self.detour_dialer() {
-                        return self
-                            .exchange_wire_via_detour(&*dialer, detour_name, srv, wire_req)
-                            .await;
-                    }
+        let effective_bootstrap = is_bootstrap || in_dns_detour();
+        if !effective_bootstrap {
+            let effective_detour: Option<String> = match srv.detour.as_deref() {
+                Some(d) if d.eq_ignore_ascii_case("DIRECT") => None,
+                Some(d) => Some(d.to_string()),
+                None if cfg.respect_rules => srv
+                    .upstream_endpoint()
+                    .and_then(|(net, host, port)| {
+                        self.detour_dialer()
+                            .and_then(|dialer| dialer.resolve_dns_detour(net, host, port))
+                    }),
+                None => None,
+            };
+            if let Some(detour_name) = effective_detour {
+                if let Some(dialer) = self.detour_dialer() {
+                    return self
+                        .exchange_wire_via_detour(&*dialer, &detour_name, srv, wire_req)
+                        .await;
                 }
             }
         }
@@ -1812,14 +2576,8 @@ impl DnsResolver {
                 ..
             } => {
                 let ip = self.resolve_bootstrap_host(cfg, host).await?;
-                exchange_doh(
-                    SocketAddr::new(ip, *port),
-                    host,
-                    path,
-                    wire_req,
-                    self.doh_tls_config.clone(),
-                )
-                .await
+                self.exchange_doh_direct(SocketAddr::new(ip, *port), host, path, wire_req)
+                    .await
             }
         }
     }
@@ -1831,64 +2589,86 @@ impl DnsResolver {
         srv: &DnsServerSpec,
         wire_req: &[u8],
     ) -> Result<Vec<u8>> {
-        match &srv.kind {
-            UpstreamKind::System => bail!("system resolver cannot use proxy detour"),
-            UpstreamKind::Udp(host, port) => {
-                if let Ok(relay) = dialer.dial_dns_udp(detour_name, host, *port).await {
-                    let target = if let Ok(ip) = host.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-                        TargetAddr::Ip(SocketAddr::new(ip, *port))
-                    } else {
-                        TargetAddr::Domain(host.clone(), *port)
-                    };
-                    let mut buf = vec![0u8; 4096];
-                    relay.send_to(wire_req, &target).await?;
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                        if rem.is_zero() {
-                            break;
-                        }
-                        match tokio::time::timeout(rem, relay.recv_from(&mut buf)).await {
-                            Ok(Ok((n, _))) => {
-                                if validate_dns_response_bytes(wire_req, &buf[..n]).is_ok() {
-                                    buf.truncate(n);
-                                    return Ok(buf);
+        IN_DNS_DETOUR
+            .scope(true, async move {
+                match &srv.kind {
+                    UpstreamKind::System => bail!("system resolver cannot use proxy detour"),
+                    UpstreamKind::Udp(host, port) => {
+                        if let Ok(Ok(relay)) = tokio::time::timeout(
+                            Duration::from_millis(3000),
+                            dialer.dial_dns_udp(detour_name, host, *port),
+                        )
+                        .await
+                        {
+                            let target = if let Ok(ip) = host
+                                .trim()
+                                .trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .parse::<IpAddr>()
+                            {
+                                TargetAddr::Ip(SocketAddr::new(ip, *port))
+                            } else {
+                                TargetAddr::Domain(host.clone(), *port)
+                            };
+                            let mut buf = vec![0u8; 4096];
+                            relay.send_to(wire_req, &target).await?;
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match tokio::time::timeout(rem, relay.recv_from(&mut buf)).await {
+                                    Ok(Ok((n, _))) => {
+                                        if validate_dns_response_bytes(wire_req, &buf[..n]).is_ok()
+                                        {
+                                            buf.truncate(n);
+                                            return Ok(buf);
+                                        }
+                                    }
+                                    Ok(Err(e)) => return Err(e),
+                                    Err(_) => break,
                                 }
                             }
-                            Ok(Err(e)) => return Err(e),
-                            Err(_) => break,
+                            bail!("detoured UDP DNS timeout via '{detour_name}'");
                         }
+                        let stream = tokio::time::timeout(
+                            Duration::from_millis(3000),
+                            dialer.dial_dns_tcp(detour_name, host, *port),
+                        )
+                        .await
+                        .map_err(|_| anyhow!("detoured TCP DNS dial timeout via '{detour_name}'"))??;
+                        exchange_tcp_stream(stream, wire_req).await
                     }
-                    bail!("detoured UDP DNS timeout via '{detour_name}'");
+                    UpstreamKind::Tcp(host, port) => {
+                        let stream = tokio::time::timeout(
+                            Duration::from_millis(3000),
+                            dialer.dial_dns_tcp(detour_name, host, *port),
+                        )
+                        .await
+                        .map_err(|_| anyhow!("detoured TCP DNS dial timeout via '{detour_name}'"))??;
+                        exchange_tcp_stream(stream, wire_req).await
+                    }
+                    UpstreamKind::Tls { host, port, sni } => {
+                        let stream = tokio::time::timeout(
+                            Duration::from_millis(3000),
+                            dialer.dial_dns_tcp(detour_name, host, *port),
+                        )
+                        .await
+                        .map_err(|_| anyhow!("detoured DoT dial timeout via '{detour_name}'"))??;
+                        exchange_dot_stream(stream, sni, wire_req, self.tls_config.clone()).await
+                    }
+                    UpstreamKind::Doh {
+                        host,
+                        port,
+                        path,
+                        ..
+                    } => {
+                        self.exchange_doh_via_detour(dialer, detour_name, host, *port, path, wire_req)
+                            .await
+                    }
                 }
-                let stream = dialer.dial_dns_tcp(detour_name, host, *port).await?;
-                exchange_tcp_stream(stream, wire_req).await
-            }
-            UpstreamKind::Tcp(host, port) => {
-                let stream = dialer.dial_dns_tcp(detour_name, host, *port).await?;
-                exchange_tcp_stream(stream, wire_req).await
-            }
-            UpstreamKind::Tls { host, port, sni } => {
-                let stream = dialer.dial_dns_tcp(detour_name, host, *port).await?;
-                exchange_dot_stream(stream, sni, wire_req, self.tls_config.clone()).await
-            }
-            UpstreamKind::Doh {
-                host,
-                port,
-                path,
-                ..
-            } => {
-                let stream = dialer.dial_dns_tcp(detour_name, host, *port).await?;
-                exchange_doh_stream(
-                    stream,
-                    *port,
-                    host,
-                    path,
-                    wire_req,
-                    self.doh_tls_config.clone(),
-                )
-                .await
-            }
-        }
+            })
+            .await
     }
 }
 
@@ -2234,7 +3014,7 @@ pub fn create_physical_udp_socket(is_v6: bool) -> Result<UdpSocket> {
 async fn exchange_udp(server: SocketAddr, wire_req: &[u8]) -> Result<Vec<u8>> {
     let sock = create_udp_socket_for_ip(server.is_ipv6(), server.ip().is_loopback())?;
     let mut buf = vec![0u8; 4096];
-    for wait_ms in [1200u64, 1800u64] {
+    for wait_ms in [250u64, 750u64, 1500u64] {
         sock.send_to(wire_req, server).await?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
@@ -2294,7 +3074,7 @@ async fn exchange_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn exchange_tcp(server: SocketAddr, wire_req: &[u8]) -> Result<Vec<u8>> {
-    let stream = dial_physical_tcp(server, Duration::from_secs(3)).await?;
+    let stream = dial_physical_tcp(server, Duration::from_millis(2500)).await?;
     exchange_tcp_stream(stream, wire_req).await
 }
 
@@ -2310,23 +3090,23 @@ async fn exchange_dot_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let connector = TlsConnector::from(tls_cfg);
     let server_name = ServerName::try_from(sni.to_string())
         .map_err(|_| anyhow!("invalid DoT SNI: {sni}"))?;
-    let mut tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, stream))
+    let mut tls = tokio::time::timeout(Duration::from_secs(3), connector.connect(server_name, stream))
         .await
         .map_err(|_| anyhow!("DoT handshake timeout"))??;
     let mut framed = Vec::with_capacity(2 + wire_req.len());
     framed.extend_from_slice(&(wire_req.len() as u16).to_be_bytes());
     framed.extend_from_slice(wire_req);
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         tls.write_all(&framed).await?;
         tls.flush().await
     })
     .await
     .map_err(|_| anyhow!("DoT write timeout"))??;
-    let len = tokio::time::timeout(Duration::from_secs(4), tls.read_u16())
+    let len = tokio::time::timeout(Duration::from_secs(3), tls.read_u16())
         .await
         .map_err(|_| anyhow!("DoT read timeout"))?? as usize;
     let mut buf = vec![0u8; len];
-    tokio::time::timeout(Duration::from_secs(4), tls.read_exact(&mut buf))
+    tokio::time::timeout(Duration::from_secs(3), tls.read_exact(&mut buf))
         .await
         .map_err(|_| anyhow!("DoT body timeout"))??;
     validate_dns_response_bytes(wire_req, &buf)?;
@@ -2339,44 +3119,97 @@ async fn exchange_dot(
     wire_req: &[u8],
     tls_cfg: Arc<rustls::ClientConfig>,
 ) -> Result<Vec<u8>> {
-    let tcp = dial_physical_tcp(server, Duration::from_secs(4)).await?;
+    let tcp = dial_physical_tcp(server, Duration::from_millis(2500)).await?;
     exchange_dot_stream(tcp, sni, wire_req, tls_cfg).await
 }
 
-async fn exchange_doh_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+fn format_doh_host_header(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let bracketed = if bare.parse::<Ipv6Addr>().is_ok() {
+        format!("[{bare}]")
+    } else {
+        bare.to_string()
+    };
+    if port == 443 {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    }
+}
+
+async fn read_doh_response(
+    resp: hyper::Response<hyper::body::Incoming>,
+    wire_req: &[u8],
+) -> Result<Vec<u8>> {
+    if !resp.status().is_success() {
+        bail!("DoH server returned status {}", resp.status());
+    }
+    if let Some(ct) = resp.headers().get(CONTENT_TYPE) {
+        let ct_str = ct.to_str().unwrap_or("");
+        let media = ct_str.split(';').next().unwrap_or("").trim();
+        if !media.is_empty() && !media.eq_ignore_ascii_case("application/dns-message") {
+            bail!("DoH server returned unexpected Content-Type '{ct_str}'");
+        }
+    }
+    let body = tokio::time::timeout(
+        Duration::from_secs(3),
+        Limited::new(resp.into_body(), 64 * 1024).collect(),
+    )
+    .await
+    .map_err(|_| anyhow!("DoH body timeout"))?
+    .map_err(|e| anyhow!("DoH body read error: {e}"))?
+    .to_bytes();
+    validate_dns_response_bytes(wire_req, &body)?;
+    Ok(body.to_vec())
+}
+
+async fn send_doh_h2_request(
+    sender: &mut hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    host_hdr: &str,
+    path: &str,
+    wire_req: &[u8],
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(2), sender.ready())
+        .await
+        .map_err(|_| anyhow!("DoH HTTP/2 ready timeout"))??;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://{host_hdr}{path}"))
+        .header(CONTENT_TYPE, "application/dns-message")
+        .header(ACCEPT, "application/dns-message")
+        .body(Full::new(Bytes::copy_from_slice(wire_req)))?;
+    let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
+        .await
+        .map_err(|_| anyhow!("DoH HTTP/2 timeout"))??;
+    read_doh_response(resp, wire_req).await
+}
+
+async fn exchange_doh_stream_pooled<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     port: u16,
     host: &str,
     path: &str,
     wire_req: &[u8],
     tls_cfg: Arc<rustls::ClientConfig>,
-) -> Result<Vec<u8>> {
+) -> Result<(
+    Vec<u8>,
+    Option<hyper::client::conn::http2::SendRequest<Full<Bytes>>>,
+)> {
     let connector = TlsConnector::from(tls_cfg);
     let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
     let server_name = ServerName::try_from(bare.to_string())
         .map_err(|_| anyhow!("invalid DoH host: {host}"))?;
-    let tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, stream))
+    let tls = tokio::time::timeout(Duration::from_secs(3), connector.connect(server_name, stream))
         .await
         .map_err(|_| anyhow!("DoH TLS timeout"))??;
 
     let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-    let host_hdr = {
-        let bracketed = if bare.parse::<Ipv6Addr>().is_ok() {
-            format!("[{bare}]")
-        } else {
-            bare.to_string()
-        };
-        if port == 443 {
-            bracketed
-        } else {
-            format!("{bracketed}:{port}")
-        }
-    };
+    let host_hdr = format_doh_host_header(bare, port);
 
     let io = TokioIo::new(tls);
-    let resp = if is_h2 {
+    if is_h2 {
         let (mut sender, conn) = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(3),
             hyper::client::conn::http2::handshake(TokioExecutor::new(), io),
         )
         .await
@@ -2384,18 +3217,12 @@ async fn exchange_doh_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("https://{host_hdr}{path}"))
-            .header(CONTENT_TYPE, "application/dns-message")
-            .header(ACCEPT, "application/dns-message")
-            .body(Full::new(Bytes::copy_from_slice(wire_req)))?;
-        tokio::time::timeout(Duration::from_secs(4), sender.send_request(req))
-            .await
-            .map_err(|_| anyhow!("DoH HTTP/2 timeout"))??
+        let body = send_doh_h2_request(&mut sender, &host_hdr, path, wire_req).await?;
+        let pooled = (!sender.is_closed()).then_some(sender);
+        Ok((body, pooled))
     } else {
         let (mut sender, conn) = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(3),
             hyper::client::conn::http1::handshake(io),
         )
         .await
@@ -2410,40 +3237,306 @@ async fn exchange_doh_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
             .header(CONTENT_TYPE, "application/dns-message")
             .header(ACCEPT, "application/dns-message")
             .body(Full::new(Bytes::copy_from_slice(wire_req)))?;
-        tokio::time::timeout(Duration::from_secs(4), sender.send_request(req))
+        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
             .await
-            .map_err(|_| anyhow!("DoH HTTP/1.1 timeout"))??
-    };
-
-    if !resp.status().is_success() {
-        bail!("DoH server returned status {}", resp.status());
+            .map_err(|_| anyhow!("DoH HTTP/1.1 timeout"))??;
+        let body = read_doh_response(resp, wire_req).await?;
+        Ok((body, None))
     }
-    if let Some(ct) = resp.headers().get(CONTENT_TYPE) {
-        let ct_str = ct.to_str().unwrap_or("");
-        let media = ct_str.split(';').next().unwrap_or("").trim();
-        if !media.is_empty() && !media.eq_ignore_ascii_case("application/dns-message") {
-            bail!("DoH server returned unexpected Content-Type '{ct_str}'");
-        }
-    }
-    let body = tokio::time::timeout(
-        Duration::from_secs(4),
-        Limited::new(resp.into_body(), 64 * 1024).collect(),
-    )
-    .await
-    .map_err(|_| anyhow!("DoH body timeout"))?
-    .map_err(|e| anyhow!("DoH body read error: {e}"))?
-    .to_bytes();
-    validate_dns_response_bytes(wire_req, &body)?;
-    Ok(body.to_vec())
 }
 
-async fn exchange_doh(
-    server: SocketAddr,
-    host: &str,
-    path: &str,
-    wire_req: &[u8],
-    tls_cfg: Arc<rustls::ClientConfig>,
-) -> Result<Vec<u8>> {
-    let tcp = dial_physical_tcp(server, Duration::from_secs(4)).await?;
-    exchange_doh_stream(tcp, server.port(), host, path, wire_req, tls_cfg).await
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_a_response(req_bytes: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+        let req = Message::from_vec(req_bytes).expect("valid dns query");
+        let q = req.queries()[0].clone();
+        let mut resp = Message::new();
+        resp.set_id(req.id());
+        resp.set_message_type(MessageType::Response);
+        resp.set_op_code(OpCode::Query);
+        resp.set_recursion_desired(true);
+        resp.set_recursion_available(true);
+        resp.add_query(q.clone());
+        resp.add_answer(Record::from_rdata(q.name().clone(), ttl, RData::A(A(ip))));
+        resp.to_vec().expect("encode dns response")
+    }
+
+    async fn spawn_udp_dns_server(
+        ip: Ipv4Addr,
+        delay: Duration,
+        hits: Arc<AtomicUsize>,
+    ) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let req = buf[..n].to_vec();
+                hits.fetch_add(1, Ordering::SeqCst);
+                let sock_reply = sock.local_addr().unwrap();
+                let _ = sock_reply;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let resp = make_a_response(&req, ip, 60);
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    fn make_test_resolver(cfg: &DnsConfig, doh_tls_override: Option<Arc<rustls::ClientConfig>>) -> Arc<DnsResolver> {
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let mut resolver = DnsResolver::new(cfg, &HashMap::new(), geo, false);
+        if let Some(custom_tls) = doh_tls_override {
+            *resolver.self_weak.write() = Weak::new();
+            let inner = Arc::get_mut(&mut resolver).expect("unique Arc in test");
+            inner.doh_tls_config = custom_tls;
+            *resolver.self_weak.write() = Arc::downgrade(&resolver);
+        }
+        resolver
+    }
+
+    struct MockRespectRulesDialer {
+        tcp_target: SocketAddr,
+        detour_calls: AtomicUsize,
+        resolver_weak: RwLock<Weak<DnsResolver>>,
+        trigger_nested_resolve: bool,
+    }
+
+    #[async_trait]
+    impl DnsDetourDialer for MockRespectRulesDialer {
+        fn resolve_dns_detour(&self, _network: Network, host: &str, port: u16) -> Option<String> {
+            if host == "1.1.1.1" || port == 1 {
+                Some("PROXY".to_string())
+            } else {
+                None
+            }
+        }
+
+        async fn dial_dns_tcp(&self, _proxy_name: &str, _host: &str, _port: u16) -> Result<BoxedStream> {
+            self.detour_calls.fetch_add(1, Ordering::SeqCst);
+            if self.trigger_nested_resolve {
+                assert!(in_dns_detour(), "detour dial must execute inside IN_DNS_DETOUR guard");
+                let res_opt = self.resolver_weak.read().upgrade();
+                if let Some(res) = res_opt {
+                    // Nested query on 1.1.1.1 must NOT re-enter dial_dns_tcp because IN_DNS_DETOUR is active.
+                    let cfg = res.snapshot_cfg();
+                    let srv = DnsServerSpec::parse("tcp://127.0.0.1:1").unwrap();
+                    let req = build_dns_query("nested.example", RecordType::A).unwrap();
+                    let _ = res.exchange_wire_single(&cfg, &srv, &req, false).await;
+                }
+            }
+            let stream = TcpStream::connect(self.tcp_target).await?;
+            Ok(Box::new(stream))
+        }
+
+        async fn dial_dns_udp(
+            &self,
+            _proxy_name: &str,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Arc<dyn PacketRelay>> {
+            bail!("use tcp fallback in mock")
+        }
+    }
+
+    #[tokio::test]
+    async fn respect_rules_routes_via_detour_and_prevents_recursion() {
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = tcp_listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(len) = stream.read_u16().await {
+                        let mut req = vec![0u8; len as usize];
+                        if stream.read_exact(&mut req).await.is_ok() {
+                            let resp = make_a_response(&req, Ipv4Addr::new(93, 184, 216, 34), 60);
+                            let mut framed = Vec::with_capacity(2 + resp.len());
+                            framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                            framed.extend_from_slice(&resp);
+                            let _ = stream.write_all(&framed).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_udp = spawn_udp_dns_server(Ipv4Addr::new(114, 114, 114, 114), Duration::ZERO, direct_hits.clone()).await;
+
+        let mut cfg = DnsConfig::default();
+        cfg.enable = true;
+        cfg.respect_rules = true;
+        cfg.nameserver = vec![format!("udp://{direct_udp}")];
+        cfg.nameserver_policy.insert(
+            "overseas.example".to_string(),
+            StringOrVec::One("tcp://1.1.1.1:53".to_string()),
+        );
+        let resolver = make_test_resolver(&cfg, None);
+        let dialer = Arc::new(MockRespectRulesDialer {
+            tcp_target: tcp_addr,
+            detour_calls: AtomicUsize::new(0),
+            resolver_weak: RwLock::new(Arc::downgrade(&resolver)),
+            trigger_nested_resolve: true,
+        });
+        resolver.set_detour_dialer(Arc::downgrade(&dialer) as Weak<dyn DnsDetourDialer>);
+
+        let overseas_ips = resolver.resolve("overseas.example").await.unwrap();
+        assert_eq!(overseas_ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        assert_eq!(dialer.detour_calls.load(Ordering::SeqCst), 1);
+
+        let direct_ips = resolver.resolve("local.example").await.unwrap();
+        assert_eq!(direct_ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+        assert_eq!(dialer.detour_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    }
+
+    async fn spawn_tcp_dns_server(
+        ip: Ipv4Addr,
+        delay: Duration,
+        hits: Arc<AtomicUsize>,
+    ) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_c = hits.clone();
+                tokio::spawn(async move {
+                    if let Ok(len) = stream.read_u16().await {
+                        let mut req = vec![0u8; len as usize];
+                        if stream.read_exact(&mut req).await.is_ok() {
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let resp = make_a_response(&req, ip, 60);
+                            let mut framed = Vec::with_capacity(2 + resp.len());
+                            framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                            framed.extend_from_slice(&resp);
+                            let _ = stream.write_all(&framed).await;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let slow_addr = spawn_tcp_dns_server(Ipv4Addr::new(1, 2, 3, 4), Duration::from_secs(3), slow_hits.clone()).await;
+        let fast_addr = spawn_tcp_dns_server(Ipv4Addr::new(93, 184, 216, 34), Duration::from_millis(10), fast_hits.clone()).await;
+
+        let mut cfg = DnsConfig::default();
+        cfg.enable = true;
+        cfg.nameserver = vec![format!("tcp://{slow_addr}"), format!("tcp://{fast_addr}")];
+        let resolver = make_test_resolver(&cfg, None);
+
+        let t1 = Instant::now();
+        let ips1 = resolver.resolve("race-first.example").await.unwrap();
+        let d1 = t1.elapsed();
+        assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        assert!(d1 < Duration::from_millis(900), "first staggered race took {d1:?}");
+
+        let t2 = Instant::now();
+        let ips2 = resolver.resolve("race-second.example").await.unwrap();
+        let d2 = t2.elapsed();
+        assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        assert!(d2 < Duration::from_millis(160), "promoted fast backup took {d2:?}");
+    }
+
+    #[tokio::test]
+    async fn singleflight_deduplicates_concurrent_queries() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let udp_addr = spawn_udp_dns_server(Ipv4Addr::new(203, 0, 113, 7), Duration::from_millis(50), hits.clone()).await;
+
+        let mut cfg = DnsConfig::default();
+        cfg.enable = true;
+        cfg.nameserver = vec![format!("udp://{udp_addr}")];
+        let resolver = make_test_resolver(&cfg, None);
+
+        let futs = (0..8).map(|_| resolver.resolve("coalesce.example"));
+        let results = futures_util::future::join_all(futs).await;
+        for r in results {
+            assert_eq!(r.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "8 concurrent lookups must coalesce into 1 upstream query");
+    }
+
+    #[tokio::test]
+    async fn doh_h2_connection_reused_across_queries() {
+        crate::init_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+        );
+
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+
+        let client_tls = crate::transport::tls::build_rustls_client_config(
+            &crate::transport::tls::TlsOptions {
+                sni: String::new(),
+                alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+                skip_cert_verify: true,
+            },
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_clone = accept_count.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                accept_clone.fetch_add(1, Ordering::SeqCst);
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acc.accept(tcp).await {
+                        let io = TokioIo::new(tls);
+                        let svc = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let resp_wire = make_a_response(&body, Ipv4Addr::new(198, 51, 100, 42), 60);
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(CONTENT_TYPE, "application/dns-message")
+                                    .body(Full::new(Bytes::from(resp_wire)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = DnsConfig::default();
+        cfg.enable = true;
+        cfg.nameserver = vec![format!("https://127.0.0.1:{}/dns-query", addr.port())];
+        let resolver = make_test_resolver(&cfg, Some(client_tls));
+
+        for i in 0..4 {
+            let ips = resolver.resolve(&format!("h2-reuse-{i}.example")).await.unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "4 sequential DoH queries should reuse a single TLS + HTTP/2 connection"
+        );
+    }
 }

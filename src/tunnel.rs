@@ -1450,10 +1450,66 @@ impl Drop for Tunnel {
 
 #[async_trait]
 impl DnsDetourDialer for Tunnel {
+    fn resolve_dns_detour(&self, network: Network, host: &str, port: u16) -> Option<String> {
+        match self.get_mode() {
+            TunnelMode::Direct => None,
+            TunnelMode::Global => Some("GLOBAL".to_string()),
+            TunnelMode::Rule => {
+                let clean = host
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.');
+                let meta = if let Ok(ip) = clean.parse::<IpAddr>() {
+                    Metadata::from_target(
+                        network,
+                        "DNS",
+                        None,
+                        TargetAddr::Ip(SocketAddr::new(ip, port)),
+                    )
+                } else {
+                    let mut m = Metadata::from_target(
+                        network,
+                        "DNS",
+                        None,
+                        TargetAddr::Domain(clean.to_string(), port),
+                    );
+                    if let Some(ip) = self
+                        .dns
+                        .lookup_cached_ips_any(clean)
+                        .into_iter()
+                        .find(|&ip| !self.dns.fakeip.is_fake_ip(ip))
+                    {
+                        m.dst_ip = Some(ip);
+                    }
+                    m
+                };
+                let rp = self.rule_providers.read().clone();
+                let rules = self.rules.load_full();
+                let (target, _, _) = rules.match_rule_sync(&meta, rp.as_deref());
+                if target.eq_ignore_ascii_case("DIRECT")
+                    || target.eq_ignore_ascii_case("PASS")
+                    || target.eq_ignore_ascii_case("COMPATIBLE")
+                {
+                    None
+                } else {
+                    Some(target.to_string())
+                }
+            }
+        }
+    }
+
     async fn dial_dns_tcp(&self, proxy_name: &str, host: &str, port: u16) -> Result<BoxedStream> {
+        let effective_name = if self.get_mode() == TunnelMode::Direct
+            && proxy_name.eq_ignore_ascii_case("GLOBAL")
+        {
+            "DIRECT"
+        } else {
+            proxy_name
+        };
         let outbound = self
-            .get_proxy(proxy_name)
-            .ok_or_else(|| anyhow!("DNS detour proxy '{proxy_name}' not found"))?;
+            .get_proxy(effective_name)
+            .ok_or_else(|| anyhow!("DNS detour proxy '{effective_name}' not found"))?;
         let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
         let target = if let Ok(ip) = clean.parse::<IpAddr>() {
             TargetAddr::Ip(SocketAddr::new(ip, port))
@@ -1470,9 +1526,16 @@ impl DnsDetourDialer for Tunnel {
         host: &str,
         port: u16,
     ) -> Result<Arc<dyn PacketRelay>> {
+        let effective_name = if self.get_mode() == TunnelMode::Direct
+            && proxy_name.eq_ignore_ascii_case("GLOBAL")
+        {
+            "DIRECT"
+        } else {
+            proxy_name
+        };
         let outbound = self
-            .get_proxy(proxy_name)
-            .ok_or_else(|| anyhow!("DNS detour proxy '{proxy_name}' not found"))?;
+            .get_proxy(effective_name)
+            .ok_or_else(|| anyhow!("DNS detour proxy '{effective_name}' not found"))?;
         let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
         let target = if let Ok(ip) = clean.parse::<IpAddr>() {
             TargetAddr::Ip(SocketAddr::new(ip, port))
