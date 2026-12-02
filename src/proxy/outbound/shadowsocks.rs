@@ -19,6 +19,7 @@ use ring::aead::{
     Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
 };
 use sha1::Sha1;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -37,9 +38,6 @@ const MAX_CHUNK_SIZE_CLASSIC: usize = 0x3fff;
 /// socket buffer) while cutting AEAD length-tag encryptions and nonce steps in half.
 const MAX_CHUNK_SIZE_2022: usize = 65_280;
 const WRITE_BATCH_SIZE: usize = 64 * 1024 - 256;
-/// Pipelined write coalescing high-water mark: allows sealing the next batch while a partial
-/// previous write is draining so `WSASend` coalesces tail bytes instead of blocking per-remnant.
-const WRITE_HIGH_WATER: usize = 64 * 1024;
 const MIN_READ_RESERVE_SIZE: usize = 16 * 1024;
 const MAX_READ_RESERVE_SIZE: usize = 64 * 1024;
 const BULK_READ_RESERVE_SIZE: usize = 128 * 1024;
@@ -186,23 +184,47 @@ fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     key
 }
 
-fn derive_master_key(kind: SsCipherKind, password: &str) -> Result<Vec<u8>> {
+fn derive_keys(kind: SsCipherKind, password: &str) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
     if kind.is_2022() {
-        // Support multi-user colon-separated PSK by taking the last key for single-hop client auth
-        let last_key = password.split(':').last().unwrap_or(password).trim();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(last_key)
-            .map_err(|e| anyhow!("invalid Shadowsocks-2022 base64 PSK: {e}"))?;
-        if decoded.len() != kind.key_len() {
-            bail!(
-                "Shadowsocks-2022 PSK length mismatch: got {}, expected {}",
-                decoded.len(),
-                kind.key_len()
-            );
+        let parts: Vec<&str> = password.split(':').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            bail!("invalid Shadowsocks-2022 PSK specification");
         }
-        Ok(decoded)
+        if parts.len() > 1 && kind == SsCipherKind::Ss2022ChaCha20Poly1305 {
+            bail!("2022-blake3-chacha20-poly1305 does not support multi-user EIH (iPSK:uPSK)");
+        }
+        let mut decoded_keys = Vec::with_capacity(parts.len());
+        for part in parts {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(part)
+                .map_err(|e| anyhow!("invalid Shadowsocks-2022 base64 PSK: {e}"))?;
+            if decoded.len() != kind.key_len() {
+                bail!(
+                    "Shadowsocks-2022 PSK length mismatch: got {}, expected {}",
+                    decoded.len(),
+                    kind.key_len()
+                );
+            }
+            decoded_keys.push(decoded);
+        }
+        let master_key = decoded_keys.pop().unwrap();
+        Ok((decoded_keys, master_key))
     } else {
-        Ok(evp_bytes_to_key(password.as_bytes(), kind.key_len()))
+        Ok((Vec::new(), evp_bytes_to_key(password.as_bytes(), kind.key_len())))
+    }
+}
+
+fn aes_ecb_encrypt_block(kind: SsCipherKind, key: &[u8], block: &mut aes::Block) -> Result<()> {
+    match kind {
+        SsCipherKind::Ss2022Aes128Gcm => {
+            Aes128::new_from_slice(key)?.encrypt_block(block);
+            Ok(())
+        }
+        SsCipherKind::Ss2022Aes256Gcm => {
+            Aes256::new_from_slice(key)?.encrypt_block(block);
+            Ok(())
+        }
+        _ => bail!("AES-ECB not applicable to {kind:?}"),
     }
 }
 
@@ -240,6 +262,7 @@ fn unix_timestamp_u64() -> u64 {
 pub struct ShadowsocksStream {
     inner: BoxedStream,
     kind: SsCipherKind,
+    ipsks: Vec<Vec<u8>>,
     master_key: Vec<u8>,
     target: TargetAddr,
     // Write state
@@ -249,6 +272,7 @@ pub struct ShadowsocksStream {
     write_buf: BytesMut,
     header_sent: bool,
     header_flush_by_read: bool,
+    init_read_flush: Option<Pin<Box<tokio::time::Sleep>>>,
     // Read state
     dec_cipher: Option<AeadBox>,
     dec_nonce: [u8; 12],
@@ -256,6 +280,7 @@ pub struct ShadowsocksStream {
     raw_in: BytesMut,
     plain_in: BytesMut,
     pending_chunk_len: Option<usize>,
+    pending_read_err: Option<io::Error>,
     bytes_read_total: u64,
 }
 
@@ -266,9 +291,20 @@ impl ShadowsocksStream {
         master_key: Vec<u8>,
         target: TargetAddr,
     ) -> Self {
+        Self::with_ipsks(inner, kind, Vec::new(), master_key, target)
+    }
+
+    pub fn with_ipsks(
+        inner: BoxedStream,
+        kind: SsCipherKind,
+        ipsks: Vec<Vec<u8>>,
+        master_key: Vec<u8>,
+        target: TargetAddr,
+    ) -> Self {
         Self {
             inner,
             kind,
+            ipsks,
             master_key,
             target,
             enc_cipher: None,
@@ -277,12 +313,14 @@ impl ShadowsocksStream {
             write_buf: BytesMut::new(),
             header_sent: false,
             header_flush_by_read: false,
+            init_read_flush: None,
             dec_cipher: None,
             dec_nonce: [0u8; 12],
             dec_header_done: !kind.is_2022(),
             raw_in: BytesMut::new(),
             plain_in: BytesMut::new(),
             pending_chunk_len: None,
+            pending_read_err: None,
             bytes_read_total: 0,
         }
     }
@@ -297,6 +335,22 @@ impl ShadowsocksStream {
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         self.enc_salt = salt.clone();
         self.write_buf.extend_from_slice(&salt);
+
+        if self.kind.is_2022() && !self.ipsks.is_empty() {
+            // SIP022 §6.2 Extensible Identity Headers (EIH)
+            for (i, ipsk) in self.ipsks.iter().enumerate() {
+                let next_psk = self.ipsks.get(i + 1).unwrap_or(&self.master_key);
+                let mut mat = Vec::with_capacity(ipsk.len() + salt.len());
+                mat.extend_from_slice(ipsk);
+                mat.extend_from_slice(&salt);
+                let id_subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &mat);
+                let next_hash = blake3::hash(next_psk);
+                let mut block = *aes::Block::from_slice(&next_hash.as_bytes()[..16]);
+                aes_ecb_encrypt_block(self.kind, &id_subkey[..self.kind.key_len()], &mut block)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                self.write_buf.extend_from_slice(&block);
+            }
+        }
 
         if self.kind.is_2022() {
             // SS2022 client TCP request header:
@@ -392,6 +446,15 @@ impl ShadowsocksStream {
             if self.raw_in.len() < salt_len {
                 return Ok(());
             }
+            if self.header_sent
+                && self.enc_salt.len() == salt_len
+                && self.raw_in[..salt_len] == self.enc_salt[..]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reflected Shadowsocks salt detected",
+                ));
+            }
             let subkey = derive_subkey(self.kind, &self.master_key, &self.raw_in[..salt_len])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             self.raw_in.advance(salt_len);
@@ -413,6 +476,11 @@ impl ShadowsocksStream {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             inc_nonce_le(&mut self.dec_nonce);
             let hdr_type = plain[0];
+            let resp_ts = u64::from_be_bytes([
+                plain[1], plain[2], plain[3], plain[4], plain[5], plain[6], plain[7], plain[8],
+            ]);
+            let req_salt_ok =
+                self.enc_salt.len() == salt_len && plain[9..9 + salt_len] == self.enc_salt[..];
             let init_len =
                 u16::from_be_bytes([plain[fixed_plain_len - 2], plain[fixed_plain_len - 1]])
                     as usize;
@@ -421,6 +489,18 @@ impl ShadowsocksStream {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid SS2022 response header type",
+                ));
+            }
+            if !req_salt_ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SS2022 response request-salt mismatch",
+                ));
+            }
+            if resp_ts.abs_diff(unix_timestamp_u64()) > 30 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SS2022 response timestamp outside +/-30s window",
                 ));
             }
             self.dec_header_done = true;
@@ -516,18 +596,28 @@ impl AsyncRead for ShadowsocksStream {
             let n = this.plain_in.len().min(buf.remaining());
             buf.put_slice(&this.plain_in[..n]);
             this.plain_in.advance(n);
-            if buf.remaining() > 0 && !this.raw_in.is_empty() {
-                this.process_incoming_into(buf, initial_filled)?;
+            if buf.remaining() > 0 && !this.raw_in.is_empty() && this.pending_read_err.is_none() {
+                if let Err(err) = this.process_incoming_into(buf, initial_filled) {
+                    this.pending_read_err = Some(err);
+                }
             }
             return Poll::Ready(Ok(()));
         }
+        if let Some(err) = this.pending_read_err.take() {
+            return Poll::Ready(Err(err));
+        }
 
-        // Server-speaks-first safety (SSH/SMTP/FTP): if client reads before any write,
-        // emit and flush the Shadowsocks target address header immediately without
-        // ever interfering with `poll_write`'s waker slot once normal writes begin.
+        // Server-speaks-first safety (SSH/SMTP/FTP): do NOT flush on tick 0 so client-speaks-first
+        // protocols coalesce target header + first payload; flush after 5ms if client stays silent.
         if !this.header_sent {
-            this.init_write_header(&[])?;
-            this.header_flush_by_read = true;
+            let timer = this
+                .init_read_flush
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(5))));
+            if timer.as_mut().poll(cx).is_ready() {
+                this.init_read_flush = None;
+                this.init_write_header(&[])?;
+                this.header_flush_by_read = true;
+            }
         }
         if this.header_flush_by_read {
             if this.try_drain_write_nonblocking(cx)? {
@@ -536,7 +626,13 @@ impl AsyncRead for ShadowsocksStream {
         }
 
         if !this.raw_in.is_empty() {
-            this.process_incoming_into(buf, initial_filled)?;
+            if let Err(err) = this.process_incoming_into(buf, initial_filled) {
+                if buf.filled().len() > initial_filled {
+                    this.pending_read_err = Some(err);
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Ready(Err(err));
+            }
             if buf.filled().len() > initial_filled {
                 return Poll::Ready(Ok(()));
             }
@@ -558,10 +654,27 @@ impl AsyncRead for ShadowsocksStream {
             match poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw_in) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(0)) => {
+                    if !this.raw_in.is_empty()
+                        || this.pending_chunk_len.is_some()
+                        || (this.dec_cipher.is_some() && !this.dec_header_done)
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Shadowsocks stream truncated before chunk boundary",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Ready(Ok(n)) => {
                     this.bytes_read_total += n as u64;
-                    this.process_incoming_into(buf, initial_filled)?;
+                    if let Err(err) = this.process_incoming_into(buf, initial_filled) {
+                        if buf.filled().len() > initial_filled {
+                            this.pending_read_err = Some(err);
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(err));
+                    }
                     if buf.filled().len() > initial_filled {
                         return Poll::Ready(Ok(()));
                     }
@@ -579,14 +692,10 @@ impl AsyncWrite for ShadowsocksStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.header_flush_by_read = false;
+        this.init_read_flush = None;
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
-                Poll::Pending => {
-                    if this.write_buf.len() >= WRITE_HIGH_WATER || !this.header_sent {
-                        return Poll::Pending;
-                    }
-                    break;
-                }
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -608,7 +717,12 @@ impl AsyncWrite for ShadowsocksStream {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
                     Poll::Pending => break,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero",
+                        )))
+                    }
                     Poll::Ready(Ok(n)) => {
                         this.write_buf.advance(n);
                     }
@@ -629,7 +743,12 @@ impl AsyncWrite for ShadowsocksStream {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero",
+                    )))
+                }
                 Poll::Ready(Ok(n)) => {
                     this.write_buf.advance(n);
                 }
@@ -640,6 +759,7 @@ impl AsyncWrite for ShadowsocksStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.init_read_flush = None;
         if !this.header_sent {
             this.init_write_header(&[])?;
         }
@@ -675,10 +795,13 @@ struct SsUdpRelay {
     sock: UdpSocket,
     server_addr: SocketAddr,
     kind: SsCipherKind,
+    ipsks: Vec<Vec<u8>>,
     master_key: Vec<u8>,
     session_id: u64,
     packet_id: AtomicU64,
     recv_buf: Mutex<Vec<u8>>,
+    /// `(last_server_sid, max_pkt_id, 64-packet sliding replay bitmap)`
+    replay_window: parking_lot::Mutex<(u64, u64, u64)>,
 }
 
 impl SsUdpRelay {
@@ -741,14 +864,23 @@ impl SsUdpRelay {
                 nonce.copy_from_slice(&hdr[4..16]);
                 let enc_body = body_cipher.encrypt(&nonce, &body)?;
 
+                let separate_hdr_key = self.ipsks.first().unwrap_or(&self.master_key);
                 let mut block = aes::Block::from(hdr);
-                if self.kind == SsCipherKind::Ss2022Aes128Gcm {
-                    Aes128::new_from_slice(&self.master_key)?.encrypt_block(&mut block);
-                } else {
-                    Aes256::new_from_slice(&self.master_key)?.encrypt_block(&mut block);
-                }
-                let mut pkt = Vec::with_capacity(16 + enc_body.len());
+                aes_ecb_encrypt_block(self.kind, separate_hdr_key, &mut block)?;
+
+                let mut pkt = Vec::with_capacity(16 + self.ipsks.len() * 16 + enc_body.len());
                 pkt.extend_from_slice(&block);
+                for (i, ipsk) in self.ipsks.iter().enumerate() {
+                    let next_psk = self.ipsks.get(i + 1).unwrap_or(&self.master_key);
+                    let next_hash = blake3::hash(next_psk);
+                    let mut eih_plain = [0u8; 16];
+                    for j in 0..16 {
+                        eih_plain[j] = next_hash.as_bytes()[j] ^ hdr[j];
+                    }
+                    let mut eih_block = aes::Block::from(eih_plain);
+                    aes_ecb_encrypt_block(self.kind, ipsk, &mut eih_block)?;
+                    pkt.extend_from_slice(&eih_block);
+                }
                 pkt.extend_from_slice(&enc_body);
                 Ok(pkt)
             }
@@ -772,7 +904,7 @@ impl SsUdpRelay {
             return Ok((copy_len, addr));
         }
 
-        let body: &[u8] = match self.kind {
+        let (srv_session_id, pkt_id, body): (u64, u64, &[u8]) = match self.kind {
             SsCipherKind::Ss2022ChaCha20Poly1305 => {
                 if pkt.len() <= 24 + TAG_LEN {
                     bail!("truncated SS2022 XChaCha UDP packet");
@@ -787,7 +919,13 @@ impl SsUdpRelay {
                 if ct.len() < 16 {
                     bail!("truncated SS2022 UDP header");
                 }
-                &ct[16..]
+                let sid = u64::from_be_bytes([
+                    ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
+                ]);
+                let pid = u64::from_be_bytes([
+                    ct[8], ct[9], ct[10], ct[11], ct[12], ct[13], ct[14], ct[15],
+                ]);
+                (sid, pid, &ct[16..])
             }
             SsCipherKind::Ss2022Aes128Gcm | SsCipherKind::Ss2022Aes256Gcm => {
                 if pkt.len() <= 16 + TAG_LEN {
@@ -799,6 +937,13 @@ impl SsUdpRelay {
                 } else {
                     Aes256::new_from_slice(&self.master_key)?.decrypt_block(&mut block);
                 }
+                let sid = u64::from_be_bytes([
+                    block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+                ]);
+                let pid = u64::from_be_bytes([
+                    block[8], block[9], block[10], block[11], block[12], block[13], block[14],
+                    block[15],
+                ]);
                 let mut subkey_in = [0u8; 40];
                 let mlen = self.master_key.len();
                 subkey_in[..mlen].copy_from_slice(&self.master_key);
@@ -808,14 +953,33 @@ impl SsUdpRelay {
                 let body_cipher = AeadBox::new(self.kind, &derived[..self.kind.key_len()])?;
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&block[4..16]);
-                body_cipher.decrypt_in_place(&nonce, &mut pkt[16..])?
+                let plain = body_cipher.decrypt_in_place(&nonce, &mut pkt[16..])?;
+                (sid, pid, plain)
             }
             _ => unreachable!(),
         };
 
+        if srv_session_id == self.session_id {
+            bail!("reflected SS2022 UDP session ID");
+        }
         // Server response body: type(1=0x01) + ts(8) + client_session_id(8) + pad_len(2) + pad + addr + payload
         if body.len() < 19 {
             bail!("truncated SS2022 UDP response body");
+        }
+        if body[0] != 0x01 {
+            bail!("invalid SS2022 UDP response packet type 0x{:02x}", body[0]);
+        }
+        let resp_ts = u64::from_be_bytes([
+            body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
+        ]);
+        if resp_ts.abs_diff(unix_timestamp_u64()) > 30 {
+            bail!("SS2022 UDP response timestamp outside +/-30s window");
+        }
+        let client_sid = u64::from_be_bytes([
+            body[9], body[10], body[11], body[12], body[13], body[14], body[15], body[16],
+        ]);
+        if client_sid != self.session_id {
+            bail!("SS2022 UDP client session ID mismatch");
         }
         let pad_len = u16::from_be_bytes([body[17], body[18]]) as usize;
         let addr_start = 19 + pad_len;
@@ -823,6 +987,22 @@ impl SsUdpRelay {
             bail!("SS2022 UDP padding out of bounds");
         }
         let (addr, consumed) = TargetAddr::parse_socks5_slice(&body[addr_start..])?;
+        {
+            let mut rw = self.replay_window.lock();
+            if rw.0 != srv_session_id || rw.2 == 0 {
+                *rw = (srv_session_id, pkt_id, 1u64);
+            } else if pkt_id > rw.1 {
+                let shift = pkt_id - rw.1;
+                rw.2 = if shift >= 64 { 1 } else { (rw.2 << shift) | 1 };
+                rw.1 = pkt_id;
+            } else {
+                let diff = rw.1 - pkt_id;
+                if diff >= 64 || (rw.2 & (1u64 << diff)) != 0 {
+                    bail!("SS2022 UDP replayed or out-of-window packet");
+                }
+                rw.2 |= 1u64 << diff;
+            }
+        }
         let payload = &body[addr_start + consumed..];
         let copy_len = payload.len().min(out_buf.len());
         out_buf[..copy_len].copy_from_slice(&payload[..copy_len]);
@@ -844,7 +1024,20 @@ impl PacketRelay for SsUdpRelay {
             raw.resize(65535, 0);
         }
         loop {
-            let (n, src) = self.sock.recv_from(&mut raw).await?;
+            let (n, src) = match self.sock.recv_from(&mut raw).await {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) || matches!(e.raw_os_error(), Some(10040) | Some(10054)) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if src != self.server_addr {
                 continue;
             }
@@ -861,25 +1054,37 @@ pub struct ShadowsocksOutbound {
     server: String,
     port: u16,
     kind: SsCipherKind,
+    ipsks: Vec<Vec<u8>>,
     master_key: Vec<u8>,
     udp: bool,
+    tcp_concurrent: bool,
     dns: Arc<DnsResolver>,
     history: DelayHistory,
 }
 
 impl ShadowsocksOutbound {
     pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
+        Self::from_config_with_concurrency(cfg, dns, true)
+    }
+
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        tcp_concurrent: bool,
+    ) -> Result<Arc<Self>> {
         let cipher_name = cfg.cipher.as_deref().unwrap_or("aes-128-gcm");
         let kind = SsCipherKind::parse(cipher_name)?;
         let password = cfg.password.as_deref().unwrap_or("");
-        let master_key = derive_master_key(kind, password)?;
+        let (ipsks, master_key) = derive_keys(kind, password)?;
         Ok(Arc::new(Self {
             name: cfg.name.clone(),
             server: cfg.server.clone(),
             port: cfg.port,
             kind,
+            ipsks,
             master_key,
             udp: cfg.udp.unwrap_or(true),
+            tcp_concurrent,
             dns,
             history: DelayHistory::default(),
         }))
@@ -904,13 +1109,38 @@ impl OutboundHandler for ShadowsocksOutbound {
         Some(&self.history)
     }
 
+    fn relay_endpoint(&self, _meta: &Metadata) -> Option<(String, u16)> {
+        Some((self.server.clone(), self.port))
+    }
+
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        let tcp =
-            dial_proxy_tcp(&self.dns, &self.server, self.port, true, Duration::from_secs(8))
-                .await?;
-        let ss = ShadowsocksStream::new(
+        let tcp = dial_proxy_tcp(
+            &self.dns,
+            &self.server,
+            self.port,
+            self.tcp_concurrent,
+            Duration::from_secs(8),
+        )
+        .await?;
+        let ss = ShadowsocksStream::with_ipsks(
             Box::new(tcp),
             self.kind,
+            self.ipsks.clone(),
+            self.master_key.clone(),
+            meta.target_addr(),
+        );
+        Ok(DialedTcp {
+            stream: Box::new(ss),
+            chain: vec![self.name.clone()],
+            needs_handshake_on_first_write: true,
+        })
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        let ss = ShadowsocksStream::with_ipsks(
+            stream,
+            self.kind,
+            self.ipsks.clone(),
             self.master_key.clone(),
             meta.target_addr(),
         );
@@ -936,10 +1166,12 @@ impl OutboundHandler for ShadowsocksOutbound {
                 sock,
                 server_addr,
                 kind: self.kind,
+                ipsks: self.ipsks.clone(),
                 master_key: self.master_key.clone(),
                 session_id: rand::random::<u64>(),
                 packet_id: AtomicU64::new(0),
                 recv_buf: Mutex::new(Vec::new()),
+                replay_window: parking_lot::Mutex::new((0, 0, 0)),
             }),
             &self.name,
         ))

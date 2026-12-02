@@ -33,6 +33,56 @@ pub enum ParsedMrsRaw {
     },
 }
 
+const V4_MAPPED_START: u128 = 0x0000_0000_0000_0000_0000_FFFF_0000_0000;
+const V4_MAPPED_END: u128 = 0x0000_0000_0000_0000_0000_FFFF_FFFF_FFFF;
+const MAX_MRS_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+fn merge_ranges_u32(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.retain(|&(s, e)| s <= e);
+    ranges.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+fn merge_ranges_u128(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    ranges.retain(|&(s, e)| s <= e);
+    ranges.sort_unstable();
+    let mut out: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+fn project_v6_mapped_to_v4(v6: &[(u128, u128)], v4: &mut Vec<(u32, u32)>) {
+    for &(s, e) in v6 {
+        if s <= V4_MAPPED_END && e >= V4_MAPPED_START {
+            let lo = (s.max(V4_MAPPED_START) - V4_MAPPED_START) as u32;
+            let hi = (e.min(V4_MAPPED_END) - V4_MAPPED_START) as u32;
+            v4.push((lo, hi));
+        }
+    }
+}
+
 /// Binary-searchable IPv4/IPv6 inclusive range set parsed from MRSv1 `IpCidrSet`.
 #[derive(Debug, Default)]
 pub struct MrsIpCidrSet {
@@ -51,8 +101,9 @@ impl MrsIpCidrSet {
                 IpNet::V6(n) => v6.push((u128::from(n.network()), u128::from(n.broadcast()))),
             }
         }
-        v4.sort_unstable();
-        v6.sort_unstable();
+        let v6 = merge_ranges_u128(v6);
+        project_v6_mapped_to_v4(&v6, &mut v4);
+        let v4 = merge_ranges_u32(v4);
         Self {
             count: cidrs.len(),
             v4,
@@ -179,10 +230,16 @@ impl MrsDomainSet {
                             else {
                                 continue;
                             };
+                            let total_bits = self.label_bitmap.len().saturating_mul(64);
                             let mut next_bm_idx = sel + 1;
-                            while !Self::get_bit(&self.label_bitmap, next_bm_idx) {
+                            while next_bm_idx < total_bits
+                                && !Self::get_bit(&self.label_bitmap, next_bm_idx)
+                            {
                                 let label_pos = next_bm_idx.saturating_sub(next_node_id);
-                                if self.labels.get(label_pos) == Some(&b'.') {
+                                let Some(&lbl_ch) = self.labels.get(label_pos) else {
+                                    break;
+                                };
+                                if lbl_ch == b'.' {
                                     bm_idx = next_bm_idx;
                                     node_id = next_node_id;
                                     i = j;
@@ -211,6 +268,24 @@ impl MrsDomainSet {
                     } else if lbl == b'*' {
                         stack.push((bm_idx, i));
                     } else if lbl == c {
+                        if c < b'+' {
+                            let total_bits = self.label_bitmap.len().saturating_mul(64);
+                            let mut scan = bm_idx + 1;
+                            while scan < total_bits && !Self::get_bit(&self.label_bitmap, scan) {
+                                let Some(&slbl) = self.labels.get(scan.saturating_sub(node_id))
+                                else {
+                                    break;
+                                };
+                                if slbl == b'+' {
+                                    return true;
+                                } else if slbl == b'*' {
+                                    stack.push((scan, i));
+                                } else if slbl > b'+' {
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                        }
                         break;
                     }
                     bm_idx += 1;
@@ -276,8 +351,9 @@ fn ip16_to_ipaddr(raw: [u8; 16]) -> IpAddr {
 }
 
 pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Result<ParsedMrsRaw> {
-    let mut decoder = StreamingDecoder::new(Cursor::new(compressed))
+    let raw_decoder = StreamingDecoder::new(Cursor::new(compressed))
         .map_err(|e| anyhow::anyhow!("zstd decoder init failed: {e}"))?;
+    let mut decoder = raw_decoder.take(MAX_MRS_DECOMPRESSED_BYTES);
 
     let mut magic = [0u8; 4];
     decoder.read_exact(&mut magic)?;
@@ -314,7 +390,7 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
                 bail!("unsupported MRS IpCidrSet version {ver}");
             }
             let len = read_i64_be(&mut decoder)?;
-            if len < 0 || len > 10_000_000 {
+            if len < 0 || len > 2_000_000 {
                 bail!("invalid MRS IpCidrSet range length {len}");
             }
             let mut v4 = Vec::new();
@@ -335,8 +411,9 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
                     }
                 }
             }
-            v4.sort_unstable();
-            v6.sort_unstable();
+            let v6 = merge_ranges_u128(v6);
+            project_v6_mapped_to_v4(&v6, &mut v4);
+            let v4 = merge_ranges_u32(v4);
             Ok(ParsedMrsRaw::IpCidr {
                 v4,
                 v6,
@@ -349,7 +426,7 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
                 bail!("unsupported MRS DomainSet version {ver}");
             }
             let leaves_len = read_i64_be(&mut decoder)?;
-            if leaves_len < 1 || leaves_len > 20_000_000 {
+            if leaves_len < 0 || leaves_len > 8_000_000 {
                 bail!("invalid MRS DomainSet leaves length {leaves_len}");
             }
             let mut leaves = Vec::with_capacity((leaves_len as usize).min(65_536));
@@ -357,7 +434,7 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
                 leaves.push(read_u64_be(&mut decoder)?);
             }
             let bm_len = read_i64_be(&mut decoder)?;
-            if bm_len < 1 || bm_len > 20_000_000 {
+            if bm_len < 0 || bm_len > 8_000_000 {
                 bail!("invalid MRS DomainSet labelBitmap length {bm_len}");
             }
             let mut label_bitmap = Vec::with_capacity((bm_len as usize).min(65_536));
@@ -365,11 +442,11 @@ pub fn parse_mrs_raw(compressed: &[u8], expected_behavior: MrsBehavior) -> Resul
                 label_bitmap.push(read_u64_be(&mut decoder)?);
             }
             let labels_len = read_i64_be(&mut decoder)?;
-            if labels_len < 1 || labels_len > 100_000_000 {
+            if labels_len < 0 || labels_len > MAX_MRS_DECOMPRESSED_BYTES as i64 {
                 bail!("invalid MRS DomainSet labels length {labels_len}");
             }
-            // Read labels incrementally so a forged header claiming 100 MiB fails at EOF
-            // without pre-allocating 100 MiB up front.
+            // Read labels incrementally so a forged header claiming tens of MiB fails at EOF
+            // without pre-allocating up front.
             let target_len = labels_len as usize;
             let mut labels = Vec::with_capacity(target_len.min(65_536));
             let mut chunk = [0u8; 16 * 1024];
@@ -418,19 +495,26 @@ pub fn parse_mrs(compressed: &[u8], expected_behavior: MrsBehavior) -> Result<Mr
 
 /// Helper for tests and building local in-memory `MrsDomainSet` from domain patterns.
 pub fn build_mrs_domain_set_from_patterns(patterns: &[String]) -> MrsDomainSet {
-    let mut keys: Vec<String> = Vec::new();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let rev_bytes = |s: &str| -> Vec<u8> { s.as_bytes().iter().rev().copied().collect() };
     for raw in patterns {
-        let p = raw.trim().to_ascii_lowercase();
+        let p = raw.trim().trim_end_matches('.').to_ascii_lowercase();
         if p.is_empty() {
             continue;
         }
         if let Some(root) = p.strip_prefix("+.") {
-            keys.push(root.chars().rev().collect());
-            keys.push(format!("+.{root}").chars().rev().collect());
+            if root.is_empty() {
+                continue;
+            }
+            keys.push(rev_bytes(root));
+            keys.push(rev_bytes(&format!("+.{root}")));
         } else if let Some(rest) = p.strip_prefix('.') {
-            keys.push(format!("+.{rest}").chars().rev().collect());
+            if rest.is_empty() {
+                continue;
+            }
+            keys.push(rev_bytes(&format!("+.{rest}")));
         } else {
-            keys.push(p.chars().rev().collect());
+            keys.push(rev_bytes(&p));
         }
     }
     keys.sort();
@@ -467,8 +551,8 @@ pub fn build_mrs_domain_set_from_patterns(patterns: &[String]) -> MrsDomainSet {
             let mut j = s;
             while j < e {
                 let frm = j;
-                let ch = keys[frm].as_bytes()[col];
-                while j < e && keys[j].as_bytes()[col] == ch {
+                let ch = keys[frm][col];
+                while j < e && keys[j][col] == ch {
                     j += 1;
                 }
                 next.push((frm, j));

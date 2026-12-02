@@ -313,6 +313,9 @@ fn pad_to_8(buf: &mut Vec<u8>) {
 
 #[inline]
 fn select_in_u64(mut word: u64, mut rem: usize) -> usize {
+    if rem >= word.count_ones() as usize {
+        return 64;
+    }
     let mut bit_off = 0usize;
     let lo32 = (word as u32).count_ones() as usize;
     if rem >= lo32 {
@@ -1074,19 +1077,20 @@ impl<'a> FgdGeoSiteViewV1<'a> {
         if rank_words != bm_words + 1 {
             bail!("invalid FGD v1 geosite rank table length");
         }
-        let check_range = |off: usize, bytes: usize| -> Result<()> {
-            off.checked_add(bytes)
+        let check_range = |off: usize, bytes: Option<usize>| -> Result<()> {
+            let len = bytes.ok_or_else(|| anyhow!("FGD v1 geosite size overflow"))?;
+            off.checked_add(len)
                 .filter(|&end| end <= data.len())
                 .ok_or_else(|| anyhow!("FGD v1 geosite section out of bounds"))?;
             Ok(())
         };
-        check_range(leaves_off, leaves_words * 8)?;
-        check_range(bm_off, bm_words * 8)?;
-        check_range(rank_off, rank_words * 4)?;
-        check_range(select_off, select_words * 4)?;
-        check_range(labels_off, labels_len)?;
-        check_range(kw_off, 0)?;
-        check_range(re_off, 0)?;
+        check_range(leaves_off, leaves_words.checked_mul(8))?;
+        check_range(bm_off, bm_words.checked_mul(8))?;
+        check_range(rank_off, rank_words.checked_mul(4))?;
+        check_range(select_off, select_words.checked_mul(4))?;
+        check_range(labels_off, Some(labels_len))?;
+        check_range(kw_off, Some(0))?;
+        check_range(re_off, Some(0))?;
 
         Ok(Self {
             data,
@@ -1161,13 +1165,15 @@ impl<'a> FgdGeoSiteViewV1<'a> {
         }
         let sample_idx = k >> 6;
         let mut lo = if sample_idx < self.select_words {
-            rd_u32(self.data, self.select_off + (sample_idx << 2)) as usize
+            (rd_u32(self.data, self.select_off + (sample_idx << 2)) as usize)
+                .min(self.bm_words - 1)
         } else {
             0
         };
         let hi = if sample_idx + 1 < self.select_words {
-            (rd_u32(self.data, self.select_off + ((sample_idx + 1) << 2)) as usize + 1)
-                .min(self.bm_words)
+            (rd_u32(self.data, self.select_off + ((sample_idx + 1) << 2)) as usize)
+                .saturating_add(1)
+                .clamp(lo + 1, self.bm_words)
         } else {
             self.bm_words
         };
@@ -1191,9 +1197,9 @@ impl<'a> FgdGeoSiteViewV1<'a> {
             l
         };
 
-        let rem = k - self.rank_word(w);
+        let rem = k.checked_sub(self.rank_word(w))?;
         let word = self.bm_word(w);
-        if word == 0 {
+        if rem >= word.count_ones() as usize {
             return None;
         }
         Some((w << 6) + select_in_u64(word, rem))
@@ -1291,6 +1297,25 @@ impl<'a> FgdGeoSiteViewV1<'a> {
                             wc_len += 1;
                         }
                     } else if lbl == c {
+                        if c < b'+' {
+                            let mut scan = bm_idx + 1;
+                            while !self.bm_bit(scan) {
+                                let Some(slbl) = self.label_at(scan.saturating_sub(node_id)) else {
+                                    break;
+                                };
+                                if slbl == b'+' {
+                                    return true;
+                                } else if slbl == b'*' {
+                                    if wc_len < wc_stack.len() {
+                                        wc_stack[wc_len] = (scan, i);
+                                        wc_len += 1;
+                                    }
+                                } else if slbl > b'+' {
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                        }
                         break;
                     }
                     bm_idx += 1;
@@ -1381,6 +1406,8 @@ pub struct FgdGeoSiteViewV2<'a> {
     re_count: usize,
     attr_count: usize,
     mask_bytes: usize,
+    exact_ones: usize,
+    suffix_ones: usize,
     exact_overflow_count: usize,
     suffix_overflow_count: usize,
     legacy_plus: bool,
@@ -1450,35 +1477,38 @@ impl<'a> FgdGeoSiteViewV2<'a> {
             bail!("invalid FGD v2 geosite mask_bytes {mask_bytes}");
         }
 
-        let check_range = |off: usize, bytes: usize| -> Result<()> {
-            off.checked_add(bytes)
+        let check_range = |off: usize, bytes: Option<usize>| -> Result<()> {
+            let len = bytes.ok_or_else(|| anyhow!("FGD v2 geosite size overflow"))?;
+            off.checked_add(len)
                 .filter(|&end| end <= data.len())
                 .ok_or_else(|| anyhow!("FGD v2 geosite section out of bounds"))?;
             Ok(())
         };
-        check_range(exact_off, exact_words * 8)?;
-        check_range(suffix_off, suffix_words * 8)?;
-        check_range(subonly_off, subonly_words * 8)?;
-        check_range(bm_off, bm_words * 8)?;
-        check_range(rank_off, rank_words * 4)?;
-        check_range(select_off, select_words * 4)?;
-        check_range(labels_off, labels_len)?;
-        check_range(attr_names_off, 0)?;
+        check_range(exact_off, exact_words.checked_mul(8))?;
+        check_range(suffix_off, suffix_words.checked_mul(8))?;
+        check_range(subonly_off, subonly_words.checked_mul(8))?;
+        check_range(bm_off, bm_words.checked_mul(8))?;
+        check_range(rank_off, rank_words.checked_mul(4))?;
+        check_range(select_off, select_words.checked_mul(4))?;
+        check_range(labels_off, Some(labels_len))?;
+        check_range(attr_names_off, Some(0))?;
 
+        let mut exact_ones = 0usize;
+        let mut suffix_ones = 0usize;
         if attr_count > 0 {
             let ex_sb = (exact_words + 3) >> 2;
             let su_sb = (suffix_words + 3) >> 2;
-            check_range(exact_rank_off, (ex_sb + 1) * 4)?;
-            check_range(suffix_rank_off, (su_sb + 1) * 4)?;
-            let ex_ones = rd_u32(data, exact_rank_off + (ex_sb << 2)) as usize;
-            let su_ones = rd_u32(data, suffix_rank_off + (su_sb << 2)) as usize;
-            check_range(exact_masks_off, ex_ones.saturating_mul(mask_bytes))?;
-            check_range(suffix_masks_off, su_ones.saturating_mul(mask_bytes))?;
-            check_range(exact_overflow_off, exact_overflow_count.saturating_mul(12))?;
-            check_range(suffix_overflow_off, suffix_overflow_count.saturating_mul(12))?;
+            check_range(exact_rank_off, (ex_sb + 1).checked_mul(4))?;
+            check_range(suffix_rank_off, (su_sb + 1).checked_mul(4))?;
+            exact_ones = rd_u32(data, exact_rank_off + (ex_sb << 2)) as usize;
+            suffix_ones = rd_u32(data, suffix_rank_off + (su_sb << 2)) as usize;
+            check_range(exact_masks_off, exact_ones.checked_mul(mask_bytes))?;
+            check_range(suffix_masks_off, suffix_ones.checked_mul(mask_bytes))?;
+            check_range(exact_overflow_off, exact_overflow_count.checked_mul(12))?;
+            check_range(suffix_overflow_off, suffix_overflow_count.checked_mul(12))?;
         }
-        check_range(kw_off, 0)?;
-        check_range(re_off, 0)?;
+        check_range(kw_off, Some(0))?;
+        check_range(re_off, Some(0))?;
 
         Ok(Self {
             data,
@@ -1493,6 +1523,8 @@ impl<'a> FgdGeoSiteViewV2<'a> {
             re_count,
             attr_count,
             mask_bytes,
+            exact_ones,
+            suffix_ones,
             exact_overflow_count,
             suffix_overflow_count,
             legacy_plus: (flags & GS_V2_FLAG_LEGACY_PLUS) != 0,
@@ -1627,6 +1659,9 @@ impl<'a> FgdGeoSiteViewV2<'a> {
             self.exact_rank_off,
             node_id,
         );
+        if rank >= self.exact_ones {
+            return false;
+        }
         let m = self.read_mask(self.exact_masks_off, rank);
         if (m & req_pos) == req_pos && (m & req_neg) == 0 {
             return true;
@@ -1658,6 +1693,9 @@ impl<'a> FgdGeoSiteViewV2<'a> {
             self.suffix_rank_off,
             node_id,
         );
+        if rank >= self.suffix_ones {
+            return false;
+        }
         let m = self.read_mask(self.suffix_masks_off, rank);
         if (m & req_pos) == req_pos && (m & req_neg) == 0 {
             return true;
@@ -1705,7 +1743,7 @@ impl<'a> FgdGeoSiteViewV2<'a> {
 
     #[inline]
     fn select1(&self, k: usize) -> Option<usize> {
-        if self.bm_words == 0 {
+        if self.bm_words == 0 || self.num_sb == 0 {
             return None;
         }
         let total_ones = self.rank_sb(self.num_sb);
@@ -1714,13 +1752,15 @@ impl<'a> FgdGeoSiteViewV2<'a> {
         }
         let sample_idx = k >> 8;
         let mut lo = if sample_idx < self.select_words {
-            rd_u32(self.data, self.select_off + (sample_idx << 2)) as usize
+            (rd_u32(self.data, self.select_off + (sample_idx << 2)) as usize)
+                .min(self.num_sb - 1)
         } else {
             0
         };
         let hi = if sample_idx + 1 < self.select_words {
-            (rd_u32(self.data, self.select_off + ((sample_idx + 1) << 2)) as usize + 1)
-                .min(self.num_sb)
+            (rd_u32(self.data, self.select_off + ((sample_idx + 1) << 2)) as usize)
+                .saturating_add(1)
+                .clamp(lo + 1, self.num_sb)
         } else {
             self.num_sb
         };
@@ -1744,7 +1784,7 @@ impl<'a> FgdGeoSiteViewV2<'a> {
             l
         };
 
-        let mut rem = k - self.rank_sb(sb);
+        let mut rem = k.checked_sub(self.rank_sb(sb))?;
         let mut w = sb << 2;
         let end_w = (w + 4).min(self.bm_words);
         while w < end_w {
@@ -1867,6 +1907,25 @@ impl<'a> FgdGeoSiteViewV2<'a> {
                             wc_len += 1;
                         }
                     } else if lbl == c {
+                        if c <= b'+' {
+                            let mut scan = bm_idx + 1;
+                            while !self.bm_bit(scan) {
+                                let Some(slbl) = self.label_at(scan.saturating_sub(node_id)) else {
+                                    break;
+                                };
+                                if self.legacy_plus && slbl == b'+' {
+                                    return true;
+                                } else if slbl == b'*' {
+                                    if wc_len < wc_stack.len() {
+                                        wc_stack[wc_len] = (scan, i);
+                                        wc_len += 1;
+                                    }
+                                } else if slbl > b'+' {
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                        }
                         break;
                     }
                     bm_idx += 1;
@@ -2707,26 +2766,131 @@ pub fn assemble_fgd_v2_bytes_with_asn(
     (file, total_domain_rules, total_ip_ranges, asn_ranges)
 }
 
+fn merge_geosite_v2_inputs(dst: &mut FgdGeoSiteV2Input, src: &FgdGeoSiteV2Input) {
+    // Build unified sorted attribute table (capped at 64) and remap masks for both dst and src.
+    let mut attr_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for a in &dst.attr_names {
+        attr_set.insert(a.trim().to_ascii_lowercase());
+    }
+    for a in &src.attr_names {
+        attr_set.insert(a.trim().to_ascii_lowercase());
+    }
+    let new_attr_names: Vec<String> = attr_set.into_iter().take(64).collect();
+    let build_remap = |old_names: &[String]| -> Vec<Option<u8>> {
+        old_names
+            .iter()
+            .take(64)
+            .map(|n| {
+                let lower = n.trim().to_ascii_lowercase();
+                new_attr_names
+                    .binary_search_by(|k| k.as_str().cmp(lower.as_str()))
+                    .ok()
+                    .map(|idx| idx as u8)
+            })
+            .collect()
+    };
+    let remap_mask = |mask: u64, remap: &[Option<u8>]| -> u64 {
+        let mut out = 0u64;
+        for (bit, mapped) in remap.iter().enumerate() {
+            if (mask & (1u64 << bit)) != 0 {
+                if let Some(new_bit) = mapped {
+                    out |= 1u64 << *new_bit;
+                }
+            }
+        }
+        out
+    };
+
+    let src_remap = build_remap(&src.attr_names);
+    if new_attr_names != dst.attr_names {
+        let dst_remap = build_remap(&dst.attr_names);
+        for e in &mut dst.full {
+            e.attr_mask = remap_mask(e.attr_mask, &dst_remap);
+        }
+        for e in &mut dst.suffixes {
+            e.attr_mask = remap_mask(e.attr_mask, &dst_remap);
+        }
+        for e in &mut dst.keywords {
+            e.attr_mask = remap_mask(e.attr_mask, &dst_remap);
+        }
+        for e in &mut dst.regexes {
+            e.attr_mask = remap_mask(e.attr_mask, &dst_remap);
+        }
+        dst.attr_names = new_attr_names;
+    }
+    for e in &src.full {
+        dst.full.push(FgdGeoSiteV2Entry {
+            value: e.value.clone(),
+            attr_mask: remap_mask(e.attr_mask, &src_remap),
+        });
+    }
+    for e in &src.suffixes {
+        dst.suffixes.push(FgdGeoSiteV2Entry {
+            value: e.value.clone(),
+            attr_mask: remap_mask(e.attr_mask, &src_remap),
+        });
+    }
+    dst.subonly.extend(src.subonly.iter().cloned());
+    for e in &src.keywords {
+        dst.keywords.push(FgdGeoSiteV2Entry {
+            value: e.value.clone(),
+            attr_mask: remap_mask(e.attr_mask, &src_remap),
+        });
+    }
+    for e in &src.regexes {
+        dst.regexes.push(FgdGeoSiteV2Entry {
+            value: e.value.clone(),
+            attr_mask: remap_mask(e.attr_mask, &src_remap),
+        });
+    }
+}
+
 /// Compiles v2 GeoSite (with `@attr` bitsets) + GeoIP + optional embedded ASN table into 4-in-1 `.fgd v2`.
+/// Duplicate case-insensitive category names are merged instead of silently dropped.
 pub fn compile_fgd_v2_with_asn_bytes(
     geosites: &[(String, FgdGeoSiteV2Input)],
     geoips: &[(String, FgdGeoIpInput)],
     asn: Option<&FgdAsnInput>,
 ) -> (Vec<u8>, u64, u64, u64) {
-    let gs_entries: Vec<(String, Vec<u8>, u64)> = geosites
-        .iter()
-        .filter(|(k, _)| !k.trim().is_empty())
+    let mut merged_gs: std::collections::BTreeMap<String, FgdGeoSiteV2Input> =
+        std::collections::BTreeMap::new();
+    for (k, v) in geosites {
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        match merged_gs.get_mut(&key) {
+            Some(existing) => merge_geosite_v2_inputs(existing, v),
+            None => {
+                merged_gs.insert(key, v.clone());
+            }
+        }
+    }
+    let gs_entries: Vec<(String, Vec<u8>, u64)> = merged_gs
+        .into_iter()
         .map(|(k, v)| {
-            let (payload, cnt) = encode_geosite_v2_payload(v);
-            (k.trim().to_ascii_lowercase(), payload, cnt)
+            let (payload, cnt) = encode_geosite_v2_payload(&v);
+            (k, payload, cnt)
         })
         .collect();
-    let gi_entries: Vec<(String, Vec<u8>, u64)> = geoips
-        .iter()
-        .filter(|(k, _)| !k.trim().is_empty())
+
+    let mut merged_gi: std::collections::BTreeMap<String, FgdGeoIpInput> =
+        std::collections::BTreeMap::new();
+    for (k, v) in geoips {
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let entry = merged_gi.entry(key).or_default();
+        entry.v4.extend_from_slice(&v.v4);
+        entry.v6.extend_from_slice(&v.v6);
+        entry.reverse_match |= v.reverse_match;
+    }
+    let gi_entries: Vec<(String, Vec<u8>, u64)> = merged_gi
+        .into_iter()
         .map(|(k, v)| {
-            let (payload, cnt) = encode_geoip_payload(v);
-            (k.trim().to_ascii_lowercase(), payload, cnt)
+            let (payload, cnt) = encode_geoip_payload(&v);
+            (k, payload, cnt)
         })
         .collect();
     assemble_fgd_v2_bytes_with_asn(gs_entries, gi_entries, asn)
@@ -2756,6 +2920,7 @@ pub fn compile_fgd_bytes(
 
 /// Decompresses a zstd-compressed `fletch.fgd.zst` archive into a verified `.fgd` file atomically.
 pub fn unpack_fgd_zst(zst_path: &Path, output_path: &Path) -> Result<FgdInspectReport> {
+    const MAX_FGD_UNPACK_BYTES: usize = 256 * 1024 * 1024;
     let file = File::open(zst_path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut magic = [0u8; 4];
@@ -2764,26 +2929,22 @@ pub fn unpack_fgd_zst(zst_path: &Path, output_path: &Path) -> Result<FgdInspectR
         bail!("input file {} is not a valid zstd frame", zst_path.display());
     }
     let file = File::open(zst_path)?;
-    let mut decoder = StreamingDecoder::new(BufReader::with_capacity(64 * 1024, file))
+    let decoder = StreamingDecoder::new(BufReader::with_capacity(64 * 1024, file))
         .map_err(|e| anyhow!("zstd decoder init failed: {e}"))?;
+    let mut limited = decoder.take((MAX_FGD_UNPACK_BYTES + 1) as u64);
     let mut decoded = Vec::new();
-    decoder.read_to_end(&mut decoded)?;
+    limited.read_to_end(&mut decoded)?;
+    if decoded.len() > MAX_FGD_UNPACK_BYTES {
+        bail!(
+            "decompressed FGD payload exceeds safety limit ({MAX_FGD_UNPACK_BYTES} bytes)"
+        );
+    }
 
     // Verify FGD header & CRC32 integrity before touching target file
     let check = FgdFile::from_bytes(decoded.clone())?;
     check.verify_checksum()?;
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = output_path.with_extension("fgd.tmp");
-    std::fs::write(&tmp_path, &decoded)?;
-    if output_path.exists() {
-        let _ = std::fs::remove_file(output_path);
-    }
-    std::fs::rename(&tmp_path, output_path)?;
+    crate::common::write_bytes_atomic(output_path, &decoded)?;
 
     let mapped = FgdFile::open_mmap(output_path)?;
     Ok(mapped.inspect())
@@ -2841,9 +3002,12 @@ impl FgdFile {
         let flags = rd_u32(data, 4);
         let geosite_count = rd_u32(data, 8) as usize;
         let geoip_count = rd_u32(data, 12) as usize;
-        let geosite_dir_off = rd_u64(data, 16) as usize;
-        let geoip_dir_off = rd_u64(data, 24) as usize;
-        let file_size = rd_u64(data, 32) as usize;
+        let geosite_dir_off = usize::try_from(rd_u64(data, 16))
+            .map_err(|_| anyhow!("geosite_dir_off exceeds usize"))?;
+        let geoip_dir_off = usize::try_from(rd_u64(data, 24))
+            .map_err(|_| anyhow!("geoip_dir_off exceeds usize"))?;
+        let file_size = usize::try_from(rd_u64(data, 32))
+            .map_err(|_| anyhow!("file_size exceeds usize"))?;
         let build_unix_sec = rd_u64(data, 40);
         let body_crc32 = rd_u32(data, 48);
 
@@ -2872,7 +3036,8 @@ impl FgdFile {
         }
 
         let asn_meta = if version >= 2 && (flags & FGD_FLAG_HAS_ASN) != 0 {
-            let section_off = rd_u64(data, 52) as usize;
+            let section_off = usize::try_from(rd_u64(data, 52))
+                .map_err(|_| anyhow!("FGD ASN section_off exceeds usize"))?;
             let section_len = rd_u32(data, 60) as usize;
             let section_end = section_off
                 .checked_add(section_len)
@@ -2890,8 +3055,10 @@ impl FgdFile {
             }
             let v4_count = rd_u32(sec, 8) as usize;
             let v6_count = rd_u32(sec, 12) as usize;
-            let v4_rel_off = rd_u64(sec, 16) as usize;
-            let v6_rel_off = rd_u64(sec, 24) as usize;
+            let v4_rel_off = usize::try_from(rd_u64(sec, 16))
+                .map_err(|_| anyhow!("FASN v4_rel_off exceeds usize"))?;
+            let v6_rel_off = usize::try_from(rd_u64(sec, 24))
+                .map_err(|_| anyhow!("FASN v6_rel_off exceeds usize"))?;
             let l1_end = FASN_HDR_LEN + FASN_V4_L1_COUNT * 4;
             let v4_end = v4_rel_off
                 .checked_add(
@@ -2984,14 +3151,14 @@ impl FgdFile {
     #[inline]
     fn dir_entry_slice(&self, dir_off: usize, idx: usize) -> Option<(&[u8], usize, usize, u64)> {
         let data = self.backing.as_slice();
-        let entry_off = dir_off + idx * DIR_ENTRY_LEN;
-        if entry_off + DIR_ENTRY_LEN > data.len() {
+        let entry_off = dir_off.checked_add(idx.checked_mul(DIR_ENTRY_LEN)?)?;
+        if entry_off.checked_add(DIR_ENTRY_LEN)? > data.len() {
             return None;
         }
         let name_off = rd_u32(data, entry_off) as usize;
         let name_len = rd_u16(data, entry_off + 4) as usize;
-        let payload_off = rd_u64(data, entry_off + 8) as usize;
-        let payload_len = rd_u64(data, entry_off + 16) as usize;
+        let payload_off = usize::try_from(rd_u64(data, entry_off + 8)).ok()?;
+        let payload_len = usize::try_from(rd_u64(data, entry_off + 16)).ok()?;
         let rule_count = rd_u64(data, entry_off + 24);
         if name_off.checked_add(name_len)? > data.len()
             || payload_off.checked_add(payload_len)? > data.len()
@@ -3193,7 +3360,11 @@ impl FgdFile {
     pub fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {
         let meta = self.asn_meta?;
         let sec = &self.backing.as_slice()[meta.section_off..meta.section_off + meta.section_len];
-        match ip {
+        let norm = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        match norm {
             IpAddr::V4(v4) => {
                 if meta.v4_count == 0 {
                     return None;

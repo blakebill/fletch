@@ -1,10 +1,13 @@
+use crate::common::{write_bytes_atomic, Metadata, Network, TargetAddr};
 use crate::geodata::GeoDatabase;
+use crate::rules::RuleSetLookup;
 use ipnet::{Ipv4Net, Ipv6Net};
-use parking_lot::RwLock;
+use lru::LruCache;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +20,10 @@ pub enum FakeIpFilterMode {
 struct PersistedFakeIp {
     v4: Vec<(String, Ipv4Addr)>,
     v6: Vec<(String, Ipv6Addr)>,
+    #[serde(default)]
+    v4_cursor: Option<Ipv4Addr>,
+    #[serde(default)]
+    v6_cursor: Option<Ipv6Addr>,
 }
 
 pub struct FakeIpPool {
@@ -26,7 +33,8 @@ pub struct FakeIpPool {
     filter_mode: FakeIpFilterMode,
     filter_patterns: Vec<String>,
     geo: Arc<GeoDatabase>,
-    state: RwLock<FakeIpState>,
+    rule_sets: RwLock<Option<Arc<dyn RuleSetLookup>>>,
+    state: Mutex<FakeIpState>,
     store_path: Option<PathBuf>,
 }
 
@@ -34,13 +42,17 @@ struct FakeIpState {
     v4_cursor: u32,
     v4_min: u32,
     v4_max: u32,
+    v4_cap: usize,
     v6_cursor: u128,
     v6_min: u128,
     v6_max: u128,
+    v6_cap: usize,
     host_to_v4: HashMap<String, Ipv4Addr>,
     v4_to_host: HashMap<Ipv4Addr, String>,
+    v4_lru: LruCache<Ipv4Addr, ()>,
     host_to_v6: HashMap<String, Ipv6Addr>,
     v6_to_host: HashMap<Ipv6Addr, String>,
+    v6_lru: LruCache<Ipv6Addr, ()>,
 }
 
 impl FakeIpPool {
@@ -57,22 +69,44 @@ impl FakeIpPool {
             .trim()
             .parse()
             .unwrap_or_else(|_| "198.18.0.1/16".parse().unwrap());
-        let v4_base = u32::from(v4_net.network());
-        let v4_bcast = u32::from(v4_net.broadcast());
-        // Skip .0 (network), .1 (TUN gateway), .2 (DNS hijack / NAT peer), and .3 (default /30 broadcast)
-        // so 198.18.0.3 is never allocated and rejected by Windows tcpip.sys as a subnet broadcast.
-        let v4_min = v4_base.saturating_add(4).min(v4_bcast.saturating_sub(1));
-        let v4_max = v4_bcast.saturating_sub(1).max(v4_min);
+        let (v4_min, v4_max) = {
+            let prefix = v4_net.prefix_len();
+            let base = u32::from(v4_net.network());
+            let bcast = u32::from(v4_net.broadcast());
+            if prefix >= 31 {
+                (base, bcast)
+            } else if prefix == 30 {
+                (base.saturating_add(1), bcast.saturating_sub(1))
+            } else if prefix == 29 {
+                (base.saturating_add(2), bcast.saturating_sub(1))
+            } else {
+                // Skip .0 (network), .1 (TUN gateway), .2 (DNS hijack / NAT peer), and .3 (default /30 broadcast)
+                // so 198.18.0.3 is never allocated and rejected by Windows tcpip.sys as a subnet broadcast.
+                let max = bcast.saturating_sub(1);
+                let min = base.saturating_add(4).min(max);
+                (min, max)
+            }
+        };
+        let v4_cap = ((v4_max - v4_min) as usize).saturating_add(1).max(1);
 
         let v6_net: Option<Ipv6Net> = v6_cidr.and_then(|s| s.trim().parse().ok());
-        let (v6_min, v6_max) = if let Some(n6) = v6_net {
+        let (v6_min, v6_max, v6_cap) = if let Some(n6) = v6_net {
+            let prefix = n6.prefix_len();
             let b = u128::from(n6.network());
             let bcast = u128::from(n6.broadcast());
-            let top = b.saturating_add(65535).min(bcast);
-            let min = b.saturating_add(4).min(top);
-            (min, top)
+            let (min, max) = if prefix >= 127 {
+                (b, bcast)
+            } else if prefix == 126 {
+                (b.saturating_add(1), bcast.saturating_sub(1))
+            } else {
+                let top = b.saturating_add(1_048_575).min(bcast);
+                let min = b.saturating_add(4).min(top);
+                (min, top)
+            };
+            let cap = ((max - min) as usize).saturating_add(1).max(1);
+            (min, max, cap)
         } else {
-            (0, 0)
+            (0, 0, 1)
         };
 
         let mode = if filter_mode.eq_ignore_ascii_case("whitelist") {
@@ -85,33 +119,82 @@ impl FakeIpPool {
             v4_cursor: v4_min,
             v4_min,
             v4_max,
+            v4_cap,
             v6_cursor: v6_min,
             v6_min,
             v6_max,
+            v6_cap,
             host_to_v4: HashMap::new(),
             v4_to_host: HashMap::new(),
+            v4_lru: LruCache::unbounded(),
             host_to_v6: HashMap::new(),
             v6_to_host: HashMap::new(),
+            v6_lru: LruCache::unbounded(),
         };
 
         if enabled {
             if let Some(ref path) = store_path {
                 if let Ok(raw) = std::fs::read_to_string(path) {
                     if let Ok(saved) = serde_json::from_str::<PersistedFakeIp>(&raw) {
-                        for (h, ip) in saved.v4 {
-                            if v4_net.contains(&ip) && u32::from(ip) >= v4_min && u32::from(ip) <= v4_max {
-                                state.host_to_v4.insert(h.clone(), ip);
-                                state.v4_to_host.insert(ip, h);
-                                state.v4_cursor = state.v4_cursor.max(u32::from(ip).saturating_add(1));
+                        for (raw_h, ip) in saved.v4 {
+                            let h = raw_h.trim().trim_end_matches('.').to_ascii_lowercase();
+                            if h.is_empty() {
+                                continue;
+                            }
+                            let v = u32::from(ip);
+                            if v4_net.contains(&ip) && v >= v4_min && v <= v4_max {
+                                if let Some(prev_ip) = state.host_to_v4.insert(h.clone(), ip) {
+                                    if prev_ip != ip {
+                                        state.v4_to_host.remove(&prev_ip);
+                                        state.v4_lru.pop(&prev_ip);
+                                    }
+                                }
+                                if let Some(prev_host) = state.v4_to_host.insert(ip, h.clone()) {
+                                    if prev_host != h
+                                        && state.host_to_v4.get(&prev_host) == Some(&ip)
+                                    {
+                                        state.host_to_v4.remove(&prev_host);
+                                    }
+                                }
+                                state.v4_lru.put(ip, ());
+                                let next_cur = if v >= v4_max { v4_min } else { v + 1 };
+                                state.v4_cursor = state.v4_cursor.max(next_cur);
+                            }
+                        }
+                        if let Some(saved_cur) = saved.v4_cursor.map(u32::from) {
+                            if saved_cur >= v4_min && saved_cur <= v4_max {
+                                state.v4_cursor = saved_cur;
                             }
                         }
                         if let Some(n6) = v6_net {
-                            for (h, ip) in saved.v6 {
+                            for (raw_h, ip) in saved.v6 {
+                                let h = raw_h.trim().trim_end_matches('.').to_ascii_lowercase();
+                                if h.is_empty() {
+                                    continue;
+                                }
                                 let v = u128::from(ip);
                                 if n6.contains(&ip) && v >= v6_min && v <= v6_max {
-                                    state.host_to_v6.insert(h.clone(), ip);
-                                    state.v6_to_host.insert(ip, h);
-                                    state.v6_cursor = state.v6_cursor.max(v.saturating_add(1));
+                                    if let Some(prev_ip) = state.host_to_v6.insert(h.clone(), ip) {
+                                        if prev_ip != ip {
+                                            state.v6_to_host.remove(&prev_ip);
+                                            state.v6_lru.pop(&prev_ip);
+                                        }
+                                    }
+                                    if let Some(prev_host) = state.v6_to_host.insert(ip, h.clone()) {
+                                        if prev_host != h
+                                            && state.host_to_v6.get(&prev_host) == Some(&ip)
+                                        {
+                                            state.host_to_v6.remove(&prev_host);
+                                        }
+                                    }
+                                    state.v6_lru.put(ip, ());
+                                    let next_cur = if v >= v6_max { v6_min } else { v + 1 };
+                                    state.v6_cursor = state.v6_cursor.max(next_cur);
+                                }
+                            }
+                            if let Some(saved_cur6) = saved.v6_cursor.map(u128::from) {
+                                if saved_cur6 >= v6_min && saved_cur6 <= v6_max {
+                                    state.v6_cursor = saved_cur6;
                                 }
                             }
                         }
@@ -131,9 +214,14 @@ impl FakeIpPool {
                 .filter(|s| !s.is_empty())
                 .collect(),
             geo,
-            state: RwLock::new(state),
+            rule_sets: RwLock::new(None),
+            state: Mutex::new(state),
             store_path,
         }
+    }
+
+    pub fn set_rule_sets(&self, rule_sets: Option<Arc<dyn RuleSetLookup>>) {
+        *self.rule_sets.write() = rule_sets;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -141,7 +229,7 @@ impl FakeIpPool {
     }
 
     pub fn len(&self) -> usize {
-        let st = self.state.read();
+        let st = self.state.lock();
         st.host_to_v4.len() + st.host_to_v6.len()
     }
 
@@ -151,7 +239,12 @@ impl FakeIpPool {
         }
         match ip {
             IpAddr::V4(v4) => self.v4_net.contains(&v4),
-            IpAddr::V6(v6) => self.v6_net.map(|n| n.contains(&v6)).unwrap_or(false),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return self.v4_net.contains(&v4);
+                }
+                self.v6_net.map(|n| n.contains(&v6)).unwrap_or(false)
+            }
         }
     }
 
@@ -180,7 +273,21 @@ impl FakeIpPool {
                 }
                 continue;
             }
-            if pat.starts_with("rule-set:") {
+            if let Some(rs) = pat.strip_prefix("rule-set:") {
+                if let Some(lookup) = self.rule_sets.read().as_ref() {
+                    let meta = Metadata::from_target(
+                        Network::Tcp,
+                        "FakeIP",
+                        None,
+                        TargetAddr::Domain(domain.to_string(), 0),
+                    );
+                    for part in rs.split(',') {
+                        let name = part.trim();
+                        if !name.is_empty() && lookup.matches_rule_set_pre_dns(name, &meta) == Some(true) {
+                            return true;
+                        }
+                    }
+                }
                 continue;
             }
             if wildcard_domain_match(pat, domain) {
@@ -192,46 +299,90 @@ impl FakeIpPool {
 
     pub fn allocate_v4(&self, domain: &str) -> Ipv4Addr {
         let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let mut st = self.state.write();
+        let mut st = self.state.lock();
         if let Some(&existing) = st.host_to_v4.get(&host) {
+            st.v4_lru.promote(&existing);
             return existing;
         }
-        if st.v4_cursor > st.v4_max || st.v4_cursor < st.v4_min {
-            st.v4_cursor = st.v4_min;
-        }
-        let ip = Ipv4Addr::from(st.v4_cursor);
-        st.v4_cursor = if st.v4_cursor >= st.v4_max {
-            st.v4_min
+        let ip = if st.v4_to_host.len() >= st.v4_cap {
+            if let Some((lru_ip, ())) = st.v4_lru.pop_lru() {
+                if let Some(old_host) = st.v4_to_host.remove(&lru_ip) {
+                    st.host_to_v4.remove(&old_host);
+                }
+                lru_ip
+            } else {
+                Ipv4Addr::from(st.v4_min)
+            }
         } else {
-            st.v4_cursor + 1
+            if st.v4_cursor > st.v4_max || st.v4_cursor < st.v4_min {
+                st.v4_cursor = st.v4_min;
+            }
+            let mut chosen = Ipv4Addr::from(st.v4_cursor);
+            for _ in 0..st.v4_cap {
+                let candidate = Ipv4Addr::from(st.v4_cursor);
+                st.v4_cursor = if st.v4_cursor >= st.v4_max {
+                    st.v4_min
+                } else {
+                    st.v4_cursor + 1
+                };
+                if !st.v4_to_host.contains_key(&candidate) {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            if let Some(old_host) = st.v4_to_host.remove(&chosen) {
+                st.host_to_v4.remove(&old_host);
+            }
+            chosen
         };
-        if let Some(old_host) = st.v4_to_host.insert(ip, host.clone()) {
-            st.host_to_v4.remove(&old_host);
-        }
+        st.v4_to_host.insert(ip, host.clone());
         st.host_to_v4.insert(host, ip);
+        st.v4_lru.put(ip, ());
         ip
     }
 
     pub fn allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         let _ = self.v6_net?;
         let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let mut st = self.state.write();
+        let mut st = self.state.lock();
         if let Some(&existing) = st.host_to_v6.get(&host) {
+            st.v6_lru.promote(&existing);
             return Some(existing);
         }
-        if st.v6_cursor > st.v6_max || st.v6_cursor < st.v6_min {
-            st.v6_cursor = st.v6_min;
-        }
-        let ip = Ipv6Addr::from(st.v6_cursor);
-        st.v6_cursor = if st.v6_cursor >= st.v6_max {
-            st.v6_min
+        let ip = if st.v6_to_host.len() >= st.v6_cap {
+            if let Some((lru_ip, ())) = st.v6_lru.pop_lru() {
+                if let Some(old_host) = st.v6_to_host.remove(&lru_ip) {
+                    st.host_to_v6.remove(&old_host);
+                }
+                lru_ip
+            } else {
+                Ipv6Addr::from(st.v6_min)
+            }
         } else {
-            st.v6_cursor + 1
+            if st.v6_cursor > st.v6_max || st.v6_cursor < st.v6_min {
+                st.v6_cursor = st.v6_min;
+            }
+            let mut chosen = Ipv6Addr::from(st.v6_cursor);
+            for _ in 0..st.v6_cap {
+                let candidate = Ipv6Addr::from(st.v6_cursor);
+                st.v6_cursor = if st.v6_cursor >= st.v6_max {
+                    st.v6_min
+                } else {
+                    st.v6_cursor + 1
+                };
+                if !st.v6_to_host.contains_key(&candidate) {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            if let Some(old_host) = st.v6_to_host.remove(&chosen) {
+                st.host_to_v6.remove(&old_host);
+            }
+            chosen
         };
-        if let Some(old_host) = st.v6_to_host.insert(ip, host.clone()) {
-            st.host_to_v6.remove(&old_host);
-        }
+        st.v6_to_host.insert(ip, host.clone());
         st.host_to_v6.insert(host, ip);
+        st.v6_lru.put(ip, ());
         Some(ip)
     }
 
@@ -239,19 +390,40 @@ impl FakeIpPool {
         if !self.enabled {
             return None;
         }
-        let st = self.state.read();
+        let mut st = self.state.lock();
         match ip {
-            IpAddr::V4(v4) => st.v4_to_host.get(&v4).cloned(),
-            IpAddr::V6(v6) => st.v6_to_host.get(&v6).cloned(),
+            IpAddr::V4(v4) => {
+                let host = st.v4_to_host.get(&v4).cloned();
+                if host.is_some() {
+                    st.v4_lru.promote(&v4);
+                }
+                host
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let host = st.v4_to_host.get(&v4).cloned();
+                    if host.is_some() {
+                        st.v4_lru.promote(&v4);
+                    }
+                    return host;
+                }
+                let host = st.v6_to_host.get(&v6).cloned();
+                if host.is_some() {
+                    st.v6_lru.promote(&v6);
+                }
+                host
+            }
         }
     }
 
     pub fn flush(&self) {
-        let mut st = self.state.write();
+        let mut st = self.state.lock();
         st.host_to_v4.clear();
         st.v4_to_host.clear();
+        st.v4_lru.clear();
         st.host_to_v6.clear();
         st.v6_to_host.clear();
+        st.v6_lru.clear();
         st.v4_cursor = st.v4_min;
         st.v6_cursor = st.v6_min;
         if let Some(ref path) = self.store_path {
@@ -267,26 +439,31 @@ impl FakeIpPool {
             return;
         };
         let doc = {
-            let st = self.state.read();
+            let st = self.state.lock();
+            // Serialize in LRU -> MRU order so reload restores exact recency ordering
+            let v4: Vec<(String, Ipv4Addr)> = st
+                .v4_lru
+                .iter()
+                .rev()
+                .filter_map(|(ip, _)| st.v4_to_host.get(ip).map(|h| (h.clone(), *ip)))
+                .collect();
+            let v6: Vec<(String, Ipv6Addr)> = st
+                .v6_lru
+                .iter()
+                .rev()
+                .filter_map(|(ip, _)| st.v6_to_host.get(ip).map(|h| (h.clone(), *ip)))
+                .collect();
             PersistedFakeIp {
-                v4: st.host_to_v4.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-                v6: st.host_to_v6.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+                v4,
+                v6,
+                v4_cursor: Some(Ipv4Addr::from(st.v4_cursor)),
+                v6_cursor: Some(Ipv6Addr::from(st.v6_cursor)),
             }
         };
         if let Ok(json) = serde_json::to_string(&doc) {
-            let _ = write_file_atomic(path, json.as_bytes());
+            let _ = write_bytes_atomic(path, json.as_bytes());
         }
     }
-}
-
-fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-    let _ = std::fs::rename(&tmp, path);
-    Ok(())
 }
 
 /// Supports standard rule domain wildcards:
@@ -300,10 +477,35 @@ pub fn wildcard_domain_match(pattern: &str, domain: &str) -> bool {
         return false;
     }
     if let Some(root) = p.strip_prefix("+.") {
-        return d == root || d.ends_with(&format!(".{root}"));
+        if root.is_empty() {
+            return false;
+        }
+        if !root.contains('*') && !root.contains('?') {
+            return d == root || d.ends_with(&format!(".{root}"));
+        }
+        let d_labels: Vec<&str> = d.split('.').collect();
+        let r_labels: Vec<&str> = root.split('.').collect();
+        if labels_wildcard_match(&r_labels, &d_labels) {
+            return true;
+        }
+        let mut sub_labels = Vec::with_capacity(r_labels.len() + 1);
+        sub_labels.push("**");
+        sub_labels.extend(r_labels);
+        return labels_wildcard_match(&sub_labels, &d_labels);
     }
     if let Some(root) = p.strip_prefix('.') {
-        return d.ends_with(&format!(".{root}"));
+        if root.is_empty() {
+            return false;
+        }
+        if !root.contains('*') && !root.contains('?') {
+            return d.ends_with(&format!(".{root}"));
+        }
+        let d_labels: Vec<&str> = d.split('.').collect();
+        let r_labels: Vec<&str> = root.split('.').collect();
+        let mut sub_labels = Vec::with_capacity(r_labels.len() + 1);
+        sub_labels.push("**");
+        sub_labels.extend(r_labels);
+        return labels_wildcard_match(&sub_labels, &d_labels);
     }
     if !p.contains('*') && !p.contains('?') {
         return p == d;

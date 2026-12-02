@@ -79,16 +79,57 @@ impl Drop for TunHandle {
             if let Some(sys) = self.system_tcp.take() {
                 sys.disable_and_stop();
             }
-            if let Some(rt) = self.reader_thread.take() {
-                let _ = rt.join();
-            }
             for wt in self.worker_tasks.drain(..) {
                 wt.abort();
             }
+            // Drop routes immediately so OS routing table recovers without waiting
             drop(self.route_guard.take());
-            drop(self.adapter.take());
+            let rt = self.reader_thread.take();
+            let adapter = self.adapter.take();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Never block a Tokio runtime worker thread with `JoinHandle::join()`.
+                if rt.is_some() || adapter.is_some() {
+                    let _ = std::thread::Builder::new()
+                        .name("fletch-tun-cleanup".to_string())
+                        .spawn(move || {
+                            if let Some(rt) = rt {
+                                let _ = rt.join();
+                            }
+                            drop(adapter);
+                        });
+                }
+            } else {
+                if let Some(rt) = rt {
+                    let _ = rt.join();
+                }
+                drop(adapter);
+            }
         }
     }
+}
+
+/// Derives a usable DNS server IP inside the TUN IPv4 subnet without landing on the subnet
+/// broadcast or network address (e.g. `198.18.0.1/30` -> `198.18.0.2`, `198.18.0.2/30` -> `198.18.0.1`).
+pub fn derive_tun_dns_ip(v4_net: Ipv4Net) -> Ipv4Addr {
+    let addr = v4_net.addr();
+    let addr_u32 = u32::from(addr);
+    if v4_net.prefix_len() >= 31 {
+        return Ipv4Addr::from(addr_u32 ^ 1);
+    }
+    let net = v4_net.network();
+    let bcast = v4_net.broadcast();
+    let is_usable = |ip: Ipv4Addr| ip != addr && ip != net && ip != bcast && v4_net.contains(&ip);
+    if let Some(p1) = addr_u32.checked_add(1).map(Ipv4Addr::from) {
+        if is_usable(p1) {
+            return p1;
+        }
+    }
+    if let Some(m1) = addr_u32.checked_sub(1).map(Ipv4Addr::from) {
+        if is_usable(m1) {
+            return m1;
+        }
+    }
+    Ipv4Addr::from(addr_u32 ^ 1)
 }
 
 /// Returns whether native OS kernel TCP NAT re-injection (`system_tcp`) should be enabled.
@@ -138,8 +179,8 @@ pub async fn start_tun(
         None
     };
 
-    // Derive default TUN DNS address (gateway + 1, e.g. 198.18.0.2)
-    let dns_ip = Ipv4Addr::from(u32::from(v4_net.addr()).saturating_add(1));
+    // Derive default TUN DNS address (never landing on subnet broadcast or network address)
+    let dns_ip = derive_tun_dns_ip(v4_net);
 
     let dll_path = wintun_ffi::ensure_extracted_wintun_dll(workdir)
         .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
@@ -164,7 +205,34 @@ pub async fn start_tun(
         &[dns_ip],
     )
     .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
+
+    // RAII startup rollback guard: if any subsequent step fails before `TunHandle` is returned,
+    // unregister the TUN interface and clear wakers so `tunnel` never keeps stale handles.
+    struct StartupRollback {
+        tunnel: Arc<Tunnel>,
+        armed: bool,
+    }
+    impl Drop for StartupRollback {
+        fn drop(&mut self) {
+            if self.armed {
+                self.tunnel.tun_active.store(false, Ordering::Relaxed);
+                self.tunnel.unregister_tun_interface();
+                self.tunnel.clear_tun_stack_wakers();
+            }
+        }
+    }
+
     tunnel.register_tun_interface(adapter.luid(), v6_net.is_some());
+    let mut rollback = StartupRollback {
+        tunnel: tunnel.clone(),
+        armed: true,
+    };
+
+    // Start the 4 MiB Wintun ring session BEFORE starting opt-in System TCP listener/firewall
+    // so a session failure never leaves System TCP tasks or firewall rules dangling.
+    let session = adapter
+        .start_session(0x0040_0000)
+        .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
 
     let want_system_tcp = should_use_system_tcp(&tun_cfg.stack);
     let mut system_tcp: Option<system_tcp::SystemTcpHandle> = None;
@@ -174,6 +242,9 @@ pub async fn start_tun(
         let nat_v4 = system_tcp::derive_nat_v4(v4_net);
         let v6_addrs = v6_net.map(|n6| (n6.addr(), system_tcp::derive_nat_v6(n6)));
         fw_rule_ok = win_route::ensure_system_tcp_firewall_rule(tun_v4, v6_net.map(|n| n.addr()));
+        if fw_rule_ok {
+            route_guard.mark_firewall_rule_installed();
+        }
         let hijack = stack::DnsHijackMatcher::from_config(&tun_cfg.dns_hijack);
         match system_tcp::SystemTcpHandle::start(
             tun_v4,
@@ -197,11 +268,6 @@ pub async fn start_tun(
             }
         }
     }
-
-    // 4 MiB Wintun ring buffer
-    let session = adapter
-        .start_session(0x0040_0000)
-        .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let num_shards = std::thread::available_parallelism()
@@ -374,15 +440,34 @@ pub async fn start_tun(
                             }
                             break;
                         }
-                        Err(_) => return,
+                        Err(err) => {
+                            crate::klog_error!(
+                                "[TUN] Wintun reader thread exited unexpectedly: {err:#}"
+                            );
+                            return;
+                        }
                     }
                 }
                 unsafe {
                     let _ = WaitForSingleObject(wait_handle, 50);
                 }
             }
-        })
-        .map_err(|e| anyhow!("TUN startup failed: unable to spawn Wintun reader thread: {e}"))?;
+        });
+    let reader_thread = match reader_thread {
+        Ok(rt) => rt,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            if let Some(sys) = system_tcp.take() {
+                sys.disable_and_stop();
+            }
+            for wt in worker_tasks.drain(..) {
+                wt.abort();
+            }
+            return Err(anyhow!(
+                "TUN startup failed: unable to spawn Wintun reader thread: {e}"
+            ));
+        }
+    };
 
     // Drop our local `session` handle so only `worker_tasks` and `reader_thread` own it;
     // when `TunHandle::close` joins both, `WintunEndSession` runs strictly before `WintunCloseAdapter`.
@@ -413,6 +498,7 @@ pub async fn start_tun(
         "smoltcp"
     };
 
+    rollback.armed = false;
     tunnel.set_tun_stack(effective_stack);
     tunnel.tun_active.store(true, Ordering::Relaxed);
     crate::flog_event!(

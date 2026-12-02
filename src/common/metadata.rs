@@ -59,7 +59,10 @@ impl TargetAddr {
             let close = rest
                 .find(']')
                 .ok_or_else(|| anyhow::anyhow!("invalid bracketed address: {raw}"))?;
-            let host = &rest[..close];
+            let host = rest[..close].trim();
+            if host.is_empty() {
+                bail!("empty host in bracketed address: {raw}");
+            }
             let port_str = rest[close + 1..]
                 .strip_prefix(':')
                 .ok_or_else(|| anyhow::anyhow!("missing port in {raw}"))?;
@@ -72,7 +75,13 @@ impl TargetAddr {
         let colon = s
             .rfind(':')
             .ok_or_else(|| anyhow::anyhow!("missing port in {raw}"))?;
-        let host = &s[..colon];
+        let host = s[..colon].trim();
+        if host.is_empty() {
+            bail!("empty host in {raw}");
+        }
+        if host.contains(':') {
+            bail!("unbracketed IPv6 address must be enclosed in brackets: {raw}");
+        }
         let port: u16 = s[colon + 1..].parse()?;
         if let Ok(ip) = host.parse::<IpAddr>() {
             Ok(Self::Ip(SocketAddr::new(ip, port)))
@@ -127,10 +136,16 @@ impl TargetAddr {
                     bail!("truncated SOCKS5 domain len");
                 }
                 let len = data[1] as usize;
+                if len == 0 {
+                    bail!("empty SOCKS5 domain");
+                }
                 if data.len() < 2 + len + 2 {
                     bail!("truncated SOCKS5 domain payload");
                 }
                 let host = String::from_utf8(data[2..2 + len].to_vec())?;
+                if host.trim().is_empty() {
+                    bail!("empty SOCKS5 domain");
+                }
                 let port = u16::from_be_bytes([data[2 + len], data[2 + len + 1]]);
                 Ok((Self::Domain(host, port), 2 + len + 2))
             }
@@ -159,10 +174,17 @@ impl TargetAddr {
             }
             0x03 => {
                 let len = r.read_u8().await? as usize;
-                let mut host = vec![0u8; len];
-                r.read_exact(&mut host).await?;
+                if len == 0 {
+                    bail!("empty SOCKS5 domain");
+                }
+                let mut host_bytes = vec![0u8; len];
+                r.read_exact(&mut host_bytes).await?;
+                let host = String::from_utf8(host_bytes)?;
+                if host.trim().is_empty() {
+                    bail!("empty SOCKS5 domain");
+                }
                 let port = r.read_u16().await?;
-                Ok(Self::Domain(String::from_utf8(host)?, port))
+                Ok(Self::Domain(host, port))
             }
             0x04 => {
                 let mut ip = [0u8; 16];
@@ -239,10 +261,16 @@ impl TargetAddr {
                     bail!("truncated TUIC domain len");
                 }
                 let len = data[1] as usize;
+                if len == 0 {
+                    bail!("empty TUIC domain");
+                }
                 if data.len() < 2 + len + 2 {
                     bail!("truncated TUIC domain payload");
                 }
                 let host = String::from_utf8(data[2..2 + len].to_vec())?;
+                if host.trim().is_empty() {
+                    bail!("empty TUIC domain");
+                }
                 let port = u16::from_be_bytes([data[2 + len], data[2 + len + 1]]);
                 Ok((Some(Self::Domain(host, port)), 2 + len + 2))
             }

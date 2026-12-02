@@ -531,15 +531,18 @@ fn tun_defaults_to_userspace_stack_and_drops_loopback_and_nat_peer_packets() {
 #[tokio::test]
 async fn sharded_smoltcp_tcp_and_dedicated_udp_worker_roundtrip_and_packet_pool() {
     use fletch::inbound::tun::stack::{
-        choose_tcp_buf_sizes, classify_tun_packet, run_tcp_shard, run_udp_worker, PacketPool,
-        TunPacketRoute, TunTxSink,
+        choose_tcp_buf_sizes, choose_tcp_buf_sizes_for_mtu, classify_tun_packet, run_tcp_shard,
+        run_udp_worker, PacketPool, TunPacketRoute, TunTxSink,
     };
 
-    // 1. Verify adaptive buffer sizing tiers
-    assert_eq!(choose_tcp_buf_sizes(0), (512 * 1024, 512 * 1024));
-    assert_eq!(choose_tcp_buf_sizes(31), (512 * 1024, 512 * 1024));
-    assert_eq!(choose_tcp_buf_sizes(64), (128 * 1024, 128 * 1024));
-    assert_eq!(choose_tcp_buf_sizes(200), (32 * 1024, 64 * 1024));
+    // 1. Verify MTU-aware asymmetric adaptive buffer sizing tiers
+    assert_eq!(choose_tcp_buf_sizes(0), (256 * 1024, 128 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(7), (256 * 1024, 128 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(16), (128 * 1024, 64 * 1024));
+    assert_eq!(choose_tcp_buf_sizes(64), (64 * 1024, 64 * 1024));
+    assert_eq!(choose_tcp_buf_sizes_for_mtu(0, 9000), (512 * 1024, 256 * 1024));
+    assert_eq!(choose_tcp_buf_sizes_for_mtu(16, 9000), (256 * 1024, 128 * 1024));
+    assert_eq!(choose_tcp_buf_sizes_for_mtu(64, 9000), (128 * 1024, 64 * 1024));
 
     // 2. Verify PacketPool bounded batch recycling
     let pool = PacketPool::new(4);
@@ -1591,9 +1594,13 @@ rules:
                         let addr_and_payload = &body[11 + pad_len..];
 
                         // Build SS-2022 server UDP response packet
+                        let now_ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
                         let mut rbody = BytesMut::new();
                         rbody.put_u8(0x01);
-                        rbody.put_u64(0);
+                        rbody.put_u64(now_ts);
                         rbody.put_slice(&cli_sid);
                         rbody.put_u16(0); // pad_len = 0
                         rbody.put_slice(addr_and_payload);
@@ -2335,4 +2342,345 @@ rules:
 
     handle.disable_and_stop();
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn half_close_idle_timeout_reclaims_zombie_but_preserves_active_stream() {
+    use fletch::common::stream::relay_bidirectional_with_half_close_timeout;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let idle_timeout = Duration::from_millis(120);
+
+    // Case A: Client sends FIN (half-close) and remote never writes or closes -> reclaimed promptly
+    {
+        let (mut client_app, client_relay) = tokio::io::duplex(4096);
+        let (remote_relay, mut remote_peer) = tokio::io::duplex(4096);
+        let cancel = CancellationToken::new();
+
+        let relay_task = tokio::spawn(relay_bidirectional_with_half_close_timeout(
+            client_relay,
+            remote_relay,
+            cancel,
+            idle_timeout,
+        ));
+
+        client_app.write_all(b"hello").await.unwrap();
+        client_app.shutdown().await.unwrap();
+
+        let mut got = [0u8; 5];
+        remote_peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(Duration::from_millis(800), relay_task)
+            .await
+            .expect("zombie half-close relay must not hang")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, (5, 0));
+        assert!(
+            start.elapsed() >= Duration::from_millis(80),
+            "must wait for idle timeout before closing half-closed relay"
+        );
+        // Keep remote_peer alive past the relay timeout to verify the timeout itself ended the relay
+        drop(remote_peer);
+    }
+
+    // Case B: Client sends FIN (half-close), remote actively streams chunks spaced 60ms apart
+    // over 300ms (> 2x idle_timeout) -> all bytes delivered intact without premature cutoff.
+    {
+        let (mut client_app, client_relay) = tokio::io::duplex(4096);
+        let (remote_relay, mut remote_peer) = tokio::io::duplex(4096);
+        let cancel = CancellationToken::new();
+
+        let relay_task = tokio::spawn(relay_bidirectional_with_half_close_timeout(
+            client_relay,
+            remote_relay,
+            cancel,
+            idle_timeout,
+        ));
+
+        let sender = tokio::spawn(async move {
+            let mut req = [0u8; 3];
+            remote_peer.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"get");
+            for i in 0u8..5 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let chunk = [b'a' + i; 16];
+                remote_peer.write_all(&chunk).await.unwrap();
+            }
+            remote_peer.shutdown().await.unwrap();
+        });
+
+        client_app.write_all(b"get").await.unwrap();
+        client_app.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client_app.read_to_end(&mut received))
+            .await
+            .expect("active post-FIN download must finish")
+            .unwrap();
+        sender.await.unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(1), relay_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.len(), 80);
+        assert_eq!(res, (3, 80));
+    }
+}
+
+#[test]
+fn audit_regressions_tun_dns_hijack_packet_validation_and_sniffer() {
+    use fletch::inbound::tun::derive_tun_dns_ip;
+    use fletch::inbound::tun::stack::{classify_tun_packet, DnsHijackMatcher, TunPacketRoute};
+    use fletch::sniffer::{sniff_http_host, sniff_quic_sni, sniff_tls_sni};
+    use ipnet::Ipv4Net;
+
+    // 1. derive_tun_dns_ip on /30, /31, /32
+    assert_eq!(
+        derive_tun_dns_ip("198.18.0.1/30".parse::<Ipv4Net>().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 2)
+    );
+    assert_eq!(
+        derive_tun_dns_ip("198.18.0.2/30".parse::<Ipv4Net>().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 1)
+    );
+    assert_eq!(
+        derive_tun_dns_ip("198.18.0.0/31".parse::<Ipv4Net>().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 1)
+    );
+    assert_eq!(
+        derive_tun_dns_ip("198.18.0.1/31".parse::<Ipv4Net>().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 0)
+    );
+    assert_eq!(
+        derive_tun_dns_ip("198.18.0.1/32".parse::<Ipv4Net>().unwrap()),
+        Ipv4Addr::new(198, 18, 0, 0)
+    );
+
+    // 2. DnsHijackMatcher: scheme-less any:53 matches both UDP & TCP, [::]:5353, invalid host rejected
+    let matcher = DnsHijackMatcher::from_config(&[
+        "any:53".to_string(),
+        "[::]:5353".to_string(),
+        "not-a-valid-ip:53".to_string(),
+        "tcp://1.1.1.1:5354".to_string(),
+        "udp://2.2.2.2:5355".to_string(),
+    ]);
+    assert!(matcher.matches_udp("8.8.8.8:53".parse().unwrap()));
+    assert!(matcher.matches_tcp("8.8.8.8:53".parse().unwrap()));
+    assert!(matcher.matches_udp("[2001:db8::1]:5353".parse().unwrap()));
+    assert!(matcher.matches_tcp("[2001:db8::1]:5353".parse().unwrap()));
+    assert!(!matcher.matches_udp("8.8.8.8:5359".parse().unwrap()));
+    assert!(matcher.matches_tcp("1.1.1.1:5354".parse().unwrap()));
+    assert!(!matcher.matches_udp("1.1.1.1:5354".parse().unwrap()));
+    assert!(matcher.matches_udp("2.2.2.2:5355".parse().unwrap()));
+    assert!(!matcher.matches_tcp("2.2.2.2:5355".parse().unwrap()));
+
+    // 3. smoltcp classify_tun_packet & parse_ip_packet dropping truncated/fragmented/loopback/broadcast
+    let make_ipv4_tcp = |src: [u8; 4], dst: [u8; 4], total_len: u16, frag_off: u16| {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&total_len.to_be_bytes());
+        p[6..8].copy_from_slice(&frag_off.to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&443u16.to_be_bytes());
+        p[32] = 5 << 4;
+        p[33] = 0x02;
+        p
+    };
+    // Truncated IPv4 total_len > actual buffer len
+    let trunc = make_ipv4_tcp([198, 18, 0, 1], [1, 1, 1, 1], 100, 0);
+    assert!(parse_ip_packet(&trunc).is_none());
+    assert_eq!(classify_tun_packet(&trunc, 4), TunPacketRoute::Drop);
+
+    // Fragmented IPv4 (MF bit 0x2000 or non-zero offset)
+    let frag_mf = make_ipv4_tcp([198, 18, 0, 1], [1, 1, 1, 1], 40, 0x2000);
+    assert!(parse_ip_packet(&frag_mf).is_none());
+    assert_eq!(classify_tun_packet(&frag_mf, 4), TunPacketRoute::Drop);
+    let frag_off = make_ipv4_tcp([198, 18, 0, 1], [1, 1, 1, 1], 40, 0x0001);
+    assert!(parse_ip_packet(&frag_off).is_none());
+
+    // Loopback source & broadcast destination dropped
+    let loopback_src = make_ipv4_tcp([127, 0, 0, 1], [1, 1, 1, 1], 40, 0);
+    assert_eq!(classify_tun_packet(&loopback_src, 4), TunPacketRoute::Drop);
+    let broadcast_dst = make_ipv4_tcp([198, 18, 0, 1], [255, 255, 255, 255], 40, 0);
+    assert_eq!(classify_tun_packet(&broadcast_dst, 4), TunPacketRoute::Drop);
+
+    // 4. Sniffer: multi-record >2048B TLS ClientHello SNI
+    let build_large_client_hello = |sni: &str| -> Vec<u8> {
+        let mut exts = Vec::new();
+        // Huge padding extension (2200 bytes) BEFORE SNI so SNI sits past 2048B!
+        exts.extend_from_slice(&21u16.to_be_bytes()); // padding extension type
+        exts.extend_from_slice(&2200u16.to_be_bytes());
+        exts.resize(exts.len() + 2200, 0u8);
+        // SNI extension (type 0)
+        let sni_b = sni.as_bytes();
+        let entry_len = 1 + 2 + sni_b.len();
+        let list_len = entry_len;
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
+        exts.extend_from_slice(&(list_len as u16).to_be_bytes());
+        exts.push(0x00); // host_name
+        exts.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
+        exts.extend_from_slice(sni_b);
+
+        let mut ch_body = Vec::new();
+        ch_body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        ch_body.extend_from_slice(&[0u8; 32]); // random
+        ch_body.push(0); // session_id len
+        ch_body.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
+        ch_body.extend_from_slice(&[0x13, 0x01]);
+        ch_body.push(1); // compression len
+        ch_body.push(0);
+        ch_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        ch_body.extend_from_slice(&exts);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let blen = ch_body.len();
+        hs.push(((blen >> 16) & 0xff) as u8);
+        hs.push(((blen >> 8) & 0xff) as u8);
+        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&ch_body);
+        hs
+    };
+    let hs = build_large_client_hello("pq-large.example.com");
+    assert!(hs.len() > 2200);
+    // Split handshake across TWO TLS records (1024B + rest)
+    let mut tls_records = Vec::new();
+    for chunk in hs.chunks(1024) {
+        tls_records.push(0x16);
+        tls_records.extend_from_slice(&[0x03, 0x01]);
+        tls_records.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        tls_records.extend_from_slice(chunk);
+    }
+    assert_eq!(
+        sniff_tls_sni(&tls_records).as_deref(),
+        Some("pq-large.example.com")
+    );
+
+    // 5. Sniffer: QUIC v1 Initial packet with ACK frame (0x02) BEFORE CRYPTO frame (0x06)
+    {
+        use aes::cipher::BlockEncrypt;
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+
+        let dcid = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let v1_salt: [u8; 20] = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ];
+        let hk_init = Hkdf::<Sha256>::new(Some(&v1_salt), &dcid);
+        let mut initial_secret = [0u8; 32];
+        // Standard RFC 9001 HKDF-Expand-Label
+        let hkdf_expand_label = |prk: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]| {
+            let mut info = Vec::new();
+            info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+            info.push((6 + label.len()) as u8);
+            info.extend_from_slice(b"tls13 ");
+            info.extend_from_slice(label);
+            info.push(0);
+            prk.expand(&info, out).unwrap();
+        };
+        hkdf_expand_label(&hk_init, b"client in", &mut initial_secret);
+        let client_hk = Hkdf::<Sha256>::from_prk(&initial_secret).unwrap();
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 16];
+        hkdf_expand_label(&client_hk, b"quic key", &mut key);
+        hkdf_expand_label(&client_hk, b"quic iv", &mut iv);
+        hkdf_expand_label(&client_hk, b"quic hp", &mut hp);
+
+        // Minimal ClientHello inside CRYPTO frame, preceded by ACK frame (0x02) + PADDING (0x00)
+        let small_ch = {
+            let sni_b = b"quic-ack.example.com";
+            let mut exts = Vec::new();
+            exts.extend_from_slice(&0u16.to_be_bytes());
+            exts.extend_from_slice(&((5 + sni_b.len()) as u16).to_be_bytes());
+            exts.extend_from_slice(&((3 + sni_b.len()) as u16).to_be_bytes());
+            exts.push(0);
+            exts.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
+            exts.extend_from_slice(sni_b);
+            let mut body = vec![0x03, 0x03];
+            body.extend_from_slice(&[0u8; 32]);
+            body.push(0);
+            body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+            let mut hs = vec![0x01, 0, (body.len() >> 8) as u8, (body.len() & 0xff) as u8];
+            hs.extend_from_slice(&body);
+            hs
+        };
+        let mut frames = Vec::new();
+        // ACK frame (0x02): largest_acked=5, ack_delay=1, ack_range_count=0, first_ack_range=2
+        frames.extend_from_slice(&[0x02, 0x05, 0x01, 0x00, 0x02]);
+        // PADDING
+        frames.push(0x00);
+        // CRYPTO frame (0x06): offset=0, len=varint(small_ch.len()), data
+        frames.push(0x06);
+        frames.push(0x00);
+        assert!(small_ch.len() < 16384);
+        let clen = (small_ch.len() as u16) | 0x4000;
+        frames.extend_from_slice(&clen.to_be_bytes());
+        frames.extend_from_slice(&small_ch);
+        while frames.len() < 1200 {
+            frames.push(0x00);
+        }
+
+        let pn: u32 = 1;
+        let pn_bytes = [0x01u8]; // 1-byte packet number (pn_len = 1 -> low 2 bits = 0)
+        let first_byte: u8 = 0xc0; // Long header, Initial (0), 1B PN
+        let mut hdr = Vec::new();
+        hdr.push(first_byte);
+        hdr.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // QUIC v1
+        hdr.push(dcid.len() as u8);
+        hdr.extend_from_slice(&dcid);
+        hdr.push(0); // SCID len
+        hdr.push(0); // Token len
+        let payload_total = pn_bytes.len() + frames.len() + 16;
+        hdr.extend_from_slice(&(((payload_total as u16) | 0x4000).to_be_bytes()));
+        let pn_offset = hdr.len();
+        hdr.extend_from_slice(&pn_bytes);
+
+        let mut nonce = iv;
+        nonce[11] ^= pn as u8;
+        let aead = Aes128Gcm::new_from_slice(&key).unwrap();
+        let ct = aead
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                aes_gcm::aead::Payload {
+                    msg: &frames,
+                    aad: &hdr,
+                },
+            )
+            .unwrap();
+        let mut pkt = hdr;
+        pkt.extend_from_slice(&ct);
+
+        // Apply RFC 9001 header protection
+        let sample_off = pn_offset + 4;
+        let mut mask = aes::Block::clone_from_slice(&pkt[sample_off..sample_off + 16]);
+        Aes128::new_from_slice(&hp).unwrap().encrypt_block(&mut mask);
+        pkt[0] ^= mask[0] & 0x0f;
+        pkt[pn_offset] ^= mask[1];
+
+        assert_eq!(sniff_quic_sni(&pkt).as_deref(), Some("quic-ack.example.com"));
+    }
+
+    // 6. Sniffer: HTTP `Host:` inside POST body must be ignored (only headers scanned)
+    let post_with_body_host =
+        b"POST /upload HTTP/1.1\r\nContent-Length: 24\r\n\r\nHost: evil.spoofed.test\r\n";
+    assert_eq!(sniff_http_host(post_with_body_host), None);
+    let get_with_real_host =
+        b"GET / HTTP/1.1\r\nHost: real.example.com:8080\r\n\r\nHost: ignored.body.test\r\n";
+    assert_eq!(
+        sniff_http_host(get_with_real_host).as_deref(),
+        Some("real.example.com")
+    );
 }

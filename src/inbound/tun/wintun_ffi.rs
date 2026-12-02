@@ -11,7 +11,7 @@ use std::ffi::c_void;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, OnceLock};
 #[cfg(windows)]
@@ -69,10 +69,18 @@ pub fn compute_deterministic_wintun_win_guid(device_name: &str) -> WinGuid {
 }
 
 /// Ensures `{workdir}/wintun.dll` exists and matches the embedded DLL's SHA-256 hash.
+/// Returns a lexically normalized absolute path suitable for `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)`.
 pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<std::path::PathBuf> {
-    std::fs::create_dir_all(workdir)
-        .with_context(|| format!("failed to create workdir {}", workdir.display()))?;
-    let dst = workdir.join("wintun.dll");
+    if !cfg!(target_arch = "x86_64") {
+        bail!(
+            "embedded wintun_amd64.dll is only supported on x86_64 Windows (current arch: {})",
+            std::env::consts::ARCH
+        );
+    }
+    let abs_workdir = crate::common::absolutize_path(workdir);
+    std::fs::create_dir_all(&abs_workdir)
+        .with_context(|| format!("failed to create workdir {}", abs_workdir.display()))?;
+    let dst = abs_workdir.join("wintun.dll");
     let expected_hash = Sha256::digest(EMBEDDED_WINTUN_AMD64_DLL);
 
     let needs_write = match std::fs::read(&dst) {
@@ -81,14 +89,17 @@ pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<std::path::PathBuf>
     };
 
     if needs_write {
-        let tmp = workdir.join(format!("wintun.dll.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, EMBEDDED_WINTUN_AMD64_DLL)
-            .with_context(|| format!("failed to write temporary wintun.dll at {}", tmp.display()))?;
-        if let Err(err) = std::fs::rename(&tmp, &dst) {
-            // If existing wintun.dll is loaded/locked by another instance, keep existing if readable
-            let _ = std::fs::remove_file(&tmp);
-            if !dst.exists() {
-                return Err(err).context("failed to install wintun.dll");
+        if let Err(err) = crate::common::write_bytes_atomic(&dst, EMBEDDED_WINTUN_AMD64_DLL) {
+            // If another instance holds wintun.dll locked, ONLY allow reusing it if its
+            // SHA-256 digest strictly matches the embedded DLL — never load an untrusted/corrupt DLL.
+            let verified_existing = std::fs::read(&dst)
+                .map(|existing| Sha256::digest(&existing) == expected_hash)
+                .unwrap_or(false);
+            if !verified_existing {
+                return Err(err).context(format!(
+                    "failed to install verified wintun.dll at {} (existing file missing or SHA-256 mismatch)",
+                    dst.display()
+                ));
             }
         }
     }
@@ -97,6 +108,10 @@ pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<std::path::PathBuf>
 
 #[cfg(windows)]
 static LAST_WINTUN_LOG: Mutex<String> = Mutex::new(String::new());
+#[cfg(windows)]
+static ACTIVE_WINTUN_LIBS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static LAST_TX_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 unsafe extern "system" fn wintun_logger_cb(level: i32, _timestamp: u64, message: *const u16) {
@@ -194,7 +209,8 @@ unsafe impl Sync for WintunLibrary {}
 #[cfg(windows)]
 impl WintunLibrary {
     pub fn load(dll_path: &Path) -> Result<Arc<Self>> {
-        let wide: Vec<u16> = dll_path
+        let abs_path = crate::common::absolutize_path(dll_path);
+        let wide: Vec<u16> = abs_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
@@ -210,7 +226,7 @@ impl WintunLibrary {
             let err = unsafe { GetLastError() };
             bail!(
                 "LoadLibraryExW({}) failed with Win32 error 0x{err:08X}",
-                dll_path.display()
+                abs_path.display()
             );
         }
 
@@ -218,7 +234,9 @@ impl WintunLibrary {
             ($name:literal, $ty:ty) => {{
                 let ptr = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
                 match ptr {
-                    Some(f) => unsafe { std::mem::transmute::<_, $ty>(f) },
+                    Some(f) => unsafe {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f)
+                    },
                     None => {
                         unsafe { FreeLibrary(module) };
                         bail!("wintun.dll missing symbol {}", $name);
@@ -227,9 +245,25 @@ impl WintunLibrary {
             }};
         }
 
+        let create_adapter = load_sym!("WintunCreateAdapter", FnWintunCreateAdapter);
+        let open_adapter = load_sym!("WintunOpenAdapter", FnWintunOpenAdapter);
+        let close_adapter = load_sym!("WintunCloseAdapter", FnWintunCloseAdapter);
+        let get_adapter_luid = load_sym!("WintunGetAdapterLUID", FnWintunGetAdapterLuid);
+        let start_session = load_sym!("WintunStartSession", FnWintunStartSession);
+        let end_session = load_sym!("WintunEndSession", FnWintunEndSession);
+        let get_read_wait_event = load_sym!("WintunGetReadWaitEvent", FnWintunGetReadWaitEvent);
+        let receive_packet = load_sym!("WintunReceivePacket", FnWintunReceivePacket);
+        let release_receive_packet =
+            load_sym!("WintunReleaseReceivePacket", FnWintunReleaseReceivePacket);
+        let allocate_send_packet = load_sym!("WintunAllocateSendPacket", FnWintunAllocateSendPacket);
+        let send_packet = load_sym!("WintunSendPacket", FnWintunSendPacket);
+
         let set_logger: Option<FnWintunSetLogger> =
-            unsafe { GetProcAddress(module, b"WintunSetLogger\0".as_ptr()) }
-                .map(|f| unsafe { std::mem::transmute::<_, FnWintunSetLogger>(f) });
+            unsafe { GetProcAddress(module, b"WintunSetLogger\0".as_ptr()) }.map(|f| unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FnWintunSetLogger>(f)
+            });
+
+        ACTIVE_WINTUN_LIBS.fetch_add(1, Ordering::AcqRel);
         if let Some(f) = set_logger {
             unsafe { f(Some(wintun_logger_cb)) };
         }
@@ -237,20 +271,17 @@ impl WintunLibrary {
         Ok(Arc::new(Self {
             module,
             set_logger,
-            create_adapter: load_sym!("WintunCreateAdapter", FnWintunCreateAdapter),
-            open_adapter: load_sym!("WintunOpenAdapter", FnWintunOpenAdapter),
-            close_adapter: load_sym!("WintunCloseAdapter", FnWintunCloseAdapter),
-            get_adapter_luid: load_sym!("WintunGetAdapterLUID", FnWintunGetAdapterLuid),
-            start_session: load_sym!("WintunStartSession", FnWintunStartSession),
-            end_session: load_sym!("WintunEndSession", FnWintunEndSession),
-            get_read_wait_event: load_sym!("WintunGetReadWaitEvent", FnWintunGetReadWaitEvent),
-            receive_packet: load_sym!("WintunReceivePacket", FnWintunReceivePacket),
-            release_receive_packet: load_sym!(
-                "WintunReleaseReceivePacket",
-                FnWintunReleaseReceivePacket
-            ),
-            allocate_send_packet: load_sym!("WintunAllocateSendPacket", FnWintunAllocateSendPacket),
-            send_packet: load_sym!("WintunSendPacket", FnWintunSendPacket),
+            create_adapter,
+            open_adapter,
+            close_adapter,
+            get_adapter_luid,
+            start_session,
+            end_session,
+            get_read_wait_event,
+            receive_packet,
+            release_receive_packet,
+            allocate_send_packet,
+            send_packet,
         }))
     }
 
@@ -339,8 +370,11 @@ impl WintunLibrary {
 #[cfg(windows)]
 impl Drop for WintunLibrary {
     fn drop(&mut self) {
-        if let Some(f) = self.set_logger {
-            unsafe { f(None) };
+        let prev = ACTIVE_WINTUN_LIBS.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if let Some(f) = self.set_logger {
+                unsafe { f(None) };
+            }
         }
         if !self.module.is_null() {
             unsafe {
@@ -556,6 +590,20 @@ impl WintunSession {
                 let r = f(slice);
                 unsafe { (self.adapter.lib.send_packet)(self.handle, ptr) };
                 return r;
+            }
+            let err = unsafe { GetLastError() };
+            if err != 111 {
+                let now_ms = mono_millis_now();
+                let prev_ms = LAST_TX_ERR_LOG_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev_ms) >= 5_000
+                    && LAST_TX_ERR_LOG_MS
+                        .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    crate::klog_warn!(
+                        "[TUN] WintunAllocateSendPacket(len={len}) failed with Win32 error 0x{err:08X}"
+                    );
+                }
             }
         }
         // Ring temporarily full (ERROR_BUFFER_OVERFLOW) or invalid length: serialize into scratch & drop cleanly

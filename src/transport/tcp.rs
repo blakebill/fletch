@@ -5,6 +5,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok()
+}
+
 pub async fn dial_proxy_tcp(
     dns: &DnsResolver,
     host: &str,
@@ -12,7 +20,7 @@ pub async fn dial_proxy_tcp(
     concurrent: bool,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let ips = if let Ok(ip) = host.trim().parse::<IpAddr>() {
+    let ips = if let Some(ip) = parse_ip_literal(host) {
         vec![ip]
     } else {
         dns.resolve_proxy_server(host).await?
@@ -30,7 +38,7 @@ pub async fn dial_direct_tcp(
 ) -> Result<TcpStream> {
     let ips = if let Some(ip) = dst_ip {
         vec![ip]
-    } else if let Ok(ip) = host.trim().parse::<IpAddr>() {
+    } else if let Some(ip) = parse_ip_literal(host) {
         vec![ip]
     } else {
         dns.resolve_direct(host).await?
@@ -58,13 +66,16 @@ pub async fn dial_ips_tcp(
         return Err(last_err);
     }
 
-    let futs: Vec<_> = ips
-        .iter()
-        .take(4)
-        .map(|&ip| Box::pin(dial_physical_tcp(SocketAddr::new(ip, port), timeout)))
-        .collect();
-    match select_ok(futs).await {
-        Ok((stream, _)) => Ok(stream),
-        Err(e) => Err(e),
+    let mut last_err = anyhow!("tcp dial failed");
+    for batch in ips.chunks(4) {
+        let futs: Vec<_> = batch
+            .iter()
+            .map(|&ip| Box::pin(dial_physical_tcp(SocketAddr::new(ip, port), timeout)))
+            .collect();
+        match select_ok(futs).await {
+            Ok((stream, _)) => return Ok(stream),
+            Err(e) => last_err = e,
+        }
     }
+    Err(last_err)
 }

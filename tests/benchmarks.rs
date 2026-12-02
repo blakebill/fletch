@@ -221,9 +221,13 @@ async fn quantitative_performance_and_memory_benchmark() {
         rmat.extend_from_slice(&rsalt);
         let rsub = blake3::derive_key("shadowsocks 2022 session subkey", &rmat);
         let enc = Aes128Gcm::new_from_slice(&rsub[..16]).unwrap();
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let mut rfixed = BytesMut::new();
         rfixed.put_u8(0x01);
-        rfixed.put_u64(0);
+        rfixed.put_u64(now_ts);
         rfixed.put_slice(&salt);
         rfixed.put_u16(2);
         let ef = enc.encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref()).unwrap();

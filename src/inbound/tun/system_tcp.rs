@@ -194,7 +194,12 @@ impl NatInner {
 
             if replace_dead {
                 self.by_tuple.remove(&key);
-                self.by_port.remove(&old_port);
+                // Keep `old_port` in `by_port` until `CLOSED_GRACE_DURATION` GC expires it so any
+                // in-flight FIN-ACK/RST from Windows `tcpip.sys` on the closing old socket is still
+                // reverse-NAT'd cleanly and `old_port` is not immediately recycled.
+                if let Some(old_sess) = self.by_port.get_mut(&old_port) {
+                    old_sess.closed_at.get_or_insert(now);
+                }
             } else if let Some(sess) = self.by_port.get_mut(&old_port) {
                 sess.last_active = now;
                 if rst {
@@ -1031,6 +1036,7 @@ fn spawn_accept_loop(
 
             let nat_c = nat.clone();
             let tun_c = tunnel.clone();
+            let cancel_c = cancel.clone();
             let is_tcp_dns = hijack.matches_tcp(orig_dst);
             tokio::spawn(async move {
                 let _guard = NatSessionGuard {
@@ -1040,7 +1046,7 @@ fn spawn_accept_loop(
                     gen,
                 };
                 if is_tcp_dns {
-                    let _ = handle_tcp_dns_hijack(stream, tun_c).await;
+                    let _ = handle_tcp_dns_hijack(stream, tun_c, cancel_c).await;
                 } else {
                     let meta = Metadata::from_target(
                         Network::Tcp,

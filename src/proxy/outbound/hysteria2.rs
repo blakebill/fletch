@@ -13,7 +13,7 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig, UdpPoller};
 use quinn_proto::congestion::{BbrConfig, Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -184,23 +184,71 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        match self.inner.poll_recv(cx, bufs, meta) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(count)) => {
-                for i in 0..count {
-                    let len = meta[i].len;
-                    if let Some(plain) = Self::deobfuscate(&self.password, &bufs[i][..len]) {
-                        let plen = plain.len().min(bufs[i].len());
-                        bufs[i][..plen].copy_from_slice(&plain[..plen]);
-                        meta[i].len = plen;
-                        meta[i].stride = plen;
-                    } else {
-                        meta[i].len = 0;
-                        meta[i].stride = 0;
+        loop {
+            match self.inner.poll_recv(cx, bufs, meta) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(count)) => {
+                    let mut write_idx = 0usize;
+                    for i in 0..count {
+                        let len = meta[i].len;
+                        let stride = meta[i].stride;
+                        if stride > 0 && stride < len {
+                            // GRO coalesced UDP datagrams: deobfuscate each segment independently.
+                            let mut repacked = Vec::with_capacity(len);
+                            let mut seg_stride = 0usize;
+                            let mut valid = true;
+                            let total_segs = (len + stride - 1) / stride;
+                            for (seg_idx, seg) in bufs[i][..len].chunks(stride).enumerate() {
+                                let Some(plain) = Self::deobfuscate(&self.password, seg) else {
+                                    valid = false;
+                                    break;
+                                };
+                                if plain.is_empty() {
+                                    valid = false;
+                                    break;
+                                }
+                                if seg_idx == 0 {
+                                    seg_stride = plain.len();
+                                } else if seg_idx + 1 < total_segs && plain.len() != seg_stride {
+                                    valid = false;
+                                    break;
+                                } else if plain.len() > seg_stride {
+                                    valid = false;
+                                    break;
+                                }
+                                repacked.extend_from_slice(&plain);
+                            }
+                            if valid && !repacked.is_empty() && repacked.len() <= bufs[write_idx].len() {
+                                let total_len = repacked.len();
+                                bufs[write_idx][..total_len].copy_from_slice(&repacked);
+                                let mut m = meta[i];
+                                m.len = total_len;
+                                m.stride = seg_stride.min(total_len).max(1);
+                                meta[write_idx] = m;
+                                write_idx += 1;
+                            }
+                        } else if let Some(plain) =
+                            Self::deobfuscate(&self.password, &bufs[i][..len])
+                        {
+                            let plen = plain.len().min(bufs[write_idx].len());
+                            if plen > 0 {
+                                bufs[write_idx][..plen].copy_from_slice(&plain[..plen]);
+                                let mut m = meta[i];
+                                m.len = plen;
+                                m.stride = plen;
+                                meta[write_idx] = m;
+                                write_idx += 1;
+                            }
+                        }
+                    }
+                    if write_idx > 0 {
+                        return Poll::Ready(Ok(write_idx));
+                    }
+                    if count == 0 {
+                        return Poll::Pending;
                     }
                 }
-                Poll::Ready(Ok(count))
             }
         }
     }
@@ -285,7 +333,17 @@ fn put_qpack_literal_field(name: &str, value: &str, out: &mut BytesMut) {
 }
 
 fn encode_hy2_auth_h3_headers(password: &str, cc_rx: u64) -> Bytes {
-    let mut qpack = BytesMut::with_capacity(256);
+    const PAD_ALPHABET: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    let pad_len = rng.gen_range(32usize..=96usize);
+    let mut pad = String::with_capacity(pad_len);
+    for _ in 0..pad_len {
+        let idx = rng.gen_range(0..PAD_ALPHABET.len());
+        pad.push(PAD_ALPHABET[idx] as char);
+    }
+
+    let mut qpack = BytesMut::with_capacity(256 + pad_len);
     // Required Insert Count = 0, Delta Base = 0
     qpack.put_u8(0x00);
     qpack.put_u8(0x00);
@@ -297,7 +355,7 @@ fn encode_hy2_auth_h3_headers(password: &str, cc_rx: u64) -> Bytes {
     put_qpack_literal_field(":path", "/auth", &mut qpack);
     put_qpack_literal_field("hysteria-auth", password, &mut qpack);
     put_qpack_literal_field("hysteria-cc-rx", &cc_rx.to_string(), &mut qpack);
-    put_qpack_literal_field("hysteria-padding", "fletch-pad", &mut qpack);
+    put_qpack_literal_field("hysteria-padding", &pad, &mut qpack);
 
     let mut frame = BytesMut::with_capacity(16 + qpack.len());
     write_quic_varint(0x01, &mut frame); // HEADERS frame type
@@ -491,13 +549,62 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 
+const HY2_REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+const HY2_REASSEMBLY_MAX_ENTRIES: usize = 64;
+const HY2_REASSEMBLY_MAX_BYTES: usize = 1024 * 1024;
+
+struct Hy2ReassemblyEntry {
+    frag_count: u8,
+    frags: Vec<Option<Vec<u8>>>,
+    addr: Option<TargetAddr>,
+    created_at: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Hy2ReassemblyState {
+    entries: HashMap<u16, Hy2ReassemblyEntry>,
+    total_bytes: usize,
+}
+
+impl Hy2ReassemblyState {
+    fn evict_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, e| {
+            if now.saturating_duration_since(e.created_at) > HY2_REASSEMBLY_TTL {
+                removed_bytes = removed_bytes.saturating_add(e.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.created_at)
+            .map(|(k, _)| *k);
+        if let Some(k) = oldest {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Hy2UdpRelay {
     conn: quinn::Connection,
     session_id: u32,
     rx: Mutex<mpsc::Receiver<Bytes>>,
     sessions: Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
     next_pkt_id: AtomicU16,
-    reassembly: Mutex<HashMap<u16, (u8, Vec<Option<Vec<u8>>>, Option<TargetAddr>)>>,
+    reassembly: Mutex<Hy2ReassemblyState>,
 }
 
 impl Drop for Hy2UdpRelay {
@@ -521,9 +628,16 @@ impl PacketRelay for Hy2UdpRelay {
         } else {
             data.chunks(max_payload).collect()
         };
-        let frag_count = chunks.len().min(255) as u8;
+        if chunks.len() > 255 {
+            bail!(
+                "Hysteria2 UDP datagram exceeds 255 fragments ({} bytes / {} frags)",
+                data.len(),
+                chunks.len()
+            );
+        }
+        let frag_count = chunks.len() as u8;
 
-        for (idx, chunk) in chunks.into_iter().take(255).enumerate() {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             let mut pkt = BytesMut::with_capacity(overhead + chunk.len());
             pkt.put_u32(self.session_id);
             pkt.put_u16(pkt_id);
@@ -579,26 +693,86 @@ impl PacketRelay for Hy2UdpRelay {
                 buf[..n].copy_from_slice(&payload[..n]);
                 return Ok((n, addr));
             }
+            if frag_id >= frag_count as usize || payload.len() > HY2_REASSEMBLY_MAX_BYTES {
+                continue;
+            }
 
-            let mut map = self.reassembly.lock().await;
-            if map.len() >= 64 && !map.contains_key(&pkt_id) {
-                map.clear();
+            let mut state = self.reassembly.lock().await;
+            let now = Instant::now();
+            state.evict_expired(now);
+
+            if state
+                .entries
+                .get(&pkt_id)
+                .map(|e| e.frag_count != frag_count)
+                .unwrap_or(false)
+            {
+                if let Some(removed) = state.entries.remove(&pkt_id) {
+                    state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+                }
             }
-            let entry = map
-                .entry(pkt_id)
-                .or_insert_with(|| (frag_count, vec![None; frag_count as usize], Some(addr.clone())));
-            if frag_id < entry.1.len() {
-                entry.1[frag_id] = Some(payload.to_vec());
+
+            if !state.entries.contains_key(&pkt_id) {
+                while state.entries.len() >= HY2_REASSEMBLY_MAX_ENTRIES {
+                    if !state.evict_oldest() {
+                        break;
+                    }
+                }
             }
-            if entry.1.iter().all(Option::is_some) {
-                let (_, frags, saved_addr) = map.remove(&pkt_id).unwrap();
-                let mut full = Vec::new();
-                for f in frags.into_iter().flatten() {
+
+            let existing_frag_len = state
+                .entries
+                .get(&pkt_id)
+                .and_then(|e| e.frags.get(frag_id))
+                .and_then(|f| f.as_ref().map(|v| v.len()))
+                .unwrap_or(0);
+            let added = payload.len().saturating_sub(existing_frag_len);
+            while state.total_bytes.saturating_add(added) > HY2_REASSEMBLY_MAX_BYTES {
+                let oldest_other = state
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| **k != pkt_id)
+                    .min_by_key(|(_, e)| e.created_at)
+                    .map(|(k, _)| *k);
+                let Some(k) = oldest_other else {
+                    break;
+                };
+                if let Some(removed) = state.entries.remove(&k) {
+                    state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+                }
+            }
+            if state.total_bytes.saturating_add(added) > HY2_REASSEMBLY_MAX_BYTES {
+                continue;
+            }
+
+            let (prev_len, is_complete) = {
+                let entry = state.entries.entry(pkt_id).or_insert_with(|| Hy2ReassemblyEntry {
+                    frag_count,
+                    frags: vec![None; frag_count as usize],
+                    addr: Some(addr.clone()),
+                    created_at: now,
+                    bytes: 0,
+                });
+                let prev_len = entry.frags[frag_id].as_ref().map(|v| v.len()).unwrap_or(0);
+                entry.frags[frag_id] = Some(payload.to_vec());
+                entry.bytes = entry.bytes.saturating_sub(prev_len).saturating_add(payload.len());
+                (prev_len, entry.frags.iter().all(Option::is_some))
+            };
+            state.total_bytes = state
+                .total_bytes
+                .saturating_sub(prev_len)
+                .saturating_add(payload.len());
+
+            if is_complete {
+                let completed = state.entries.remove(&pkt_id).unwrap();
+                state.total_bytes = state.total_bytes.saturating_sub(completed.bytes);
+                let mut full = Vec::with_capacity(completed.bytes);
+                for f in completed.frags.into_iter().flatten() {
                     full.extend_from_slice(&f);
                 }
                 let n = full.len().min(buf.len());
                 buf[..n].copy_from_slice(&full[..n]);
-                return Ok((n, saved_addr.unwrap_or(addr)));
+                return Ok((n, completed.addr.unwrap_or(addr)));
             }
         }
     }
@@ -624,6 +798,7 @@ pub struct Hysteria2Outbound {
     obfs_salamander_pw: Option<Vec<u8>>,
     up_bps: u64,
     down_bps: u64,
+    udp: bool,
     dns: Arc<DnsResolver>,
     conn: Mutex<Option<Arc<Hy2ConnState>>>,
     next_udp_session: AtomicU32,
@@ -661,6 +836,7 @@ impl Hysteria2Outbound {
             obfs_salamander_pw,
             up_bps: parse_bandwidth_bps(cfg.up.as_deref()),
             down_bps: parse_bandwidth_bps(cfg.down.as_deref()),
+            udp: cfg.udp.unwrap_or(true),
             dns,
             conn: Mutex::new(None),
             next_udp_session: AtomicU32::new(1),
@@ -695,6 +871,12 @@ impl Hysteria2Outbound {
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        if self.down_bps > 0 {
+            let stream_win = (self.down_bps / 2).clamp(2 * 1024 * 1024, 64 * 1024 * 1024) as u32;
+            let conn_win = stream_win.saturating_mul(2).min(64 * 1024 * 1024);
+            transport.stream_receive_window(stream_win.into());
+            transport.receive_window(conn_win.into());
+        }
         if self.up_bps > 0 {
             transport.congestion_controller_factory(Arc::new(BrutalConfig {
                 bytes_per_sec: self.up_bps,
@@ -724,40 +906,62 @@ impl Hysteria2Outbound {
         .await
         .map_err(|_| anyhow!("Hysteria2 QUIC connect timeout"))??;
 
-        // Open HTTP/3 control uni-stream (type 0x00 + empty SETTINGS frame 0x04 0x00)
-        // and retain it in `Hy2ConnState` so QUIC FIN is never sent while the connection lives.
-        let h3_ctrl = match conn.open_uni().await {
-            Ok(mut ctrl) => {
-                if ctrl.write_all(&[0x00, 0x04, 0x00]).await.is_ok() {
-                    Some(ctrl)
-                } else {
-                    None
+        let auth_result = tokio::time::timeout(Duration::from_secs(8), async {
+            // Open HTTP/3 control uni-stream (type 0x00 + empty SETTINGS frame 0x04 0x00)
+            // and retain it in `Hy2ConnState` so QUIC FIN is never sent while the connection lives.
+            let h3_ctrl = match conn.open_uni().await {
+                Ok(mut ctrl) => {
+                    if ctrl.write_all(&[0x00, 0x04, 0x00]).await.is_ok() {
+                        Some(ctrl)
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+
+            // Perform Hysteria2 HTTP/3 authentication (POST https://hysteria/auth -> status 233)
+            let (mut auth_send, mut auth_recv) = conn.open_bi().await?;
+            let auth_frame = encode_hy2_auth_h3_headers(&self.password, self.down_bps);
+            auth_send.write_all(&auth_frame).await?;
+            auth_send.finish()?;
+
+            let mut qpack_resp = None;
+            for _ in 0..8 {
+                let frame_type = read_quic_varint_async(&mut auth_recv).await?;
+                let frame_len = read_quic_varint_async(&mut auth_recv).await?;
+                if frame_len > 16_384 {
+                    bail!("Hysteria2 auth H3 frame too large: type={frame_type} len={frame_len}");
+                }
+                let flen = frame_len as usize;
+                let mut body = vec![0u8; flen];
+                if flen > 0 {
+                    auth_recv.read_exact(&mut body).await?;
+                }
+                if frame_type == 0x01 {
+                    qpack_resp = Some(body);
+                    break;
                 }
             }
-            Err(_) => None,
-        };
-
-        // Perform Hysteria2 HTTP/3 authentication (POST https://hysteria/auth -> status 233)
-        let (mut auth_send, mut auth_recv) = conn.open_bi().await?;
-        let auth_frame = encode_hy2_auth_h3_headers(&self.password, self.down_bps);
-        auth_send.write_all(&auth_frame).await?;
-        auth_send.finish()?;
-
-        let frame_type = tokio::time::timeout(
-            Duration::from_secs(8),
-            read_quic_varint_async(&mut auth_recv),
-        )
+            let Some(qpack_resp) = qpack_resp else {
+                bail!("Hysteria2 auth stream did not receive HTTP/3 HEADERS frame");
+            };
+            if !check_h3_status_233(&qpack_resp) {
+                bail!("Hysteria2 authentication rejected (expected HTTP/3 status 233)");
+            }
+            Ok::<Option<SendStream>, anyhow::Error>(h3_ctrl)
+        })
         .await
-        .map_err(|_| anyhow!("Hysteria2 auth response timeout"))??;
-        let frame_len = read_quic_varint_async(&mut auth_recv).await? as usize;
-        if frame_type != 0x01 || frame_len > 16384 {
-            bail!("Hysteria2 invalid auth H3 frame type={frame_type} len={frame_len}");
-        }
-        let mut qpack_resp = vec![0u8; frame_len];
-        auth_recv.read_exact(&mut qpack_resp).await?;
-        if !check_h3_status_233(&qpack_resp) {
-            bail!("Hysteria2 authentication rejected (expected HTTP/3 status 233)");
-        }
+        .map_err(|_| anyhow!("Hysteria2 auth timeout"))
+        .and_then(|r| r);
+
+        let h3_ctrl = match auth_result {
+            Ok(ctrl) => ctrl,
+            Err(err) => {
+                conn.close(0x100u32.into(), b"auth failed");
+                return Err(err);
+            }
+        };
 
         let udp_sessions: Arc<DashMap<u32, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
         let demux_conn = conn.clone();
@@ -814,7 +1018,7 @@ impl OutboundHandler for Hysteria2Outbound {
     }
 
     fn support_udp(&self) -> bool {
-        true
+        self.udp
     }
 
     fn delay_history(&self) -> Option<&DelayHistory> {
@@ -836,7 +1040,9 @@ impl OutboundHandler for Hysteria2Outbound {
             let (mut send, mut recv) = match st.conn.open_bi().await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    self.invalidate_connection(&st).await;
+                    if st.conn.close_reason().is_some() {
+                        self.invalidate_connection(&st).await;
+                    }
                     last_err = Some(e.into());
                     if attempt == 0 {
                         continue;
@@ -845,7 +1051,9 @@ impl OutboundHandler for Hysteria2Outbound {
                 }
             };
             if let Err(e) = send.write_all(&req_bytes).await {
-                self.invalidate_connection(&st).await;
+                if st.conn.close_reason().is_some() {
+                    self.invalidate_connection(&st).await;
+                }
                 last_err = Some(e.into());
                 if attempt == 0 {
                     continue;
@@ -853,46 +1061,49 @@ impl OutboundHandler for Hysteria2Outbound {
                 break;
             }
 
-            let status = match tokio::time::timeout(Duration::from_secs(8), recv.read_u8()).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    self.invalidate_connection(&st).await;
-                    last_err = Some(e.into());
-                    if attempt == 0 {
-                        continue;
-                    }
-                    break;
+            let resp_res = tokio::time::timeout(Duration::from_secs(8), async {
+                let status = recv.read_u8().await?;
+                let msg_len = read_quic_varint_async(&mut recv).await? as usize;
+                if msg_len > 65536 {
+                    bail!("Hysteria2 TCP response message too large: {msg_len}");
                 }
-                Err(_) => {
-                    self.invalidate_connection(&st).await;
-                    last_err = Some(anyhow!("Hysteria2 TCP response timeout"));
-                    if attempt == 0 {
+                let mut msg = vec![0u8; msg_len];
+                if msg_len > 0 {
+                    recv.read_exact(&mut msg).await?;
+                }
+                let pad_len = read_quic_varint_async(&mut recv).await? as usize;
+                if pad_len > 65536 {
+                    bail!("Hysteria2 TCP response padding too large: {pad_len}");
+                }
+                if pad_len > 0 {
+                    let mut remaining = pad_len;
+                    let mut scratch = [0u8; 1024];
+                    while remaining > 0 {
+                        let take = remaining.min(scratch.len());
+                        recv.read_exact(&mut scratch[..take]).await?;
+                        remaining -= take;
+                    }
+                }
+                Ok::<(u8, Vec<u8>), anyhow::Error>((status, msg))
+            })
+            .await
+            .map_err(|_| anyhow!("Hysteria2 TCP response timeout"))
+            .and_then(|r| r);
+
+            let (status, msg) = match resp_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if st.conn.close_reason().is_some() {
+                        self.invalidate_connection(&st).await;
+                    }
+                    last_err = Some(e);
+                    if attempt == 0 && st.conn.close_reason().is_some() {
                         continue;
                     }
                     break;
                 }
             };
-            let msg_len = read_quic_varint_async(&mut recv).await? as usize;
-            if msg_len > 65536 {
-                bail!("Hysteria2 TCP response message too large: {msg_len}");
-            }
-            let mut msg = vec![0u8; msg_len];
-            if msg_len > 0 {
-                recv.read_exact(&mut msg).await?;
-            }
-            let pad_len = read_quic_varint_async(&mut recv).await? as usize;
-            if pad_len > 65536 {
-                bail!("Hysteria2 TCP response padding too large: {pad_len}");
-            }
-            if pad_len > 0 {
-                let mut remaining = pad_len;
-                let mut scratch = [0u8; 1024];
-                while remaining > 0 {
-                    let take = remaining.min(scratch.len());
-                    recv.read_exact(&mut scratch[..take]).await?;
-                    remaining -= take;
-                }
-            }
+
             if status != 0x00 {
                 bail!(
                     "Hysteria2 TCP dial failed (status={status}): {}",
@@ -910,6 +1121,9 @@ impl OutboundHandler for Hysteria2Outbound {
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
+        if !self.udp {
+            bail!("UDP disabled on Hysteria2 outbound '{}'", self.name);
+        }
         let mut st = self.get_connection().await?;
         if st.conn.close_reason().is_some() {
             self.invalidate_connection(&st).await;
@@ -925,7 +1139,7 @@ impl OutboundHandler for Hysteria2Outbound {
                 rx: Mutex::new(rx),
                 sessions: st.udp_sessions.clone(),
                 next_pkt_id: AtomicU16::new(1),
-                reassembly: Mutex::new(HashMap::new()),
+                reassembly: Mutex::new(Hy2ReassemblyState::default()),
             }),
             &self.name,
         ))

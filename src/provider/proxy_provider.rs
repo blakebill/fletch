@@ -1,3 +1,4 @@
+use crate::common::{absolutize_path, normalize_path_lexical, write_bytes_atomic};
 use crate::config::{GrpcOpts, ProxyConfig, ProxyProviderConfig, WsOpts};
 use crate::dns::DnsResolver;
 use crate::provider::http_fetch::fetch_url_bytes;
@@ -10,8 +11,9 @@ use parking_lot::RwLock;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -20,6 +22,7 @@ pub struct ProxyProviderEntry {
     pub name: String,
     pub config: ProxyProviderConfig,
     pub cache_path: PathBuf,
+    path_error: Option<String>,
     pub vehicle_type: String,
     pub filter: Option<Regex>,
     pub exclude_filter: Option<Regex>,
@@ -31,27 +34,58 @@ pub struct ProxyProviderEntry {
 
 impl ProxyProviderEntry {
     pub fn new(name: String, config: ProxyProviderConfig, workdir: &Path) -> Self {
-        let vehicle_type = match config.provider_type.trim().to_ascii_lowercase().as_str() {
-            "http" => "HTTP".to_string(),
-            _ => "File".to_string(),
+        let is_http = config.provider_type.trim().eq_ignore_ascii_case("http");
+        let vehicle_type = if is_http {
+            "HTTP".to_string()
+        } else {
+            "File".to_string()
         };
-        let cache_path = resolve_provider_path(
+        let (cache_path, path_error) = match resolve_provider_path_checked(
             workdir,
             "proxies",
             &name,
             config.path.as_deref(),
             "yaml",
-        );
+            is_http,
+        ) {
+            Ok(p) => (p, None),
+            Err(err) => {
+                crate::klog_warn!("proxy-provider '{}' invalid path: {err:#}", name);
+                let safe_fallback =
+                    resolve_provider_path(workdir, "proxies", &name, None, "yaml");
+                (safe_fallback, Some(err.to_string()))
+            }
+        };
         let filter = config
             .filter
             .as_deref()
             .filter(|s| !s.is_empty())
-            .and_then(|p| Regex::new(p).ok());
+            .and_then(|p| match Regex::new(p) {
+                Ok(re) => Some(re),
+                Err(err) => {
+                    crate::klog_warn!(
+                        "proxy-provider '{}' invalid filter regex '{}': {err}",
+                        name,
+                        p
+                    );
+                    None
+                }
+            });
         let exclude_filter = config
             .exclude_filter
             .as_deref()
             .filter(|s| !s.is_empty())
-            .and_then(|p| Regex::new(p).ok());
+            .and_then(|p| match Regex::new(p) {
+                Ok(re) => Some(re),
+                Err(err) => {
+                    crate::klog_warn!(
+                        "proxy-provider '{}' invalid exclude-filter regex '{}': {err}",
+                        name,
+                        p
+                    );
+                    None
+                }
+            });
         let exclude_types = config
             .exclude_type
             .as_deref()
@@ -65,6 +99,7 @@ impl ProxyProviderEntry {
             name,
             config,
             cache_path,
+            path_error,
             vehicle_type,
             filter,
             exclude_filter,
@@ -76,12 +111,18 @@ impl ProxyProviderEntry {
     }
 
     pub fn load_from_disk(&self, dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
+        if let Some(ref err) = self.path_error {
+            bail!("proxy-provider '{}' rejected unsafe path: {err}", self.name);
+        }
         let raw = std::fs::read(&self.cache_path)
             .with_context(|| format!("failed to read proxy-provider file {}", self.cache_path.display()))?;
         self.apply_bytes(&raw, dns, tcp_concurrent, false)
     }
 
     pub async fn refresh(&self, dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
+        if let Some(ref err) = self.path_error {
+            bail!("proxy-provider '{}' rejected unsafe path: {err}", self.name);
+        }
         let _guard = self.refresh_lock.lock().await;
         if self.vehicle_type == "HTTP" {
             let url = self
@@ -93,17 +134,12 @@ impl ProxyProviderEntry {
             let bytes = fetch_url_bytes(url, dns, Duration::from_secs(20)).await?;
             // Validate & build proxies completely BEFORE writing to disk cache or swapping live nodes.
             let count = self.apply_bytes(&bytes, dns, tcp_concurrent, true)?;
-            if let Some(parent) = self.cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let mut tmp_os = self.cache_path.as_os_str().to_os_string();
-            tmp_os.push(".tmp");
-            let tmp_path = PathBuf::from(tmp_os);
-            if std::fs::write(&tmp_path, &bytes).is_ok() {
-                if self.cache_path.exists() {
-                    let _ = std::fs::remove_file(&self.cache_path);
-                }
-                let _ = std::fs::rename(&tmp_path, &self.cache_path);
+            if let Err(err) = write_bytes_atomic(&self.cache_path, &bytes) {
+                crate::klog_warn!(
+                    "proxy-provider '{}' failed to persist cache {}: {err}",
+                    self.name,
+                    self.cache_path.display()
+                );
             }
             Ok(count)
         } else {
@@ -465,17 +501,35 @@ fn parse_host_port_strict(hp: &str) -> Result<(String, u16)> {
 }
 
 fn parse_ss_link(rest: &str) -> Result<ProxyConfig> {
-    let (main, frag) = match rest.split_once('#') {
+    let (main_with_query, frag) = match rest.split_once('#') {
         Some((m, f)) => (m, pct_decode(f)),
         None => (rest, String::new()),
     };
-    let main = main.split_once('?').map(|(a, _)| a).unwrap_or(main);
+    let (main, query_opt) = match main_with_query.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (main_with_query, None),
+    };
+    if let Some(q) = query_opt {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("plugin") && !v.trim().is_empty() {
+                    bail!(
+                        "unsupported ss:// SIP003 plugin parameter: {}",
+                        pct_decode(v.trim())
+                    );
+                }
+            }
+        }
+    }
 
     let (userinfo_raw, hostport) = if let Some((u, hp)) = main.rsplit_once('@') {
-        let u_dec = try_decode_base64_text(u).unwrap_or_else(|| pct_decode(u));
+        let u_pct = pct_decode(u);
+        let u_dec = try_decode_base64_text(&u_pct).unwrap_or(u_pct);
         (u_dec, hp.to_string())
     } else {
-        let dec = try_decode_base64_text(main).ok_or_else(|| anyhow!("invalid ss:// base64"))?;
+        let main_pct = pct_decode(main);
+        let dec =
+            try_decode_base64_text(&main_pct).ok_or_else(|| anyhow!("invalid ss:// base64"))?;
         let (u, hp) = dec
             .rsplit_once('@')
             .ok_or_else(|| anyhow!("ss:// missing @"))?;
@@ -503,6 +557,18 @@ fn parse_ss_link(rest: &str) -> Result<ProxyConfig> {
     })
 }
 
+fn json_truthy(v: Option<&JsonValue>) -> bool {
+    match v {
+        Some(JsonValue::Bool(b)) => *b,
+        Some(JsonValue::Number(n)) => n.as_u64() == Some(1),
+        Some(JsonValue::String(st)) => matches!(
+            st.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "tls"
+        ),
+        _ => false,
+    }
+}
+
 fn parse_vmess_link(rest: &str) -> Result<ProxyConfig> {
     let decoded = try_decode_base64_text(rest).ok_or_else(|| anyhow!("invalid vmess:// base64"))?;
     let v: JsonValue = serde_json::from_str(&decoded)?;
@@ -522,6 +588,32 @@ fn parse_vmess_link(rest: &str) -> Result<ProxyConfig> {
     if server.is_empty() || port == 0 || uuid.is_empty() {
         bail!("incomplete vmess:// payload");
     }
+    let tls_enabled = json_truthy(v.get("tls"));
+    let skip_cert = json_truthy(
+        v.get("allowInsecure")
+            .or_else(|| v.get("allowinsecure"))
+            .or_else(|| v.get("skip-cert-verify"))
+            .or_else(|| v.get("insecure")),
+    );
+    let alpn: Option<Vec<String>> = match v.get("alpn") {
+        Some(JsonValue::String(st)) if !st.trim().is_empty() => {
+            let items: Vec<String> = st
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            (!items.is_empty()).then_some(items)
+        }
+        Some(JsonValue::Array(arr)) => {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|x| !x.is_empty())
+                .collect();
+            (!items.is_empty()).then_some(items)
+        }
+        _ => None,
+    };
     let mut cfg = ProxyConfig {
         name: {
             let ps = s("ps");
@@ -544,7 +636,9 @@ fn parse_vmess_link(rest: &str) -> Result<ProxyConfig> {
                 scy
             }
         }),
-        tls: Some(s("tls").eq_ignore_ascii_case("tls")),
+        tls: Some(tls_enabled),
+        alpn,
+        skip_cert_verify: skip_cert.then_some(true),
         udp: Some(true),
         ..Default::default()
     };
@@ -589,13 +683,16 @@ fn parse_vless_link(url: &Url) -> Result<ProxyConfig> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("vless-{server}:{port}"));
     let security = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if security == "reality" || q.contains_key("pbk") {
+        bail!("unsupported vless:// security=reality (REALITY protocol is not supported)");
+    }
     let mut cfg = ProxyConfig {
         name,
         proto: "vless".to_string(),
         server,
         port,
         uuid: Some(uuid),
-        tls: Some(matches!(security.as_str(), "tls" | "reality")),
+        tls: Some(security == "tls"),
         flow: q.get("flow").cloned().filter(|s| !s.is_empty()),
         udp: Some(true),
         ..Default::default()
@@ -724,6 +821,136 @@ fn parse_socks5_link(url: &Url) -> Result<ProxyConfig> {
     })
 }
 
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn sanitize_provider_filename(name: &str) -> String {
+    let mut had_special = false;
+    let mut safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                had_special = true;
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = safe.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if trimmed != safe {
+        had_special = true;
+        safe = trimmed;
+    }
+    if safe.is_empty() {
+        had_special = true;
+        safe = "provider".to_string();
+    }
+    if is_windows_reserved_device_name(&safe) {
+        had_special = true;
+        safe = format!("_{safe}");
+    }
+    if had_special {
+        let digest = Sha256::digest(name.as_bytes());
+        let suffix = hex::encode(&digest[..4]);
+        format!("{safe}_{suffix}")
+    } else {
+        safe
+    }
+}
+
+pub(crate) fn path_is_inside(path: &Path, root: &Path) -> bool {
+    let norm_path = absolutize_path(path);
+    let norm_root = absolutize_path(root);
+    #[cfg(windows)]
+    {
+        let p_str = norm_path.to_string_lossy().to_ascii_lowercase();
+        let r_str = norm_root.to_string_lossy().to_ascii_lowercase();
+        if p_str == r_str {
+            return true;
+        }
+        let mut prefix = r_str;
+        if !prefix.ends_with('\\') && !prefix.ends_with('/') {
+            prefix.push('\\');
+        }
+        p_str.starts_with(&prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        norm_path.starts_with(&norm_root)
+    }
+}
+
+/// Validates and resolves a provider's file/cache path.
+/// - Rejects `..` traversal components and paths outside `workdir` for HTTP providers.
+/// - Rejects relative `..` escapes for File providers; permits absolute paths inside or outside
+///   `workdir` for read-only File providers.
+pub fn resolve_provider_path_checked(
+    workdir: &Path,
+    subdir: &str,
+    name: &str,
+    configured: Option<&str>,
+    default_ext: &str,
+    is_http: bool,
+) -> Result<PathBuf> {
+    let abs_workdir = absolutize_path(workdir);
+    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        let has_parent_dir = pb.components().any(|c| matches!(c, Component::ParentDir));
+        if has_parent_dir {
+            bail!("provider path '{p}' contains parent directory traversal ('..')");
+        }
+        if pb.is_absolute() {
+            let norm = normalize_path_lexical(&pb);
+            if is_http && !path_is_inside(&norm, &abs_workdir) {
+                bail!(
+                    "http provider path '{}' escapes workdir '{}'",
+                    p,
+                    abs_workdir.display()
+                );
+            }
+            return Ok(norm);
+        }
+        let resolved = normalize_path_lexical(&abs_workdir.join(&pb));
+        if !path_is_inside(&resolved, &abs_workdir) {
+            bail!(
+                "provider path '{}' escapes workdir '{}'",
+                p,
+                abs_workdir.display()
+            );
+        }
+        return Ok(resolved);
+    }
+    let safe = sanitize_provider_filename(name);
+    Ok(abs_workdir.join(subdir).join(format!("{safe}.{default_ext}")))
+}
+
 pub fn resolve_provider_path(
     workdir: &Path,
     subdir: &str,
@@ -731,22 +958,11 @@ pub fn resolve_provider_path(
     configured: Option<&str>,
     default_ext: &str,
 ) -> PathBuf {
-    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.is_absolute() {
-            return pb;
-        }
-        return workdir.join(pb);
-    }
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
+    resolve_provider_path_checked(workdir, subdir, name, configured, default_ext, false)
+        .unwrap_or_else(|_| {
+            let safe = sanitize_provider_filename(name);
+            absolutize_path(workdir)
+                .join(subdir)
+                .join(format!("{safe}.{default_ext}"))
         })
-        .collect();
-    workdir.join(subdir).join(format!("{safe}.{default_ext}"))
 }

@@ -9,7 +9,7 @@ use fgd::{
     FgdGeoSiteOwned, FgdGeoSiteV2Entry, FgdGeoSiteV2Input, MmapBuf,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -122,6 +122,7 @@ pub struct GeoDatabase {
     workdir: PathBuf,
     fgd_path: PathBuf,
     fgd: RwLock<Option<(u64, Arc<FgdFile>)>>,
+    reload_lock: Mutex<()>,
     next_fgd_gen: AtomicU64,
     geoip_path: PathBuf,
     geosite_path: PathBuf,
@@ -166,6 +167,7 @@ impl GeoDatabase {
             workdir: workdir.to_path_buf(),
             fgd_path,
             fgd: RwLock::new(fgd),
+            reload_lock: Mutex::new(()),
             next_fgd_gen: AtomicU64::new(2),
             geoip_path,
             geosite_path,
@@ -264,6 +266,7 @@ impl GeoDatabase {
     /// and releasing any previously mapped `country.mmdb` view.
     /// Compiles into a staging file first so compilation errors NEVER destroy an active `fletch.fgd`.
     pub fn compile_and_activate_fgd(&self, output: Option<&Path>) -> Result<FgdCompileStats> {
+        let _reload_guard = self.reload_lock.lock();
         let out_path = output
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.fgd_path.clone());
@@ -278,16 +281,13 @@ impl GeoDatabase {
         let staged_bytes = std::fs::read(&stage_path)?;
         let _ = FgdFile::from_bytes(staged_bytes.clone())?;
 
-        // Hold write lock across Windows mmap release + rename + remap so concurrent lookups
+        // Hold write lock across Windows mmap release + atomic replace + remap so concurrent lookups
         // never lose GeoData mid-swap.
         let mut fgd_guard = self.fgd.write();
         let old = fgd_guard.take();
         drop(old);
 
-        if out_path.exists() {
-            let _ = std::fs::remove_file(&out_path);
-        }
-        let mapped = match std::fs::rename(&stage_path, &out_path)
+        let mapped = match crate::common::atomic_replace_file(&stage_path, &out_path)
             .ok()
             .and_then(|_| FgdFile::open_mmap(&out_path).ok())
         {
@@ -315,6 +315,7 @@ impl GeoDatabase {
     /// `ASN.mmdb.stage` in `workdir`, releasing active Windows memory-mapped views before renaming
     /// and hot-remapping the new `.fgd` image with zero downtime.
     pub fn reload_staged_or_active_fgd(&self) -> Result<fgd::FgdInspectReport> {
+        let _reload_guard = self.reload_lock.lock();
         let zst_stage = self.workdir.join("fletch.fgd.zst.stage");
         let fgd_stage = self.workdir.join("fletch.fgd.stage");
         let asn_stage = self.workdir.join("ASN.mmdb.stage");
@@ -342,34 +343,36 @@ impl GeoDatabase {
             false
         };
 
-        if staged_fgd_bytes.is_none() && !self.fgd_path.exists() {
+        if staged_fgd_bytes.is_none() && !self.fgd_path.exists() && !has_asn_stage {
             bail!(
-                "no fletch.fgd or fletch.fgd.stage found in {}",
+                "no fletch.fgd, fletch.fgd.stage, or ASN.mmdb.stage found in {}",
                 self.workdir.display()
             );
         }
 
-        // Hold both write locks across Windows mmap release + rename + remap so concurrent lookups
-        // never lose GeoData or encounter sharing violations mid-swap.
+        // If reloading existing `fletch.fgd` without a staged replacement, validate/open it BEFORE
+        // dropping the currently mounted `self.fgd` so a corrupt file never wipes active GeoData.
+        let preopened_active = if staged_fgd_bytes.is_none() && self.fgd_path.exists() {
+            Some(Arc::new(FgdFile::open_mmap(&self.fgd_path)?))
+        } else {
+            None
+        };
+
+        // Hold both write locks across Windows mmap release + atomic replace + remap so concurrent
+        // lookups never lose GeoData or encounter sharing violations mid-swap.
         let mut fgd_guard = self.fgd.write();
         let mut asn_guard = self.asn_mmdb.write();
-        let old_fgd = fgd_guard.take();
-        drop(old_fgd);
-        *asn_guard = LazyMmdbState::Unloaded;
 
         if has_asn_stage {
+            *asn_guard = LazyMmdbState::Unloaded;
             let asn_dest = self.workdir.join("ASN.mmdb");
-            if asn_dest.exists() {
-                let _ = std::fs::remove_file(&asn_dest);
-            }
-            std::fs::rename(&asn_stage, &asn_dest)?;
+            crate::common::atomic_replace_file(&asn_stage, &asn_dest)?;
         }
 
-        let mapped = if let Some(bytes) = staged_fgd_bytes {
-            if self.fgd_path.exists() {
-                let _ = std::fs::remove_file(&self.fgd_path);
-            }
-            match std::fs::rename(&fgd_stage, &self.fgd_path)
+        let report = if let Some(bytes) = staged_fgd_bytes {
+            let old_fgd = fgd_guard.take();
+            drop(old_fgd);
+            let mapped = match crate::common::atomic_replace_file(&fgd_stage, &self.fgd_path)
                 .ok()
                 .and_then(|_| FgdFile::open_mmap(&self.fgd_path).ok())
             {
@@ -378,15 +381,34 @@ impl GeoDatabase {
                     let _ = std::fs::remove_file(&fgd_stage);
                     Arc::new(FgdFile::from_bytes(bytes)?)
                 }
-            }
+            };
+            let rep = mapped.inspect();
+            let new_gen = self.next_fgd_gen.fetch_add(1, Ordering::AcqRel);
+            *fgd_guard = Some((new_gen, mapped));
+            rep
+        } else if let Some(mapped) = preopened_active {
+            let rep = mapped.inspect();
+            let new_gen = self.next_fgd_gen.fetch_add(1, Ordering::AcqRel);
+            *fgd_guard = Some((new_gen, mapped));
+            rep
         } else {
-            Arc::new(FgdFile::open_mmap(&self.fgd_path)?)
+            // Standalone ASN.mmdb.stage hot-reload without fletch.fgd
+            fgd::FgdInspectReport {
+                format_version: 0,
+                file_size: 0,
+                is_mmap: false,
+                crc32_ok: true,
+                build_unix_sec: 0,
+                geosite_categories: 0,
+                geoip_categories: 0,
+                has_asn: true,
+                asn_ranges: 0,
+                sample_geosites: Vec::new(),
+                sample_geoips: Vec::new(),
+            }
         };
 
-        let report = mapped.inspect();
         let has_geoip = report.geoip_categories > 0;
-        let new_gen = self.next_fgd_gen.fetch_add(1, Ordering::AcqRel);
-        *fgd_guard = Some((new_gen, mapped));
         drop(asn_guard);
         drop(fgd_guard);
 
@@ -566,7 +588,11 @@ impl GeoDatabase {
             }
         }
         if let Some(reader) = self.get_or_load_country_mmdb() {
-            if let Ok(country) = reader.lookup::<maxminddb::geoip2::Country>(ip) {
+            let lookup_ip = match ip {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+                v4 => v4,
+            };
+            if let Ok(country) = reader.lookup::<maxminddb::geoip2::Country>(lookup_ip) {
                 if let Some(iso) = country.country.and_then(|c| c.iso_code) {
                     return iso.eq_ignore_ascii_case(&key);
                 }
@@ -581,8 +607,12 @@ impl GeoDatabase {
                 return fgd_file.lookup_asn(ip);
             }
         }
+        let lookup_ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
         let reader = self.get_or_load_asn_mmdb()?;
-        let asn: maxminddb::geoip2::Asn = reader.lookup(ip).ok()?;
+        let asn: maxminddb::geoip2::Asn = reader.lookup(lookup_ip).ok()?;
         asn.autonomous_system_number
     }
 
@@ -609,7 +639,11 @@ fn load_mmdb_mmap(path: &Path) -> Option<maxminddb::Reader<MmapBuf>> {
 }
 
 pub fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
+    let norm = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match norm {
         IpAddr::V4(v4) => {
             v4.is_private()
                 || v4.is_loopback()
@@ -678,17 +712,7 @@ pub fn compile_fgd_from_dat(
     let (bytes, total_domain_rules, total_ip_ranges) =
         fgd::compile_fgd_v2_bytes(&geosites, &geoips);
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = output_path.with_extension("fgd.tmp");
-    std::fs::write(&tmp_path, &bytes)?;
-    if output_path.exists() {
-        let _ = std::fs::remove_file(output_path);
-    }
-    std::fs::rename(&tmp_path, output_path)?;
+    crate::common::write_bytes_atomic(output_path, &bytes)?;
 
     Ok(FgdCompileStats {
         output_path: output_path.to_string_lossy().into_owned(),
@@ -1001,7 +1025,7 @@ pub fn decode_geoip_entry(buf: &[u8]) -> Result<GeoIpMatcher> {
 fn decode_cidr(buf: &[u8]) -> Result<Option<IpNet>> {
     let mut pos = 0;
     let mut ip_bytes: &[u8] = &[];
-    let mut prefix: u8 = 0;
+    let mut prefix_u64: u64 = 0;
     while pos < buf.len() {
         let tag = read_varint_slice(buf, &mut pos)?;
         let field_num = tag >> 3;
@@ -1012,21 +1036,27 @@ fn decode_cidr(buf: &[u8]) -> Result<Option<IpNet>> {
                 ip_bytes = checked_pb_slice(buf, &mut pos, len, "CIDR ip bytes")?;
             }
             (2, 0) => {
-                prefix = read_varint_slice(buf, &mut pos)? as u8;
+                prefix_u64 = read_varint_slice(buf, &mut pos)?;
             }
             _ => skip_pb_field(buf, &mut pos, wire_type)?,
         }
     }
     match ip_bytes.len() {
         4 => {
+            if prefix_u64 > 32 {
+                return Ok(None);
+            }
             let ip = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
-            Ok(Ipv4Net::new(ip, prefix.min(32)).ok().map(IpNet::V4))
+            Ok(Ipv4Net::new(ip, prefix_u64 as u8).ok().map(IpNet::V4))
         }
         16 => {
+            if prefix_u64 > 128 {
+                return Ok(None);
+            }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(ip_bytes);
             let ip = Ipv6Addr::from(octets);
-            Ok(Ipv6Net::new(ip, prefix.min(128)).ok().map(IpNet::V6))
+            Ok(Ipv6Net::new(ip, prefix_u64 as u8).ok().map(IpNet::V6))
         }
         _ => Ok(None),
     }
@@ -1103,7 +1133,7 @@ pub fn decode_geosite_entry(buf: &[u8], attr_filters: &[&str]) -> Result<GeoSite
 fn decode_domain_item(buf: &[u8]) -> Result<Option<ParsedDomainItem>> {
     let mut pos = 0;
     let mut dtype: u64 = 0;
-    let mut value = String::new();
+    let mut raw_value = String::new();
     let mut attrs: Vec<String> = Vec::new();
     while pos < buf.len() {
         let tag = read_varint_slice(buf, &mut pos)?;
@@ -1116,7 +1146,7 @@ fn decode_domain_item(buf: &[u8]) -> Result<Option<ParsedDomainItem>> {
             (2, 2) => {
                 let len = read_varint_slice(buf, &mut pos)?;
                 let slice = checked_pb_slice(buf, &mut pos, len, "domain value")?;
-                value = String::from_utf8_lossy(slice).to_ascii_lowercase();
+                raw_value = String::from_utf8_lossy(slice).into_owned();
             }
             (3, 2) => {
                 let len = read_varint_slice(buf, &mut pos)?;
@@ -1128,9 +1158,15 @@ fn decode_domain_item(buf: &[u8]) -> Result<Option<ParsedDomainItem>> {
             _ => skip_pb_field(buf, &mut pos, wire_type)?,
         }
     }
-    if value.is_empty() {
+    if raw_value.is_empty() {
         return Ok(None);
     }
+    // Preserve exact case for `Regex` (`dtype == 1`) so `\D`, `\W`, `\S`, `\B`, `\A`, `[A-Z]` stay valid.
+    let value = if dtype == 1 {
+        raw_value
+    } else {
+        raw_value.to_ascii_lowercase()
+    };
     Ok(Some(ParsedDomainItem {
         dtype,
         value,

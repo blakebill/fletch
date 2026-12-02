@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use uuid::Uuid;
 
 const TUIC_V5_VER: u8 = 0x05;
@@ -34,6 +34,11 @@ const CMD_AUTHENTICATE: u8 = 0x00;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_PACKET: u8 = 0x02;
 const CMD_DISSOCIATE: u8 = 0x03;
+const CMD_HEARTBEAT: u8 = 0x04;
+
+const TUIC_REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+const TUIC_REASSEMBLY_MAX_ENTRIES: usize = 64;
+const TUIC_REASSEMBLY_MAX_BYTES: usize = 1024 * 1024;
 
 /// BBR wrapper that preserves full `quinn_proto::congestion::Bbr` dynamics on WAN links while
 /// enforcing a multiplex-safe congestion window floor so 16+ concurrent short QUIC streams never
@@ -274,37 +279,92 @@ impl AsyncWrite for TuicTcpStream {
     }
 }
 
+struct TuicReassemblyEntry {
+    frag_total: u8,
+    frags: Vec<Option<Vec<u8>>>,
+    addr: Option<TargetAddr>,
+    created_at: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct TuicReassemblyState {
+    entries: HashMap<u16, TuicReassemblyEntry>,
+    total_bytes: usize,
+}
+
+impl TuicReassemblyState {
+    fn evict_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, e| {
+            if now.saturating_duration_since(e.created_at) > TUIC_REASSEMBLY_TTL {
+                removed_bytes = removed_bytes.saturating_add(e.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.created_at)
+            .map(|(k, _)| *k);
+        if let Some(k) = oldest {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct TuicUdpRelay {
     conn: quinn::Connection,
     assoc_id: u16,
+    assoc_token: Arc<()>,
     native_datagram: bool,
     rx: Mutex<mpsc::Receiver<Bytes>>,
-    sessions: Arc<DashMap<u16, mpsc::Sender<Bytes>>>,
+    sessions: Arc<DashMap<u16, (mpsc::Sender<Bytes>, Arc<()>)>>,
     next_pkt_id: AtomicU16,
-    reassembly: Mutex<HashMap<u16, (u8, Vec<Option<Vec<u8>>>, Option<TargetAddr>)>>,
+    reassembly: Mutex<TuicReassemblyState>,
 }
 
 impl Drop for TuicUdpRelay {
     fn drop(&mut self) {
-        self.sessions.remove(&self.assoc_id);
-        let conn = self.conn.clone();
-        let assoc_id = self.assoc_id;
-        tokio::spawn(async move {
-            if let Ok(mut uni) = conn.open_uni().await {
-                let mut pkt = [0u8; 4];
-                pkt[0] = TUIC_V5_VER;
-                pkt[1] = CMD_DISSOCIATE;
-                pkt[2..4].copy_from_slice(&assoc_id.to_be_bytes());
-                let _ = uni.write_all(&pkt).await;
-                let _ = uni.finish();
-            }
-        });
+        self.sessions
+            .remove_if(&self.assoc_id, |_, (_, tok)| Arc::ptr_eq(tok, &self.assoc_token));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let conn = self.conn.clone();
+            let assoc_id = self.assoc_id;
+            handle.spawn(async move {
+                if let Ok(mut uni) = conn.open_uni().await {
+                    let mut pkt = [0u8; 4];
+                    pkt[0] = TUIC_V5_VER;
+                    pkt[1] = CMD_DISSOCIATE;
+                    pkt[2..4].copy_from_slice(&assoc_id.to_be_bytes());
+                    let _ = uni.write_all(&pkt).await;
+                    let _ = uni.finish();
+                }
+            });
+        }
     }
 }
 
 #[async_trait]
 impl PacketRelay for TuicUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        if !self.native_datagram && data.len() > u16::MAX as usize {
+            bail!(
+                "TUIC v5 QUIC stream UDP datagram exceeds 65535 bytes ({} bytes)",
+                data.len()
+            );
+        }
         let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
         let mut addr_buf = BytesMut::with_capacity(64);
         target.write_tuic(&mut addr_buf)?;
@@ -324,9 +384,16 @@ impl PacketRelay for TuicUdpRelay {
         } else {
             data.chunks(max_chunk).collect()
         };
-        let frag_total = chunks.len().min(255) as u8;
+        if chunks.len() > 255 {
+            bail!(
+                "TUIC v5 UDP datagram exceeds 255 fragments ({} bytes / {} frags)",
+                data.len(),
+                chunks.len()
+            );
+        }
+        let frag_total = chunks.len() as u8;
 
-        for (frag_id, chunk) in chunks.into_iter().take(255).enumerate() {
+        for (frag_id, chunk) in chunks.into_iter().enumerate() {
             let mut pkt = BytesMut::with_capacity(10 + addr_buf.len() + chunk.len());
             pkt.put_u8(TUIC_V5_VER);
             pkt.put_u8(CMD_PACKET);
@@ -385,27 +452,87 @@ impl PacketRelay for TuicUdpRelay {
                 buf[..n].copy_from_slice(&payload[..n]);
                 return Ok((n, addr));
             }
+            if frag_id >= frag_total as usize || payload.len() > TUIC_REASSEMBLY_MAX_BYTES {
+                continue;
+            }
 
-            let mut map = self.reassembly.lock().await;
-            if map.len() >= 64 && !map.contains_key(&pkt_id) {
-                map.clear();
+            let mut state = self.reassembly.lock().await;
+            let now = Instant::now();
+            state.evict_expired(now);
+
+            if state
+                .entries
+                .get(&pkt_id)
+                .map(|e| e.frag_total != frag_total)
+                .unwrap_or(false)
+            {
+                if let Some(removed) = state.entries.remove(&pkt_id) {
+                    state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+                }
             }
-            let entry = map
-                .entry(pkt_id)
-                .or_insert_with(|| (frag_total, vec![None; frag_total as usize], None));
-            if let Some(a) = maybe_addr {
-                entry.2 = Some(a);
+
+            if !state.entries.contains_key(&pkt_id) {
+                while state.entries.len() >= TUIC_REASSEMBLY_MAX_ENTRIES {
+                    if !state.evict_oldest() {
+                        break;
+                    }
+                }
             }
-            if frag_id < entry.1.len() {
-                entry.1[frag_id] = Some(payload.to_vec());
+
+            let existing_frag_len = state
+                .entries
+                .get(&pkt_id)
+                .and_then(|e| e.frags.get(frag_id))
+                .and_then(|f| f.as_ref().map(|v| v.len()))
+                .unwrap_or(0);
+            let added = payload.len().saturating_sub(existing_frag_len);
+            while state.total_bytes.saturating_add(added) > TUIC_REASSEMBLY_MAX_BYTES {
+                let oldest_other = state
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| **k != pkt_id)
+                    .min_by_key(|(_, e)| e.created_at)
+                    .map(|(k, _)| *k);
+                let Some(k) = oldest_other else {
+                    break;
+                };
+                if let Some(removed) = state.entries.remove(&k) {
+                    state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+                }
             }
-            if entry.1.iter().all(Option::is_some) {
-                let (_, frags, saved_addr) = map.remove(&pkt_id).unwrap();
-                let Some(addr) = saved_addr else {
+            if state.total_bytes.saturating_add(added) > TUIC_REASSEMBLY_MAX_BYTES {
+                continue;
+            }
+
+            let (prev_len, is_complete) = {
+                let entry = state.entries.entry(pkt_id).or_insert_with(|| TuicReassemblyEntry {
+                    frag_total,
+                    frags: vec![None; frag_total as usize],
+                    addr: None,
+                    created_at: now,
+                    bytes: 0,
+                });
+                if let Some(a) = maybe_addr {
+                    entry.addr = Some(a);
+                }
+                let prev_len = entry.frags[frag_id].as_ref().map(|v| v.len()).unwrap_or(0);
+                entry.frags[frag_id] = Some(payload.to_vec());
+                entry.bytes = entry.bytes.saturating_sub(prev_len).saturating_add(payload.len());
+                (prev_len, entry.frags.iter().all(Option::is_some))
+            };
+            state.total_bytes = state
+                .total_bytes
+                .saturating_sub(prev_len)
+                .saturating_add(payload.len());
+
+            if is_complete {
+                let completed = state.entries.remove(&pkt_id).unwrap();
+                state.total_bytes = state.total_bytes.saturating_sub(completed.bytes);
+                let Some(addr) = completed.addr else {
                     continue;
                 };
-                let mut full = Vec::new();
-                for f in frags.into_iter().flatten() {
+                let mut full = Vec::with_capacity(completed.bytes);
+                for f in completed.frags.into_iter().flatten() {
                     full.extend_from_slice(&f);
                 }
                 let n = full.len().min(buf.len());
@@ -419,7 +546,7 @@ impl PacketRelay for TuicUdpRelay {
 struct TuicConnState {
     _endpoint: Endpoint,
     conn: quinn::Connection,
-    udp_sessions: Arc<DashMap<u16, mpsc::Sender<Bytes>>>,
+    udp_sessions: Arc<DashMap<u16, (mpsc::Sender<Bytes>, Arc<()>)>>,
 }
 
 pub struct TuicOutbound {
@@ -434,6 +561,7 @@ pub struct TuicOutbound {
     obfs_salamander_pw: Option<Vec<u8>>,
     congestion: String,
     native_udp: bool,
+    udp: bool,
     dns: Arc<DnsResolver>,
     conn: ArcSwapOption<TuicConnState>,
     connect_lock: Mutex<()>,
@@ -484,6 +612,7 @@ impl TuicOutbound {
                 .clone()
                 .unwrap_or_else(|| "bbr".to_string()),
             native_udp,
+            udp: cfg.udp.unwrap_or(true),
             dns,
             conn: ArcSwapOption::empty(),
             connect_lock: Mutex::new(()),
@@ -580,7 +709,28 @@ impl TuicOutbound {
         auth_uni.write_all(&auth_pkt).await?;
         auth_uni.finish()?;
 
-        let udp_sessions: Arc<DashMap<u16, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
+        // TUIC v5 periodic application-layer heartbeat (15s) to keep NAT & TUIC server alive.
+        let hb_conn = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                if hb_conn.close_reason().is_some() {
+                    break;
+                }
+                match hb_conn.open_uni().await {
+                    Ok(mut uni) => {
+                        if uni.write_all(&[TUIC_V5_VER, CMD_HEARTBEAT]).await.is_err() {
+                            break;
+                        }
+                        let _ = uni.finish();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let udp_sessions: Arc<DashMap<u16, (mpsc::Sender<Bytes>, Arc<()>)>> =
+            Arc::new(DashMap::new());
         if self.native_udp {
             let demux_conn = conn.clone();
             let demux_sessions = udp_sessions.clone();
@@ -592,8 +742,8 @@ impl TuicOutbound {
                                 continue;
                             }
                             let assoc_id = u16::from_be_bytes([dgram[2], dgram[3]]);
-                            if let Some(tx) = demux_sessions.get(&assoc_id) {
-                                let _ = tx.try_send(dgram);
+                            if let Some(entry) = demux_sessions.get(&assoc_id) {
+                                let _ = entry.value().0.try_send(dgram);
                             }
                         }
                         Err(_) => break,
@@ -604,17 +754,31 @@ impl TuicOutbound {
         } else {
             let demux_conn = conn.clone();
             let demux_sessions = udp_sessions.clone();
+            let uni_sem = Arc::new(Semaphore::new(256));
             tokio::spawn(async move {
                 loop {
                     match demux_conn.accept_uni().await {
                         Ok(mut uni) => {
+                            let Ok(permit) = uni_sem.clone().try_acquire_owned() else {
+                                let _ = uni.stop(0u32.into());
+                                continue;
+                            };
                             let sessions = demux_sessions.clone();
                             tokio::spawn(async move {
-                                if let Ok(raw) = uni.read_to_end(65535).await {
-                                    if raw.len() >= 11 && raw[0] == TUIC_V5_VER && raw[1] == CMD_PACKET {
+                                let _permit = permit;
+                                if let Ok(Ok(raw)) = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    uni.read_to_end(66_048),
+                                )
+                                .await
+                                {
+                                    if raw.len() >= 11
+                                        && raw[0] == TUIC_V5_VER
+                                        && raw[1] == CMD_PACKET
+                                    {
                                         let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
-                                        if let Some(tx) = sessions.get(&assoc_id) {
-                                            let _ = tx.try_send(Bytes::from(raw));
+                                        if let Some(entry) = sessions.get(&assoc_id) {
+                                            let _ = entry.value().0.try_send(Bytes::from(raw));
                                         }
                                     }
                                 }
@@ -660,7 +824,7 @@ impl OutboundHandler for TuicOutbound {
     }
 
     fn support_udp(&self) -> bool {
-        true
+        self.udp
     }
 
     fn delay_history(&self) -> Option<&DelayHistory> {
@@ -680,9 +844,12 @@ impl OutboundHandler for TuicOutbound {
             let (send, recv) = match st.conn.open_bi().await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    self.invalidate_connection(&st);
+                    let conn_dead = st.conn.close_reason().is_some();
+                    if conn_dead {
+                        self.invalidate_connection(&st);
+                    }
                     last_err = Some(e.into());
-                    if attempt == 0 {
+                    if attempt == 0 && conn_dead {
                         continue;
                     }
                     break;
@@ -697,23 +864,37 @@ impl OutboundHandler for TuicOutbound {
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
+        if !self.udp {
+            bail!("UDP disabled on TUIC outbound '{}'", self.name);
+        }
         let mut st = self.get_connection().await?;
         if st.conn.close_reason().is_some() {
             self.invalidate_connection(&st);
             st = self.get_connection().await?;
         }
-        let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+        let mut chosen_id = None;
+        for _ in 0..=u16::MAX {
+            let cand = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+            if !st.udp_sessions.contains_key(&cand) {
+                chosen_id = Some(cand);
+                break;
+            }
+        }
+        let assoc_id =
+            chosen_id.ok_or_else(|| anyhow!("TUIC v5 UDP association ID space exhausted"))?;
         let (tx, rx) = mpsc::channel::<Bytes>(256);
-        st.udp_sessions.insert(assoc_id, tx);
+        let assoc_token = Arc::new(());
+        st.udp_sessions.insert(assoc_id, (tx, assoc_token.clone()));
         Ok(DialedUdp::simple(
             Arc::new(TuicUdpRelay {
                 conn: st.conn.clone(),
                 assoc_id,
+                assoc_token,
                 native_datagram: self.native_udp,
                 rx: Mutex::new(rx),
                 sessions: st.udp_sessions.clone(),
                 next_pkt_id: AtomicU16::new(1),
-                reassembly: Mutex::new(HashMap::new()),
+                reassembly: Mutex::new(TuicReassemblyState::default()),
             }),
             &self.name,
         ))

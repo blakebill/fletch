@@ -149,6 +149,21 @@ pub trait OutboundHandler: Send + Sync {
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp>;
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp>;
 
+    /// Layers this outbound protocol over an already-established transport stream (for multi-hop `Relay` groups).
+    async fn dial_tcp_over(&self, _stream: BoxedStream, _meta: &Metadata) -> Result<DialedTcp> {
+        anyhow::bail!(
+            "outbound '{}' ({}) does not support multi-hop relay chaining",
+            self.name(),
+            self.proto_type()
+        )
+    }
+
+    /// Returns the remote `(server, port)` endpoint of this outbound (or selected member for groups)
+    /// so a preceding hop in a `Relay` group knows where to tunnel before calling `dial_tcp_over`.
+    fn relay_endpoint(&self, _meta: &Metadata) -> Option<(String, u16)> {
+        None
+    }
+
     fn delay_history(&self) -> Option<&DelayHistory> {
         None
     }

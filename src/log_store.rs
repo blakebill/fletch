@@ -1,7 +1,5 @@
 use chrono::{Local, Utc};
-use parking_lot::RwLock;
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
@@ -114,7 +112,6 @@ pub struct LogHub {
     level: AtomicU8,
     format: AtomicU8,
     tx: broadcast::Sender<LogEvent>,
-    recent: RwLock<VecDeque<LogEvent>>,
 }
 
 impl LogHub {
@@ -124,7 +121,6 @@ impl LogHub {
             level: AtomicU8::new(LogLevel::Info as u8),
             format: AtomicU8::new(LogFormat::Text as u8),
             tx,
-            recent: RwLock::new(VecDeque::with_capacity(256)),
         }
     }
 
@@ -161,9 +157,9 @@ impl LogHub {
 
     pub fn emit(&self, level: LogLevel, component: &str, event: &str, msg: impl AsRef<str>) {
         let cur = self.level();
-        // Always allow critical lifecycle/fatal events through even when log-level is silent
-        let is_lifecycle = !event.is_empty();
-        if !is_lifecycle && (cur == LogLevel::Silent || level > cur) {
+        // Strictly honor `LogLevel::Silent`: only fatal error events pass through when silent.
+        let is_fatal = level == LogLevel::Error && event == "fatal";
+        if !is_fatal && (cur == LogLevel::Silent || level > cur) {
             return;
         }
         let msg_str = msg.as_ref().trim();
@@ -210,13 +206,6 @@ impl LogHub {
             level: lvl_str.to_string(),
             payload,
         };
-        {
-            let mut buf = self.recent.write();
-            if buf.len() >= 256 {
-                buf.pop_front();
-            }
-            buf.push_back(ev.clone());
-        }
         let _ = self.tx.send(ev);
     }
 

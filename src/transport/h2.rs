@@ -1,4 +1,4 @@
-use crate::common::stream::BoxedStream;
+use crate::common::stream::{BoxedStream, PrefixedStream};
 use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Method, Request};
@@ -56,7 +56,6 @@ pub async fn connect_h2(
     let req = Request::builder()
         .method(Method::PUT)
         .uri(format!("https://{authority}{clean_path}"))
-        .header("host", &authority)
         .body(())?;
 
     let (resp_fut, send) = client.send_request(req, false)?;
@@ -148,6 +147,7 @@ impl AsyncWrite for H2ByteStream {
             }
             Poll::Ready(Some(Ok(cap))) => {
                 if cap == 0 {
+                    cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 let n = cap.min(buf.len());
@@ -178,6 +178,8 @@ pub struct GrpcGunStream {
     raw_in: BytesMut,
     decoded_out: BytesMut,
     pending_out: BytesMut,
+    data_eof: bool,
+    trailers_checked: bool,
 }
 
 pub async fn connect_grpc(
@@ -202,7 +204,6 @@ pub async fn connect_grpc(
     let req = Request::builder()
         .method(Method::POST)
         .uri(format!("https://{authority}{path}"))
-        .header("host", &authority)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .header("user-agent", "grpc-go/1.64.0")
@@ -216,6 +217,8 @@ pub async fn connect_grpc(
         raw_in: BytesMut::with_capacity(8192),
         decoded_out: BytesMut::with_capacity(8192),
         pending_out: BytesMut::new(),
+        data_eof: false,
+        trailers_checked: false,
     })
 }
 
@@ -366,29 +369,75 @@ impl AsyncRead for GrpcGunStream {
             }
         }
         loop {
-            let poll_res = this.recv.as_mut().unwrap().poll_data(cx);
-            match poll_res {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(Ok(chunk))) => {
-                    let _ = this
-                        .recv
-                        .as_mut()
-                        .unwrap()
-                        .flow_control()
-                        .release_capacity(chunk.len());
-                    this.raw_in.extend_from_slice(&chunk);
-                    this.try_decode_frames()?;
-                    if !this.decoded_out.is_empty() {
-                        let n = this.decoded_out.len().min(buf.remaining());
-                        buf.put_slice(&this.decoded_out.split_to(n));
-                        return Poll::Ready(Ok(()));
+            if !this.data_eof {
+                let poll_res = this.recv.as_mut().unwrap().poll_data(cx);
+                match poll_res {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.data_eof = true;
+                        if !this.raw_in.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated gRPC Gun frame before EOF",
+                            )));
+                        }
+                    }
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        let _ = this
+                            .recv
+                            .as_mut()
+                            .unwrap()
+                            .flow_control()
+                            .release_capacity(chunk.len());
+                        this.raw_in.extend_from_slice(&chunk);
+                        this.try_decode_frames()?;
+                        if !this.decoded_out.is_empty() {
+                            let n = this.decoded_out.len().min(buf.remaining());
+                            buf.put_slice(&this.decoded_out.split_to(n));
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Some(Err(e))) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
                     }
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
+            }
+
+            if !this.trailers_checked {
+                match this.recv.as_mut().unwrap().poll_trailers(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        this.trailers_checked = true;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            e.to_string(),
+                        )));
+                    }
+                    Poll::Ready(Ok(Some(trailers))) => {
+                        this.trailers_checked = true;
+                        if let Some(st) = trailers
+                            .get("grpc-status")
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            if st.trim() != "0" {
+                                let msg = trailers
+                                    .get("grpc-message")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("");
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::Other,
+                                    format!("gRPC trailer error status {st}: {msg}"),
+                                )));
+                            }
+                        }
+                    }
+                    Poll::Ready(Ok(None)) => {
+                        this.trailers_checked = true;
+                    }
                 }
             }
+            return Poll::Ready(Ok(()));
         }
     }
 }
@@ -421,6 +470,7 @@ impl AsyncWrite for GrpcGunStream {
                 }
                 Poll::Ready(Some(Ok(cap))) => {
                     if cap == 0 {
+                        cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
                     let n = cap.min(this.pending_out.len());
@@ -448,6 +498,7 @@ impl AsyncWrite for GrpcGunStream {
             }
             Poll::Ready(Some(Ok(cap))) => {
                 if cap == 0 {
+                    cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 let mut pb = BytesMut::with_capacity(1 + 5 + chunk_len);
@@ -491,6 +542,7 @@ impl AsyncWrite for GrpcGunStream {
                 }
                 Poll::Ready(Some(Ok(cap))) => {
                     if cap == 0 {
+                        cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
                     let n = cap.min(this.pending_out.len());
@@ -529,15 +581,36 @@ pub struct HttpObfsStream {
 
 impl HttpObfsStream {
     pub fn new(inner: BoxedStream, method: &str, host: &str, path: &str) -> Self {
+        Self::with_headers(inner, method, host, path, &[])
+    }
+
+    pub fn with_headers(
+        inner: BoxedStream,
+        method: &str,
+        host: &str,
+        path: &str,
+        extra_headers: &[(String, String)],
+    ) -> Self {
         let clean_path = if path.starts_with('/') {
             path.to_string()
         } else {
             format!("/{path}")
         };
         let authority = format_uri_host(host);
-        let req = format!(
-            "{method} {clean_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n\r\n"
+        let mut req = format!(
+            "{method} {clean_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n"
         );
+        for (k, v) in extra_headers {
+            let kl = k.trim();
+            if kl.is_empty()
+                || kl.eq_ignore_ascii_case("host")
+                || kl.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            req.push_str(&format!("{kl}: {}\r\n", v.trim()));
+        }
+        req.push_str("\r\n");
         Self {
             inner,
             pending_req: BytesMut::from(req.as_bytes()),
@@ -604,10 +677,36 @@ impl AsyncRead for HttpObfsStream {
             match tokio_util::io::poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.resp_buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(0)) => {
+                    if !this.resp_buf.is_empty() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "EOF before HTTP obfs response header completed",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Ready(Ok(_)) => {
                     if let Some(pos) = this.resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let _ = this.resp_buf.split_to(pos + 4);
+                        let hdr = this.resp_buf.split_to(pos + 4);
+                        let status_line = std::str::from_utf8(&hdr)
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let code = status_line
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|s| s.parse::<u16>().ok());
+                        let status_ok = status_line.starts_with("HTTP/")
+                            && matches!(code, Some(c) if (100..300).contains(&c));
+                        if !status_ok {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                format!("HTTP obfs unexpected response status: '{status_line}'"),
+                            )));
+                        }
                         this.resp_header_done = true;
                         if !this.resp_buf.is_empty() {
                             let n = this.resp_buf.len().min(buf.remaining());
@@ -660,7 +759,12 @@ impl AsyncWrite for HttpObfsStream {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
                     Poll::Pending => break,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "http obfs write zero",
+                        )))
+                    }
                     Poll::Ready(Ok(n)) => {
                         let _ = this.write_buf.split_to(n);
                     }
@@ -707,10 +811,21 @@ impl AsyncWrite for HttpObfsStream {
 /// Real HTTPUpgrade transport (`network: httpupgrade`): performs an explicit `HTTP/1.1 101`
 /// upgrade handshake with timeout and status validation.
 pub async fn connect_http_upgrade(
+    stream: BoxedStream,
+    method: &str,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<BoxedStream> {
+    connect_http_upgrade_with_headers(stream, method, host, path, &[], timeout).await
+}
+
+pub async fn connect_http_upgrade_with_headers(
     mut stream: BoxedStream,
     method: &str,
     host: &str,
     path: &str,
+    extra_headers: &[(String, String)],
     timeout: Duration,
 ) -> Result<BoxedStream> {
     let clean_path = if path.starts_with('/') {
@@ -724,40 +839,65 @@ pub async fn connect_http_upgrade(
     } else {
         method.trim()
     };
-    let req = format!(
-        "{m} {clean_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    let mut req = format!(
+        "{m} {clean_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
     );
-    tokio::time::timeout(timeout, async {
+    for (k, v) in extra_headers {
+        let kl = k.trim();
+        if kl.is_empty()
+            || kl.eq_ignore_ascii_case("host")
+            || kl.eq_ignore_ascii_case("connection")
+            || kl.eq_ignore_ascii_case("upgrade")
+        {
+            continue;
+        }
+        req.push_str(&format!("{kl}: {}\r\n", v.trim()));
+    }
+    req.push_str("\r\n");
+
+    let leftover = tokio::time::timeout(timeout, async {
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
 
         let mut header_buf = Vec::with_capacity(512);
-        let mut byte = [0u8; 1];
+        let mut tmp = [0u8; 512];
+        let mut end_pos = None;
         while header_buf.len() < 8192 {
-            let n = stream.read(&mut byte).await?;
+            let prev_len = header_buf.len();
+            let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 bail!("EOF waiting for HTTPUpgrade 101 response");
             }
-            header_buf.push(byte[0]);
-            if header_buf.ends_with(b"\r\n\r\n") {
+            header_buf.extend_from_slice(&tmp[..n]);
+            let scan_from = prev_len.saturating_sub(3);
+            if let Some(pos) = header_buf[scan_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                end_pos = Some(scan_from + pos + 4);
                 break;
             }
         }
-        if !header_buf.ends_with(b"\r\n\r\n") {
+        let Some(end_idx) = end_pos else {
             bail!("HTTPUpgrade response header exceeded 8192 bytes");
-        }
-        let status_line = std::str::from_utf8(&header_buf)
+        };
+        let status_line = std::str::from_utf8(&header_buf[..end_idx])
             .unwrap_or("")
             .lines()
             .next()
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim();
         let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
         if !status_line.starts_with("HTTP/") || status_code != "101" {
             bail!("HTTPUpgrade rejected: {status_line}");
         }
-        Ok::<(), anyhow::Error>(())
+        Ok::<Vec<u8>, anyhow::Error>(header_buf[end_idx..].to_vec())
     })
     .await
     .map_err(|_| anyhow!("HTTPUpgrade handshake timeout"))??;
-    Ok(stream)
+    if leftover.is_empty() {
+        Ok(stream)
+    } else {
+        Ok(Box::new(PrefixedStream::new(leftover, stream)))
+    }
 }

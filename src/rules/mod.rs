@@ -60,9 +60,64 @@ fn matches_domain_suffix_lower(host_lower: &str, suffix_lower: &str) -> bool {
     host_lower.as_bytes()[split - 1] == b'.' && &host_lower[split..] == suffix_lower
 }
 
+#[inline]
+fn normalize_ip_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+#[inline]
+fn normalize_process_path_cmp(p: &str) -> String {
+    #[cfg(windows)]
+    {
+        p.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_string()
+    }
+}
+
 pub trait RuleSetLookup: Send + Sync {
     fn matches_rule_set(&self, name: &str, meta: &Metadata) -> bool;
     fn needs_ip_resolution(&self, name: &str) -> bool;
+    fn matches_rule_set_pre_dns(&self, name: &str, meta: &Metadata) -> Option<bool> {
+        if meta.dst_ip.is_some() || !self.needs_ip_resolution(name) {
+            return Some(self.matches_rule_set(name, meta));
+        }
+        if self.matches_rule_set(name, meta) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+thread_local! {
+    static RULE_SET_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct RuleSetDepthGuard;
+
+impl Drop for RuleSetDepthGuard {
+    fn drop(&mut self) {
+        RULE_SET_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn enter_rule_set_depth() -> Option<RuleSetDepthGuard> {
+    const MAX_RULE_SET_DEPTH: u8 = 8;
+    RULE_SET_DEPTH.with(|d| {
+        let cur = d.get();
+        if cur >= MAX_RULE_SET_DEPTH {
+            None
+        } else {
+            d.set(cur + 1);
+            Some(RuleSetDepthGuard)
+        }
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +157,7 @@ pub enum RuleMatcher {
     And(Vec<RuleMatcher>),
     Or(Vec<RuleMatcher>),
     Not(Box<RuleMatcher>),
+    NoResolve(Box<RuleMatcher>),
     MatchAll,
 }
 
@@ -143,10 +199,16 @@ impl CompiledRule {
 
 fn matcher_needs_ip(m: &RuleMatcher, rule_sets: Option<&dyn RuleSetLookup>) -> bool {
     match m {
+        RuleMatcher::NoResolve(_) => false,
         RuleMatcher::IpCidr(_) | RuleMatcher::GeoIp { .. } | RuleMatcher::IpAsn(_) => true,
-        RuleMatcher::RuleSet(name) => rule_sets
-            .map(|rs| rs.needs_ip_resolution(name))
-            .unwrap_or(false),
+        RuleMatcher::RuleSet(name) => {
+            let Some(_guard) = enter_rule_set_depth() else {
+                return false;
+            };
+            rule_sets
+                .map(|rs| rs.needs_ip_resolution(name))
+                .unwrap_or(false)
+        }
         RuleMatcher::And(items) | RuleMatcher::Or(items) => {
             items.iter().any(|c| matcher_needs_ip(c, rule_sets))
         }
@@ -174,7 +236,7 @@ fn bind_matcher(m: &RuleMatcher, geo: &GeoDatabase) {
                 bind_matcher(item, geo);
             }
         }
-        RuleMatcher::Not(inner) => bind_matcher(inner, geo),
+        RuleMatcher::Not(inner) | RuleMatcher::NoResolve(inner) => bind_matcher(inner, geo),
         _ => {}
     }
 }
@@ -197,10 +259,13 @@ fn eval_matcher_fast(
             !host_lower.is_empty() && wildcard_domain_match(pat, host_lower)
         }
         RuleMatcher::DomainRegex(re) => !host_lower.is_empty() && re.is_match(host_lower),
-        RuleMatcher::IpCidr(cidr) => meta.dst_ip.map(|ip| cidr.contains(&ip)).unwrap_or(false),
+        RuleMatcher::IpCidr(cidr) => meta
+            .dst_ip
+            .map(|ip| cidr.contains(&normalize_ip_mapped(ip)))
+            .unwrap_or(false),
         RuleMatcher::SrcIpCidr(cidr) => meta
             .src_addr
-            .map(|sa| cidr.contains(&sa.ip()))
+            .map(|sa| cidr.contains(&normalize_ip_mapped(sa.ip())))
             .unwrap_or(false),
         RuleMatcher::IpAsn(asn) => meta
             .dst_ip
@@ -237,11 +302,16 @@ fn eval_matcher_fast(
         RuleMatcher::ProcessPath(path) => meta
             .process_path
             .as_deref()
-            .map(|p| p.eq_ignore_ascii_case(path))
+            .map(|p| normalize_process_path_cmp(p).eq_ignore_ascii_case(path))
             .unwrap_or(false),
-        RuleMatcher::RuleSet(name) => rule_sets
-            .map(|rs| rs.matches_rule_set(name, meta))
-            .unwrap_or(false),
+        RuleMatcher::RuleSet(name) => {
+            let Some(_guard) = enter_rule_set_depth() else {
+                return false;
+            };
+            rule_sets
+                .map(|rs| rs.matches_rule_set(name, meta))
+                .unwrap_or(false)
+        }
         RuleMatcher::And(items) => items
             .iter()
             .all(|c| eval_matcher_fast(c, host_lower, meta, geo, rule_sets)),
@@ -249,6 +319,7 @@ fn eval_matcher_fast(
             .iter()
             .any(|c| eval_matcher_fast(c, host_lower, meta, geo, rule_sets)),
         RuleMatcher::Not(inner) => !eval_matcher_fast(inner, host_lower, meta, geo, rule_sets),
+        RuleMatcher::NoResolve(inner) => eval_matcher_fast(inner, host_lower, meta, geo, rule_sets),
     }
 }
 
@@ -264,6 +335,9 @@ fn eval_matcher_without_ip(
     no_resolve: bool,
 ) -> Option<bool> {
     match m {
+        RuleMatcher::NoResolve(inner) => {
+            eval_matcher_without_ip(inner, host_lower, meta, geo, rule_sets, true)
+        }
         RuleMatcher::IpCidr(_) | RuleMatcher::GeoIp { .. } | RuleMatcher::IpAsn(_) => {
             if meta.dst_ip.is_some() || no_resolve {
                 Some(eval_matcher_fast(m, host_lower, meta, geo, rule_sets))
@@ -272,19 +346,16 @@ fn eval_matcher_without_ip(
             }
         }
         RuleMatcher::RuleSet(name) => {
+            let Some(_guard) = enter_rule_set_depth() else {
+                return Some(false);
+            };
             let Some(rs) = rule_sets else {
                 return Some(false);
             };
-            if meta.dst_ip.is_some() || no_resolve || !rs.needs_ip_resolution(name) {
+            if meta.dst_ip.is_some() || no_resolve {
                 return Some(rs.matches_rule_set(name, meta));
             }
-            // Classical rule-set containing both domain and IP rules: evaluate non-IP rules first
-            // so domain hits short-circuit without triggering DNS resolution.
-            if rs.matches_rule_set(name, meta) {
-                Some(true)
-            } else {
-                None
-            }
+            rs.matches_rule_set_pre_dns(name, meta)
         }
         RuleMatcher::And(items) => {
             let mut unresolved = false;
@@ -334,7 +405,11 @@ pub fn parse_rule_line(raw: &str) -> Result<CompiledRule> {
 
     if rule_type == "MATCH" || rule_type == "FINAL" {
         let mut parts = rest.split(',').map(str::trim);
-        let target = parts.next().unwrap_or("DIRECT").to_string();
+        let target = parts
+            .next()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("MATCH rule missing target: {raw}"))?
+            .to_string();
         return Ok(CompiledRule {
             rule_type: "MATCH".to_string(),
             payload: String::new(),
@@ -413,47 +488,132 @@ pub fn parse_rule_line(raw: &str) -> Result<CompiledRule> {
     })
 }
 
+fn peel_trailing_no_resolve(s: &str) -> (&str, bool) {
+    if let Some((before, last)) = s.rsplit_once(',') {
+        if last.trim().eq_ignore_ascii_case("no-resolve") {
+            return (before.trim(), true);
+        }
+    }
+    (s.trim(), false)
+}
+
+fn parse_port_ranges_strict(spec: &str) -> Result<Vec<PortRange>> {
+    let mut out = Vec::new();
+    for part in spec.split(&[',', '/'][..]) {
+        let p = part.trim();
+        if p.is_empty() {
+            bail!("empty port token in '{spec}'");
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            let start: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid port range start in '{p}'"))?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid port range end in '{p}'"))?;
+            out.push(PortRange {
+                start: start.min(end),
+                end: start.max(end),
+            });
+        } else {
+            let v: u16 = p
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid port value '{p}'"))?;
+            out.push(PortRange { start: v, end: v });
+        }
+    }
+    if out.is_empty() {
+        bail!("empty port specification");
+    }
+    Ok(out)
+}
+
+fn parse_ip_net_or_addr(p: &str) -> Result<IpNet> {
+    if let Ok(net) = p.parse::<IpNet>() {
+        return Ok(net);
+    }
+    if let Ok(ip) = p.parse::<IpAddr>() {
+        return Ok(IpNet::from(ip));
+    }
+    bail!("invalid IP/CIDR: {p}")
+}
+
+fn parse_condition_parts(rtype: &str, rest: &str, depth: usize) -> Result<RuleMatcher> {
+    let (body, no_resolve) = peel_trailing_no_resolve(rest);
+    let inner = if matches!(rtype, "AND" | "OR" | "NOT") {
+        parse_logical_matcher(rtype, body, depth)?
+    } else {
+        let payload = if matches!(rtype, "DOMAIN-REGEX" | "DST-PORT" | "SRC-PORT") {
+            body
+        } else {
+            body.split(',').next().unwrap_or("").trim()
+        };
+        parse_simple_matcher(rtype, payload)?
+    };
+    if no_resolve {
+        Ok(RuleMatcher::NoResolve(Box::new(inner)))
+    } else {
+        Ok(inner)
+    }
+}
+
 pub fn parse_classical_condition(raw: &str) -> Result<RuleMatcher> {
     let s = raw.trim();
     let Some((raw_type, rest)) = s.split_once(',') else {
         bail!("invalid classical rule entry: {raw}");
     };
     let rtype = raw_type.trim().to_ascii_uppercase();
-    let rest = rest.trim();
-    if matches!(rtype.as_str(), "AND" | "OR" | "NOT") {
-        return parse_logical_matcher(&rtype, rest, 0);
-    }
-    let payload = if rtype == "DOMAIN-REGEX" {
-        if let Some((before, last)) = rest.rsplit_once(',') {
-            if last.trim().eq_ignore_ascii_case("no-resolve") {
-                before.trim()
-            } else {
-                rest
-            }
-        } else {
-            rest
-        }
-    } else {
-        rest.split(',').next().unwrap_or("").trim()
-    };
-    parse_simple_matcher(&rtype, payload)
+    parse_condition_parts(&rtype, rest.trim(), 0)
 }
 
 fn parse_simple_matcher(rule_type: &str, payload: &str) -> Result<RuleMatcher> {
     let p = payload.trim();
     match rule_type {
-        "DOMAIN" => Ok(RuleMatcher::Domain(p.to_ascii_lowercase())),
-        "DOMAIN-SUFFIX" => Ok(RuleMatcher::DomainSuffix(
-            p.trim_start_matches('.').to_ascii_lowercase(),
-        )),
-        "DOMAIN-KEYWORD" => Ok(RuleMatcher::DomainKeyword(p.to_ascii_lowercase())),
-        "DOMAIN-WILDCARD" => Ok(RuleMatcher::DomainWildcard(p.to_ascii_lowercase())),
-        "DOMAIN-REGEX" => Ok(RuleMatcher::DomainRegex(Regex::new(p)?)),
-        "IP-CIDR" | "IP-CIDR6" => Ok(RuleMatcher::IpCidr(p.parse()?)),
-        "SRC-IP-CIDR" => Ok(RuleMatcher::SrcIpCidr(p.parse()?)),
+        "DOMAIN" => {
+            let clean = p.trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty() {
+                bail!("empty DOMAIN payload");
+            }
+            Ok(RuleMatcher::Domain(clean))
+        }
+        "DOMAIN-SUFFIX" => {
+            let clean = p
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                bail!("empty DOMAIN-SUFFIX payload");
+            }
+            Ok(RuleMatcher::DomainSuffix(clean))
+        }
+        "DOMAIN-KEYWORD" => {
+            if p.is_empty() {
+                bail!("empty DOMAIN-KEYWORD payload");
+            }
+            Ok(RuleMatcher::DomainKeyword(p.to_ascii_lowercase()))
+        }
+        "DOMAIN-WILDCARD" => {
+            if p.is_empty() {
+                bail!("empty DOMAIN-WILDCARD payload");
+            }
+            Ok(RuleMatcher::DomainWildcard(p.to_ascii_lowercase()))
+        }
+        "DOMAIN-REGEX" => {
+            if p.is_empty() {
+                bail!("empty DOMAIN-REGEX payload");
+            }
+            Ok(RuleMatcher::DomainRegex(Regex::new(p)?))
+        }
+        "IP-CIDR" | "IP-CIDR6" => Ok(RuleMatcher::IpCidr(parse_ip_net_or_addr(p)?)),
+        "SRC-IP-CIDR" => Ok(RuleMatcher::SrcIpCidr(parse_ip_net_or_addr(p)?)),
         "IP-ASN" => Ok(RuleMatcher::IpAsn(p.parse()?)),
         "SRC-IP-ASN" => Ok(RuleMatcher::SrcIpAsn(p.parse()?)),
         "GEOIP" => {
+            if p.is_empty() {
+                bail!("empty GEOIP payload");
+            }
             let code = p.to_ascii_uppercase();
             let is_private = code == "PRIVATE";
             Ok(RuleMatcher::GeoIp {
@@ -462,20 +622,40 @@ fn parse_simple_matcher(rule_type: &str, payload: &str) -> Result<RuleMatcher> {
                 binding: Arc::new(RwLock::new(CachedGeoIpBinding::default())),
             })
         }
-        "GEOSITE" => Ok(RuleMatcher::GeoSite {
-            code: p.to_ascii_lowercase(),
-            binding: Arc::new(RwLock::new(CachedGeoSiteBinding::default())),
-        }),
-        "DST-PORT" => Ok(RuleMatcher::DstPort(PortRange::parse_list(&[p.to_string()]))),
-        "SRC-PORT" => Ok(RuleMatcher::SrcPort(PortRange::parse_list(&[p.to_string()]))),
+        "GEOSITE" => {
+            if p.is_empty() {
+                bail!("empty GEOSITE payload");
+            }
+            Ok(RuleMatcher::GeoSite {
+                code: p.to_ascii_lowercase(),
+                binding: Arc::new(RwLock::new(CachedGeoSiteBinding::default())),
+            })
+        }
+        "DST-PORT" => Ok(RuleMatcher::DstPort(parse_port_ranges_strict(p)?)),
+        "SRC-PORT" => Ok(RuleMatcher::SrcPort(parse_port_ranges_strict(p)?)),
         "NETWORK" => match p.to_ascii_lowercase().as_str() {
             "tcp" => Ok(RuleMatcher::Network(Network::Tcp)),
             "udp" => Ok(RuleMatcher::Network(Network::Udp)),
             _ => bail!("invalid NETWORK value: {p}"),
         },
-        "PROCESS-NAME" => Ok(RuleMatcher::ProcessName(p.to_string())),
-        "PROCESS-PATH" => Ok(RuleMatcher::ProcessPath(p.to_string())),
-        "RULE-SET" => Ok(RuleMatcher::RuleSet(p.to_string())),
+        "PROCESS-NAME" => {
+            if p.is_empty() {
+                bail!("empty PROCESS-NAME payload");
+            }
+            Ok(RuleMatcher::ProcessName(p.to_string()))
+        }
+        "PROCESS-PATH" => {
+            if p.is_empty() {
+                bail!("empty PROCESS-PATH payload");
+            }
+            Ok(RuleMatcher::ProcessPath(normalize_process_path_cmp(p)))
+        }
+        "RULE-SET" => {
+            if p.is_empty() {
+                bail!("empty RULE-SET payload");
+            }
+            Ok(RuleMatcher::RuleSet(p.to_string()))
+        }
         other => bail!("unsupported rule type: {other}"),
     }
 }
@@ -486,14 +666,33 @@ fn find_matching_paren(s: &str) -> Result<usize> {
         bail!("logical payload must start with '('");
     }
     let mut depth = 0i32;
+    let mut in_bracket = false;
+    let mut escaped = false;
     for (i, &b) in bytes.iter().enumerate() {
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 {
-                return Ok(i);
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
             }
+            continue;
+        }
+        match b {
+            b'[' => in_bracket = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            _ => {}
         }
     }
     bail!("unbalanced parentheses in logical rule")
@@ -508,6 +707,9 @@ fn parse_logical_matcher(logical_type: &str, payload: &str, depth: usize) -> Res
     let trimmed = payload.trim();
     if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
         bail!("invalid logical payload: {payload}");
+    }
+    if find_matching_paren(trimmed)? != trimmed.len() - 1 {
+        bail!("logical payload has trailing or unbalanced outer parentheses: {payload}");
     }
     let inner = trimmed[1..trimmed.len() - 1].trim();
     let mut children = Vec::new();
@@ -529,32 +731,24 @@ fn parse_logical_matcher(logical_type: &str, payload: &str, depth: usize) -> Res
             bail!("invalid logical child: {child_str}");
         };
         let sub_type = sub_type_raw.trim().to_ascii_uppercase();
-        let sub_rest = sub_rest.trim();
-        let child = if matches!(sub_type.as_str(), "AND" | "OR" | "NOT") {
-            parse_logical_matcher(&sub_type, sub_rest, depth + 1)?
-        } else {
-            let sub_payload = if sub_type == "DOMAIN-REGEX" {
-                if let Some((before, last)) = sub_rest.rsplit_once(',') {
-                    if last.trim().eq_ignore_ascii_case("no-resolve") {
-                        before.trim()
-                    } else {
-                        sub_rest
-                    }
-                } else {
-                    sub_rest
-                }
-            } else {
-                sub_rest.split(',').next().unwrap_or("").trim()
-            };
-            parse_simple_matcher(&sub_type, sub_payload)?
-        };
+        let child = parse_condition_parts(&sub_type, sub_rest.trim(), depth + 1)?;
         children.push(child);
         i = end + 1;
     }
 
     match logical_type {
-        "AND" => Ok(RuleMatcher::And(children)),
-        "OR" => Ok(RuleMatcher::Or(children)),
+        "AND" => {
+            if children.is_empty() {
+                bail!("AND rule must contain at least 1 child");
+            }
+            Ok(RuleMatcher::And(children))
+        }
+        "OR" => {
+            if children.is_empty() {
+                bail!("OR rule must contain at least 1 child");
+            }
+            Ok(RuleMatcher::Or(children))
+        }
         "NOT" => {
             if children.len() != 1 {
                 bail!("NOT rule must contain exactly 1 child");
@@ -747,7 +941,7 @@ impl CompactRule {
             }
             Self::IpCidrV4 {
                 net, prefix_len, ..
-            } => match meta.dst_ip {
+            } => match meta.dst_ip.map(normalize_ip_mapped) {
                 Some(IpAddr::V4(v4)) => (u32::from(v4) & v4_prefix_mask(*prefix_len)) == *net,
                 _ => false,
             },
@@ -774,7 +968,7 @@ impl CompactRule {
                 no_resolve,
                 ..
             } => {
-                if let Some(ip) = meta.dst_ip {
+                if let Some(ip) = meta.dst_ip.map(normalize_ip_mapped) {
                     Some(match ip {
                         IpAddr::V4(v4) => (u32::from(v4) & v4_prefix_mask(*prefix_len)) == *net,
                         IpAddr::V6(_) => false,
@@ -1007,7 +1201,7 @@ fn try_parse_compact_rule(
 
     match kind {
         0 => {
-            if !is_already_lower_ascii(payload) {
+            if payload.is_empty() || payload.ends_with('.') || !is_already_lower_ascii(payload) {
                 return None;
             }
             let target = intern_target(targets, target_map, target_str)?;
@@ -1015,7 +1209,11 @@ fn try_parse_compact_rule(
             Some(CompactRule::Domain { off, len, target })
         }
         1 => {
-            if payload.starts_with('.') || !is_already_lower_ascii(payload) {
+            if payload.is_empty()
+                || payload.starts_with('.')
+                || payload.ends_with('.')
+                || !is_already_lower_ascii(payload)
+            {
                 return None;
             }
             let target = intern_target(targets, target_map, target_str)?;
@@ -1023,7 +1221,7 @@ fn try_parse_compact_rule(
             Some(CompactRule::DomainSuffix { off, len, target })
         }
         2 => {
-            if !is_already_lower_ascii(payload) {
+            if payload.is_empty() || !is_already_lower_ascii(payload) {
                 return None;
             }
             let target = intern_target(targets, target_map, target_str)?;
@@ -1087,14 +1285,23 @@ impl RuleEngine {
                     _ => other_rule_indices.push(idx),
                 }
                 rules.push(compact);
-            } else if let Ok(r) = parse_rule_line(line) {
-                bind_matcher(&r.matcher, &geo);
-                match &r.matcher {
-                    RuleMatcher::Domain(_) => exact_indices.push(idx),
-                    RuleMatcher::DomainSuffix(_) => suffix_indices.push(idx),
-                    _ => other_rule_indices.push(idx),
+            } else {
+                match parse_rule_line(line) {
+                    Ok(r) => {
+                        bind_matcher(&r.matcher, &geo);
+                        match &r.matcher {
+                            RuleMatcher::Domain(_) => exact_indices.push(idx),
+                            RuleMatcher::DomainSuffix(_) => suffix_indices.push(idx),
+                            _ => other_rule_indices.push(idx),
+                        }
+                        rules.push(CompactRule::Other(Box::new(r)));
+                    }
+                    Err(err) => {
+                        if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+                            crate::klog_warn!("[rules] skipping invalid rule '{line}': {err:#}");
+                        }
+                    }
                 }
-                rules.push(CompactRule::Other(Box::new(r)));
             }
         }
 
@@ -1181,7 +1388,7 @@ impl RuleEngine {
     #[inline]
     fn find_best_fast_index(&self, host_lower: &str, dst_ip: Option<IpAddr>) -> Option<usize> {
         let mut best = self.find_best_domain_index(host_lower);
-        if let Some(IpAddr::V4(v4)) = dst_ip {
+        if let Some(IpAddr::V4(v4)) = dst_ip.map(normalize_ip_mapped) {
             if let Some(v4_idx) = self.no_resolve_v4_index.find_best(&self.rules, u32::from(v4)) {
                 best = Some(best.map_or(v4_idx, |prev| prev.min(v4_idx)));
             }
@@ -1229,14 +1436,55 @@ impl RuleEngine {
     }
 
     pub fn matches_any_sync(&self, meta: &Metadata, geo: &GeoDatabase) -> bool {
+        self.matches_any_sync_with_rule_sets(meta, geo, None)
+    }
+
+    pub fn matches_any_sync_with_rule_sets(
+        &self,
+        meta: &Metadata,
+        geo: &GeoDatabase,
+        rule_sets: Option<&dyn RuleSetLookup>,
+    ) -> bool {
         let host_lower = HostLower::from_raw(meta.effective_host());
         let host_str = host_lower.as_str();
         if self.find_best_fast_index(host_str, meta.dst_ip).is_some() {
             return true;
         }
         self.other_rule_indices.iter().any(|&idx| {
-            self.rules[idx as usize].matches_fast(&self.arena, host_str, meta, geo, None)
+            self.rules[idx as usize].matches_fast(&self.arena, host_str, meta, geo, rule_sets)
         })
+    }
+
+    pub fn matches_any_pre_dns(
+        &self,
+        meta: &Metadata,
+        geo: &GeoDatabase,
+        rule_sets: Option<&dyn RuleSetLookup>,
+    ) -> Option<bool> {
+        let host_lower = HostLower::from_raw(meta.effective_host());
+        let host_str = host_lower.as_str();
+        if self.find_best_fast_index(host_str, meta.dst_ip).is_some() {
+            return Some(true);
+        }
+        let mut unresolved = false;
+        for &idx in &self.other_rule_indices {
+            match self.rules[idx as usize].eval_without_ip(
+                &self.arena,
+                host_str,
+                meta,
+                geo,
+                rule_sets,
+            ) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => unresolved = true,
+            }
+        }
+        if unresolved {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// Synchronous rule matching without DNS resolution (for benchmarking and pure sync checks).
@@ -1344,7 +1592,7 @@ impl RuleEngine {
                                     ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip))
                                 {
                                     meta.dst_ip = Some(first);
-                                    if let IpAddr::V4(v4) = first {
+                                    if let IpAddr::V4(v4) = normalize_ip_mapped(first) {
                                         let limit = best_fast_idx.unwrap_or(self.rules.len());
                                         if let Some(v4_idx) = self.find_no_resolve_v4_after(
                                             u32::from(v4),

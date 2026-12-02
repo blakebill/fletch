@@ -25,16 +25,16 @@ mod win_cache {
         pub static TABLE_BUF: RefCell<Vec<u32>> = RefCell::new(Vec::with_capacity(16 * 1024));
     }
 
-    static PID_CACHE: OnceLock<Mutex<LruCache<u32, (Instant, ProcessInfo)>>> = OnceLock::new();
+    static PID_CACHE: OnceLock<Mutex<LruCache<u32, (Instant, u64, ProcessInfo)>>> = OnceLock::new();
 
-    fn cache() -> &'static Mutex<LruCache<u32, (Instant, ProcessInfo)>> {
+    fn cache() -> &'static Mutex<LruCache<u32, (Instant, u64, ProcessInfo)>> {
         PID_CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())))
     }
 
-    pub fn get_cached_pid(pid: u32) -> Option<ProcessInfo> {
+    pub fn get_cached_pid(pid: u32, creation_time: u64) -> Option<ProcessInfo> {
         let mut guard = cache().lock();
-        if let Some((ts, info)) = guard.get(&pid) {
-            if ts.elapsed() <= PID_CACHE_TTL {
+        if let Some((ts, cached_ct, info)) = guard.get(&pid) {
+            if ts.elapsed() <= PID_CACHE_TTL && *cached_ct == creation_time {
                 return Some(info.clone());
             }
             guard.pop(&pid);
@@ -42,32 +42,50 @@ mod win_cache {
         None
     }
 
-    pub fn put_cached_pid(info: &ProcessInfo) {
+    pub fn put_cached_pid(creation_time: u64, info: &ProcessInfo) {
         cache()
             .lock()
-            .put(info.pid, (Instant::now(), info.clone()));
+            .put(info.pid, (Instant::now(), creation_time, info.clone()));
     }
 }
 
 #[cfg(windows)]
 pub fn find_process_for_socket(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
     let pid = match (network, src) {
-        (Network::Tcp, SocketAddr::V4(v4)) => find_tcp_v4_pid(v4.ip().octets(), v4.port()),
-        (Network::Tcp, SocketAddr::V6(v6)) => find_tcp_v6_pid(v6.ip().octets(), v6.port()),
-        (Network::Udp, SocketAddr::V4(v4)) => find_udp_v4_pid(v4.ip().octets(), v4.port()),
-        (Network::Udp, SocketAddr::V6(v6)) => find_udp_v6_pid(v6.ip().octets(), v6.port()),
+        (Network::Tcp, SocketAddr::V4(v4)) => find_tcp_v4_pid(v4.ip().octets(), v4.port())
+            .or_else(|| find_tcp_v6_pid(v4.ip().to_ipv6_mapped().octets(), v4.port())),
+        (Network::Tcp, SocketAddr::V6(v6)) => find_tcp_v6_pid(v6.ip().octets(), v6.port())
+            .or_else(|| {
+                v6.ip()
+                    .to_ipv4_mapped()
+                    .and_then(|v4| find_tcp_v4_pid(v4.octets(), v6.port()))
+            }),
+        (Network::Udp, SocketAddr::V4(v4)) => find_udp_v4_pid(v4.ip().octets(), v4.port())
+            .or_else(|| find_udp_v6_pid(v4.ip().to_ipv6_mapped().octets(), v4.port())),
+        (Network::Udp, SocketAddr::V6(v6)) => find_udp_v6_pid(v6.ip().octets(), v6.port())
+            .or_else(|| {
+                v6.ip()
+                    .to_ipv4_mapped()
+                    .and_then(|v4| find_udp_v4_pid(v4.octets(), v6.port()))
+            }),
     }?;
-    if let Some(cached) = win_cache::get_cached_pid(pid) {
+    if pid == 0 {
+        return None;
+    }
+    let (creation_time, path) = query_process_identity(pid)?;
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(cached) = win_cache::get_cached_pid(pid, creation_time) {
         return Some(cached);
     }
-    let path = query_process_path(pid).unwrap_or_default();
     let name = std::path::Path::new(&path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
     let info = ProcessInfo { pid, name, path };
-    win_cache::put_cached_pid(&info);
+    win_cache::put_cached_pid(creation_time, &info);
     Some(info)
 }
 
@@ -132,6 +150,13 @@ unsafe fn table_rows_bounds<R>(buf: &[u32], valid_bytes: usize, row_off: usize) 
 }
 
 #[cfg(windows)]
+const MIB_TCP_STATE_LISTEN: u32 = 2;
+#[cfg(windows)]
+const MIB_TCP_STATE_TIME_WAIT: u32 = 11;
+#[cfg(windows)]
+const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
+
+#[cfg(windows)]
 fn find_tcp_v4_pid(ip: [u8; 4], port: u16) -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
@@ -148,19 +173,21 @@ fn find_tcp_v4_pid(ip: [u8; 4], port: u16) -> Option<u32> {
             let row_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
             let (rows_ptr, count) =
                 table_rows_bounds::<MIB_TCPROW_OWNER_PID>(buf, valid_bytes, row_off);
-            let mut wildcard_pid = None;
             for i in 0..count {
                 let row = rows_ptr.add(i).read_unaligned();
-                if (row.dwLocalPort & 0xFFFF) == target_port {
-                    if row.dwLocalAddr == target_ip {
-                        return Some(row.dwOwningPid);
-                    }
-                    if row.dwLocalAddr == 0 {
-                        wildcard_pid.get_or_insert(row.dwOwningPid);
-                    }
+                if row.dwOwningPid == 0
+                    || matches!(
+                        row.dwState,
+                        MIB_TCP_STATE_LISTEN | MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB
+                    )
+                {
+                    continue;
+                }
+                if (row.dwLocalPort & 0xFFFF) == target_port && row.dwLocalAddr == target_ip {
+                    return Some(row.dwOwningPid);
                 }
             }
-            wildcard_pid
+            None
         },
     )
 }
@@ -182,19 +209,21 @@ fn find_tcp_v6_pid(ip: [u8; 16], port: u16) -> Option<u32> {
             let row_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
             let (rows_ptr, count) =
                 table_rows_bounds::<MIB_TCP6ROW_OWNER_PID>(buf, valid_bytes, row_off);
-            let mut wildcard_pid = None;
             for i in 0..count {
                 let row = rows_ptr.add(i).read_unaligned();
-                if (row.dwLocalPort & 0xFFFF) == target_port {
-                    if row.ucLocalAddr == ip {
-                        return Some(row.dwOwningPid);
-                    }
-                    if row.ucLocalAddr == [0u8; 16] {
-                        wildcard_pid.get_or_insert(row.dwOwningPid);
-                    }
+                if row.dwOwningPid == 0
+                    || matches!(
+                        row.dwState,
+                        MIB_TCP_STATE_LISTEN | MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB
+                    )
+                {
+                    continue;
+                }
+                if (row.dwLocalPort & 0xFFFF) == target_port && row.ucLocalAddr == ip {
+                    return Some(row.dwOwningPid);
                 }
             }
-            wildcard_pid
+            None
         },
     )
 }
@@ -219,6 +248,9 @@ fn find_udp_v4_pid(ip: [u8; 4], port: u16) -> Option<u32> {
             let mut wildcard_pid = None;
             for i in 0..count {
                 let row = rows_ptr.add(i).read_unaligned();
+                if row.dwOwningPid == 0 {
+                    continue;
+                }
                 if (row.dwLocalPort & 0xFFFF) == target_port {
                     if row.dwLocalAddr == target_ip {
                         return Some(row.dwOwningPid);
@@ -252,6 +284,9 @@ fn find_udp_v6_pid(ip: [u8; 16], port: u16) -> Option<u32> {
             let mut wildcard_pid = None;
             for i in 0..count {
                 let row = rows_ptr.add(i).read_unaligned();
+                if row.dwOwningPid == 0 {
+                    continue;
+                }
                 if (row.dwLocalPort & 0xFFFF) == target_port {
                     if row.ucLocalAddr == ip {
                         return Some(row.dwOwningPid);
@@ -267,10 +302,11 @@ fn find_udp_v6_pid(ip: [u8; 16], port: u16) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn query_process_path(pid: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+fn query_process_identity(pid: u32) -> Option<(u64, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     if pid == 0 {
@@ -281,12 +317,42 @@ fn query_process_path(pid: u32) -> Option<String> {
         if handle.is_null() {
             return None;
         }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit_ft = creation;
+        let mut kernel_ft = creation;
+        let mut user_ft = creation;
+        let times_ok = GetProcessTimes(
+            handle,
+            &mut creation,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        );
+        if times_ok == 0 {
+            CloseHandle(handle);
+            return None;
+        }
+        let creation_time =
+            ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+
+        // Fast path: if PID + creation_time already cached, avoid querying image path string.
+        if let Some(cached) = win_cache::get_cached_pid(pid, creation_time) {
+            CloseHandle(handle);
+            return Some((creation_time, cached.path));
+        }
+
         let mut stack_buf = [0u16; 512];
         let mut len = stack_buf.len() as u32;
         let ok = QueryFullProcessImageNameW(handle, 0, stack_buf.as_mut_ptr(), &mut len);
         if ok != 0 {
             CloseHandle(handle);
-            return Some(String::from_utf16_lossy(&stack_buf[..len as usize]));
+            return Some((
+                creation_time,
+                String::from_utf16_lossy(&stack_buf[..len as usize]),
+            ));
         }
         let mut heap_buf = vec![0u16; 2048];
         let mut heap_len = heap_buf.len() as u32;
@@ -295,6 +361,9 @@ fn query_process_path(pid: u32) -> Option<String> {
         if ok2 == 0 {
             return None;
         }
-        Some(String::from_utf16_lossy(&heap_buf[..heap_len as usize]))
+        Some((
+            creation_time,
+            String::from_utf16_lossy(&heap_buf[..heap_len as usize]),
+        ))
     }
 }

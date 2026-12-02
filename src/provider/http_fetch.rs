@@ -3,9 +3,10 @@ use crate::dns::DnsResolver;
 use crate::transport::tcp::dial_direct_tcp;
 use crate::transport::tls::{connect_tls, TlsOptions};
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::header::{HeaderValue, HOST, LOCATION, USER_AGENT};
+use hyper::header::{HeaderValue, AUTHORIZATION, HOST, LOCATION, USER_AGENT};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -49,6 +50,25 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
             format!("{raw_host}:{port}")
         };
 
+        let basic_auth_header = if !current.username().is_empty() || current.password().is_some() {
+            let user = percent_encoding::percent_decode_str(current.username())
+                .decode_utf8_lossy()
+                .into_owned();
+            let pass = current
+                .password()
+                .map(|p| {
+                    percent_encoding::percent_decode_str(p)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            let b64 =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            Some(HeaderValue::from_str(&format!("Basic {b64}"))?)
+        } else {
+            None
+        };
+
         let mut last_err = anyhow!("provider HTTP fetch failed");
         let mut resp_opt = None;
         for attempt in 0..2 {
@@ -56,15 +76,21 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
             if rem.is_zero() {
                 bail!("provider HTTP fetch timed out");
             }
-            let attempt_res = tokio::time::timeout(rem, async {
-                let tcp = dial_direct_tcp(dns, &dial_host, None, port, true, rem).await?;
+            let attempt_timeout = if attempt == 0 {
+                (rem / 2).max(Duration::from_secs(3)).min(rem)
+            } else {
+                rem
+            };
+            let attempt_res = tokio::time::timeout(attempt_timeout, async {
+                let tcp =
+                    dial_direct_tcp(dns, &dial_host, None, port, true, attempt_timeout).await?;
                 let stream: BoxedStream = if is_tls {
                     let tls_opts = TlsOptions {
                         sni: dial_host.clone(),
                         alpn: vec!["http/1.1".to_string()],
                         skip_cert_verify: false,
                     };
-                    Box::new(connect_tls(tcp, &tls_opts, rem).await?)
+                    Box::new(connect_tls(tcp, &tls_opts, attempt_timeout).await?)
                 } else {
                     Box::new(tcp)
                 };
@@ -75,15 +101,18 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
                     let _ = conn.await;
                 });
 
-                let req = Request::builder()
+                let mut req_builder = Request::builder()
                     .method(Method::GET)
                     .uri(&path_and_query)
                     .header(HOST, HeaderValue::from_str(&host_header)?)
                     .header(
                         USER_AGENT,
                         HeaderValue::from_str(&format!("Fletch/{}", crate::cli::FLETCH_VERSION))?,
-                    )
-                    .body(Empty::<Bytes>::new())?;
+                    );
+                if let Some(ref auth) = basic_auth_header {
+                    req_builder = req_builder.header(AUTHORIZATION, auth.clone());
+                }
+                let req = req_builder.body(Empty::<Bytes>::new())?;
 
                 let resp = sender.send_request(req).await?;
                 let status = resp.status();
@@ -121,7 +150,13 @@ pub async fn fetch_url_bytes(url_str: &str, dns: &Arc<DnsResolver>, timeout: Dur
         let (status, location, body) = resp_opt.ok_or(last_err)?;
         if status.is_redirection() {
             if let Some(loc) = location {
-                current = current.join(&loc)?;
+                let mut next = current.join(&loc)?;
+                // Never leak URL Basic Auth credentials across cross-origin redirects
+                if next.origin() != current.origin() {
+                    let _ = next.set_username("");
+                    let _ = next.set_password(None);
+                }
+                current = next;
                 continue;
             }
         }

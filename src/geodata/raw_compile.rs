@@ -61,6 +61,12 @@ fn strip_dlc_comment(raw: &str) -> &str {
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return "";
     }
+    // Preserve `#` inside Clash `DOMAIN-REGEX,...` rules.
+    if let Some((k, _)) = trimmed.split_once(',') {
+        if k.trim().eq_ignore_ascii_case("DOMAIN-REGEX") {
+            return trimmed;
+        }
+    }
     let bytes = trimmed.as_bytes();
     for i in 1..bytes.len() {
         if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
@@ -70,13 +76,79 @@ fn strip_dlc_comment(raw: &str) -> &str {
     trimmed
 }
 
+/// Attempts to parse a full Clash-style comma-delimited rule line (`DOMAIN-SUFFIX,...`, `DOMAIN-REGEX,...`, etc.).
+/// Returns `Some(Some((kind, val)))` for supported domain rules, `Some(None)` for recognized
+/// non-domain Clash rules (which should be skipped rather than misparsed as domain suffixes),
+/// or `None` if the line is not a Clash comma rule.
+fn try_parse_clash_rule_line(line: &str) -> Option<Option<(RawRuleKind, String)>> {
+    let (kind_s, val_s) = line.split_once(',')?;
+    let k = kind_s.trim().to_ascii_uppercase();
+    let rest = val_s.trim();
+    let rest_no_res = if let Some((before, last)) = rest.rsplit_once(',') {
+        if last.trim().eq_ignore_ascii_case("no-resolve") {
+            before.trim()
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    match k.as_str() {
+        "DOMAIN-SUFFIX" => {
+            let v = rest_no_res
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            Some((!v.is_empty()).then_some((RawRuleKind::Suffix, v)))
+        }
+        "DOMAIN" => {
+            let v = rest_no_res
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            Some((!v.is_empty()).then_some((RawRuleKind::Full, v)))
+        }
+        "DOMAIN-KEYWORD" => {
+            let v = rest_no_res
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            Some((!v.is_empty()).then_some((RawRuleKind::Keyword, v)))
+        }
+        "DOMAIN-REGEX" => {
+            if !rest_no_res.is_empty() && regex::Regex::new(rest_no_res).is_ok() {
+                Some(Some((RawRuleKind::Regex, rest_no_res.to_string())))
+            } else {
+                Some(None)
+            }
+        }
+        "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "GEOIP" | "GEOSITE" | "IP-ASN" | "SRC-IP-ASN"
+        | "DST-PORT" | "SRC-PORT" | "PROCESS-NAME" | "PROCESS-PATH" | "NETWORK" | "RULE-SET"
+        | "MATCH" | "FINAL" | "AND" | "OR" | "NOT" => Some(None),
+        _ => None,
+    }
+}
+
 fn parse_domain_rule_token(token: &str) -> Option<(RawRuleKind, String)> {
     let t = token.trim();
     if t.is_empty() {
         return None;
     }
     if let Some(rest) = t.strip_prefix("domain:") {
-        let v = rest.trim().trim_start_matches('.').to_ascii_lowercase();
+        let v = rest
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if v.is_empty() {
             return None;
         }
@@ -103,39 +175,26 @@ fn parse_domain_rule_token(token: &str) -> Option<(RawRuleKind, String)> {
         }
         return Some((RawRuleKind::Regex, v));
     }
-    // Convenience support for Clash-style custom override lists (`extra_geosite_dir`)
-    if let Some((kind_s, val_s)) = t.split_once(',') {
-        let k = kind_s.trim().to_ascii_uppercase();
-        let v = val_s.split(',').next().unwrap_or("").trim();
-        if !v.is_empty() {
-            match k.as_str() {
-                "DOMAIN-SUFFIX" => {
-                    return Some((
-                        RawRuleKind::Suffix,
-                        v.trim_start_matches('.').to_ascii_lowercase(),
-                    ));
-                }
-                "DOMAIN" => {
-                    return Some((
-                        RawRuleKind::Full,
-                        v.trim_end_matches('.').to_ascii_lowercase(),
-                    ));
-                }
-                "DOMAIN-KEYWORD" => return Some((RawRuleKind::Keyword, v.to_ascii_lowercase())),
-                "DOMAIN-REGEX" => return Some((RawRuleKind::Regex, v.to_string())),
-                _ => {}
-            }
-        }
+    if let Some(clash) = try_parse_clash_rule_line(t) {
+        return clash;
     }
     if let Some(rest) = t.strip_prefix("+.") {
-        let v = rest.trim().trim_start_matches('.').to_ascii_lowercase();
+        let v = rest
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if !v.is_empty() {
             return Some((RawRuleKind::Suffix, v));
         }
         return None;
     }
     if let Some(rest) = t.strip_prefix('.') {
-        let v = rest.trim().trim_start_matches('.').to_ascii_lowercase();
+        let v = rest
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if !v.is_empty() {
             return Some((RawRuleKind::SubOnly, v));
         }
@@ -165,6 +224,19 @@ fn parse_dlc_file_into(
         if line.is_empty() {
             continue;
         }
+        // Handle full Clash-style comma rules before whitespace splitting so `DOMAIN-REGEX`
+        // patterns containing commas or spaces and `DOMAIN-SUFFIX, example.com` parse intact.
+        if let Some(clash_res) = try_parse_clash_rule_line(line) {
+            if let Some((kind, value)) = clash_res {
+                parsed_rules.push(RawDomainRule {
+                    kind,
+                    value,
+                    attrs: Vec::new(),
+                });
+            }
+            continue;
+        }
+
         let mut parts = line.split_ascii_whitespace();
         let Some(head) = parts.next() else {
             continue;
@@ -179,10 +251,9 @@ fn parse_dlc_file_into(
             let mut ban_attrs = Vec::new();
             for tok in parts {
                 if let Some(raw_attr) = tok.strip_prefix('@') {
-                    if let Some(banned) = raw_attr
-                        .strip_prefix('-')
-                        .or_else(|| raw_attr.strip_prefix('!'))
-                    {
+                    // In v2fly DLC syntax, `@-attr` excludes `attr`, while `@!cn` is a literal
+                    // required attribute name (matching entries tagged `@!cn`).
+                    if let Some(banned) = raw_attr.strip_prefix('-') {
                         let a = banned.trim().to_ascii_lowercase();
                         if !a.is_empty() {
                             ban_attrs.push(a);
@@ -281,19 +352,22 @@ fn resolve_dlc_category(
     files: &HashMap<String, ParsedDlcFile>,
     resolved: &mut HashMap<String, Vec<RawDomainRule>>,
     visiting: &mut HashSet<String>,
-) -> Vec<RawDomainRule> {
+) -> (Vec<RawDomainRule>, bool) {
     if let Some(cached) = resolved.get(cat) {
-        return cached.clone();
+        return (cached.clone(), false);
     }
     if !visiting.insert(cat.to_string()) {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     let mut out = Vec::new();
+    let mut hit_cycle = false;
     if let Some(parsed) = files.get(cat) {
         out.extend(parsed.rules.iter().cloned());
         for inc in &parsed.inclusions {
-            let child = resolve_dlc_category(&inc.source, files, resolved, visiting);
+            let (child, child_cycle) =
+                resolve_dlc_category(&inc.source, files, resolved, visiting);
+            hit_cycle |= child_cycle;
             if inc.must_attrs.is_empty() && inc.ban_attrs.is_empty() {
                 out.extend(child);
             } else {
@@ -315,8 +389,37 @@ fn resolve_dlc_category(
     }
 
     visiting.remove(cat);
-    resolved.insert(cat.to_string(), out.clone());
-    out
+    // Avoid poisoning memoization cache with partial cycle results while ancestor nodes are active.
+    if !hit_cycle {
+        resolved.insert(cat.to_string(), out.clone());
+    }
+    (out, hit_cycle)
+}
+
+fn has_partial_label_wildcard(domain: &str) -> bool {
+    domain
+        .split('.')
+        .any(|lbl| lbl.contains('*') && lbl != "*")
+}
+
+fn domain_wildcard_to_regex(pattern: &str, kind: RawRuleKind) -> String {
+    let mut body = String::with_capacity(pattern.len() + 16);
+    for ch in pattern.chars() {
+        match ch {
+            '*' => body.push_str(r"[^.]*"),
+            '?' => body.push_str(r"[^.]"),
+            other => {
+                let mut tmp = [0u8; 4];
+                body.push_str(&regex::escape(other.encode_utf8(&mut tmp)));
+            }
+        }
+    }
+    match kind {
+        RawRuleKind::Full => format!("^{body}$"),
+        RawRuleKind::Suffix => format!(r"^(?:.+\.)?{body}$"),
+        RawRuleKind::SubOnly => format!(r"^.+\.{body}$"),
+        _ => body,
+    }
 }
 
 fn build_geosite_v2_from_raw(rules: &[RawDomainRule]) -> FgdGeoSiteV2Input {
@@ -348,15 +451,42 @@ fn build_geosite_v2_from_raw(rules: &[RawDomainRule]) -> FgdGeoSiteV2Input {
                 value: r.value.clone(),
                 attr_mask: mask,
             }),
-            RawRuleKind::Suffix => out.suffixes.push(FgdGeoSiteV2Entry {
-                value: r.value.clone(),
-                attr_mask: mask,
-            }),
-            RawRuleKind::Full => out.full.push(FgdGeoSiteV2Entry {
-                value: r.value.clone(),
-                attr_mask: mask,
-            }),
-            RawRuleKind::SubOnly => out.subonly.push(r.value.clone()),
+            RawRuleKind::Suffix => {
+                if has_partial_label_wildcard(&r.value) || r.value.contains('?') {
+                    out.regexes.push(FgdGeoSiteV2Entry {
+                        value: domain_wildcard_to_regex(&r.value, RawRuleKind::Suffix),
+                        attr_mask: mask,
+                    });
+                } else {
+                    out.suffixes.push(FgdGeoSiteV2Entry {
+                        value: r.value.clone(),
+                        attr_mask: mask,
+                    });
+                }
+            }
+            RawRuleKind::Full => {
+                if has_partial_label_wildcard(&r.value) || r.value.contains('?') {
+                    out.regexes.push(FgdGeoSiteV2Entry {
+                        value: domain_wildcard_to_regex(&r.value, RawRuleKind::Full),
+                        attr_mask: mask,
+                    });
+                } else {
+                    out.full.push(FgdGeoSiteV2Entry {
+                        value: r.value.clone(),
+                        attr_mask: mask,
+                    });
+                }
+            }
+            RawRuleKind::SubOnly => {
+                if !r.attrs.is_empty() || r.value.contains('*') || r.value.contains('?') {
+                    out.regexes.push(FgdGeoSiteV2Entry {
+                        value: domain_wildcard_to_regex(&r.value, RawRuleKind::SubOnly),
+                        attr_mask: mask,
+                    });
+                } else {
+                    out.subonly.push(r.value.clone());
+                }
+            }
         }
     }
     out
@@ -375,13 +505,13 @@ fn parse_country_csv_v4(path: &Path, geoip_map: &mut BTreeMap<String, FgdGeoIpIn
         let (Some(s_raw), Some(e_raw), Some(cc_raw)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
-        let Ok(s_ip) = s_raw.trim().parse::<Ipv4Addr>() else {
+        let Ok(s_ip) = s_raw.trim().trim_matches('"').trim().parse::<Ipv4Addr>() else {
             continue;
         };
-        let Ok(e_ip) = e_raw.trim().parse::<Ipv4Addr>() else {
+        let Ok(e_ip) = e_raw.trim().trim_matches('"').trim().parse::<Ipv4Addr>() else {
             continue;
         };
-        let cc = cc_raw.trim().trim_matches('"').to_ascii_lowercase();
+        let cc = cc_raw.trim().trim_matches('"').trim().to_ascii_lowercase();
         if cc.is_empty() || cc == "zz" || cc == "-" {
             continue;
         }
@@ -407,13 +537,13 @@ fn parse_country_csv_v6(path: &Path, geoip_map: &mut BTreeMap<String, FgdGeoIpIn
         let (Some(s_raw), Some(e_raw), Some(cc_raw)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
-        let Ok(s_ip) = s_raw.trim().parse::<Ipv6Addr>() else {
+        let Ok(s_ip) = s_raw.trim().trim_matches('"').trim().parse::<Ipv6Addr>() else {
             continue;
         };
-        let Ok(e_ip) = e_raw.trim().parse::<Ipv6Addr>() else {
+        let Ok(e_ip) = e_raw.trim().trim_matches('"').trim().parse::<Ipv6Addr>() else {
             continue;
         };
-        let cc = cc_raw.trim().trim_matches('"').to_ascii_lowercase();
+        let cc = cc_raw.trim().trim_matches('"').trim().to_ascii_lowercase();
         if cc.is_empty() || cc == "zz" || cc == "-" {
             continue;
         }
@@ -481,14 +611,20 @@ fn parse_apnic_delegated(
         }
     }
 
-    // Merge APNIC ranges into any missing country codes, and ensure `cn` gets APNIC if no override file replaces it
+    // Merge APNIC ranges into any missing country codes or missing IPv4/IPv6 families,
+    // and ensure `cn` always includes APNIC ranges unless replaced by a later override file.
     for (cc, inp) in apnic_entries {
+        let entry = geoip_map.entry(cc.clone()).or_default();
         if cc == "cn" {
-            let entry = geoip_map.entry(cc).or_default();
             entry.v4.extend(inp.v4);
             entry.v6.extend(inp.v6);
         } else {
-            geoip_map.entry(cc).or_insert(inp);
+            if entry.v4.is_empty() {
+                entry.v4 = inp.v4;
+            }
+            if entry.v6.is_empty() {
+                entry.v6 = inp.v6;
+            }
         }
     }
     Ok(())
@@ -742,7 +878,7 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
     let mut geosites: Vec<(String, FgdGeoSiteV2Input)> = Vec::with_capacity(all_gs_names.len());
 
     for name in all_gs_names {
-        let rules = resolve_dlc_category(&name, &dlc_files, &mut resolved_cache, &mut visiting);
+        let (rules, _) = resolve_dlc_category(&name, &dlc_files, &mut resolved_cache, &mut visiting);
         if rules.is_empty() {
             continue;
         }
@@ -797,17 +933,7 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
     let (bytes, total_domain_rules, total_ip_ranges, asn_ranges) =
         fgd::compile_fgd_v2_with_asn_bytes(&geosites, &geoips, asn_opt);
 
-    if let Some(parent) = opts.output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = opts.output_path.with_extension("fgd.tmp");
-    std::fs::write(&tmp_path, &bytes)?;
-    if opts.output_path.exists() {
-        let _ = std::fs::remove_file(&opts.output_path);
-    }
-    std::fs::rename(&tmp_path, &opts.output_path)?;
+    crate::common::write_bytes_atomic(&opts.output_path, &bytes)?;
 
     Ok(FgdCompileStats {
         output_path: opts.output_path.to_string_lossy().into_owned(),

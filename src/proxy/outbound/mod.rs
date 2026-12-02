@@ -22,13 +22,41 @@ pub fn build_outbound(
     match cfg.proto.trim().to_ascii_lowercase().as_str() {
         "direct" => Ok(direct::DirectOutbound::new(&cfg.name, dns, tcp_concurrent)),
         "reject" | "reject-drop" => Ok(direct::RejectOutbound::new(&cfg.name)),
-        "socks5" | "socks" => Ok(socks5::Socks5Outbound::from_config(cfg, dns)),
-        "http" | "https" => Ok(socks5::HttpOutbound::from_config(cfg, dns)),
-        "ss" | "shadowsocks" => Ok(shadowsocks::ShadowsocksOutbound::from_config(cfg, dns)?),
-        "trojan" => Ok(trojan::TrojanOutbound::from_config(cfg, dns)),
-        "vless" => Ok(vless::VlessOutbound::from_config(cfg, dns)?),
-        "vmess" => Ok(vmess::VmessOutbound::from_config(cfg, dns)?),
-        "anytls" => Ok(anytls::AnyTlsOutbound::from_config(cfg, dns)),
+        "socks5" | "socks" => Ok(socks5::Socks5Outbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )),
+        "http" | "https" => Ok(socks5::HttpOutbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )),
+        "ss" | "shadowsocks" => Ok(shadowsocks::ShadowsocksOutbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )?),
+        "trojan" => Ok(trojan::TrojanOutbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )),
+        "vless" => Ok(vless::VlessOutbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )?),
+        "vmess" => Ok(vmess::VmessOutbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )?),
+        "anytls" => Ok(anytls::AnyTlsOutbound::from_config_with_concurrency(
+            cfg,
+            dns,
+            tcp_concurrent,
+        )),
         "hysteria2" | "hy2" => Ok(hysteria2::Hysteria2Outbound::from_config(cfg, dns)),
         "tuic" => Ok(tuic::TuicOutbound::from_config(cfg, dns)?),
         other => bail!(

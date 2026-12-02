@@ -14,13 +14,19 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+#[inline]
+fn stack_mono_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 #[derive(Debug, Clone)]
 pub struct DnsHijackMatcher {
@@ -48,15 +54,26 @@ impl DnsHijackMatcher {
             } else if let Some(r) = s.strip_prefix("udp://") {
                 (false, true, r)
             } else {
-                // Plain `any:53` without scheme hijacks UDP (and standard port 53)
-                (false, true, s.as_str())
+                // Scheme-less `any:53` hijacks both TCP and UDP DNS on the given host/port.
+                (true, true, s.as_str())
             };
             if let Some((host, port_s)) = rest.rsplit_once(':') {
                 if let Ok(port) = port_s.parse::<u16>() {
-                    let ip = if host == "any" || host == "*" || host == "0.0.0.0" {
+                    let host_clean = host.trim();
+                    let ip = if matches!(host_clean, "any" | "*" | "0.0.0.0" | "::" | "[::]") {
                         None
                     } else {
-                        host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().ok()
+                        let bare = host_clean
+                            .strip_prefix('[')
+                            .and_then(|x| x.strip_suffix(']'))
+                            .unwrap_or(host_clean);
+                        let Ok(parsed_ip) = bare.parse::<IpAddr>() else {
+                            crate::klog_warn!(
+                                "[TUN] Ignoring unparseable dns-hijack entry '{raw}'"
+                            );
+                            continue;
+                        };
+                        Some(parsed_ip)
                     };
                     rules.push(HijackRule { tcp, udp, ip, port });
                 }
@@ -102,8 +119,12 @@ pub fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
                 return None;
             }
             let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-            let end = total_len.min(pkt.len());
-            if end < ihl {
+            if total_len < ihl || total_len > pkt.len() {
+                return None;
+            }
+            // Drop fragmented IPv4 packets (MF flag or non-zero fragment offset)
+            let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+            if (flags_frag & 0x3FFF) != 0 {
                 return None;
             }
             let proto = pkt[9];
@@ -114,7 +135,7 @@ pub fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
                 proto,
                 src_ip,
                 dst_ip,
-                payload: &pkt[ihl..end],
+                payload: &pkt[ihl..total_len],
             })
         }
         6 => {
@@ -122,18 +143,20 @@ pub fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
                 return None;
             }
             let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            if 40 + payload_len > pkt.len() {
+                return None;
+            }
             let proto = pkt[6];
             let mut src_b = [0u8; 16];
             let mut dst_b = [0u8; 16];
             src_b.copy_from_slice(&pkt[8..24]);
             dst_b.copy_from_slice(&pkt[24..40]);
-            let end = (40 + payload_len).min(pkt.len());
             Some(ParsedIpPacket {
                 is_v6: true,
                 proto,
                 src_ip: IpAddr::V6(Ipv6Addr::from(src_b)),
                 dst_ip: IpAddr::V6(Ipv6Addr::from(dst_b)),
-                payload: &pkt[40..end],
+                payload: &pkt[40..40 + payload_len],
             })
         }
         _ => None,
@@ -371,9 +394,26 @@ pub fn classify_tun_packet(pkt: &[u8], num_shards: usize) -> TunPacketRoute {
             if ihl < 20 || pkt.len() < ihl {
                 return TunPacketRoute::Drop;
             }
+            let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+            if total_len < ihl || total_len > pkt.len() {
+                return TunPacketRoute::Drop;
+            }
+            let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+            if (flags_frag & 0x3FFF) != 0 {
+                return TunPacketRoute::Drop;
+            }
+            // Drop loopback/unspecified source, unspecified/broadcast/multicast destination.
+            if pkt[12] == 127
+                || pkt[12..16] == [0, 0, 0, 0]
+                || pkt[16..20] == [0, 0, 0, 0]
+                || pkt[16..20] == [255, 255, 255, 255]
+                || (pkt[16] & 0xf0) == 0xe0
+            {
+                return TunPacketRoute::Drop;
+            }
             match pkt[9] {
                 6 => {
-                    if pkt.len() < ihl + 4 {
+                    if total_len < ihl + 4 {
                         return TunPacketRoute::Drop;
                     }
                     let ips = u64::from_ne_bytes([
@@ -396,9 +436,16 @@ pub fn classify_tun_packet(pkt: &[u8], num_shards: usize) -> TunPacketRoute {
             if pkt.len() < 40 {
                 return TunPacketRoute::Drop;
             }
+            let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            if 40 + payload_len > pkt.len() {
+                return TunPacketRoute::Drop;
+            }
+            if pkt[24] == 0xff {
+                return TunPacketRoute::Drop;
+            }
             match pkt[6] {
                 6 => {
-                    if pkt.len() < 44 {
+                    if 40 + payload_len < 44 {
                         return TunPacketRoute::Drop;
                     }
                     let mut h = 0x9e37_79b9_7f4a_7c15u64;
@@ -581,6 +628,7 @@ struct ChannelStream {
     tx: mpsc::Sender<Bytes>,
     tx_waker: Arc<SyncMutex<Option<Waker>>>,
     wake: Arc<Notify>,
+    fin_queued: bool,
 }
 
 impl AsyncRead for ChannelStream {
@@ -659,32 +707,74 @@ impl AsyncWrite for ChannelStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let _ = self.tx.try_send(Bytes::new()); // empty sentinel signals half-close
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.fin_queued {
+            this.wake.notify_one();
+            return Poll::Ready(Ok(()));
+        }
+        match this.tx.try_send(Bytes::new()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                this.fin_queued = true;
+                this.wake.notify_one();
+                Poll::Ready(Ok(()))
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                *this.tx_waker.lock() = Some(cx.waker().clone());
+                this.wake.notify_one();
+                match this.tx.try_send(Bytes::new()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                        *this.tx_waker.lock() = None;
+                        this.fin_queued = true;
+                        this.wake.notify_one();
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChannelStream {
+    fn drop(&mut self) {
         self.wake.notify_one();
-        Poll::Ready(Ok(()))
     }
 }
 
 const MAX_UDP_NAT_SESSIONS: usize = 2048;
 const MAX_TCP_TUN_CONNECTIONS: usize = 2048;
-const TUN_CHANNEL_CAPACITY: usize = 48;
+const TUN_CHANNEL_CAPACITY: usize = 24;
 const TUN_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Adaptive per-connection `smoltcp` TCP RX/TX ring sizes:
-/// - Low/normal concurrency (`< 32` active sockets in shard): 512 KiB RX / 512 KiB TX for full
-///   RFC 7323 window-scaled multi-Gbps upload & download BDP without zero-window stalls.
-/// - Medium concurrency (`32..128`): 128 KiB RX / 128 KiB TX.
-/// - High concurrency (`>= 128`, e.g. 500+ total connections across 4 shards): 32 KiB RX / 64 KiB TX to keep RSS lean.
+/// MTU-aware asymmetric per-connection `smoltcp` TCP RX/TX ring sizes:
+/// - `MTU <= 2000`: TSQ caps per-socket Wintun TX in-flight at `<= 128 KiB`, so TX never needs
+///   512 KiB; RX keeps `>= 64 KiB` (> 32 × 1.46 KiB single-pass burst) to prevent burst drops.
+/// - `MTU > 2000` (e.g. jumbo 9000): keeps larger RX tiers (`512/256/128 KiB`) paired with
+///   bounded `pump_smoltcp` ingress passes to absorb jumbo bursts without zero-window stalls.
+#[inline]
+pub fn choose_tcp_buf_sizes_for_mtu(active_in_shard: usize, mtu: u32) -> (usize, usize) {
+    if mtu <= 2000 {
+        if active_in_shard < 8 {
+            (256 * 1024, 128 * 1024)
+        } else if active_in_shard < 24 {
+            (128 * 1024, 64 * 1024)
+        } else {
+            (64 * 1024, 64 * 1024)
+        }
+    } else if active_in_shard < 8 {
+        (512 * 1024, 256 * 1024)
+    } else if active_in_shard < 24 {
+        (256 * 1024, 128 * 1024)
+    } else {
+        (128 * 1024, 64 * 1024)
+    }
+}
+
+/// Default `MTU 1500` adaptive per-connection `smoltcp` TCP RX/TX ring sizes.
 #[inline]
 pub fn choose_tcp_buf_sizes(active_in_shard: usize) -> (usize, usize) {
-    if active_in_shard < 32 {
-        (512 * 1024, 512 * 1024)
-    } else if active_in_shard < 128 {
-        (128 * 1024, 128 * 1024)
-    } else {
-        (32 * 1024, 64 * 1024)
-    }
+    choose_tcp_buf_sizes_for_mtu(active_in_shard, 1500)
 }
 
 pub(crate) fn is_unroutable_tun_src(ip: IpAddr) -> bool {
@@ -698,6 +788,16 @@ pub(crate) fn is_multicast_or_broadcast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_broadcast() || v4.is_link_local(),
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn is_unroutable_tun_dst(ip: IpAddr, tun_v4_bcast: Option<Ipv4Addr>) -> bool {
+    if is_multicast_or_broadcast(ip) {
+        return true;
+    }
+    match (ip, tun_v4_bcast) {
+        (IpAddr::V4(v4), Some(bcast)) => v4 == bcast,
+        _ => false,
     }
 }
 
@@ -723,7 +823,7 @@ struct TcpBridge {
 
 struct UdpNatEntry {
     tx: mpsc::Sender<Vec<u8>>,
-    last_active: Instant,
+    last_active_ms: Arc<AtomicU64>,
 }
 
 fn build_smoltcp_interface(device: &mut VirtualIpDevice, now: SmolInstant) -> Interface {
@@ -762,20 +862,28 @@ fn refresh_iface_if_mtu_changed<F: Fn() -> SmolInstant>(
     }
 }
 
-fn parse_tun_self_ips(tun_cfg: &TunConfig) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    let tun_v4 = tun_cfg.inet4_address.first().and_then(|s| {
-        s.parse::<ipnet::Ipv4Net>()
-            .ok()
-            .map(|n| n.addr())
-            .or_else(|| s.parse().ok())
-    });
+fn parse_tun_self_ips(
+    tun_cfg: &TunConfig,
+) -> (Option<Ipv4Addr>, Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let mut tun_v4 = None;
+    let mut tun_v4_bcast = None;
+    if let Some(s) = tun_cfg.inet4_address.first() {
+        if let Ok(net) = s.parse::<ipnet::Ipv4Net>() {
+            tun_v4 = Some(net.addr());
+            if net.prefix_len() <= 30 {
+                tun_v4_bcast = Some(net.broadcast());
+            }
+        } else if let Ok(ip) = s.parse::<Ipv4Addr>() {
+            tun_v4 = Some(ip);
+        }
+    }
     let tun_v6 = tun_cfg.inet6_address.first().and_then(|s| {
         s.parse::<ipnet::Ipv6Net>()
             .ok()
             .map(|n| n.addr())
             .or_else(|| s.parse().ok())
     });
-    (tun_v4, tun_v6)
+    (tun_v4, tun_v4_bcast, tun_v6)
 }
 
 enum InboundRx {
@@ -863,8 +971,9 @@ pub async fn run_udp_worker(
     rx_pool: Arc<PacketPool>,
     shutdown: CancellationToken,
 ) {
-    let (tun_v4, tun_v6) = parse_tun_self_ips(&tun_cfg);
+    let (tun_v4, tun_v4_bcast, tun_v6) = parse_tun_self_ips(&tun_cfg);
     let hijack = DnsHijackMatcher::from_config(&tun_cfg.dns_hijack);
+    let dns_sem = Arc::new(Semaphore::new(256));
     let mut udp_nat: HashMap<(SocketAddr, SocketAddr), UdpNatEntry> = HashMap::new();
     let mut cleanup_tick = tokio::time::interval(Duration::from_secs(10));
     let mut local_recycle: Vec<Vec<u8>> = Vec::with_capacity(64);
@@ -875,14 +984,14 @@ pub async fn run_udp_worker(
             _ = shutdown.cancelled() => break,
             pkt_opt = inbound_rx.recv() => {
                 let Some(pkt) = pkt_opt else { break; };
-                handle_udp_packet_raw(&pkt, &hijack, tun_v4, tun_v6, &tunnel, &tx_sink, &mut udp_nat);
+                handle_udp_packet_raw(&pkt, &hijack, tun_v4, tun_v4_bcast, tun_v6, &dns_sem, &tunnel, &tx_sink, &mut udp_nat);
                 if local_recycle.len() < 64 && pkt.capacity() <= MAX_POOLED_PKT_CAP {
                     local_recycle.push(pkt);
                 }
                 for _ in 0..256 {
                     match inbound_rx.try_recv() {
                         Ok(more) => {
-                            handle_udp_packet_raw(&more, &hijack, tun_v4, tun_v6, &tunnel, &tx_sink, &mut udp_nat);
+                            handle_udp_packet_raw(&more, &hijack, tun_v4, tun_v4_bcast, tun_v6, &dns_sem, &tunnel, &tx_sink, &mut udp_nat);
                             if local_recycle.len() < 64 && more.capacity() <= MAX_POOLED_PKT_CAP {
                                 local_recycle.push(more);
                             }
@@ -895,8 +1004,11 @@ pub async fn run_udp_worker(
                 }
             }
             _ = cleanup_tick.tick() => {
-                let now = Instant::now();
-                udp_nat.retain(|_, v| !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(60));
+                let now_ms = stack_mono_ms();
+                udp_nat.retain(|_, v| {
+                    !v.tx.is_closed()
+                        && now_ms.saturating_sub(v.last_active_ms.load(Ordering::Relaxed)) < 60_000
+                });
                 if !local_recycle.is_empty() {
                     rx_pool.push_batch(&mut local_recycle);
                 }
@@ -923,8 +1035,9 @@ async fn run_stack_loop(
     tunnel.tun_mtu.store(init_mtu, Ordering::Release);
     tunnel.config.write().tun.mtu = init_mtu;
 
-    let (tun_v4, tun_v6) = parse_tun_self_ips(&tun_cfg);
+    let (tun_v4, tun_v4_bcast, tun_v6) = parse_tun_self_ips(&tun_cfg);
     let hijack = DnsHijackMatcher::from_config(&tun_cfg.dns_hijack);
+    let dns_sem = Arc::new(Semaphore::new(256));
     let mut device = VirtualIpDevice::new(tunnel.tun_mtu.clone(), tx_sink.clone());
 
     let start = Instant::now();
@@ -956,62 +1069,47 @@ async fn run_stack_loop(
 
     loop {
         refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
-        let smol_now = now_smol();
-        let idle_poll_ms = if tcp_bridges.is_empty() { 1000 } else { 50 };
-        let next_poll_ms = iface
-            .poll_delay(smol_now, &sockets)
-            .map(|d| d.total_millis().clamp(1, idle_poll_ms))
-            .unwrap_or(idle_poll_ms);
 
-        let now_tokio = tokio::time::Instant::now();
-        let target_deadline = now_tokio + Duration::from_millis(next_poll_ms);
-        if target_deadline < sleep_deadline || sleep_deadline <= now_tokio {
-            sleep_deadline = target_deadline;
-            poll_sleep.as_mut().reset(sleep_deadline);
-        }
-
+        // If `device.rx_queue` still has unconsumed packets from a prior bounded pass, pump
+        // immediately rather than sleeping on `poll_sleep`!
         let mut woke_from_idle = false;
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            pkt_batch = async {
-                match &mut inbound_rx {
-                    InboundRx::Single(rx) => rx.recv().await.map(|p| (Some(p), None)),
-                    InboundRx::Batched(rx) => rx.recv().await.map(|b| (None, Some(b))),
-                }
-            } => {
-                let Some((single_opt, batch_opt)) = pkt_batch else { break; };
-                refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
-                let mut ingested = 0usize;
-                if let Some(pkt) = single_opt {
-                    handle_inbound_packet(
-                        pkt,
-                        handle_udp,
-                        &hijack,
-                        tun_v4,
-                        tun_v6,
-                        &tunnel,
-                        &tx_sink,
-                        rx_pool.as_deref(),
-                        &mut device,
-                        &mut iface,
-                        &mut sockets,
-                        &mut tcp_bridges,
-                        &mut active_tcp_keys,
-                        &mut udp_nat,
-                        &stream_notify,
-                        &now_smol,
-                    );
-                    ingested += 1;
-                }
-                if let Some(batch) = batch_opt {
-                    for pkt in batch {
+        if device.rx_queue.is_empty() {
+            let smol_now = now_smol();
+            let idle_poll_ms = if tcp_bridges.is_empty() { 1000 } else { 50 };
+            let next_poll_ms = iface
+                .poll_delay(smol_now, &sockets)
+                .map(|d| d.total_millis().clamp(1, idle_poll_ms))
+                .unwrap_or(idle_poll_ms);
+
+            let now_tokio = tokio::time::Instant::now();
+            let target_deadline = now_tokio + Duration::from_millis(next_poll_ms);
+            if target_deadline < sleep_deadline || sleep_deadline <= now_tokio {
+                sleep_deadline = target_deadline;
+                poll_sleep.as_mut().reset(sleep_deadline);
+            }
+
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                pkt_batch = async {
+                    match &mut inbound_rx {
+                        InboundRx::Single(rx) => rx.recv().await.map(|p| (Some(p), None)),
+                        InboundRx::Batched(rx) => rx.recv().await.map(|b| (None, Some(b))),
+                    }
+                } => {
+                    let Some((single_opt, batch_opt)) = pkt_batch else { break; };
+                    refresh_iface_if_mtu_changed(&tunnel, &mut applied_mtu, &mut device, &mut iface, &now_smol);
+                    let mut ingested = 0usize;
+                    if let Some(pkt) = single_opt {
                         handle_inbound_packet(
                             pkt,
                             handle_udp,
                             &hijack,
                             tun_v4,
+                            tun_v4_bcast,
                             tun_v6,
+                            &dns_sem,
+                            &shutdown,
                             &tunnel,
                             &tx_sink,
                             rx_pool.as_deref(),
@@ -1026,50 +1124,49 @@ async fn run_stack_loop(
                         );
                         ingested += 1;
                     }
-                }
-                // Drain bounded burst (<= 32 packets, or <= 12 when UDP is active) so smoltcp
-                // rx_buffer (512 KiB) never overflows and UDP tasks never starve under MTU 1500 PPS.
-                let max_drain = if tx_sink.is_udp_active() { 12 } else { 32 };
-                match &mut inbound_rx {
-                    InboundRx::Single(rx) => {
-                        while ingested < max_drain {
-                            match rx.try_recv() {
-                                Ok(more) => {
-                                    handle_inbound_packet(
-                                        more,
-                                        handle_udp,
-                                        &hijack,
-                                        tun_v4,
-                                        tun_v6,
-                                        &tunnel,
-                                        &tx_sink,
-                                        rx_pool.as_deref(),
-                                        &mut device,
-                                        &mut iface,
-                                        &mut sockets,
-                                        &mut tcp_bridges,
-                                        &mut active_tcp_keys,
-                                        &mut udp_nat,
-                                        &stream_notify,
-                                        &now_smol,
-                                    );
-                                    ingested += 1;
-                                }
-                                Err(_) => break,
-                            }
+                    if let Some(batch) = batch_opt {
+                        for pkt in batch {
+                            handle_inbound_packet(
+                                pkt,
+                                handle_udp,
+                                &hijack,
+                                tun_v4,
+                                tun_v4_bcast,
+                                tun_v6,
+                                &dns_sem,
+                                &shutdown,
+                                &tunnel,
+                                &tx_sink,
+                                rx_pool.as_deref(),
+                                &mut device,
+                                &mut iface,
+                                &mut sockets,
+                                &mut tcp_bridges,
+                                &mut active_tcp_keys,
+                                &mut udp_nat,
+                                &stream_notify,
+                                &now_smol,
+                            );
+                            ingested += 1;
                         }
                     }
-                    InboundRx::Batched(rx) => {
-                        while ingested < max_drain {
-                            match rx.try_recv() {
-                                Ok(more_batch) => {
-                                    for more in more_batch {
+                    // Drain bounded burst (<= 32 packets, or <= 12 when UDP is active) so smoltcp
+                    // rx_buffer (512 KiB) never overflows and UDP tasks never starve under MTU 1500 PPS.
+                    let max_drain = if tx_sink.is_udp_active() { 12 } else { 32 };
+                    match &mut inbound_rx {
+                        InboundRx::Single(rx) => {
+                            while ingested < max_drain {
+                                match rx.try_recv() {
+                                    Ok(more) => {
                                         handle_inbound_packet(
                                             more,
                                             handle_udp,
                                             &hijack,
                                             tun_v4,
+                                            tun_v4_bcast,
                                             tun_v6,
+                                            &dns_sem,
+                                            &shutdown,
                                             &tunnel,
                                             &tx_sink,
                                             rx_pool.as_deref(),
@@ -1084,31 +1181,70 @@ async fn run_stack_loop(
                                         );
                                         ingested += 1;
                                     }
+                                    Err(_) => break,
                                 }
-                                Err(_) => break,
+                            }
+                        }
+                        InboundRx::Batched(rx) => {
+                            while ingested < max_drain {
+                                match rx.try_recv() {
+                                    Ok(more_batch) => {
+                                        for more in more_batch {
+                                            handle_inbound_packet(
+                                                more,
+                                                handle_udp,
+                                                &hijack,
+                                                tun_v4,
+                                                tun_v4_bcast,
+                                                tun_v6,
+                                                &dns_sem,
+                                                &shutdown,
+                                                &tunnel,
+                                                &tx_sink,
+                                                rx_pool.as_deref(),
+                                                &mut device,
+                                                &mut iface,
+                                                &mut sockets,
+                                                &mut tcp_bridges,
+                                                &mut active_tcp_keys,
+                                                &mut udp_nat,
+                                                &stream_notify,
+                                                &now_smol,
+                                            );
+                                            ingested += 1;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
                 }
-            }
-            _ = stream_notify.notified() => {}
-            Some(_) = wake_rx.recv() => {
-                while wake_rx.try_recv().is_ok() {}
-            }
-            _ = &mut poll_sleep => {
-                sleep_deadline = tokio::time::Instant::now();
-                woke_from_idle = true;
-            }
-            _ = cleanup_tick.tick() => {
-                woke_from_idle = true;
-                if handle_udp {
-                    let now = Instant::now();
-                    udp_nat.retain(|_, v| !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(60));
+                _ = stream_notify.notified() => {}
+                Some(_) = wake_rx.recv() => {
+                    while wake_rx.try_recv().is_ok() {}
                 }
-                if let Some(ref pool) = rx_pool {
-                    pool.push_batch(&mut device.rx_recycle);
+                _ = &mut poll_sleep => {
+                    sleep_deadline = tokio::time::Instant::now();
+                    woke_from_idle = true;
+                }
+                _ = cleanup_tick.tick() => {
+                    woke_from_idle = true;
+                    if handle_udp {
+                        let now_ms = stack_mono_ms();
+                        udp_nat.retain(|_, v| {
+                            !v.tx.is_closed()
+                                && now_ms.saturating_sub(v.last_active_ms.load(Ordering::Relaxed))
+                                    < 60_000
+                        });
+                    }
+                    if let Some(ref pool) = rx_pool {
+                        pool.push_batch(&mut device.rx_recycle);
+                    }
                 }
             }
+        } else if shutdown.is_cancelled() {
+            break;
         }
 
         // Apply any pending live MTU switch before pumping smoltcp egress segments
@@ -1149,11 +1285,14 @@ async fn run_stack_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_udp_packet_raw(
     pkt: &[u8],
     hijack: &DnsHijackMatcher,
     tun_v4: Option<Ipv4Addr>,
+    tun_v4_bcast: Option<Ipv4Addr>,
     tun_v6: Option<Ipv6Addr>,
+    dns_sem: &Arc<Semaphore>,
     tunnel: &Arc<Tunnel>,
     tx_sink: &TunTxSink,
     udp_nat: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
@@ -1163,18 +1302,20 @@ fn handle_udp_packet_raw(
     };
     if parsed.proto != 17
         || is_unroutable_tun_src(parsed.src_ip)
-        || is_multicast_or_broadcast(parsed.dst_ip)
+        || is_unroutable_tun_dst(parsed.dst_ip, tun_v4_bcast)
     {
         return;
     }
-    handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, tunnel, tx_sink, udp_nat);
+    handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, dns_sem, tunnel, tx_sink, udp_nat);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_udp_parsed(
     parsed: ParsedIpPacket<'_>,
     hijack: &DnsHijackMatcher,
     tun_v4: Option<Ipv4Addr>,
     tun_v6: Option<Ipv6Addr>,
+    dns_sem: &Arc<Semaphore>,
     tunnel: &Arc<Tunnel>,
     tx_sink: &TunTxSink,
     udp_nat: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
@@ -1193,9 +1334,13 @@ fn handle_udp_parsed(
     let dst_addr = SocketAddr::new(parsed.dst_ip, dst_port);
 
     if hijack.matches_udp(dst_addr) {
+        let Ok(permit) = dns_sem.clone().try_acquire_owned() else {
+            return;
+        };
         let tun = tunnel.clone();
         let out_sink = tx_sink.for_detached_udp();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Ok(resp) = tun.dns.handle_dns_packet(&data).await {
                 if let Some(reply_pkt) = build_udp_ip_packet(dst_addr, src_addr, &resp) {
                     let _ = out_sink.send_one(reply_pkt).await;
@@ -1210,8 +1355,9 @@ fn handle_udp_parsed(
     }
 
     let key = (src_addr, dst_addr);
+    let now_ms = stack_mono_ms();
     if let Some(entry) = udp_nat.get_mut(&key) {
-        entry.last_active = Instant::now();
+        entry.last_active_ms.store(now_ms, Ordering::Relaxed);
         match entry.tx.try_send(data) {
             Ok(()) => return,
             Err(mpsc::error::TrySendError::Full(_)) => return,
@@ -1224,14 +1370,14 @@ fn handle_udp_parsed(
 
     // Hard cap NAT table size with idle/LRU eviction so a burst can never exhaust memory or ports
     if udp_nat.len() >= MAX_UDP_NAT_SESSIONS {
-        let now = Instant::now();
         udp_nat.retain(|_, v| {
-            !v.tx.is_closed() && now.duration_since(v.last_active) < Duration::from_secs(15)
+            !v.tx.is_closed()
+                && now_ms.saturating_sub(v.last_active_ms.load(Ordering::Relaxed)) < 15_000
         });
         if udp_nat.len() >= MAX_UDP_NAT_SESSIONS {
             if let Some(oldest_key) = udp_nat
                 .iter()
-                .min_by_key(|(_, v)| v.last_active)
+                .min_by_key(|(_, v)| v.last_active_ms.load(Ordering::Relaxed))
                 .map(|(k, _)| *k)
             {
                 udp_nat.remove(&oldest_key);
@@ -1241,11 +1387,12 @@ fn handle_udp_parsed(
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
     let _ = tx.try_send(data);
+    let last_active_ms = Arc::new(AtomicU64::new(now_ms));
     udp_nat.insert(
         key,
         UdpNatEntry {
             tx,
-            last_active: Instant::now(),
+            last_active_ms: last_active_ms.clone(),
         },
     );
 
@@ -1271,6 +1418,7 @@ fn handle_udp_parsed(
             tun.connections.unregister(active.id);
             return;
         }
+        last_active_ms.store(stack_mono_ms(), Ordering::Relaxed);
         active
             .stats
             .upload
@@ -1278,27 +1426,35 @@ fn handle_udp_parsed(
         tun.connections.traffic.add_upload(first_pkt.len() as u64);
 
         let cancel = active.stats.cancel.clone();
-        let cur_mtu = tun.tun_mtu.load(Ordering::Relaxed) as usize;
-        let udp_recv_buf_len = (cur_mtu + 256).clamp(16 * 1024, 65535);
-        let mut recv_buf = vec![0u8; udp_recv_buf_len];
+        let mut recv_buf = vec![0u8; 65535];
+        let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let idle_sleep = tokio::time::sleep_until(idle_deadline);
+        tokio::pin!(idle_sleep);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                res = tokio::time::timeout(Duration::from_secs(60), rx.recv()) => {
+                _ = &mut idle_sleep => break,
+                res = rx.recv() => {
                     match res {
-                        Ok(Some(pkt_data)) => {
+                        Some(pkt_data) => {
+                            last_active_ms.store(stack_mono_ms(), Ordering::Relaxed);
+                            idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                            idle_sleep.as_mut().reset(idle_deadline);
                             active.stats.upload.fetch_add(pkt_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
                             tun.connections.traffic.add_upload(pkt_data.len() as u64);
                             if sock.send_to(&pkt_data, &target).await.is_err() {
                                 break;
                             }
                         }
-                        _ => break,
+                        None => break,
                     }
                 }
                 res = sock.recv_from(&mut recv_buf) => {
                     match res {
                         Ok((n, _from)) => {
+                            last_active_ms.store(stack_mono_ms(), Ordering::Relaxed);
+                            idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                            idle_sleep.as_mut().reset(idle_deadline);
                             let resp_bytes = &recv_buf[..n];
                             active.stats.download.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                             tun.connections.traffic.add_download(n as u64);
@@ -1308,7 +1464,20 @@ fn handle_udp_parsed(
                                 }
                             }
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            let is_transient = err
+                                .downcast_ref::<std::io::Error>()
+                                .map(|ioe| {
+                                    ioe.kind() == std::io::ErrorKind::ConnectionReset
+                                        || ioe.raw_os_error() == Some(10054)
+                                        || ioe.raw_os_error() == Some(10040)
+                                })
+                                .unwrap_or(false);
+                            if is_transient {
+                                continue;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -1323,7 +1492,10 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
     handle_udp: bool,
     hijack: &DnsHijackMatcher,
     tun_v4: Option<Ipv4Addr>,
+    tun_v4_bcast: Option<Ipv4Addr>,
     tun_v6: Option<Ipv6Addr>,
+    dns_sem: &Arc<Semaphore>,
+    shutdown: &CancellationToken,
     tunnel: &Arc<Tunnel>,
     tx_sink: &TunTxSink,
     rx_pool: Option<&PacketPool>,
@@ -1342,8 +1514,8 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
         }
         return;
     };
-    // Drop multicast (mDNS/SSDP/LLMNR), broadcast, link-local, loopback-src, and unspecified packets
-    if is_unroutable_tun_src(parsed.src_ip) || is_multicast_or_broadcast(parsed.dst_ip) {
+    // Drop multicast (mDNS/SSDP/LLMNR), broadcast, subnet broadcast, link-local, loopback, and unspecified packets
+    if is_unroutable_tun_src(parsed.src_ip) || is_unroutable_tun_dst(parsed.dst_ip, tun_v4_bcast) {
         if let Some(p) = rx_pool {
             p.recycle_one(pkt);
         }
@@ -1353,7 +1525,7 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
     match parsed.proto {
         // UDP fast-path (handled inline in run_tun_stack compatibility mode)
         17 if handle_udp => {
-            handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, tunnel, tx_sink, udp_nat);
+            handle_udp_parsed(parsed, hijack, tun_v4, tun_v6, dns_sem, tunnel, tx_sink, udp_nat);
             if let Some(p) = rx_pool {
                 p.recycle_one(pkt);
             }
@@ -1367,10 +1539,18 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                 }
                 return;
             }
+            let data_off = ((parsed.payload[12] >> 4) as usize) * 4;
+            if data_off < 20 || data_off > parsed.payload.len() {
+                if let Some(p) = rx_pool {
+                    p.recycle_one(pkt);
+                }
+                return;
+            }
             let src_port = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
             let dst_port = u16::from_be_bytes([parsed.payload[2], parsed.payload[3]]);
             let flags = parsed.payload[13];
-            let is_syn_only = (flags & 0x02) != 0 && (flags & 0x10) == 0;
+            // Strict SYN-only: SYN=1, FIN=0, RST=0, ACK=0 (`0x17 = ACK|RST|SYN|FIN`).
+            let is_syn_only = (flags & 0x17) == 0x02;
             let src_addr = SocketAddr::new(parsed.src_ip, src_port);
             let dst_addr = SocketAddr::new(parsed.dst_ip, dst_port);
             let key = (src_addr, dst_addr);
@@ -1401,7 +1581,7 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                 }
             }
 
-            let mut created_listener = false;
+            let mut created_handle: Option<SocketHandle> = None;
             if is_syn_only && !active_tcp_keys.contains_key(&key) {
                 if tcp_bridges.len() >= MAX_TCP_TUN_CONNECTIONS {
                     if let Some(p) = rx_pool {
@@ -1409,7 +1589,9 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                     }
                     return;
                 }
-                let (rx_bytes, tx_bytes) = choose_tcp_buf_sizes(tcp_bridges.len());
+                let cur_mtu = tunnel.tun_mtu.load(Ordering::Relaxed);
+                let (rx_bytes, tx_bytes) =
+                    choose_tcp_buf_sizes_for_mtu(tcp_bridges.len(), cur_mtu);
                 let rx_buf = TcpSocketBuffer::new(vec![0u8; rx_bytes]);
                 let tx_buf = TcpSocketBuffer::new(vec![0u8; tx_bytes]);
                 let mut sock = TcpSocket::new(rx_buf, tx_buf);
@@ -1450,13 +1632,15 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                         tx: from_app_tx,
                         tx_waker,
                         wake: stream_notify.clone(),
+                        fin_queued: false,
                     };
 
                     let tun = tunnel.clone();
+                    let sd = shutdown.clone();
                     let is_tcp_dns = hijack.matches_tcp(dst_addr);
                     tokio::spawn(async move {
                         if is_tcp_dns {
-                            let _ = handle_tcp_dns_hijack(app_stream, tun).await;
+                            let _ = handle_tcp_dns_hijack(app_stream, tun, sd).await;
                         } else {
                             let meta = Metadata::from_target(
                                 Network::Tcp,
@@ -1467,18 +1651,28 @@ fn handle_inbound_packet<F: Fn() -> SmolInstant>(
                             let _ = tun.handle_tcp_stream(Box::new(app_stream), meta).await;
                         }
                     });
-                    created_listener = true;
+                    created_handle = Some(handle);
                 }
             }
 
             device.rx_queue.push_back(pkt);
             // Only flush immediately when a brand-new Listen socket was created so it locks onto
             // `src_addr` (SynReceived) before any subsequent SYN to the same dst_addr arrives.
-            // All established data/ACK/FIN packets batch into `rx_queue` for a single `pump_smoltcp`
-            // pass, cutting SocketSet scans by 10-30x under burst traffic!
-            if created_listener {
+            if let Some(new_handle) = created_handle {
                 let _ = iface.poll(now_smol(), device, sockets);
                 drain_device_tx(device, tx_sink);
+                // If smoltcp rejected the SYN (e.g. bad checksum or invalid options), the socket
+                // remains in `Listen`; immediately reclaim it instead of leaking for 15s.
+                if sockets.get::<TcpSocket>(new_handle).state() == TcpState::Listen {
+                    if let Some(pos) = tcp_bridges.iter().position(|b| b.handle == new_handle) {
+                        let br = tcp_bridges.swap_remove(pos);
+                        if let Some(w) = br.tx_waker.lock().take() {
+                            w.wake();
+                        }
+                        active_tcp_keys.remove(&br.key);
+                    }
+                    sockets.remove(new_handle);
+                }
             }
         }
 
@@ -1525,7 +1719,13 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
     udp_hot: bool,
 ) {
     let max_passes = if udp_hot { 2 } else { 8 };
-    let max_ingress = if udp_hot { 16 } else { 32 };
+    let max_ingress = if applied_mtu > 2000 && tcp_bridges.len() >= 8 {
+        12
+    } else if udp_hot {
+        16
+    } else {
+        32
+    };
     let max_inflight_tx = compute_max_inflight_tx(tx_sink, applied_mtu, udp_hot);
     let mut any_activity = true;
     for _ in 0..max_passes {
@@ -1557,6 +1757,10 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
 
                 // 1. Read ALL ready bytes from smoltcp -> app channel (backpressured by channel capacity)
                 while sock.can_recv() {
+                    if br.to_app_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+                        br.to_app_tx = None;
+                        break;
+                    }
                     let Some(ref tx) = br.to_app_tx else {
                         break;
                     };
@@ -1573,6 +1777,9 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
                         break;
                     }
                     permit.send(chunk);
+                    if br.closing_since.is_some() && sock.state() != TcpState::TimeWait {
+                        br.closing_since = Some(Instant::now());
+                    }
                     any_activity = true;
                 }
 
@@ -1621,10 +1828,30 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
                         Ok(n) if n > 0 => {
                             br.sent_any_tx = true;
                             let _ = br.pending_tx.split_to(n);
+                            if br.closing_since.is_some() && sock.state() != TcpState::TimeWait {
+                                br.closing_since = Some(Instant::now());
+                            }
                             any_activity = true;
                         }
                         _ => break,
                     }
+                }
+
+                // Also detect a dropped ChannelStream when `!sock.can_send()` (e.g. SynReceived or
+                // zero-window peer), strictly AFTER all buffered app TX bytes have been drained.
+                if !br.app_closed_tx
+                    && br.pending_tx.is_empty()
+                    && br.from_app_rx.is_closed()
+                    && br.from_app_rx.is_empty()
+                {
+                    br.app_closed_tx = true;
+                    br.closing_since.get_or_insert_with(Instant::now);
+                    if !br.sent_any_tx {
+                        sock.abort();
+                    } else {
+                        sock.close();
+                    }
+                    any_activity = true;
                 }
 
                 // 3. Detect remote FIN / half-close and immediately propagate EOF to app reader
@@ -1647,7 +1874,10 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
                     sock.close();
                 }
 
-                // Reclaim TimeWait quickly (local TUN needs no 60s MSL) and bound stuck FIN states
+                // Reclaim TimeWait quickly (local TUN needs no 60s MSL) and bound stuck FIN/wedged states
+                let app_fully_gone = br.app_closed_tx
+                    && (br.to_app_tx.is_none()
+                        || br.to_app_tx.as_ref().is_some_and(|t| t.is_closed()));
                 if matches!(
                     state,
                     TcpState::TimeWait
@@ -1655,7 +1885,8 @@ fn pump_smoltcp<F: Fn() -> SmolInstant>(
                         | TcpState::FinWait2
                         | TcpState::Closing
                         | TcpState::LastAck
-                ) {
+                ) || app_fully_gone
+                {
                     let since = *br.closing_since.get_or_insert_with(Instant::now);
                     let max_wait = if state == TcpState::TimeWait {
                         Duration::from_secs(2)
@@ -1718,13 +1949,21 @@ fn drain_device_tx(device: &mut VirtualIpDevice, tx_sink: &TunTxSink) {
     }
 }
 
-pub(crate) async fn handle_tcp_dns_hijack<S>(mut stream: S, tunnel: Arc<Tunnel>) -> anyhow::Result<()>
+pub(crate) async fn handle_tcp_dns_hijack<S>(
+    mut stream: S,
+    tunnel: Arc<Tunnel>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
         let mut len_buf = [0u8; 2];
-        if stream.read_exact(&mut len_buf).await.is_err() {
+        let rd_len = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            r = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len_buf)) => r,
+        };
+        if !matches!(rd_len, Ok(Ok(_))) {
             break;
         }
         let len = u16::from_be_bytes(len_buf) as usize;
@@ -1732,16 +1971,27 @@ where
             break;
         }
         let mut query = vec![0u8; len];
-        stream.read_exact(&mut query).await?;
+        let rd_body = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            r = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut query)) => r,
+        };
+        if !matches!(rd_body, Ok(Ok(_))) {
+            break;
+        }
         let resp = tunnel.dns.handle_dns_packet(&query).await?;
         if resp.len() > u16::MAX as usize {
             break;
         }
-        stream
-            .write_all(&(resp.len() as u16).to_be_bytes())
-            .await?;
-        stream.write_all(&resp).await?;
-        stream.flush().await?;
+        let mut frame = Vec::with_capacity(2 + resp.len());
+        frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&resp);
+        if tokio::time::timeout(Duration::from_secs(10), stream.write_all(&frame))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.flush()).await;
     }
     Ok(())
 }

@@ -35,6 +35,7 @@ pub enum GeodataCommand {
 
 #[derive(Debug, Clone, Default)]
 pub struct CliArgs {
+    pub show_help: bool,
     pub show_version: bool,
     pub test_config: bool,
     pub config_file: Option<PathBuf>,
@@ -65,6 +66,9 @@ impl CliArgs {
         while let Some(raw) = it.next() {
             let arg = raw.as_ref();
             match arg {
+                "-h" | "--help" => {
+                    args.show_help = true;
+                }
                 "-v" | "-V" | "--version" | "-version" => {
                     args.show_version = true;
                 }
@@ -120,11 +124,31 @@ impl CliArgs {
                 positional => {
                     if args.config_file.is_none() {
                         args.config_file = Some(PathBuf::from(positional));
+                    } else {
+                        return Err(format!("unexpected positional argument: {positional}"));
                     }
                 }
             }
         }
         Ok(args)
+    }
+
+    pub fn help_text() -> &'static str {
+        concat!(
+            "Usage: fletch [OPTIONS] [CONFIG_FILE]\n",
+            "       fletch geodata <compile|build-raw|inspect|unpack|verify-asn> [OPTIONS]\n\n",
+            "Options:\n",
+            "  -h, --help                 Show this help message\n",
+            "  -v, -V, --version          Show version banner\n",
+            "  -t, --test, --check        Validate configuration and exit\n",
+            "  -c, -f, --config <FILE>    Path to YAML configuration file\n",
+            "  -d, --workdir <DIR>        Working directory (geodata, cache, wintun.dll)\n",
+            "  --controller <ADDR>        Override external-controller listen address\n",
+            "  --ui <DIR>                 Override external-ui directory\n",
+            "  --secret <TOKEN>           Override external-controller secret\n",
+            "  --log-format <text|json>   Log output format\n",
+            "  --graceful-stdin           Watch stdin for QUIT/STOP/EXIT shutdown commands\n",
+        )
     }
 
     pub fn version_banner() -> String {
@@ -271,7 +295,13 @@ where
                         return Err(format!("unknown geodata verify-asn flag: {other}"));
                     }
                     positional => {
-                        path = Some(PathBuf::from(positional));
+                        if path.is_none() {
+                            path = Some(PathBuf::from(positional));
+                        } else {
+                            return Err(format!(
+                                "unexpected positional argument for geodata verify-asn: {positional}"
+                            ));
+                        }
                     }
                 }
             }
@@ -294,7 +324,13 @@ where
                         return Err(format!("unknown geodata inspect flag: {other}"));
                     }
                     positional => {
-                        path = Some(PathBuf::from(positional));
+                        if path.is_none() {
+                            path = Some(PathBuf::from(positional));
+                        } else {
+                            return Err(format!(
+                                "unexpected positional argument for geodata inspect: {positional}"
+                            ));
+                        }
                     }
                 }
             }
@@ -324,7 +360,15 @@ where
                         return Err(format!("unknown geodata unpack flag: {other}"));
                     }
                     positional => {
-                        input = Some(PathBuf::from(positional));
+                        if input.is_none() {
+                            input = Some(PathBuf::from(positional));
+                        } else if output.is_none() {
+                            output = Some(PathBuf::from(positional));
+                        } else {
+                            return Err(format!(
+                                "unexpected positional argument for geodata unpack: {positional}"
+                            ));
+                        }
                     }
                 }
             }

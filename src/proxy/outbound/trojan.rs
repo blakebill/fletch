@@ -3,7 +3,7 @@ use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
 use crate::dns::DnsResolver;
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
-use crate::transport::{dial_stream_transport, StreamTransportOptions};
+use crate::transport::{dial_stream_transport, wrap_stream_transport, StreamTransportOptions};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 /// Coalesces the Trojan request header with the first client payload write into a single TLS record,
 /// while still flushing the header immediately if `poll_read` runs first (server-speaks-first protocols).
@@ -111,7 +112,12 @@ impl AsyncWrite for TrojanStream {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
                     Poll::Pending => break,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "trojan write zero",
+                        )))
+                    }
                     Poll::Ready(Ok(n)) => {
                         let _ = this.write_buf.split_to(n);
                     }
@@ -169,6 +175,14 @@ pub struct TrojanOutbound {
 
 impl TrojanOutbound {
     pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Arc<Self> {
+        Self::from_config_with_concurrency(cfg, dns, true)
+    }
+
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        tcp_concurrent: bool,
+    ) -> Arc<Self> {
         let pw = cfg.password.as_deref().unwrap_or("");
         let digest = Sha224::digest(pw.as_bytes());
         let hex_str = hex::encode(digest);
@@ -176,7 +190,8 @@ impl TrojanOutbound {
         password_hash.copy_from_slice(&hex_str.as_bytes()[..56]);
 
         let force_tls = cfg.tls.unwrap_or(true);
-        let transport = StreamTransportOptions::from_proxy(cfg, force_tls);
+        let transport =
+            StreamTransportOptions::from_proxy_with_concurrency(cfg, force_tls, tcp_concurrent);
         Arc::new(Self {
             name: cfg.name.clone(),
             server: cfg.server.clone(),
@@ -201,13 +216,63 @@ impl TrojanOutbound {
 }
 
 struct TrojanUdpRelay {
-    reader: Mutex<tokio::io::ReadHalf<BoxedStream>>,
+    rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
     writer: Mutex<tokio::io::WriteHalf<BoxedStream>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for TrojanUdpRelay {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl TrojanUdpRelay {
+    fn spawn(stream: BoxedStream) -> Self {
+        let (mut r, w) = tokio::io::split(stream);
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(128);
+        let cancel = CancellationToken::new();
+        let cancel_r = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = cancel_r.cancelled() => break,
+                    res = async {
+                        let addr = TargetAddr::read_socks5(&mut r).await?;
+                        let len = r.read_u16().await? as usize;
+                        let mut crlf = [0u8; 2];
+                        r.read_exact(&mut crlf).await?;
+                        if crlf != *b"\r\n" {
+                            bail!("invalid Trojan UDP frame delimiter");
+                        }
+                        let mut payload = vec![0u8; len];
+                        r.read_exact(&mut payload).await?;
+                        Ok::<(Vec<u8>, TargetAddr), anyhow::Error>((payload, addr))
+                    } => res,
+                };
+                let Ok(pkt) = read_res else {
+                    break;
+                };
+                if tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            rx: Mutex::new(rx),
+            writer: Mutex::new(w),
+            cancel,
+        }
+    }
 }
 
 #[async_trait]
 impl PacketRelay for TrojanUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        if data.len() > u16::MAX as usize {
+            bail!("Trojan UDP datagram too large: {} bytes", data.len());
+        }
         let mut pkt = BytesMut::with_capacity(64 + data.len());
         target.write_socks5(&mut pkt)?;
         pkt.put_u16(data.len() as u16);
@@ -220,14 +285,11 @@ impl PacketRelay for TrojanUdpRelay {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
-        let mut r = self.reader.lock().await;
-        let addr = TargetAddr::read_socks5(&mut *r).await?;
-        let len = r.read_u16().await? as usize;
-        let mut crlf = [0u8; 2];
-        r.read_exact(&mut crlf).await?;
-        let mut payload = vec![0u8; len];
-        r.read_exact(&mut payload).await?;
-        let copy_len = len.min(buf.len());
+        let mut rx = self.rx.lock().await;
+        let Some((payload, addr)) = rx.recv().await else {
+            bail!("Trojan UDP stream closed");
+        };
+        let copy_len = payload.len().min(buf.len());
         buf[..copy_len].copy_from_slice(&payload[..copy_len]);
         Ok((copy_len, addr))
     }
@@ -251,6 +313,10 @@ impl OutboundHandler for TrojanOutbound {
         Some(&self.history)
     }
 
+    fn relay_endpoint(&self, _meta: &Metadata) -> Option<(String, u16)> {
+        Some((self.server.clone(), self.port))
+    }
+
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         let stream = dial_stream_transport(
             &self.dns,
@@ -263,6 +329,23 @@ impl OutboundHandler for TrojanOutbound {
         let hdr = self.build_header(0x01, &meta.target_addr())?;
         Ok(DialedTcp {
             stream: Box::new(TrojanStream::new(stream, hdr)),
+            chain: vec![self.name.clone()],
+            needs_handshake_on_first_write: true,
+        })
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        let wrapped = wrap_stream_transport(
+            stream,
+            &self.server,
+            self.port,
+            &self.transport,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let hdr = self.build_header(0x01, &meta.target_addr())?;
+        Ok(DialedTcp {
+            stream: Box::new(TrojanStream::new(wrapped, hdr)),
             chain: vec![self.name.clone()],
             needs_handshake_on_first_write: true,
         })
@@ -283,12 +366,8 @@ impl OutboundHandler for TrojanOutbound {
         let hdr = self.build_header(0x03, &meta.target_addr())?;
         stream.write_all(&hdr).await?;
         stream.flush().await?;
-        let (r, w) = tokio::io::split(stream);
         Ok(DialedUdp::simple(
-            Arc::new(TrojanUdpRelay {
-                reader: Mutex::new(r),
-                writer: Mutex::new(w),
-            }),
+            Arc::new(TrojanUdpRelay::spawn(stream)),
             &self.name,
         ))
     }

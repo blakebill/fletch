@@ -107,7 +107,7 @@ pub struct ProfileConfig {
     pub store_fake_ip: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct SnifferConfig {
     pub enable: bool,
@@ -117,6 +117,20 @@ pub struct SnifferConfig {
     pub sniff: HashMap<String, SniffProtocolConfig>,
     pub skip_domain: Vec<String>,
     pub skip_dst_address: Vec<String>,
+}
+
+impl Default for SnifferConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            force_dns_mapping: false,
+            parse_pure_ip: true,
+            override_destination: false,
+            sniff: HashMap::new(),
+            skip_domain: Vec::new(),
+            skip_dst_address: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -145,6 +159,7 @@ pub struct DnsConfig {
     pub fake_ip_filter: Vec<String>,
     pub default_nameserver: Vec<String>,
     pub proxy_server_nameserver: Vec<String>,
+    pub proxy_server_nameserver_policy: HashMap<String, StringOrVec>,
     pub direct_nameserver: Vec<String>,
     pub nameserver: Vec<String>,
     pub fallback: Vec<String>,
@@ -170,6 +185,7 @@ impl Default for DnsConfig {
             fake_ip_filter: Vec::new(),
             default_nameserver: Vec::new(),
             proxy_server_nameserver: Vec::new(),
+            proxy_server_nameserver_policy: HashMap::new(),
             direct_nameserver: Vec::new(),
             nameserver: Vec::new(),
             fallback: Vec::new(),
@@ -474,8 +490,8 @@ pub fn load_config_from_file(path: &Path) -> Result<RawConfig> {
     parse_and_validate_yaml(&raw)
 }
 
-/// Recursively removes `Value::Null` map entries so explicit YAML `proxies: null` /
-/// empty sections (`rules:`) cleanly fall back to `#[serde(default)]` defaults.
+/// Recursively removes `Value::Null` map entries and sequence elements so explicit YAML
+/// `proxies: null`, empty sections (`rules:`), or blank list items (`- `) cleanly fall back to defaults.
 fn strip_null_map_entries(val: &mut Value) {
     match val {
         Value::Mapping(map) => {
@@ -485,6 +501,7 @@ fn strip_null_map_entries(val: &mut Value) {
             }
         }
         Value::Sequence(seq) => {
+            seq.retain(|item| !item.is_null());
             for item in seq.iter_mut() {
                 strip_null_map_entries(item);
             }
@@ -496,6 +513,9 @@ fn strip_null_map_entries(val: &mut Value) {
 pub fn parse_and_validate_yaml(yaml: &str) -> Result<RawConfig> {
     let cleaned = yaml.trim_start_matches('\u{FEFF}');
     let mut val: Value = serde_yaml::from_str(cleaned).context("invalid YAML configuration")?;
+    if val.is_null() {
+        val = Value::Mapping(serde_yaml::Mapping::new());
+    }
     val.apply_merge()
         .context("invalid YAML merge key (<<) in configuration")?;
     strip_null_map_entries(&mut val);
@@ -515,10 +535,14 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
     for builtin in ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"] {
         known_proxies.insert(builtin.to_string());
     }
+    let mut seen_defined_names: HashSet<String> = HashSet::new();
 
     for p in &cfg.proxies {
         if p.name.trim().is_empty() {
             bail!("proxy entry missing name");
+        }
+        if !seen_defined_names.insert(p.name.clone()) {
+            bail!("duplicate proxy name '{}'", p.name);
         }
         let proto = p.proto.trim().to_ascii_lowercase();
         if proto.is_empty() {
@@ -538,6 +562,9 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
     for g in &cfg.proxy_groups {
         if g.name.trim().is_empty() {
             bail!("proxy-group entry missing name");
+        }
+        if !seen_defined_names.insert(g.name.clone()) {
+            bail!("duplicate proxy or proxy-group name '{}'", g.name);
         }
         let gtype = g.group_type.trim().to_ascii_lowercase();
         match gtype.as_str() {
@@ -582,6 +609,15 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
                 );
             }
         }
+        if let Some(fb) = g.empty_fallback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !known_proxies.contains(fb) {
+                bail!(
+                    "proxy-group '{}' empty-fallback references unknown proxy '{}'",
+                    g.name,
+                    fb
+                );
+            }
+        }
         if let Some(pat) = &g.filter {
             if !pat.is_empty() {
                 regex::Regex::new(pat).with_context(|| {
@@ -596,6 +632,15 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
                 })?;
             }
         }
+    }
+
+    for (idx, line) in cfg.rules.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        crate::rules::parse_rule_line(trimmed)
+            .with_context(|| format!("invalid rule at index {idx}: '{line}'"))?;
     }
 
     // Detect cyclic proxy-group references (including implicit auto-generated `GLOBAL` -> all groups).

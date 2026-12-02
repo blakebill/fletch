@@ -3,10 +3,11 @@ use crate::common::Metadata;
 use crate::feedback::{classify_error, classify_io_error, DialFeedbackStore};
 use crate::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
 use crate::proxy::group::{enter_sync_group_depth, run_with_group_depth, MemberSource};
-use crate::proxy::{DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
+use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ pub struct SmartGroup {
     engine: Arc<SmartEngine>,
     selected: RwLock<String>,
     feedback: &'static DialFeedbackStore,
+    history: DelayHistory,
 }
 
 impl SmartGroup {
@@ -50,6 +52,7 @@ impl SmartGroup {
             engine,
             selected: RwLock::new(String::new()),
             feedback: DialFeedbackStore::global(),
+            history: DelayHistory::default(),
         })
     }
 
@@ -162,6 +165,55 @@ impl OutboundHandler for SmartGroup {
                 .map(|p| p.name().to_string())
                 .collect(),
         )
+    }
+
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    fn last_delay(&self, test_url: &str) -> Option<u16> {
+        if let Some(_g) = enter_sync_group_depth() {
+            let proxies = self.source.resolve();
+            let cur = self.selected.read().clone();
+            if let Some(p) = proxies.iter().find(|p| p.name() == cur).or_else(|| proxies.first()) {
+                if let Some(d) = p.last_delay(test_url) {
+                    return Some(d);
+                }
+            }
+        }
+        self.history.last_delay(test_url)
+    }
+
+    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
+        let _g = enter_sync_group_depth()?;
+        let proxies = self.source.resolve();
+        let cur = self.selected.read().clone();
+        let chosen = proxies
+            .iter()
+            .find(|p| p.name() == cur)
+            .or_else(|| proxies.first())
+            .cloned()
+            .unwrap_or_else(|| self.fallback.clone());
+        chosen.relay_endpoint(meta)
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(&self.name, async {
+            let proxies = self.sync_and_refresh();
+            if proxies.is_empty() {
+                return self.fallback.dial_tcp_over(stream, meta).await;
+            }
+            let host = meta.host_key();
+            let candidates = self.engine.select_for(&host, SmartNetwork::Tcp);
+            let chosen = candidates
+                .into_iter()
+                .find_map(|c| proxies.iter().find(|p| p.name() == c.tag).cloned())
+                .unwrap_or_else(|| proxies[0].clone());
+            let mut res = chosen.dial_tcp_over(stream, meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
     }
 
     fn sync_dynamic_members(&self) {
@@ -283,78 +335,48 @@ impl OutboundHandler for SmartGroup {
                                 elapsed,
                                 "",
                             );
-                            let eng = self.engine.clone();
-                            let fb = self.feedback;
-                            let grp = self.name.clone();
-                            let host_k = host.clone();
-                            let tag_k = tag.clone();
+                            // Defer `Outcome::Success` and `remember_host_for` until the first response byte
+                            // proves the proxy accepted authentication, preventing broken VLESS/Trojan/SS
+                            // credentials from being sticky-locked on local buffer writes.
+                            let handshake_done = Arc::new(AtomicBool::new(false));
+                            let eng_w = self.engine.clone();
+                            let fb_w = self.feedback;
+                            let grp_w = self.name.clone();
+                            let host_w = host.clone();
+                            let tag_w = tag.clone();
+                            let done_w = handshake_done.clone();
                             let dial_elapsed = elapsed;
                             let wrapped = FirstWriteCallbackStream::new(
                                 dialed.stream,
                                 move |err, write_elapsed| {
-                                    // Record total connection RTT (`dial_elapsed + write_elapsed`),
-                                    // NOT the ~0.05ms local buffer-write syscall duration.
-                                    let total_elapsed = dial_elapsed + write_elapsed;
-                                    let total_ms = total_elapsed.as_secs_f64() * 1000.0;
                                     if let Some(io_err) = err {
-                                        eng.record_for(
-                                            &host_k,
-                                            SmartNetwork::Tcp,
-                                            &tag_k,
-                                            Outcome::Failure,
-                                            total_ms,
-                                        );
-                                        fb.add_legacy_signal_durations(
-                                            &grp,
-                                            &tag_k,
-                                            "tcp",
-                                            "handshake",
-                                            false,
-                                            write_elapsed,
-                                            total_elapsed,
-                                            classify_io_error(io_err),
-                                        );
-                                        return;
+                                        if !done_w.swap(true, Ordering::AcqRel) {
+                                            let total_elapsed = dial_elapsed + write_elapsed;
+                                            let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+                                            eng_w.record_for(
+                                                &host_w,
+                                                SmartNetwork::Tcp,
+                                                &tag_w,
+                                                Outcome::Failure,
+                                                total_ms,
+                                            );
+                                            eng_w.forget_host_for(
+                                                &host_w,
+                                                SmartNetwork::Tcp,
+                                                &tag_w,
+                                            );
+                                            fb_w.add_legacy_signal_durations(
+                                                &grp_w,
+                                                &tag_w,
+                                                "tcp",
+                                                "handshake",
+                                                false,
+                                                write_elapsed,
+                                                total_elapsed,
+                                                classify_io_error(io_err),
+                                            );
+                                        }
                                     }
-                                    let th = eng.soft_fail_threshold_ms(&tag_k);
-                                    if th > 0.0 && total_ms > th {
-                                        eng.record_for(
-                                            &host_k,
-                                            SmartNetwork::Tcp,
-                                            &tag_k,
-                                            Outcome::SoftFail,
-                                            total_ms,
-                                        );
-                                        fb.add_legacy_signal_durations(
-                                            &grp,
-                                            &tag_k,
-                                            "tcp",
-                                            "handshake",
-                                            false,
-                                            write_elapsed,
-                                            total_elapsed,
-                                            "soft-fail",
-                                        );
-                                        return;
-                                    }
-                                    eng.record_for(
-                                        &host_k,
-                                        SmartNetwork::Tcp,
-                                        &tag_k,
-                                        Outcome::Success,
-                                        total_ms,
-                                    );
-                                    eng.remember_host_for(&host_k, SmartNetwork::Tcp, &tag_k);
-                                    fb.add_legacy_signal_durations(
-                                        &grp,
-                                        &tag_k,
-                                        "tcp",
-                                        "handshake",
-                                        true,
-                                        write_elapsed,
-                                        total_elapsed,
-                                        "",
-                                    );
                                 },
                             );
                             {
@@ -371,7 +393,107 @@ impl OutboundHandler for SmartGroup {
                                 }
                                 *sel = tag.clone();
                             }
-                            dialed.stream = self.observe_first_byte(Box::new(wrapped), host, tag);
+                            let eng_fb = self.engine.clone();
+                            let fb_fb = self.feedback;
+                            let grp_fb = self.name.clone();
+                            let host_fb = host;
+                            let tag_fb = tag;
+                            dialed.stream = Box::new(FirstByteObserveStream::new(
+                                Box::new(wrapped),
+                                move |err, first_byte_elapsed| {
+                                    let fb_ms = first_byte_elapsed.as_secs_f64() * 1000.0;
+                                    eng_fb.record_first_byte_for(
+                                        &host_fb,
+                                        SmartNetwork::Tcp,
+                                        &tag_fb,
+                                        err.is_none(),
+                                        fb_ms,
+                                    );
+                                    let err_cls = err.map(classify_io_error).unwrap_or("");
+                                    fb_fb.add_supplemental_signal(
+                                        &grp_fb,
+                                        &tag_fb,
+                                        "tcp",
+                                        "first-byte",
+                                        err.is_none(),
+                                        first_byte_elapsed,
+                                        err_cls,
+                                    );
+                                    if handshake_done.swap(true, Ordering::AcqRel) {
+                                        return;
+                                    }
+                                    let total_elapsed = dial_elapsed + first_byte_elapsed;
+                                    let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+                                    if let Some(io_err) = err {
+                                        eng_fb.record_for(
+                                            &host_fb,
+                                            SmartNetwork::Tcp,
+                                            &tag_fb,
+                                            Outcome::Failure,
+                                            total_ms,
+                                        );
+                                        eng_fb.forget_host_for(
+                                            &host_fb,
+                                            SmartNetwork::Tcp,
+                                            &tag_fb,
+                                        );
+                                        fb_fb.add_legacy_signal_durations(
+                                            &grp_fb,
+                                            &tag_fb,
+                                            "tcp",
+                                            "handshake",
+                                            false,
+                                            first_byte_elapsed,
+                                            total_elapsed,
+                                            classify_io_error(io_err),
+                                        );
+                                        return;
+                                    }
+                                    let th = eng_fb.soft_fail_threshold_ms(&tag_fb);
+                                    if th > 0.0 && total_ms > th {
+                                        eng_fb.record_for(
+                                            &host_fb,
+                                            SmartNetwork::Tcp,
+                                            &tag_fb,
+                                            Outcome::SoftFail,
+                                            total_ms,
+                                        );
+                                        fb_fb.add_legacy_signal_durations(
+                                            &grp_fb,
+                                            &tag_fb,
+                                            "tcp",
+                                            "handshake",
+                                            false,
+                                            first_byte_elapsed,
+                                            total_elapsed,
+                                            "soft-fail",
+                                        );
+                                        return;
+                                    }
+                                    eng_fb.record_for(
+                                        &host_fb,
+                                        SmartNetwork::Tcp,
+                                        &tag_fb,
+                                        Outcome::Success,
+                                        total_ms,
+                                    );
+                                    eng_fb.remember_host_for(
+                                        &host_fb,
+                                        SmartNetwork::Tcp,
+                                        &tag_fb,
+                                    );
+                                    fb_fb.add_legacy_signal_durations(
+                                        &grp_fb,
+                                        &tag_fb,
+                                        "tcp",
+                                        "handshake",
+                                        true,
+                                        first_byte_elapsed,
+                                        total_elapsed,
+                                        "",
+                                    );
+                                },
+                            ));
                             dialed.needs_handshake_on_first_write = false;
                             return Ok(dialed);
                         }

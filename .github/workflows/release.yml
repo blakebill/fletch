@@ -41,6 +41,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           $cargoToml = Get-Content -Path "Cargo.toml" -Raw -Encoding UTF8
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
@@ -48,11 +54,11 @@ jobs:
           }
           $cargoVer = $Matches[1]
 
-          $eventName = "${{ github.event_name }}"
-          $refType = "${{ github.ref_type }}"
-          $refName = "${{ github.ref_name }}".Trim()
-          $inputTag = "${{ inputs.tag }}".Trim()
-          $forceRel = "${{ inputs.force_release }}" -eq "true"
+          $eventName = $env:EVENT_NAME
+          $refType = $env:REF_TYPE
+          $refName = ($env:REF_NAME ?? "").Trim()
+          $inputTag = ($env:INPUT_TAG ?? "").Trim()
+          $forceRel = ($env:FORCE_RELEASE -eq "true")
 
           $tag = if ($eventName -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($inputTag)) {
             $inputTag
@@ -66,22 +72,21 @@ jobs:
             throw "Release tag must match vX.Y.Z (got '$tag')."
           }
           $ver = $tag.TrimStart('v')
+          if ($ver -ne $cargoVer) {
+            throw "Release tag version ($ver) does not match Cargo.toml version ($cargoVer)."
+          }
 
           $prevNative = $PSNativeCommandUseErrorActionPreference
           $prevEap = $ErrorActionPreference
           $PSNativeCommandUseErrorActionPreference = $false
           $ErrorActionPreference = "Continue"
-          gh release view $tag --repo "${{ github.repository }}" *> $null
+          gh release view $tag --repo $env:GITHUB_REPO *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
           $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
           $PSNativeCommandUseErrorActionPreference = $prevNative
 
-          $shouldRelease = if ($eventName -eq "workflow_dispatch" -or $refType -eq "tag") {
-            (-not $releaseExists) -or $forceRel -or ($eventName -eq "workflow_dispatch") -or ($refType -eq "tag")
-          } else {
-            -not $releaseExists
-          }
+          $shouldRelease = (-not $releaseExists) -or $forceRel
 
           Write-Host "Cargo.toml version : $cargoVer"
           Write-Host "Resolved tag       : $tag (exists=$releaseExists, should_release=$shouldRelease)"
@@ -108,10 +113,13 @@ jobs:
           } else {
             cargo build --release --target x86_64-pc-windows-msvc
           }
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
           $exe = "target/x86_64-pc-windows-msvc/release/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
           & $exe geodata --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
 
       - name: Run full release test suite
         shell: pwsh
@@ -121,10 +129,13 @@ jobs:
           } else {
             cargo test --release --target x86_64-pc-windows-msvc
           }
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
       - name: Package zip and SHA256SUMS
         if: steps.meta.outputs.should_release == 'true'
         shell: pwsh
+        env:
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $stage = "dist/stage"
@@ -134,11 +145,11 @@ jobs:
           foreach ($extra in @("LICENSE", "LICENSE.txt", "README.md")) {
             if (Test-Path $extra) { Copy-Item $extra $stage -Force }
           }
-          $zipPath = Join-Path $outDir "${{ steps.meta.outputs.zip_name }}"
+          $zipPath = Join-Path $outDir $env:ZIP_NAME
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  ${{ steps.meta.outputs.zip_name }}" | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+          "$hash  $($env:ZIP_NAME)" | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
           Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release

@@ -1,14 +1,16 @@
 pub mod smart;
 pub mod smart_engine;
 
-use crate::common::Metadata;
-use crate::proxy::{DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
-use anyhow::{bail, Result};
+use crate::common::stream::BoxedStream;
+use crate::common::{Metadata, Network, TargetAddr};
+use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
+use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use regex::Regex;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -202,6 +204,7 @@ pub struct SelectorGroup {
     source: Arc<MemberSource>,
     fallback: Arc<dyn OutboundHandler>,
     selected: RwLock<String>,
+    history: DelayHistory,
 }
 
 impl SelectorGroup {
@@ -223,6 +226,7 @@ impl SelectorGroup {
             source,
             fallback,
             selected: RwLock::new(String::new()),
+            history: DelayHistory::default(),
         })
     }
 
@@ -261,6 +265,24 @@ impl OutboundHandler for SelectorGroup {
         self.current_proxy().support_udp()
     }
 
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    fn last_delay(&self, test_url: &str) -> Option<u16> {
+        if let Some(_g) = enter_sync_group_depth() {
+            if let Some(d) = self.current_proxy().last_delay(test_url) {
+                return Some(d);
+            }
+        }
+        self.history.last_delay(test_url)
+    }
+
+    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
+        let _g = enter_sync_group_depth()?;
+        self.current_proxy().relay_endpoint(meta)
+    }
+
     fn select_member(&self, name: &str) -> Result<()> {
         let proxies = self.source.resolve();
         if !proxies.iter().any(|p| p.name() == name) {
@@ -293,7 +315,7 @@ impl OutboundHandler for SelectorGroup {
             proto_type: "Selector".to_string(),
             udp: self.support_udp(),
             alive: true,
-            history: Vec::new(),
+            history: self.history.history_snapshot(),
             now,
             all: Some(all),
             hidden: if self.hidden { Some(true) } else { None },
@@ -305,6 +327,16 @@ impl OutboundHandler for SelectorGroup {
         run_with_group_depth(&self.name, async {
             let p = self.current_proxy();
             let mut res = p.dial_tcp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(&self.name, async {
+            let p = self.current_proxy();
+            let mut res = p.dial_tcp_over(stream, meta).await?;
             res.chain.push(self.name.clone());
             Ok(res)
         })
@@ -337,6 +369,7 @@ pub struct UrlTestGroup {
     source: Arc<MemberSource>,
     fallback: Arc<dyn OutboundHandler>,
     current: RwLock<String>,
+    history: DelayHistory,
 }
 
 impl UrlTestGroup {
@@ -361,11 +394,19 @@ impl UrlTestGroup {
             source,
             fallback,
             current: RwLock::new(String::new()),
+            history: DelayHistory::default(),
         })
     }
 
     fn pick_best(&self) -> Arc<dyn OutboundHandler> {
-        let proxies = self.source.resolve();
+        self.pick_best_for(false)
+    }
+
+    fn pick_best_for(&self, require_udp: bool) -> Arc<dyn OutboundHandler> {
+        let mut proxies = self.source.resolve();
+        if require_udp {
+            proxies.retain(|p| p.support_udp());
+        }
         if proxies.is_empty() {
             return self.fallback.clone();
         }
@@ -391,14 +432,18 @@ impl UrlTestGroup {
                     return cur_p;
                 }
             }
-            *self.current.write() = best_p.name().to_string();
+            if !require_udp {
+                *self.current.write() = best_p.name().to_string();
+            }
             return best_p;
         }
         if let Some((cur_p, _)) = cur_entry {
             return cur_p;
         }
         let first = proxies[0].clone();
-        *self.current.write() = first.name().to_string();
+        if !require_udp {
+            *self.current.write() = first.name().to_string();
+        }
         first
     }
 }
@@ -420,7 +465,34 @@ impl OutboundHandler for UrlTestGroup {
         let Some(_g) = enter_sync_group_depth() else {
             return false;
         };
-        self.pick_best().support_udp()
+        let proxies = self.source.resolve();
+        if proxies.is_empty() {
+            return self.fallback.support_udp();
+        }
+        proxies.iter().any(|p| p.support_udp())
+    }
+
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    fn last_delay(&self, test_url: &str) -> Option<u16> {
+        if let Some(_g) = enter_sync_group_depth() {
+            let url = if test_url.is_empty() {
+                self.test_url.as_str()
+            } else {
+                test_url
+            };
+            if let Some(d) = self.pick_best().last_delay(url) {
+                return Some(d);
+            }
+        }
+        self.history.last_delay(test_url)
+    }
+
+    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
+        let _g = enter_sync_group_depth()?;
+        self.pick_best().relay_endpoint(meta)
     }
 
     fn current_selected(&self) -> Option<String> {
@@ -443,7 +515,7 @@ impl OutboundHandler for UrlTestGroup {
             proto_type: "URLTest".to_string(),
             udp: self.support_udp(),
             alive: true,
-            history: Vec::new(),
+            history: self.history.history_snapshot(),
             now: self.current_selected(),
             all: self.members(),
             hidden: if self.hidden { Some(true) } else { None },
@@ -461,12 +533,22 @@ impl OutboundHandler for UrlTestGroup {
         .await
     }
 
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(&self.name, async {
+            let p = self.pick_best();
+            let mut res = p.dial_tcp_over(stream, meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
+    }
+
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
         if self.disable_udp {
             bail!("UDP disabled on url-test group '{}'", self.name);
         }
         run_with_group_depth(&self.name, async {
-            let p = self.pick_best();
+            let p = self.pick_best_for(true);
             let mut res = p.dial_udp(meta).await?;
             res.chain.push(self.name.clone());
             Ok(res)
@@ -479,12 +561,14 @@ impl OutboundHandler for UrlTestGroup {
 
 pub struct FallbackGroup {
     name: String,
+    test_url: String,
     disable_udp: bool,
     hidden: bool,
     icon: Option<String>,
     source: Arc<MemberSource>,
     fallback: Arc<dyn OutboundHandler>,
     current: RwLock<String>,
+    history: DelayHistory,
 }
 
 impl FallbackGroup {
@@ -496,15 +580,53 @@ impl FallbackGroup {
         source: Arc<MemberSource>,
         fallback: Arc<dyn OutboundHandler>,
     ) -> Arc<Self> {
+        Self::with_url(
+            name,
+            "http://www.gstatic.com/generate_204".to_string(),
+            disable_udp,
+            hidden,
+            icon,
+            source,
+            fallback,
+        )
+    }
+
+    pub fn with_url(
+        name: String,
+        test_url: String,
+        disable_udp: bool,
+        hidden: bool,
+        icon: Option<String>,
+        source: Arc<MemberSource>,
+        fallback: Arc<dyn OutboundHandler>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
+            test_url,
             disable_udp,
             hidden,
             icon,
             source,
             fallback,
             current: RwLock::new(String::new()),
+            history: DelayHistory::default(),
         })
+    }
+
+    fn ordered_candidates(&self) -> Vec<Arc<dyn OutboundHandler>> {
+        let proxies = self.source.resolve();
+        // Prefer alive / untested nodes in config order before trying nodes known-dead (`delay == Some(0)`).
+        let mut alive_or_untested = Vec::with_capacity(proxies.len());
+        let mut dead = Vec::new();
+        for p in proxies {
+            if p.last_delay(&self.test_url) == Some(0) {
+                dead.push(p);
+            } else {
+                alive_or_untested.push(p);
+            }
+        }
+        alive_or_untested.extend(dead);
+        alive_or_untested
     }
 }
 
@@ -525,16 +647,55 @@ impl OutboundHandler for FallbackGroup {
         let Some(_g) = enter_sync_group_depth() else {
             return false;
         };
-        self.source.resolve().iter().any(|p| p.support_udp())
+        let proxies = self.source.resolve();
+        if proxies.is_empty() {
+            return self.fallback.support_udp();
+        }
+        proxies.iter().any(|p| p.support_udp())
+    }
+
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    fn last_delay(&self, test_url: &str) -> Option<u16> {
+        if let Some(_g) = enter_sync_group_depth() {
+            let url = if test_url.is_empty() {
+                self.test_url.as_str()
+            } else {
+                test_url
+            };
+            let candidates = self.ordered_candidates();
+            if let Some(first) = candidates.first() {
+                if let Some(d) = first.last_delay(url) {
+                    return Some(d);
+                }
+            }
+        }
+        self.history.last_delay(test_url)
+    }
+
+    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
+        let _g = enter_sync_group_depth()?;
+        let candidates = self.ordered_candidates();
+        candidates
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.fallback.clone())
+            .relay_endpoint(meta)
     }
 
     fn current_selected(&self) -> Option<String> {
-        let proxies = self.source.resolve();
+        let candidates = self.ordered_candidates();
         let cur = self.current.read().clone();
-        if !cur.is_empty() && proxies.iter().any(|p| p.name() == cur) {
+        if !cur.is_empty()
+            && candidates
+                .iter()
+                .any(|p| p.name() == cur && p.last_delay(&self.test_url) != Some(0))
+        {
             return Some(cur);
         }
-        proxies
+        candidates
             .first()
             .map(|p| p.name().to_string())
             .or_else(|| Some(self.fallback.name().to_string()))
@@ -556,7 +717,7 @@ impl OutboundHandler for FallbackGroup {
             proto_type: "Fallback".to_string(),
             udp: self.support_udp(),
             alive: true,
-            history: Vec::new(),
+            history: self.history.history_snapshot(),
             now: self.current_selected(),
             all: self.members(),
             hidden: if self.hidden { Some(true) } else { None },
@@ -566,7 +727,7 @@ impl OutboundHandler for FallbackGroup {
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         run_with_group_depth(&self.name, async {
-            let proxies = self.source.resolve();
+            let proxies = self.ordered_candidates();
             if proxies.is_empty() {
                 return self.fallback.dial_tcp(meta).await;
             }
@@ -581,7 +742,21 @@ impl OutboundHandler for FallbackGroup {
                     Err(e) => last_err = Some(e),
                 }
             }
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all fallback members failed")))
+            Err(last_err.unwrap_or_else(|| anyhow!("all fallback members failed")))
+        })
+        .await
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(&self.name, async {
+            let proxies = self.ordered_candidates();
+            let chosen = proxies
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.fallback.clone());
+            let mut res = chosen.dial_tcp_over(stream, meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
         })
         .await
     }
@@ -591,7 +766,7 @@ impl OutboundHandler for FallbackGroup {
             bail!("UDP disabled on fallback group '{}'", self.name);
         }
         run_with_group_depth(&self.name, async {
-            let proxies = self.source.resolve();
+            let proxies = self.ordered_candidates();
             if proxies.is_empty() {
                 return self.fallback.dial_udp(meta).await;
             }
@@ -609,7 +784,7 @@ impl OutboundHandler for FallbackGroup {
                     Err(e) => last_err = Some(e),
                 }
             }
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all UDP fallback members failed")))
+            Err(last_err.unwrap_or_else(|| anyhow!("all UDP fallback members failed")))
         })
         .await
     }
@@ -626,6 +801,7 @@ pub struct LoadBalanceGroup {
     source: Arc<MemberSource>,
     fallback: Arc<dyn OutboundHandler>,
     rr_cursor: AtomicUsize,
+    history: DelayHistory,
 }
 
 impl LoadBalanceGroup {
@@ -647,11 +823,15 @@ impl LoadBalanceGroup {
             source,
             fallback,
             rr_cursor: AtomicUsize::new(0),
+            history: DelayHistory::default(),
         })
     }
 
-    fn pick(&self, meta: &Metadata) -> Arc<dyn OutboundHandler> {
-        let proxies = self.source.resolve();
+    fn pick_for(&self, meta: &Metadata, require_udp: bool) -> Arc<dyn OutboundHandler> {
+        let mut proxies = self.source.resolve();
+        if require_udp {
+            proxies.retain(|p| p.support_udp());
+        }
         if proxies.is_empty() {
             return self.fallback.clone();
         }
@@ -687,7 +867,20 @@ impl OutboundHandler for LoadBalanceGroup {
         let Some(_g) = enter_sync_group_depth() else {
             return false;
         };
-        self.source.resolve().iter().any(|p| p.support_udp())
+        let proxies = self.source.resolve();
+        if proxies.is_empty() {
+            return self.fallback.support_udp();
+        }
+        proxies.iter().any(|p| p.support_udp())
+    }
+
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
+        let _g = enter_sync_group_depth()?;
+        self.pick_for(meta, false).relay_endpoint(meta)
     }
 
     fn current_selected(&self) -> Option<String> {
@@ -713,7 +906,7 @@ impl OutboundHandler for LoadBalanceGroup {
             proto_type: "LoadBalance".to_string(),
             udp: self.support_udp(),
             alive: true,
-            history: Vec::new(),
+            history: self.history.history_snapshot(),
             now: self.current_selected(),
             all: self.members(),
             hidden: if self.hidden { Some(true) } else { None },
@@ -723,8 +916,18 @@ impl OutboundHandler for LoadBalanceGroup {
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         run_with_group_depth(&self.name, async {
-            let p = self.pick(meta);
+            let p = self.pick_for(meta, false);
             let mut res = p.dial_tcp(meta).await?;
+            res.chain.push(self.name.clone());
+            Ok(res)
+        })
+        .await
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(&self.name, async {
+            let p = self.pick_for(meta, false);
+            let mut res = p.dial_tcp_over(stream, meta).await?;
             res.chain.push(self.name.clone());
             Ok(res)
         })
@@ -736,11 +939,166 @@ impl OutboundHandler for LoadBalanceGroup {
             bail!("UDP disabled on load-balance group '{}'", self.name);
         }
         run_with_group_depth(&self.name, async {
-            let p = self.pick(meta);
+            let p = self.pick_for(meta, true);
             let mut res = p.dial_udp(meta).await?;
             res.chain.push(self.name.clone());
             Ok(res)
         })
         .await
+    }
+}
+
+// ==================== Relay (Multi-Hop Proxy Chain) ====================
+
+pub struct RelayGroup {
+    name: String,
+    hidden: bool,
+    icon: Option<String>,
+    source: Arc<MemberSource>,
+    fallback: Arc<dyn OutboundHandler>,
+    history: DelayHistory,
+}
+
+impl RelayGroup {
+    pub fn new(
+        name: String,
+        hidden: bool,
+        icon: Option<String>,
+        source: Arc<MemberSource>,
+        fallback: Arc<dyn OutboundHandler>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            hidden,
+            icon,
+            source,
+            fallback,
+            history: DelayHistory::default(),
+        })
+    }
+
+    fn hop_target_meta(server: String, port: u16) -> Metadata {
+        let clean = server
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let target = if let Ok(ip) = clean.parse::<IpAddr>() {
+            TargetAddr::Ip(SocketAddr::new(ip, port))
+        } else {
+            TargetAddr::Domain(clean.to_string(), port)
+        };
+        Metadata::from_target(Network::Tcp, "Relay", None, target)
+    }
+}
+
+#[async_trait]
+impl OutboundHandler for RelayGroup {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn proto_type(&self) -> &str {
+        "Relay"
+    }
+
+    fn support_udp(&self) -> bool {
+        false
+    }
+
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.history)
+    }
+
+    fn current_selected(&self) -> Option<String> {
+        self.source
+            .resolve()
+            .last()
+            .map(|p| p.name().to_string())
+    }
+
+    fn members(&self) -> Option<Vec<String>> {
+        Some(
+            self.source
+                .resolve()
+                .into_iter()
+                .map(|p| p.name().to_string())
+                .collect(),
+        )
+    }
+
+    fn info_json(&self) -> ProxyInfoJson {
+        ProxyInfoJson {
+            name: self.name.clone(),
+            proto_type: "Relay".to_string(),
+            udp: false,
+            alive: true,
+            history: self.history.history_snapshot(),
+            now: self.current_selected(),
+            all: self.members(),
+            hidden: if self.hidden { Some(true) } else { None },
+            icon: self.icon.clone(),
+        }
+    }
+
+    async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(&self.name, async {
+            let hops = self.source.resolve();
+            if hops.is_empty() {
+                return self.fallback.dial_tcp(meta).await;
+            }
+            if hops.len() == 1 {
+                let mut res = hops[0].dial_tcp(meta).await?;
+                res.chain.push(self.name.clone());
+                return Ok(res);
+            }
+
+            let mut full_chain: Vec<String> = Vec::with_capacity(hops.len() + 1);
+            let (next_srv, next_port) = hops[1].relay_endpoint(meta).ok_or_else(|| {
+                anyhow!(
+                    "relay group '{}' hop '{}' does not expose a chainable server endpoint",
+                    self.name,
+                    hops[1].name()
+                )
+            })?;
+            let first_meta = Self::hop_target_meta(next_srv, next_port);
+            let first = hops[0].dial_tcp(&first_meta).await?;
+            let mut stream = first.stream;
+            let mut needs_first_write = first.needs_handshake_on_first_write;
+            full_chain.extend(first.chain);
+
+            for i in 1..hops.len() {
+                let hop_meta = if i + 1 < hops.len() {
+                    let (srv, port) = hops[i + 1].relay_endpoint(meta).ok_or_else(|| {
+                        anyhow!(
+                            "relay group '{}' hop '{}' does not expose a chainable server endpoint",
+                            self.name,
+                            hops[i + 1].name()
+                        )
+                    })?;
+                    Self::hop_target_meta(srv, port)
+                } else {
+                    meta.clone()
+                };
+                let dialed = hops[i].dial_tcp_over(stream, &hop_meta).await?;
+                stream = dialed.stream;
+                needs_first_write = needs_first_write || dialed.needs_handshake_on_first_write;
+                // Place outer exit hop earlier in `chain` (matching `Tunnel::format_chain_desc` reverse order)
+                let mut next_chain = dialed.chain;
+                next_chain.extend(full_chain);
+                full_chain = next_chain;
+            }
+            full_chain.push(self.name.clone());
+
+            Ok(DialedTcp {
+                stream,
+                chain: full_chain,
+                needs_handshake_on_first_write: needs_first_write,
+            })
+        })
+        .await
+    }
+
+    async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
+        bail!("UDP is not supported on multi-hop relay group '{}'", self.name)
     }
 }

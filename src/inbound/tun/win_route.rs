@@ -4,12 +4,18 @@ use crate::dns::resolver::{
 use anyhow::{bail, Result};
 use ipnet::{Ipv4Net, Ipv6Net};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 use std::mem::zeroed;
 #[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::process::Command;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const SYSTEM_TCP_FIREWALL_RULE_NAME: &str = "FletchTunSystemTcp";
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 #[cfg(windows)]
@@ -30,9 +36,18 @@ use windows_sys::Win32::Networking::WinSock::{
 pub struct TunRouteGuard {
     #[cfg(windows)]
     installed_routes: Vec<MIB_IPFORWARD_ROW2>,
+    #[cfg(windows)]
+    dns_target: Option<String>,
+    #[cfg(windows)]
+    firewall_rule_installed: AtomicBool,
 }
 
 impl TunRouteGuard {
+    pub fn mark_firewall_rule_installed(&self) {
+        #[cfg(windows)]
+        self.firewall_rule_installed.store(true, Ordering::Release);
+    }
+
     #[cfg(not(windows))]
     pub fn install(
         _luid: u64,
@@ -70,71 +85,77 @@ impl TunRouteGuard {
         let mut tun_if_index = 0u32;
         let _ = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut tun_if_index) };
 
+        // Construct RAII guard early so any subsequent failure automatically rolls back routes,
+        // DNS settings, and global routing flags.
+        let mut guard = Self {
+            installed_routes: Vec::new(),
+            dns_target: None,
+            firewall_rule_installed: AtomicBool::new(false),
+        };
+
         // 2. Assign unicast IPv4 address (e.g. 198.18.0.1/30)
-        if let Err(e) = add_unicast_v4(&luid, v4) {
-            EGRESS_IPV4_IF_INDEX.store(0, Ordering::Relaxed);
-            EGRESS_IPV6_IF_INDEX.store(0, Ordering::Relaxed);
-            return Err(e);
-        }
+        add_unicast_v4(&luid, v4)?;
         configure_interface_mtu_and_metric(&luid, AF_INET, mtu, 5);
 
         // 3. Assign optional IPv6 unicast address
+        let mut v6_unicast_ok = false;
         if let Some(net6) = v6 {
-            let _ = add_unicast_v6(&luid, net6);
-            configure_interface_mtu_and_metric(&luid, AF_INET6, mtu, 5);
+            match add_unicast_v6(&luid, net6) {
+                Ok(()) => {
+                    v6_unicast_ok = true;
+                    configure_interface_mtu_and_metric(&luid, AF_INET6, mtu, 5);
+                }
+                Err(err) => {
+                    crate::klog_warn!(
+                        "[TUN] Failed to assign IPv6 address {net6} ({err:#}); skipping IPv6 TUN routes"
+                    );
+                }
+            }
         }
 
         // 4. Register TUN interface DNS server(s) (e.g. 198.18.0.2) so Windows directs DNS into TUN
         if !dns_servers.is_empty() {
-            configure_interface_dns(device_name, tun_if_index, dns_servers);
+            let target = configure_interface_dns(device_name, tun_if_index, dns_servers);
+            guard.dns_target = Some(target);
         }
 
-        // 5. Install split default routes (0.0.0.0/1 + 128.0.0.0/1) with metric 0
-        let mut installed_routes = Vec::new();
+        // 5. Install split default routes (0.0.0.0/1 + 128.0.0.0/1) with metric 0.
+        // Require BOTH halves to succeed; any partial failure rolls back cleanly via `guard`'s Drop.
         if auto_route {
             let v4_splits = [
                 (Ipv4Addr::new(0, 0, 0, 0), 1u8),
                 (Ipv4Addr::new(128, 0, 0, 0), 1u8),
             ];
-            let mut v4_routes_ok = false;
             for (prefix, len) in v4_splits {
-                if let Ok(row) = add_v4_route(&luid, prefix, len, 0) {
-                    installed_routes.push(row);
-                    v4_routes_ok = true;
-                }
+                let row = add_v4_route(&luid, prefix, len, 0)?;
+                guard.installed_routes.push(row);
             }
-            if v4_routes_ok {
-                TUN_IPV4_ACTIVE.store(true, Ordering::Relaxed);
-                if v4_egress == 0 {
-                    crate::klog_warn!(
-                        "[TUN] IPv4 auto-route active without physical IPv4 egress; direct IPv4 dials blocked to prevent TUN routing loop"
-                    );
-                }
+            TUN_IPV4_ACTIVE.store(true, Ordering::Relaxed);
+            if v4_egress == 0 {
+                crate::klog_warn!(
+                    "[TUN] IPv4 auto-route active without physical IPv4 egress; direct IPv4 dials blocked to prevent TUN routing loop"
+                );
             }
-            if v6.is_some() {
+
+            if v6_unicast_ok {
                 let v6_splits = [
                     (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 1u8),
                     (Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1u8),
                 ];
-                let mut v6_routes_ok = false;
                 for (prefix, len) in v6_splits {
-                    if let Ok(row) = add_v6_route(&luid, prefix, len, 0) {
-                        installed_routes.push(row);
-                        v6_routes_ok = true;
-                    }
+                    let row = add_v6_route(&luid, prefix, len, 0)?;
+                    guard.installed_routes.push(row);
                 }
-                if v6_routes_ok {
-                    TUN_IPV6_ACTIVE.store(true, Ordering::Relaxed);
-                    if v6_egress == 0 {
-                        crate::klog_info!(
-                            "[TUN] IPv6 auto-route active without physical IPv6 egress; direct IPv6 dials blocked to prevent TUN routing loop (proxied IPv6 unaffected)"
-                        );
-                    }
+                TUN_IPV6_ACTIVE.store(true, Ordering::Relaxed);
+                if v6_egress == 0 {
+                    crate::klog_info!(
+                        "[TUN] IPv6 auto-route active without physical IPv6 egress; direct IPv6 dials blocked to prevent TUN routing loop (proxied IPv6 unaffected)"
+                    );
                 }
             }
         }
 
-        Ok(Self { installed_routes })
+        Ok(guard)
     }
 }
 
@@ -150,6 +171,12 @@ impl Drop for TunRouteGuard {
                 unsafe {
                     let _ = DeleteIpForwardEntry2(row);
                 }
+            }
+            if let Some(ref target) = self.dns_target {
+                restore_interface_dns_dhcp(target);
+            }
+            if self.firewall_rule_installed.load(Ordering::Acquire) {
+                delete_system_tcp_firewall_rule();
             }
         }
     }
@@ -250,7 +277,8 @@ fn discover_physical_interface_from_table(family: u16, skip_luid: u64) -> u32 {
 
     unsafe {
         let count = (*table_ptr).NumEntries as usize;
-        let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+        let table_base = std::ptr::addr_of!((*table_ptr).Table).cast::<MIB_IPFORWARD_ROW2>();
+        let rows = std::slice::from_raw_parts(table_base, count);
         for row in rows {
             if row.DestinationPrefix.PrefixLength > 1 {
                 continue;
@@ -259,21 +287,27 @@ fn discover_physical_interface_from_table(family: u16, skip_luid: u64) -> u32 {
             if luid_val == skip_luid || row.InterfaceIndex == 0 {
                 continue;
             }
-            // Prefer real physical gateways (non-zero NextHop) over on-link virtual adapters
+            let mut iface_row: MIB_IPINTERFACE_ROW = zeroed();
+            iface_row.Family = family;
+            iface_row.InterfaceLuid = row.InterfaceLuid;
+            if GetIpInterfaceEntry(&mut iface_row) != NO_ERROR || iface_row.Connected == 0 {
+                continue;
+            }
+            let iface_metric = iface_row.Metric as u64;
+            // Prefer real physical gateways (non-zero NextHop) over on-link virtual adapters,
+            // and prefer genuine default routes (/0) over VPN split routes (/1).
             let has_gateway = if family == AF_INET {
                 row.NextHop.Ipv4.sin_addr.S_un.S_addr != 0
             } else {
                 row.NextHop.Ipv6.sin6_addr.u.Byte.iter().any(|&b| b != 0)
             };
-            let mut iface_metric = 25u64;
-            let mut iface_row: MIB_IPINTERFACE_ROW = zeroed();
-            iface_row.Family = family;
-            iface_row.InterfaceLuid = row.InterfaceLuid;
-            if GetIpInterfaceEntry(&mut iface_row) == NO_ERROR {
-                iface_metric = iface_row.Metric as u64;
-            }
-            let penalty = if has_gateway { 0u64 } else { 1_000_000u64 };
-            let score = penalty + iface_metric + row.Metric as u64;
+            let gw_penalty = if has_gateway { 0u64 } else { 1_000_000u64 };
+            let prefix_penalty = if row.DestinationPrefix.PrefixLength == 0 {
+                0u64
+            } else {
+                500_000u64
+            };
+            let score = gw_penalty + prefix_penalty + iface_metric + row.Metric as u64;
             if score < best_score {
                 best_score = score;
                 best_if = row.InterfaceIndex;
@@ -330,9 +364,6 @@ pub fn update_interface_mtu(_luid_val: u64, _mtu: u32, _ipv6: bool) {}
 /// adapter IP(s) for the current `fletch.exe` binary (zero exposure on LAN or WAN interfaces).
 #[cfg(windows)]
 pub fn ensure_system_tcp_firewall_rule(tun_v4: Ipv4Addr, tun_v6: Option<Ipv6Addr>) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -343,19 +374,10 @@ pub fn ensure_system_tcp_firewall_rule(tun_v4: Ipv4Addr, tun_v6: Option<Ipv6Addr
         None => tun_v4.to_string(),
     };
     // Space-free rule name so Windows `netsh advfirewall` never misparses quoted `name=...` args.
-    let rule_name = "FletchTunSystemTcp";
+    let rule_name = SYSTEM_TCP_FIREWALL_RULE_NAME;
 
     // Refresh cleanly so exe path or TUN IP changes never leave stale rules behind.
-    let _ = Command::new("netsh")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            &format!("name={rule_name}"),
-        ])
-        .output();
+    delete_system_tcp_firewall_rule();
 
     let out = Command::new("netsh")
         .creation_flags(CREATE_NO_WINDOW)
@@ -461,7 +483,21 @@ fn add_v6_route(
 }
 
 #[cfg(windows)]
-fn configure_interface_dns(device_name: &str, if_index: u32, dns_servers: &[Ipv4Addr]) {
+pub fn delete_system_tcp_firewall_rule() {
+    let _ = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={SYSTEM_TCP_FIREWALL_RULE_NAME}"),
+        ])
+        .output();
+}
+
+#[cfg(windows)]
+fn configure_interface_dns(device_name: &str, if_index: u32, dns_servers: &[Ipv4Addr]) -> String {
     let target = if if_index > 0 {
         if_index.to_string()
     } else {
@@ -469,6 +505,7 @@ fn configure_interface_dns(device_name: &str, if_index: u32, dns_servers: &[Ipv4
     };
     if let Some((first, rest)) = dns_servers.split_first() {
         let _ = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "interface",
                 "ip",
@@ -483,6 +520,7 @@ fn configure_interface_dns(device_name: &str, if_index: u32, dns_servers: &[Ipv4
             .output();
         for extra in rest {
             let _ = Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "interface",
                     "ip",
@@ -495,4 +533,20 @@ fn configure_interface_dns(device_name: &str, if_index: u32, dns_servers: &[Ipv4
                 .output();
         }
     }
+    target
+}
+
+#[cfg(windows)]
+fn restore_interface_dns_dhcp(target: &str) {
+    let _ = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "interface",
+            "ip",
+            "set",
+            "dnsservers",
+            &format!("name={target}"),
+            "source=dhcp",
+        ])
+        .output();
 }

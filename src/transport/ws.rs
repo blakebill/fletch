@@ -15,6 +15,7 @@ pub struct WsStream<S> {
     inner: WebSocketStream<S>,
     read_buf: BytesMut,
     eof: bool,
+    pong_needs_flush: bool,
 }
 
 fn strip_ws_ed_query(path: &str) -> String {
@@ -80,6 +81,7 @@ where
         inner: ws,
         read_buf: BytesMut::with_capacity(8192),
         eof: false,
+        pong_needs_flush: false,
     })
 }
 
@@ -89,6 +91,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.pong_needs_flush {
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => self.pong_needs_flush = false,
+                Poll::Ready(Err(e)) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
+                }
+                Poll::Pending => {}
+            }
+        }
         if !self.read_buf.is_empty() {
             let n = self.read_buf.len().min(buf.remaining());
             buf.put_slice(&self.read_buf.split_to(n));
@@ -100,7 +111,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
 
         loop {
             match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if self.pong_needs_flush {
+                        match Pin::new(&mut self.inner).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => self.pong_needs_flush = false,
+                            Poll::Ready(Err(e)) => {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::Other,
+                                    e.to_string(),
+                                )));
+                            }
+                            Poll::Pending => {}
+                        }
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(None) => {
                     self.eof = true;
                     return Poll::Ready(Ok(()));
@@ -133,7 +158,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         self.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                    Message::Ping(_) => {
+                        self.pong_needs_flush = true;
+                        continue;
+                    }
+                    Message::Pong(_) | Message::Frame(_) => continue,
                 },
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
@@ -163,14 +192,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         if let Err(e) = Pin::new(&mut self.inner).start_send(Message::Binary(chunk)) {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
         }
-        let _ = Pin::new(&mut self.inner).poll_flush(cx);
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => self.pong_needs_flush = false,
+            Poll::Ready(Err(e)) => {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())));
+            }
+            Poll::Pending => {}
+        }
         Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner)
-            .poll_flush(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.pong_needs_flush = false;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string())))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

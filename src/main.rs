@@ -1,17 +1,73 @@
 use fletch::cli::{CliArgs, GeodataCommand, FLETCH_VERSION};
+use fletch::common::absolutize_path;
 use fletch::config::load_config_from_file;
+use fletch::dns::start_dns_listener;
 use fletch::geodata::fgd::{unpack_fgd_zst, FgdFile};
 use fletch::geodata::{compile_fgd_from_dat, compile_fgd_from_raw, verify_asn_mmdb, RawBuildOptions};
 use fletch::hub::start_controller;
-use fletch::inbound::mixed::start_mixed_listener;
+use fletch::inbound::mixed::{resolve_inbound_bind_ips, start_mixed_listener};
 use fletch::inbound::tun::start_tun;
 use fletch::init_crypto_provider;
 use fletch::log_store::{LogHub, LogLevel};
 use fletch::provider::ProviderManager;
-use fletch::tunnel::Tunnel;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use fletch::tunnel::{InboundRebinder, Tunnel};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+struct LiveInboundRebinder {
+    tunnel: std::sync::Weak<Tunnel>,
+    root_shutdown: CancellationToken,
+    active_cancel: Mutex<CancellationToken>,
+}
+
+#[async_trait::async_trait]
+impl InboundRebinder for LiveInboundRebinder {
+    async fn rebind(
+        &self,
+        allow_lan: bool,
+        bind_address: String,
+        ipv6: bool,
+        ports: Vec<u16>,
+    ) -> anyhow::Result<()> {
+        let Some(tunnel) = self.tunnel.upgrade() else {
+            return Ok(());
+        };
+        let mut guard = self.active_cancel.lock().await;
+        guard.cancel();
+        let next_cancel = self.root_shutdown.child_token();
+        *guard = next_cancel.clone();
+        // Yield briefly so cancelled accept loops drop their sockets before rebinding on Windows.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let bind_ips = resolve_inbound_bind_ips(allow_lan, &bind_address, ipv6);
+        for listen_port in ports {
+            for &(bind_ip, required) in &bind_ips {
+                if let Err(err) = start_mixed_listener(
+                    SocketAddr::new(bind_ip, listen_port),
+                    tunnel.clone(),
+                    next_cancel.clone(),
+                )
+                .await
+                {
+                    if required {
+                        return Err(err);
+                    } else {
+                        fletch::flog_event!(
+                            LogLevel::Warning,
+                            "inbound",
+                            "ipv6_bind_skipped",
+                            "Optional dual-stack listener rebind failed ({bind_ip}:{listen_port}): {err:#}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -25,6 +81,11 @@ async fn main() {
     };
 
     LogHub::global().set_format(args.log_format);
+
+    if args.show_help {
+        print!("{}", CliArgs::help_text());
+        return;
+    }
 
     if args.show_version {
         println!("{}", CliArgs::version_banner());
@@ -124,12 +185,26 @@ async fn main() {
             GeodataCommand::Unpack { input, output } => {
                 let out = output.unwrap_or_else(|| {
                     let s = input.to_string_lossy();
-                    if let Some(stripped) = s.strip_suffix(".zst") {
-                        PathBuf::from(stripped)
+                    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".zst") {
+                        PathBuf::from(&s[..s.len() - 4])
                     } else {
-                        input.with_extension("fgd")
+                        let candidate = input.with_extension("fgd");
+                        if absolutize_path(&candidate) == absolutize_path(&input) {
+                            let mut os = input.as_os_str().to_os_string();
+                            os.push(".unpacked.fgd");
+                            PathBuf::from(os)
+                        } else {
+                            candidate
+                        }
                     }
                 });
+                if absolutize_path(&out) == absolutize_path(&input) {
+                    eprintln!(
+                        "geodata unpack failed: output path must differ from input path ({})",
+                        out.display()
+                    );
+                    std::process::exit(1);
+                }
                 match unpack_fgd_zst(&input, &out) {
                     Ok(report) => {
                         println!(
@@ -147,20 +222,20 @@ async fn main() {
         return;
     }
 
+    let resolved_config_arg = args.config_file.as_ref().map(|p| absolutize_path(p));
     let workdir = args
         .home_dir
-        .clone()
+        .as_ref()
+        .map(|p| absolutize_path(p))
         .or_else(|| {
-            args.config_file
+            resolved_config_arg
                 .as_ref()
-                .and_then(|p| p.parent().map(PathBuf::from))
+                .and_then(|p| p.parent().filter(|parent| !parent.as_os_str().is_empty()))
+                .map(PathBuf::from)
         })
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| absolutize_path(Path::new(".")));
 
-    let config_path = args
-        .config_file
-        .clone()
-        .unwrap_or_else(|| workdir.join("config.yaml"));
+    let config_path = resolved_config_arg.unwrap_or_else(|| workdir.join("config.yaml"));
 
     let mut cfg = match load_config_from_file(&config_path) {
         Ok(c) => c,
@@ -211,15 +286,25 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    tunnel.set_config_path(config_path.clone());
 
     let shutdown = CancellationToken::new();
+    let inbound_cancel = shutdown.child_token();
+    tunnel.set_inbound_rebinder(Arc::new(LiveInboundRebinder {
+        tunnel: Arc::downgrade(&tunnel),
+        root_shutdown: shutdown.clone(),
+        active_cancel: Mutex::new(inbound_cancel.clone()),
+    }));
 
     let (
         provider_mgr,
         allow_lan,
+        bind_address,
         mixed_port,
         port,
         socks_port,
+        dns_enable,
+        dns_listen,
         tun_cfg,
         ipv6,
         external_controller,
@@ -231,9 +316,12 @@ async fn main() {
         (
             pm,
             cfg.allow_lan,
+            cfg.bind_address.clone(),
             cfg.mixed_port,
             cfg.port,
             cfg.socks_port,
+            cfg.dns.enable,
+            cfg.dns.listen.clone(),
             cfg.tun.clone(),
             cfg.ipv6,
             cfg.external_controller.clone(),
@@ -243,36 +331,46 @@ async fn main() {
     };
     provider_mgr.start(shutdown.clone()).await;
 
-    let bind_ip: IpAddr = if allow_lan {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    };
-
+    let bind_ips = resolve_inbound_bind_ips(allow_lan, &bind_address, ipv6);
+    let mut listen_ports = Vec::new();
     if mixed_port > 0 {
-        if let Err(err) =
-            start_mixed_listener(SocketAddr::new(bind_ip, mixed_port), tunnel.clone(), shutdown.clone())
-                .await
-        {
-            fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
-            std::process::exit(1);
+        listen_ports.push(mixed_port);
+    }
+    if port > 0 && !listen_ports.contains(&port) {
+        listen_ports.push(port);
+    }
+    if socks_port > 0 && !listen_ports.contains(&socks_port) {
+        listen_ports.push(socks_port);
+    }
+    for listen_port in listen_ports {
+        for &(bind_ip, required) in &bind_ips {
+            if let Err(err) = start_mixed_listener(
+                SocketAddr::new(bind_ip, listen_port),
+                tunnel.clone(),
+                inbound_cancel.clone(),
+            )
+            .await
+            {
+                if required {
+                    fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
+                    std::process::exit(1);
+                } else {
+                    fletch::flog_event!(
+                        LogLevel::Warning,
+                        "inbound",
+                        "ipv6_bind_skipped",
+                        "Optional dual-stack listener bind failed ({bind_ip}:{listen_port}): {err:#}"
+                    );
+                }
+            }
         }
     }
-    if port > 0 && port != mixed_port {
+
+    if dns_enable && !dns_listen.trim().is_empty() {
         if let Err(err) =
-            start_mixed_listener(SocketAddr::new(bind_ip, port), tunnel.clone(), shutdown.clone())
-                .await
+            start_dns_listener(dns_listen.trim(), tunnel.dns.clone(), shutdown.clone()).await
         {
-            fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
-            std::process::exit(1);
-        }
-    }
-    if socks_port > 0 && socks_port != mixed_port && socks_port != port {
-        if let Err(err) =
-            start_mixed_listener(SocketAddr::new(bind_ip, socks_port), tunnel.clone(), shutdown.clone())
-                .await
-        {
-            fletch::flog_event!(LogLevel::Error, "inbound", "fatal", "{err:#}");
+            fletch::flog_event!(LogLevel::Error, "dns", "fatal", "{err:#}");
             std::process::exit(1);
         }
     }
@@ -301,7 +399,22 @@ async fn main() {
         let ui_dir = if external_ui.trim().is_empty() {
             None
         } else {
-            Some(PathBuf::from(external_ui.trim()))
+            let raw_ui = PathBuf::from(external_ui.trim());
+            let resolved = if raw_ui.is_absolute() {
+                raw_ui
+            } else {
+                workdir.join(raw_ui)
+            };
+            if !resolved.exists() {
+                fletch::flog_event!(
+                    LogLevel::Warning,
+                    "api",
+                    "ui_missing",
+                    "external-ui directory does not exist: {}",
+                    resolved.display()
+                );
+            }
+            Some(resolved)
         };
         if let Err(err) = start_controller(
             external_controller.trim(),

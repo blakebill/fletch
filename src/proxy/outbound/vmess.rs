@@ -3,7 +3,7 @@ use crate::common::{Metadata, TargetAddr};
 use crate::config::ProxyConfig;
 use crate::dns::DnsResolver;
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
-use crate::transport::{dial_stream_transport, StreamTransportOptions};
+use crate::transport::{dial_stream_transport, wrap_stream_transport, StreamTransportOptions};
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
 use anyhow::{anyhow, bail, Result};
@@ -15,15 +15,18 @@ use ring::aead::{
     Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_128_GCM, CHACHA20_POLY1305,
 };
 use sha2::Sha256;
-use std::collections::VecDeque;
+use sha3::digest::{ExtendableOutput, Update, XofReader};
+use sha3::{Shake128, Shake128Reader};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio_util::io::poll_read_buf;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
@@ -40,26 +43,29 @@ const KDF_SALT_RESP_IV: &[u8] = b"AEAD Resp Header IV";
 
 const CHUNK_SIZE: usize = 16 * 1024;
 const WRITE_BATCH_SIZE: usize = 64 * 1024 - 256;
-const WRITE_HIGH_WATER: usize = 64 * 1024;
 const MIN_READ_RESERVE_SIZE: usize = 16 * 1024;
 const MAX_READ_RESERVE_SIZE: usize = 64 * 1024;
 const BULK_READ_RESERVE_SIZE: usize = 128 * 1024;
 const BULK_READ_THRESHOLD: u64 = 256 * 1024;
 const TAG_LEN: usize = 16;
+const MAX_VMESS_UDP_TARGETS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmessSecurity {
     Aes128Gcm = 3,
     ChaCha20Poly1305 = 4,
     None = 5,
+    Zero = 6,
 }
 
 impl VmessSecurity {
-    pub fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "none" | "zero" => Self::None,
-            "chacha20-poly1305" => Self::ChaCha20Poly1305,
-            _ => Self::Aes128Gcm,
+            "auto" | "" | "aes-128-gcm" => Ok(Self::Aes128Gcm),
+            "chacha20-poly1305" | "chacha20-ietf-poly1305" => Ok(Self::ChaCha20Poly1305),
+            "none" => Ok(Self::None),
+            "zero" => Ok(Self::Zero),
+            other => bail!("unsupported VMess cipher '{other}'"),
         }
     }
 }
@@ -190,7 +196,7 @@ enum DataAead {
 impl DataAead {
     fn new(sec: VmessSecurity, key16: &[u8; 16]) -> Result<Self> {
         match sec {
-            VmessSecurity::None => Ok(Self::None),
+            VmessSecurity::None | VmessSecurity::Zero => Ok(Self::None),
             VmessSecurity::Aes128Gcm => {
                 let unbound = UnboundKey::new(&AES_128_GCM, key16)
                     .map_err(|_| anyhow!("invalid VMess AES-128 key"))?;
@@ -280,13 +286,16 @@ pub struct VmessStream {
     write_buf: BytesMut,
     resp_header_done: bool,
     resp_hdr_len: Option<usize>,
+    resp_mask: Option<Shake128Reader>,
     raw_in: BytesMut,
     plain_in: BytesMut,
     udp_packets: VecDeque<Vec<u8>>,
     is_udp: bool,
+    is_zero: bool,
     read_eof: bool,
     eof_sent: bool,
     pending_chunk_len: Option<usize>,
+    pending_read_err: Option<io::Error>,
     bytes_read_total: u64,
 }
 
@@ -313,14 +322,22 @@ impl VmessStream {
         resp_key.copy_from_slice(&resp_key_full[..16]);
         resp_iv.copy_from_slice(&resp_iv_full[..16]);
 
+        let is_zero = security == VmessSecurity::Zero && !is_udp;
+        let wire_opt = if is_zero { 0x00u8 } else { 0x01u8 }; // OptionChunkStream unless raw Zero mode
+        let wire_sec = if security == VmessSecurity::Zero {
+            VmessSecurity::None as u8
+        } else {
+            security as u8
+        };
+
         let mut hdr = BytesMut::with_capacity(96);
         hdr.put_u8(1); // Version 1
         hdr.put_slice(&req_iv);
         hdr.put_slice(&req_key);
         hdr.put_u8(resp_v);
-        hdr.put_u8(0x01); // OptionChunkStream
+        hdr.put_u8(wire_opt);
         let pad_len = (rand::random::<u8>() & 0x0f) as usize;
-        hdr.put_u8(((pad_len as u8) << 4) | (security as u8));
+        hdr.put_u8(((pad_len as u8) << 4) | wire_sec);
         hdr.put_u8(0x00); // Reserved
         hdr.put_u8(if is_udp { 0x02 } else { 0x01 });
         target.write_vless(&mut hdr)?;
@@ -353,13 +370,16 @@ impl VmessStream {
             write_buf: BytesMut::new(),
             resp_header_done: false,
             resp_hdr_len: None,
+            resp_mask: None,
             raw_in: BytesMut::new(),
             plain_in: BytesMut::new(),
             udp_packets: VecDeque::new(),
             is_udp,
+            is_zero,
             read_eof: false,
             eof_sent: false,
             pending_chunk_len: None,
+            pending_read_err: None,
             bytes_read_total: 0,
         })
     }
@@ -426,6 +446,7 @@ impl VmessStream {
                     )
                 })?;
             let valid = plain.len() >= 4 && plain[0] == self.resp_v;
+            let resp_opt = if plain.len() >= 2 { plain[1] } else { 0 };
             self.raw_in.advance(need_hdr);
             if !valid {
                 return Err(io::Error::new(
@@ -433,7 +454,21 @@ impl VmessStream {
                     "VMess response auth byte mismatch",
                 ));
             }
+            if !self.is_zero && (resp_opt & 0x04) != 0 {
+                let mut shake = Shake128::default();
+                shake.update(&self.resp_iv);
+                self.resp_mask = Some(shake.finalize_xof());
+            }
             self.resp_header_done = true;
+        }
+
+        if self.is_zero {
+            let take = self.raw_in.len().min(dst.remaining());
+            if take > 0 {
+                dst.put_slice(&self.raw_in[..take]);
+                self.raw_in.advance(take);
+            }
+            return Ok(());
         }
 
         loop {
@@ -488,7 +523,13 @@ impl VmessStream {
                 if self.raw_in.len() < 2 {
                     break;
                 }
-                let clen = u16::from_be_bytes([self.raw_in[0], self.raw_in[1]]) as usize;
+                let mut raw_len = u16::from_be_bytes([self.raw_in[0], self.raw_in[1]]);
+                if let Some(ref mut mask) = self.resp_mask {
+                    let mut m = [0u8; 2];
+                    mask.read(&mut m);
+                    raw_len ^= u16::from_be_bytes(m);
+                }
+                let clen = raw_len as usize;
                 self.raw_in.advance(2);
                 if clen == 0 {
                     self.read_eof = true;
@@ -528,17 +569,35 @@ impl AsyncRead for VmessStream {
             let n = this.plain_in.len().min(buf.remaining());
             buf.put_slice(&this.plain_in[..n]);
             this.plain_in.advance(n);
-            if buf.remaining() > 0 && !this.raw_in.is_empty() {
-                this.process_incoming_into(buf, initial_filled)?;
+            if buf.remaining() > 0 && !this.raw_in.is_empty() && this.pending_read_err.is_none() {
+                if let Err(err) = this.process_incoming_into(buf, initial_filled) {
+                    this.pending_read_err = Some(err);
+                }
             }
             return Poll::Ready(Ok(()));
+        }
+        if let Some(err) = this.pending_read_err.take() {
+            return Poll::Ready(Err(err));
         }
         if this.read_eof {
             return Poll::Ready(Ok(()));
         }
 
         if !this.raw_in.is_empty() {
-            this.process_incoming_into(buf, initial_filled)?;
+            if let Err(err) = this.process_incoming_into(buf, initial_filled) {
+                if this.is_udp {
+                    if let Some(pkt) = this.udp_packets.pop_front() {
+                        this.pending_read_err = Some(err);
+                        let n = pkt.len().min(buf.remaining());
+                        buf.put_slice(&pkt[..n]);
+                        return Poll::Ready(Ok(()));
+                    }
+                } else if buf.filled().len() > initial_filled {
+                    this.pending_read_err = Some(err);
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Ready(Err(err));
+            }
             if this.is_udp {
                 if let Some(pkt) = this.udp_packets.pop_front() {
                     let n = pkt.len().min(buf.remaining());
@@ -570,12 +629,34 @@ impl AsyncRead for VmessStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
+                    if !this.resp_header_done
+                        || (!this.is_zero
+                            && (!this.raw_in.is_empty() || this.pending_chunk_len.is_some()))
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "VMess stream truncated before chunk boundary",
+                        )));
+                    }
                     this.read_eof = true;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(n)) => {
                     this.bytes_read_total += n as u64;
-                    this.process_incoming_into(buf, initial_filled)?;
+                    if let Err(err) = this.process_incoming_into(buf, initial_filled) {
+                        if this.is_udp {
+                            if let Some(pkt) = this.udp_packets.pop_front() {
+                                this.pending_read_err = Some(err);
+                                let n = pkt.len().min(buf.remaining());
+                                buf.put_slice(&pkt[..n]);
+                                return Poll::Ready(Ok(()));
+                            }
+                        } else if buf.filled().len() > initial_filled {
+                            this.pending_read_err = Some(err);
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(err));
+                    }
                     if this.is_udp {
                         if let Some(pkt) = this.udp_packets.pop_front() {
                             let n = pkt.len().min(buf.remaining());
@@ -603,12 +684,7 @@ impl AsyncWrite for VmessStream {
         let this = self.get_mut();
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
-                Poll::Pending => {
-                    if this.write_buf.len() >= WRITE_HIGH_WATER || this.is_udp {
-                        return Poll::Pending;
-                    }
-                    break;
-                }
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -625,28 +701,40 @@ impl AsyncWrite for VmessStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let max_plain = CHUNK_SIZE - this.enc.overhead();
-        let take = if this.is_udp {
-            buf.len().min(max_plain)
+        let take = if this.is_zero {
+            let t = buf.len().min(WRITE_BATCH_SIZE);
+            this.write_buf.extend_from_slice(&buf[..t]);
+            t
         } else {
-            buf.len().min(WRITE_BATCH_SIZE)
+            let max_plain = CHUNK_SIZE - this.enc.overhead();
+            let t = if this.is_udp {
+                buf.len().min(max_plain)
+            } else {
+                buf.len().min(WRITE_BATCH_SIZE)
+            };
+            let n_chunks = (t + max_plain - 1) / max_plain;
+            let target_chunk = (t + n_chunks - 1) / n_chunks;
+            this.write_buf
+                .reserve(t + n_chunks * (2 + this.enc.overhead()));
+            for chunk in buf[..t].chunks(target_chunk) {
+                this.enc
+                    .seal_into(this.enc_count, &this.req_iv, chunk, &mut this.write_buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                this.enc_count = this.enc_count.wrapping_add(1);
+            }
+            t
         };
-        let n_chunks = (take + max_plain - 1) / max_plain;
-        let target_chunk = (take + n_chunks - 1) / n_chunks;
-        this.write_buf
-            .reserve(take + n_chunks * (2 + this.enc.overhead()));
-        for chunk in buf[..take].chunks(target_chunk) {
-            this.enc
-                .seal_into(this.enc_count, &this.req_iv, chunk, &mut this.write_buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-            this.enc_count = this.enc_count.wrapping_add(1);
-        }
 
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vmess write zero",
+                    )))
+                }
                 Poll::Ready(Ok(n)) => {
                     this.write_buf.advance(n);
                 }
@@ -679,12 +767,14 @@ impl AsyncWrite for VmessStream {
         {
             let this = self.as_mut().get_mut();
             if !this.eof_sent {
-                // Emit VMess protocol EOF chunk (empty payload) before closing the write half
-                // so standard VMess servers recognize clean client half-close.
-                this.enc
-                    .seal_into(this.enc_count, &this.req_iv, &[], &mut this.write_buf)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-                this.enc_count = this.enc_count.wrapping_add(1);
+                if !this.is_zero {
+                    // Emit VMess protocol EOF chunk (empty payload) before closing the write half
+                    // so standard VMess servers recognize clean client half-close.
+                    this.enc
+                        .seal_into(this.enc_count, &this.req_iv, &[], &mut this.write_buf)
+                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                    this.enc_count = this.enc_count.wrapping_add(1);
+                }
                 this.eof_sent = true;
             }
         }
@@ -697,23 +787,123 @@ impl AsyncWrite for VmessStream {
     }
 }
 
+#[derive(Clone)]
+struct VmessDialParams {
+    server: String,
+    port: u16,
+    cmd_key: [u8; 16],
+    security: VmessSecurity,
+    transport: StreamTransportOptions,
+    dns: Arc<DnsResolver>,
+}
+
+impl VmessDialParams {
+    async fn open_udp_substream(&self, target: &TargetAddr) -> Result<VmessStream> {
+        let stream = dial_stream_transport(
+            &self.dns,
+            &self.server,
+            self.port,
+            &self.transport,
+            Duration::from_secs(10),
+        )
+        .await?;
+        VmessStream::connect(stream, &self.cmd_key, self.security, target, true).await
+    }
+}
+
 struct VmessUdpRelay {
-    reader: Mutex<tokio::io::ReadHalf<VmessStream>>,
-    writer: Mutex<tokio::io::WriteHalf<VmessStream>>,
-    target: TargetAddr,
+    outbound: VmessDialParams,
+    writers: Mutex<HashMap<TargetAddr, Arc<Mutex<tokio::io::WriteHalf<VmessStream>>>>>,
+    rx_tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+    rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+    cancel: CancellationToken,
     max_payload: usize,
+}
+
+impl Drop for VmessUdpRelay {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl VmessUdpRelay {
+    fn spawn_substream_reader(
+        mut r: tokio::io::ReadHalf<VmessStream>,
+        target: TargetAddr,
+        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+        cancel: CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let mut pkt_buf = vec![0u8; 65_536];
+            loop {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = r.read(&mut pkt_buf) => res,
+                };
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send((pkt_buf[..n].to_vec(), target.clone())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn new_with_initial(
+        outbound: VmessDialParams,
+        initial_target: TargetAddr,
+        initial_stream: VmessStream,
+    ) -> Self {
+        let max_payload = CHUNK_SIZE - initial_stream.enc.overhead();
+        let (rx_tx, rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(128);
+        let cancel = CancellationToken::new();
+        let (r, w) = tokio::io::split(initial_stream);
+        Self::spawn_substream_reader(r, initial_target.clone(), rx_tx.clone(), cancel.clone());
+        let mut writers = HashMap::new();
+        writers.insert(initial_target, Arc::new(Mutex::new(w)));
+        Self {
+            outbound,
+            writers: Mutex::new(writers),
+            rx_tx,
+            rx: Mutex::new(rx),
+            cancel,
+            max_payload,
+        }
+    }
+
+    async fn get_or_open_writer(
+        &self,
+        target: &TargetAddr,
+    ) -> Result<Arc<Mutex<tokio::io::WriteHalf<VmessStream>>>> {
+        {
+            let map = self.writers.lock().await;
+            if let Some(w) = map.get(target) {
+                return Ok(w.clone());
+            }
+            if map.len() >= MAX_VMESS_UDP_TARGETS {
+                bail!("VMess UDP relay exceeded max {MAX_VMESS_UDP_TARGETS} concurrent targets");
+            }
+        }
+        let stream = self.outbound.open_udp_substream(target).await?;
+        let (r, w) = tokio::io::split(stream);
+        let writer = Arc::new(Mutex::new(w));
+        let mut map = self.writers.lock().await;
+        if let Some(existing) = map.get(target) {
+            return Ok(existing.clone());
+        }
+        Self::spawn_substream_reader(r, target.clone(), self.rx_tx.clone(), self.cancel.clone());
+        map.insert(target.clone(), writer.clone());
+        Ok(writer)
+    }
 }
 
 #[async_trait]
 impl PacketRelay for VmessUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        if target != &self.target {
-            bail!(
-                "VMess UDP relay is bound to single target {}, cannot send to {}",
-                self.target,
-                target
-            );
-        }
         if data.len() > self.max_payload {
             bail!(
                 "VMess UDP datagram too large ({} > {} bytes)",
@@ -721,55 +911,72 @@ impl PacketRelay for VmessUdpRelay {
                 self.max_payload
             );
         }
-        let mut w = self.writer.lock().await;
-        w.write_all(data).await?;
-        w.flush().await?;
+        let writer = self.get_or_open_writer(target).await?;
+        let mut w = writer.lock().await;
+        if let Err(err) = async {
+            w.write_all(data).await?;
+            w.flush().await
+        }
+        .await
+        {
+            drop(w);
+            self.writers.lock().await.remove(target);
+            return Err(err.into());
+        }
         Ok(data.len())
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
-        let mut r = self.reader.lock().await;
-        let n = r.read(buf).await?;
-        if n == 0 {
-            bail!("VMess UDP stream EOF");
-        }
-        Ok((n, self.target.clone()))
+        let mut rx = self.rx.lock().await;
+        let Some((payload, addr)) = rx.recv().await else {
+            bail!("VMess UDP relay closed");
+        };
+        let n = payload.len().min(buf.len());
+        buf[..n].copy_from_slice(&payload[..n]);
+        Ok((n, addr))
     }
 }
 
 pub struct VmessOutbound {
     name: String,
-    server: String,
-    port: u16,
-    cmd_key: [u8; 16],
-    security: VmessSecurity,
-    transport: StreamTransportOptions,
+    params: VmessDialParams,
     udp: bool,
-    dns: Arc<DnsResolver>,
     history: DelayHistory,
 }
 
 impl VmessOutbound {
     pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
+        Self::from_config_with_concurrency(cfg, dns, true)
+    }
+
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        tcp_concurrent: bool,
+    ) -> Result<Arc<Self>> {
         let uuid_str = cfg.uuid.as_deref().unwrap_or("");
         let parsed = Uuid::parse_str(uuid_str.trim())
             .map_err(|e| anyhow!("invalid VMess UUID '{}': {e}", uuid_str))?;
         let mut h = Md5::new();
-        h.update(parsed.as_bytes());
-        h.update(VMESS_MAGIC);
+        Digest::update(&mut h, parsed.as_bytes());
+        Digest::update(&mut h, VMESS_MAGIC);
         let cmd_key: [u8; 16] = h.finalize().into();
 
-        let security = VmessSecurity::parse(cfg.cipher.as_deref().unwrap_or("auto"));
-        let transport = StreamTransportOptions::from_proxy(cfg, false);
+        let security = VmessSecurity::parse(cfg.cipher.as_deref().unwrap_or("auto"))?;
+        let transport =
+            StreamTransportOptions::from_proxy_with_concurrency(cfg, false, tcp_concurrent);
+        transport.validate_network()?;
         Ok(Arc::new(Self {
             name: cfg.name.clone(),
-            server: cfg.server.clone(),
-            port: cfg.port,
-            cmd_key,
-            security,
-            transport,
+            params: VmessDialParams {
+                server: cfg.server.clone(),
+                port: cfg.port,
+                cmd_key,
+                security,
+                transport,
+                dns,
+            },
             udp: cfg.udp.unwrap_or(true),
-            dns,
             history: DelayHistory::default(),
         }))
     }
@@ -793,19 +1000,43 @@ impl OutboundHandler for VmessOutbound {
         Some(&self.history)
     }
 
+    fn relay_endpoint(&self, _meta: &Metadata) -> Option<(String, u16)> {
+        Some((self.params.server.clone(), self.params.port))
+    }
+
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         let stream = dial_stream_transport(
-            &self.dns,
-            &self.server,
-            self.port,
-            &self.transport,
+            &self.params.dns,
+            &self.params.server,
+            self.params.port,
+            &self.params.transport,
             Duration::from_secs(10),
         )
         .await?;
         let vmess = VmessStream::connect(
             stream,
-            &self.cmd_key,
-            self.security,
+            &self.params.cmd_key,
+            self.params.security,
+            &meta.target_addr(),
+            false,
+        )
+        .await?;
+        Ok(DialedTcp::simple(Box::new(vmess), &self.name))
+    }
+
+    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        let wrapped = wrap_stream_transport(
+            stream,
+            &self.params.server,
+            self.params.port,
+            &self.params.transport,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let vmess = VmessStream::connect(
+            wrapped,
+            &self.params.cmd_key,
+            self.params.security,
             &meta.target_addr(),
             false,
         )
@@ -818,24 +1049,13 @@ impl OutboundHandler for VmessOutbound {
             bail!("UDP disabled on VMess outbound '{}'", self.name);
         }
         let target = meta.target_addr();
-        let stream = dial_stream_transport(
-            &self.dns,
-            &self.server,
-            self.port,
-            &self.transport,
-            Duration::from_secs(10),
-        )
-        .await?;
-        let vmess = VmessStream::connect(stream, &self.cmd_key, self.security, &target, true).await?;
-        let max_payload = CHUNK_SIZE - vmess.enc.overhead();
-        let (r, w) = tokio::io::split(vmess);
+        let initial_stream = self.params.open_udp_substream(&target).await?;
         Ok(DialedUdp::simple(
-            Arc::new(VmessUdpRelay {
-                reader: Mutex::new(r),
-                writer: Mutex::new(w),
+            Arc::new(VmessUdpRelay::new_with_initial(
+                self.params.clone(),
                 target,
-                max_payload,
-            }),
+                initial_stream,
+            )),
             &self.name,
         ))
     }

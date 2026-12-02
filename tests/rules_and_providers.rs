@@ -1239,3 +1239,329 @@ fn four_in_one_fgd_embedded_asn_and_hot_reload() {
     assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), Some(4134));
     assert!(!geo.has_asn_mmdb_loaded());
 }
+
+// ==================== 9. Comprehensive Audit Regression Tests ====================
+
+#[test]
+fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
+    use fletch::config::RuleProviderConfig;
+    use fletch::dns::fakeip::{wildcard_domain_match, FakeIpPool};
+    use fletch::geodata::fgd::{compile_fgd_v2_bytes, FgdGeoIpInput, FgdGeoSiteViewV2};
+    use fletch::provider::mrs::{
+        encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd, parse_mrs, wrap_zstd_raw_frame,
+        MrsBehavior, MrsIpCidrSet, MrsRuleSet,
+    };
+    use fletch::provider::proxy_provider::parse_proxy_provider_payload;
+    use fletch::provider::rule_provider::RuleProviderEntry;
+    use fletch::rules::RuleSetLookup;
+
+    // 1. MRS v1: adjacent/overlapping CIDR coalescing + ::ffff: IPv4-mapped + 0-rule MRS + invalid UTF-8
+    let cidr_set = MrsIpCidrSet::from_cidrs(&[
+        "10.0.0.0/24".parse().unwrap(),
+        "10.0.1.0/24".parse().unwrap(),
+        "10.0.0.128/25".parse().unwrap(),
+        "2001:db8::/33".parse().unwrap(),
+        "2001:db8:8000::/33".parse().unwrap(),
+    ]);
+    assert!(cidr_set.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+    assert!(cidr_set.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 200))));
+    assert!(!cidr_set.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1))));
+    // ::ffff:10.0.0.5 IPv4-mapped IPv6 matches IPv4 CIDR
+    let mapped: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+    assert!(cidr_set.matches(mapped));
+    assert!(cidr_set.matches("2001:db8:ffff::1".parse().unwrap()));
+
+    let empty_dom = encode_mrs_domain_set_zstd(&[]);
+    let parsed_empty_dom = parse_mrs(&empty_dom, MrsBehavior::Domain).unwrap();
+    assert!(matches!(parsed_empty_dom, MrsRuleSet::Domain(ref s) if s.count() == 0));
+
+    let empty_ip = encode_mrs_ipcidr_set_zstd(&[]);
+    let parsed_empty_ip = parse_mrs(&empty_ip, MrsBehavior::IpCidr).unwrap();
+    assert!(matches!(parsed_empty_ip, MrsRuleSet::IpCidr(ref s) if s.count() == 0));
+
+    // Craft an MRS v1 domain payload with invalid UTF-8 in domain bytes -> must error
+    {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"MRS!");
+        raw.push(0); // behavior = Domain
+        raw.extend_from_slice(&1i64.to_be_bytes()); // count = 1
+        raw.extend_from_slice(&0i64.to_be_bytes()); // extra len = 0
+        raw.push(1); // version = 1
+        raw.extend_from_slice(&1u64.to_le_bytes()); // 1 domain length entry
+        raw.extend_from_slice(&4u64.to_le_bytes()); // length = 4
+        raw.extend_from_slice(&[0xff, 0xfe, b'.', b'a']); // invalid UTF-8
+        let compressed = wrap_zstd_raw_frame(&raw);
+        assert!(parse_mrs(&compressed, MrsBehavior::Domain).is_err());
+    }
+
+    // 2. RuleProvider: path confinement, Classical no-resolve & # comments, nested RULE-SET recursion guard
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let escaped = RuleProviderEntry::new(
+        "escaped".to_string(),
+        RuleProviderConfig {
+            provider_type: "file".to_string(),
+            behavior: "classical".to_string(),
+            format: Some("yaml".to_string()),
+            path: Some("../outside-workdir.yaml".to_string()),
+            ..Default::default()
+        },
+        tmp.path(),
+    );
+    assert!(
+        escaped.load_from_disk(&geo).is_err(),
+        "path traversal outside workdir must be rejected"
+    );
+
+    let cls_comment_path = tmp.path().join("rules").join("comments.yaml");
+    std::fs::create_dir_all(cls_comment_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cls_comment_path,
+        "payload:\n  - IP-CIDR,198.51.100.0/24,no-resolve # inline comment\n  - DOMAIN-SUFFIX,cmt.example # comment\n",
+    )
+    .unwrap();
+    let cls_comment = RuleProviderEntry::new(
+        "comments".to_string(),
+        RuleProviderConfig {
+            provider_type: "file".to_string(),
+            behavior: "classical".to_string(),
+            format: Some("yaml".to_string()),
+            path: Some(cls_comment_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        tmp.path(),
+    );
+    assert_eq!(cls_comment.load_from_disk(&geo).unwrap(), 2);
+    assert!(!cls_comment.data.read().needs_ip());
+    let mk_dom = |h: &str, port: u16| {
+        Metadata::from_target(
+            Network::Tcp,
+            "mixed",
+            None,
+            TargetAddr::Domain(h.to_string(), port),
+        )
+    };
+    assert!(cls_comment.data.read().matches(&mk_dom("x.cmt.example", 443), &geo));
+
+    // Recursive RULE-SET cycle guard
+    struct CyclicRuleSet(Arc<GeoDatabase>);
+    impl RuleSetLookup for CyclicRuleSet {
+        fn matches_rule_set(&self, name: &str, meta: &Metadata) -> bool {
+            let eng = RuleEngine::compile(
+                &[format!("RULE-SET,{name},PROXY"), "MATCH,DIRECT".to_string()],
+                self.0.clone(),
+            );
+            eng.match_rule_sync(meta, Some(self)).0 == "PROXY"
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+    let cyclic_engine = RuleEngine::compile(
+        &["RULE-SET,loop_a,PROXY".to_string(), "MATCH,DIRECT".to_string()],
+        geo.clone(),
+    );
+    let _ = cyclic_engine.match_rule_sync(&mk_dom("loop.test", 443), Some(&CyclicRuleSet(geo.clone())));
+
+    // 3. ProxyProvider: SS %3D padded userinfo, ?plugin= skip, VLESS security=reality skip
+    let sub_lines = "\
+        ss://YWVzLTEyOC1nY206cGFzc3dvcmQ%3D@10.0.0.1:8388#SS-Padded\n\
+        ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@10.0.0.2:8388/?plugin=obfs-local%3Bobfs%3Dhttp#SS-Plugin\n\
+        vless://11111111-1111-1111-1111-111111111111@10.0.0.3:443?security=reality&pbk=abc#VLESS-Reality\n\
+        vless://22222222-2222-2222-2222-222222222222@10.0.0.4:443?security=tls&sni=ok.example#VLESS-OK\n";
+    let parsed_proxies = parse_proxy_provider_payload(sub_lines).unwrap();
+    let names: Vec<&str> = parsed_proxies.iter().map(|p| p.name.as_str()).collect();
+    assert!(names.contains(&"SS-Padded"), "SS %3D padded base64 must parse: {names:?}");
+    assert!(!names.contains(&"SS-Plugin"), "SS ?plugin= must be skipped: {names:?}");
+    assert!(!names.contains(&"VLESS-Reality"), "VLESS reality must be skipped: {names:?}");
+    assert!(names.contains(&"VLESS-OK"), "valid VLESS TLS must parse: {names:?}");
+
+    // 4. RuleEngine: nested parens AND/OR/NOT, multi-port, prefixless IP-CIDR, ::ffff:, empty rules -> DIRECT
+    let eng = RuleEngine::compile(
+        &[
+            "AND,((OR,((DOMAIN-SUFFIX,alpha.test),(DOMAIN-SUFFIX,beta.test))),(NOT,((DST-PORT,80)))),LOGIC_PROXY".to_string(),
+            "DST-PORT,80/443/8000-8010,PORT_PROXY".to_string(),
+            "IP-CIDR,1.2.3.4,IP_PROXY,no-resolve".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ],
+        geo.clone(),
+    );
+    assert_eq!(eng.match_rule_sync(&mk_dom("x.alpha.test", 443), None).0, "LOGIC_PROXY");
+    assert_eq!(eng.match_rule_sync(&mk_dom("x.beta.test", 80), None).0, "PORT_PROXY");
+    assert_eq!(eng.match_rule_sync(&mk_dom("other.test", 8005), None).0, "PORT_PROXY");
+
+    let mut m_v4 = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 9999)),
+    );
+    m_v4.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
+    assert_eq!(eng.match_rule_sync(&m_v4, None).0, "IP_PROXY");
+
+    let mapped_1234: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
+    let mut m_v6_mapped = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(mapped_1234, 9999)),
+    );
+    m_v6_mapped.dst_ip = Some(mapped_1234);
+    assert_eq!(eng.match_rule_sync(&m_v6_mapped, None).0, "IP_PROXY");
+
+    let empty_eng = RuleEngine::compile(&[], geo.clone());
+    assert_eq!(empty_eng.match_rule_sync(&mk_dom("any.test", 1234), None).0, "DIRECT");
+
+    // 5. raw_compile & fgd: @!cn vs @-ads, attributed SubOnly, cyclic include:, duplicate FGD tags, corrupted LOUDS select1
+    let dlc2 = tmp.path().join("dlc_audit");
+    std::fs::create_dir_all(&dlc2).unwrap();
+    std::fs::write(
+        dlc2.join("base"),
+        "domain:cn-only.test @cn\n\
+         domain:overseas.test @!cn\n\
+         domain:overseas-ad.test @!cn @ads\n\
+         domain:untagged.test\n\
+         .subonly-cn.test @cn\n",
+    )
+    .unwrap();
+    std::fs::write(dlc2.join("not-cn"), "include:base @!cn @-ads\n").unwrap();
+    std::fs::write(dlc2.join("cyc-a"), "include:cyc-b\ndomain:cyca.test\n").unwrap();
+    std::fs::write(dlc2.join("cyc-b"), "include:cyc-a\ndomain:cycb.test\n").unwrap();
+    let audit_fgd = tmp.path().join("audit.fgd");
+    compile_fgd_from_raw(&RawBuildOptions {
+        dlc_dir: Some(dlc2),
+        output_path: audit_fgd.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let fgd_loaded = FgdFile::open_mmap(&audit_fgd).unwrap();
+    // @!cn requires literal `!cn` attr (not negation of `cn`), while @-ads excludes `ads`
+    assert_eq!(fgd_loaded.match_geosite("not-cn", "overseas.test"), Some(true));
+    assert_eq!(fgd_loaded.match_geosite("not-cn", "untagged.test"), Some(false));
+    assert_eq!(fgd_loaded.match_geosite("not-cn", "cn-only.test"), Some(false));
+    assert_eq!(fgd_loaded.match_geosite("not-cn", "overseas-ad.test"), Some(false));
+    // Attributed SubOnly (.subonly-cn.test @cn) must match subdomains, NOT apex
+    assert_eq!(fgd_loaded.match_geosite("base@cn", "a.subonly-cn.test"), Some(true));
+    assert_eq!(fgd_loaded.match_geosite("base@cn", "subonly-cn.test"), Some(false));
+    // Cyclic include terminated and kept both lists' domains
+    assert_eq!(fgd_loaded.match_geosite("cyc-a", "cyca.test"), Some(true));
+    assert_eq!(fgd_loaded.match_geosite("cyc-a", "cycb.test"), Some(true));
+
+    // Duplicate GeoIP tags merged during compile_fgd_v2_bytes
+    let i1 = FgdGeoIpInput::from_cidrs(&["10.1.0.0/16".parse().unwrap()], false);
+    let i2 = FgdGeoIpInput::from_cidrs(&["10.2.0.0/16".parse().unwrap()], false);
+    let (merged_bytes, _, _) = compile_fgd_v2_bytes(
+        &[],
+        &[("dup".to_string(), i1), ("DUP".to_string(), i2)],
+    );
+    let merged_fgd = FgdFile::from_bytes(merged_bytes).unwrap();
+    assert_eq!(
+        merged_fgd.match_geoip("dup", IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+        Some(true)
+    );
+    assert_eq!(
+        merged_fgd.match_geoip("dup", IpAddr::V4(Ipv4Addr::new(10, 2, 3, 4))),
+        Some(true)
+    );
+
+    // Corrupted LOUDS payload triggering out-of-bounds select1 must NOT panic
+    {
+        let mut corrupt_v2 = Vec::new();
+        // Header: attr_count(u16=0) + louds_bits(u32=64) + louds_words(1*u64=all 0s -> no 1-bits)
+        // + edge_count(u32=1) + edge_labels + ...
+        corrupt_v2.extend_from_slice(&0u16.to_le_bytes()); // attr_count
+        corrupt_v2.extend_from_slice(&64u32.to_le_bytes()); // louds_bit_len
+        corrupt_v2.extend_from_slice(&0u64.to_le_bytes()); // 0 set bits so select1(k) returns None
+        if let Ok(view) = FgdGeoSiteViewV2::parse(&corrupt_v2) {
+            assert!(!view.matches_trie_and_keywords_filtered("a.example.com", 0, 0));
+        }
+    }
+
+    // 6. FakeIpPool: /30 & /32 safe bounds, LRU eviction & lookup promotion, cursor persistence & bijection,
+    //    wildcard_domain_match, rule-set: filter
+    let pool_32 = FakeIpPool::new(true, "198.18.0.5/32", None, "blacklist", Vec::new(), geo.clone(), None);
+    let ip32 = pool_32.allocate_v4("single.example");
+    assert_eq!(ip32, Ipv4Addr::new(198, 18, 0, 5));
+    assert_eq!(pool_32.lookup(IpAddr::V4(ip32)).as_deref(), Some("single.example"));
+
+    let pool_30 = FakeIpPool::new(true, "198.18.0.1/30", None, "blacklist", Vec::new(), geo.clone(), None);
+    // /30 usable host range has 2 usable host IPs (.1, .2); allocating 3 domains triggers LRU eviction
+    let ip_a = pool_30.allocate_v4("a.lru.test");
+    let ip_b = pool_30.allocate_v4("b.lru.test");
+    assert_ne!(ip_a, ip_b);
+    // Lookup promotes `a.lru.test` so `b.lru.test` becomes LRU and is evicted first when `c` arrives
+    assert_eq!(pool_30.lookup(IpAddr::V4(ip_a)).as_deref(), Some("a.lru.test"));
+    let ip_c = pool_30.allocate_v4("c.lru.test");
+    assert_eq!(ip_c, ip_b, "LRU eviction must evict least-recently-used b.lru.test");
+    assert_eq!(pool_30.lookup(IpAddr::V4(ip_a)).as_deref(), Some("a.lru.test"));
+    assert_eq!(pool_30.lookup(IpAddr::V4(ip_c)).as_deref(), Some("c.lru.test"));
+
+    // Persistence + cursor + bijection across reload
+    let cache_path = tmp.path().join("fakeip.cache");
+    {
+        let p1 = FakeIpPool::new(
+            true,
+            "198.18.0.1/24",
+            None,
+            "blacklist",
+            Vec::new(),
+            geo.clone(),
+            Some(cache_path.clone()),
+        );
+        let x = p1.allocate_v4("persist1.test");
+        let y = p1.allocate_v4("persist2.test");
+        assert_ne!(x, y);
+        p1.persist();
+    }
+    {
+        let p2 = FakeIpPool::new(
+            true,
+            "198.18.0.1/24",
+            None,
+            "blacklist",
+            Vec::new(),
+            geo.clone(),
+            Some(cache_path.clone()),
+        );
+        let x2 = p2.allocate_v4("persist1.test");
+        let y2 = p2.allocate_v4("persist2.test");
+        let z2 = p2.allocate_v4("persist3.test");
+        assert_ne!(x2, y2);
+        assert_ne!(z2, x2);
+        assert_ne!(z2, y2);
+    }
+
+    // wildcard_domain_match edge cases
+    assert!(!wildcard_domain_match("+.", "example.com"));
+    assert!(!wildcard_domain_match(".", "example.com"));
+    assert!(wildcard_domain_match("+.example.com", "example.com"));
+    assert!(wildcard_domain_match("+.example.com", "sub.example.com"));
+    assert!(!wildcard_domain_match(".example.com", "example.com"));
+    assert!(wildcard_domain_match(".example.com", "sub.example.com"));
+    assert!(wildcard_domain_match("+.a.*.example.com", "a.foo.example.com"));
+    assert!(wildcard_domain_match("+.a.*.example.com", "deep.a.foo.example.com"));
+    assert!(!wildcard_domain_match("+.a.*.example.com", "b.foo.example.com"));
+
+    // rule-set: filter in FakeIpPool
+    struct StaticRuleSet(&'static str, &'static str);
+    impl RuleSetLookup for StaticRuleSet {
+        fn matches_rule_set(&self, name: &str, meta: &Metadata) -> bool {
+            name == self.0 && meta.dst_host.eq_ignore_ascii_case(self.1)
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+    let pool_rs = FakeIpPool::new(
+        true,
+        "198.18.0.1/16",
+        None,
+        "blacklist",
+        vec!["rule-set:direct-domains".to_string()],
+        geo.clone(),
+        None,
+    );
+    pool_rs.set_rule_sets(Some(Arc::new(StaticRuleSet("direct-domains", "skip.me"))));
+    assert!(!pool_rs.should_fake("skip.me"));
+    assert!(pool_rs.should_fake("proxy.me"));
+}

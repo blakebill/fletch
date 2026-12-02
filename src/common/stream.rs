@@ -266,13 +266,18 @@ impl AsyncWrite for FirstWriteCallbackStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.fired {
+        if self.fired || buf.is_empty() {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
         if self.started_at.is_none() {
             self.started_at = Some(Instant::now());
         }
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(0)) => {
+                let err = io::Error::new(io::ErrorKind::WriteZero, "write zero on first write");
+                self.fire(Some(&err));
+                Poll::Ready(Err(err))
+            }
             Poll::Ready(Ok(n)) => {
                 self.fire(None);
                 Poll::Ready(Ok(n))
@@ -295,7 +300,7 @@ impl AsyncWrite for FirstWriteCallbackStream {
 }
 
 /// Tracks time-to-first-response-byte for adaptive routing telemetry:
-/// Arms request timestamp on first write (or first read if server-first) and fires callback
+/// Arms request timestamp on first non-empty accepted write and fires callback
 /// once on the first received payload byte or read error.
 /// Zero-lock steady state: relies on `Pin<&mut Self>` exclusivity for `AsyncRead`/`AsyncWrite`.
 pub struct FirstByteObserveStream {
@@ -311,10 +316,18 @@ impl FirstByteObserveStream {
         inner: BoxedStream,
         callback: impl FnOnce(Option<&io::Error>, Duration) + Send + Sync + 'static,
     ) -> Self {
+        Self::with_initial_arm(inner, None, callback)
+    }
+
+    pub fn with_initial_arm(
+        inner: BoxedStream,
+        armed_at: Option<Instant>,
+        callback: impl FnOnce(Option<&io::Error>, Duration) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             inner,
             created_at: Instant::now(),
-            armed_at: None,
+            armed_at,
             observed: false,
             callback: Some(Box::new(callback)),
         }
@@ -349,9 +362,13 @@ impl AsyncRead for FirstByteObserveStream {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
                     this.observe(None);
-                } else {
+                } else if this.armed_at.is_some() {
                     let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "eof before first byte");
                     this.observe(Some(&eof));
+                } else {
+                    // Clean EOF before client sent any request (e.g. idle preconnect close): do not penalize.
+                    this.observed = true;
+                    this.callback = None;
                 }
                 Poll::Ready(Ok(()))
             }
@@ -371,10 +388,18 @@ impl AsyncWrite for FirstByteObserveStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if !this.observed && !buf.is_empty() && this.armed_at.is_none() {
-            this.armed_at = Some(Instant::now());
+        let now = (!this.observed && !buf.is_empty() && this.armed_at.is_none()).then(Instant::now);
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    if let Some(t) = now {
+                        this.armed_at = Some(t);
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
         }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -395,7 +420,11 @@ pub const RELAY_BUFFER_BYTES: usize = 64 * 1024 - 256;
 const RELAY_GROW_MID_THRESHOLD: u64 = 16 * 1024;
 const RELAY_GROW_MAX_THRESHOLD: u64 = 128 * 1024;
 const RELAY_MAX_CHUNKS_PER_POLL: usize = 64;
+/// Idle timeout after one direction reaches EOF (half-close) so zombie connections whose peer
+/// never replies with FIN are reclaimed without ever cutting off active post-FIN streams.
+pub const DEFAULT_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Copy)]
 enum CopyStep {
     Pending,
     Yield,
@@ -407,6 +436,7 @@ struct AdaptiveCopyBuf {
     pos: usize,
     cap: usize,
     amt: u64,
+    activity: u64,
     read_done: bool,
     need_flush: bool,
 }
@@ -419,6 +449,7 @@ impl AdaptiveCopyBuf {
             pos: 0,
             cap: 0,
             amt: 0,
+            activity: 0,
             read_done: false,
             need_flush: false,
         }
@@ -464,6 +495,7 @@ impl AdaptiveCopyBuf {
                         } else {
                             self.pos = 0;
                             self.cap = n;
+                            self.activity = self.activity.wrapping_add(1);
                             chunks += 1;
                         }
                     }
@@ -491,6 +523,7 @@ impl AdaptiveCopyBuf {
                 }
                 self.pos += n;
                 self.amt += n as u64;
+                self.activity = self.activity.wrapping_add(1);
                 self.need_flush = true;
             }
 
@@ -510,6 +543,24 @@ enum TransferState {
     Running(AdaptiveCopyBuf),
     ShuttingDown(u64),
     Done(u64),
+}
+
+impl TransferState {
+    #[inline]
+    fn activity(&self) -> u64 {
+        match self {
+            TransferState::Running(buf) => buf.activity,
+            TransferState::ShuttingDown(_) | TransferState::Done(_) => u64::MAX,
+        }
+    }
+
+    #[inline]
+    fn amt(&self) -> u64 {
+        match self {
+            TransferState::Running(buf) => buf.amt,
+            TransferState::ShuttingDown(amt) | TransferState::Done(amt) => *amt,
+        }
+    }
 }
 
 fn poll_transfer<R, W>(
@@ -537,6 +588,17 @@ where
                 let amt = *amt;
                 match writer.as_mut().poll_shutdown(cx) {
                     Poll::Pending => return Ok(CopyStep::Pending),
+                    Poll::Ready(Err(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotConnected
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        *state = TransferState::Done(amt);
+                        return Ok(CopyStep::Done(amt));
+                    }
                     Poll::Ready(Err(e)) => return Err(e),
                     Poll::Ready(Ok(())) => {
                         *state = TransferState::Done(amt);
@@ -554,15 +616,21 @@ struct BidirectionalRelay<'a, A, B> {
     b: &'a mut B,
     a_to_b: TransferState,
     b_to_a: TransferState,
+    half_close_idle: Duration,
+    half_close_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    last_half_close_activity: u64,
 }
 
 impl<'a, A, B> BidirectionalRelay<'a, A, B> {
-    fn new(a: &'a mut A, b: &'a mut B) -> Self {
+    fn new(a: &'a mut A, b: &'a mut B, half_close_idle: Duration) -> Self {
         Self {
             a,
             b,
             a_to_b: TransferState::Running(AdaptiveCopyBuf::new()),
             b_to_a: TransferState::Running(AdaptiveCopyBuf::new()),
+            half_close_idle,
+            half_close_sleep: None,
+            last_half_close_activity: 0,
         }
     }
 }
@@ -595,25 +663,77 @@ where
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
+            (CopyStep::Done(_), _) | (_, CopyStep::Done(_)) => {
+                let other_act = if matches!(ab, CopyStep::Done(_)) {
+                    this.b_to_a.activity()
+                } else {
+                    this.a_to_b.activity()
+                };
+                match this.half_close_sleep.as_mut() {
+                    None => {
+                        this.last_half_close_activity = other_act;
+                        let mut sleep = Box::pin(tokio::time::sleep(this.half_close_idle));
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Ok((this.a_to_b.amt(), this.b_to_a.amt())));
+                        }
+                        this.half_close_sleep = Some(sleep);
+                    }
+                    Some(sleep) => {
+                        if other_act != this.last_half_close_activity {
+                            this.last_half_close_activity = other_act;
+                            sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + this.half_close_idle);
+                            if sleep.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Ok((this.a_to_b.amt(), this.b_to_a.amt())));
+                            }
+                        } else if sleep.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Ok((this.a_to_b.amt(), this.b_to_a.amt())));
+                        }
+                    }
+                }
+                Poll::Pending
+            }
             _ => Poll::Pending,
         }
     }
 }
 
 /// Lock-free adaptive bidirectional TCP stream relay (lazy 8 KiB -> 32 KiB -> 64 KiB buffers)
-/// with half-close propagation and cancellation.
-pub async fn relay_bidirectional<A, B>(
+/// with half-close propagation, idle-after-half-close reclamation, and cancellation.
+pub async fn relay_bidirectional_with_half_close_timeout<A, B>(
     mut client: A,
     mut remote: B,
+    cancel: CancellationToken,
+    half_close_idle: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut relay = BidirectionalRelay::new(&mut client, &mut remote, half_close_idle);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok((relay.a_to_b.amt(), relay.b_to_a.amt())),
+        res = &mut relay => res,
+    }
+}
+
+/// Lock-free adaptive bidirectional TCP stream relay using `DEFAULT_HALF_CLOSE_IDLE_TIMEOUT` (15s).
+pub async fn relay_bidirectional<A, B>(
+    client: A,
+    remote: B,
     cancel: CancellationToken,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Ok((0, 0)),
-        res = BidirectionalRelay::new(&mut client, &mut remote) => res,
-    }
+    relay_bidirectional_with_half_close_timeout(
+        client,
+        remote,
+        cancel,
+        DEFAULT_HALF_CLOSE_IDLE_TIMEOUT,
+    )
+    .await
 }

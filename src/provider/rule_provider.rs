@@ -1,4 +1,4 @@
-use crate::common::Metadata;
+use crate::common::{absolutize_path, write_bytes_atomic, Metadata};
 use crate::config::RuleProviderConfig;
 use crate::dns::fakeip::wildcard_domain_match;
 use crate::dns::DnsResolver;
@@ -10,20 +10,52 @@ use crate::geodata::fgd::{
 use crate::geodata::GeoDatabase;
 use crate::provider::http_fetch::fetch_url_bytes;
 use crate::provider::mrs::{parse_mrs_raw, MrsBehavior, ParsedMrsRaw};
-use crate::provider::proxy_provider::resolve_provider_path;
+use crate::provider::proxy_provider::{
+    path_is_inside, resolve_provider_path, resolve_provider_path_checked,
+    sanitize_provider_filename,
+};
 use crate::rules::{HostLower, RuleEngine, RuleSetLookup};
 use anyhow::{anyhow, bail, Context, Result};
 use ipnet::IpNet;
 use parking_lot::RwLock;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 const PROVIDER_SET_NAME: &str = "set";
+const PROVIDER_IP_NORES_NAME: &str = "__provider_ip_nores__";
+const PROVIDER_IP_RES_NAME: &str = "__provider_ip_res__";
+const MAX_RULE_SET_RECURSION: usize = 8;
+
+thread_local! {
+    static RULE_SET_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn strip_inline_comment(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return "";
+    }
+    // Preserve `#` inside `DOMAIN-REGEX,...` patterns.
+    if let Some((rtype, _)) = trimmed.split_once(',') {
+        if rtype.trim().eq_ignore_ascii_case("DOMAIN-REGEX") {
+            return trimmed;
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
+            return trimmed[..i].trim_end();
+        }
+    }
+    trimmed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleBehavior {
@@ -105,7 +137,8 @@ pub enum CompiledRuleSetData {
     Classical {
         fgd: Option<FgdFile>,
         gs_handle: Option<FgdGeoSiteHandle>,
-        gi_handle: Option<FgdGeoIpHandle>,
+        gi_nores_handle: Option<FgdGeoIpHandle>,
+        gi_res_handle: Option<FgdGeoIpHandle>,
         fallback: Option<RuleEngine>,
         needs_ip: bool,
         count: usize,
@@ -140,6 +173,15 @@ impl CompiledRuleSetData {
     }
 
     pub fn matches(&self, meta: &Metadata, geo: &GeoDatabase) -> bool {
+        self.matches_with_rule_sets(meta, geo, None)
+    }
+
+    pub fn matches_with_rule_sets(
+        &self,
+        meta: &Metadata,
+        geo: &GeoDatabase,
+        rule_sets: Option<&dyn RuleSetLookup>,
+    ) -> bool {
         match self {
             Self::Empty => false,
             Self::DomainFgd {
@@ -167,7 +209,8 @@ impl CompiledRuleSetData {
             Self::Classical {
                 fgd,
                 gs_handle,
-                gi_handle,
+                gi_nores_handle,
+                gi_res_handle,
                 fallback,
                 ..
             } => {
@@ -179,14 +222,21 @@ impl CompiledRuleSetData {
                             return true;
                         }
                     }
-                    if let (Some(h), Some(ip)) = (*gi_handle, meta.dst_ip) {
-                        if f.match_geoip_handle(h, ip) {
-                            return true;
+                    if let Some(ip) = meta.dst_ip {
+                        if let Some(h) = *gi_nores_handle {
+                            if f.match_geoip_handle(h, ip) {
+                                return true;
+                            }
+                        }
+                        if let Some(h) = *gi_res_handle {
+                            if f.match_geoip_handle(h, ip) {
+                                return true;
+                            }
                         }
                     }
                 }
                 if let Some(ref eng) = fallback {
-                    if eng.matches_any_sync(meta, geo) {
+                    if eng.matches_any_sync_with_rule_sets(meta, geo, rule_sets) {
                         return true;
                     }
                 }
@@ -194,6 +244,82 @@ impl CompiledRuleSetData {
             }
         }
     }
+
+    /// Tri-state pre-DNS matcher for a rule-set:
+    /// - `Some(true)` if matched without needing DNS (domain / no-resolve IP / non-IP fallback)
+    /// - `Some(false)` if definitively non-matching without DNS
+    /// - `None` if an IP-dependent rule (e.g. resolving IP-CIDR or `NOT,((IP-CIDR,...))`) needs DNS
+    pub fn matches_pre_dns(
+        &self,
+        meta: &Metadata,
+        geo: &GeoDatabase,
+        rule_sets: Option<&dyn RuleSetLookup>,
+    ) -> Option<bool> {
+        match self {
+            Self::Empty => Some(false),
+            Self::DomainFgd { .. } => Some(self.matches_with_rule_sets(meta, geo, rule_sets)),
+            Self::IpCidrFgd { .. } => {
+                if meta.dst_ip.is_some() {
+                    Some(self.matches_with_rule_sets(meta, geo, rule_sets))
+                } else {
+                    None
+                }
+            }
+            Self::Classical {
+                fgd,
+                gs_handle,
+                gi_nores_handle,
+                gi_res_handle,
+                fallback,
+                ..
+            } => {
+                let mut unresolved = false;
+                if let Some(ref f) = fgd {
+                    if let Some(h) = *gs_handle {
+                        let host_buf = HostLower::from_raw(meta.effective_host());
+                        let host = host_buf.as_str();
+                        if !host.is_empty() && f.match_geosite_handle(h, host) {
+                            return Some(true);
+                        }
+                    }
+                    if let Some(ip) = meta.dst_ip {
+                        if let Some(h) = *gi_nores_handle {
+                            if f.match_geoip_handle(h, ip) {
+                                return true.into();
+                            }
+                        }
+                        if let Some(h) = *gi_res_handle {
+                            if f.match_geoip_handle(h, ip) {
+                                return Some(true);
+                            }
+                        }
+                    } else if gi_res_handle.is_some() {
+                        unresolved = true;
+                    }
+                }
+                if let Some(ref eng) = fallback {
+                    match eng.matches_any_pre_dns(meta, geo, rule_sets) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => unresolved = true,
+                    }
+                }
+                if unresolved {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct FgdMetaSidecar {
+    src_len: u64,
+    src_mtime_ns: u128,
+    behavior: String,
+    format: String,
 }
 
 pub struct RuleProviderEntry {
@@ -203,6 +329,8 @@ pub struct RuleProviderEntry {
     pub format: RuleFormat,
     pub vehicle_type: String,
     pub cache_path: PathBuf,
+    sidecar_base: PathBuf,
+    path_error: Option<String>,
     pub data: RwLock<CompiledRuleSetData>,
     pub updated_at: RwLock<String>,
     refresh_lock: tokio::sync::Mutex<()>,
@@ -221,44 +349,56 @@ enum PreparedRuleSet {
     Classical {
         fgd_bytes: Option<Vec<u8>>,
         has_domain_rules: bool,
-        has_ip_rules: bool,
+        has_ip_nores_rules: bool,
+        has_ip_res_rules: bool,
         fallback: Option<RuleEngine>,
         needs_ip: bool,
         count: usize,
     },
 }
 
-fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    std::fs::write(&tmp_path, content)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
 impl RuleProviderEntry {
     pub fn new(name: String, config: RuleProviderConfig, workdir: &Path) -> Self {
         let behavior = RuleBehavior::parse(&config.behavior);
         let format = RuleFormat::parse(config.format.as_deref(), config.path.as_deref());
-        let vehicle_type = match config.provider_type.trim().to_ascii_lowercase().as_str() {
-            "http" => "HTTP".to_string(),
-            _ => "File".to_string(),
+        let is_http = config.provider_type.trim().eq_ignore_ascii_case("http");
+        let vehicle_type = if is_http {
+            "HTTP".to_string()
+        } else {
+            "File".to_string()
         };
         let ext = match format {
             RuleFormat::Mrs => "mrs",
             RuleFormat::Text => "txt",
             RuleFormat::Yaml => "yaml",
         };
-        let cache_path = resolve_provider_path(workdir, "rules", &name, config.path.as_deref(), ext);
+        let abs_workdir = absolutize_path(workdir);
+        let (cache_path, path_error) = match resolve_provider_path_checked(
+            &abs_workdir,
+            "rules",
+            &name,
+            config.path.as_deref(),
+            ext,
+            is_http,
+        ) {
+            Ok(p) => (p, None),
+            Err(err) => {
+                crate::klog_warn!("rule-provider '{}' invalid path: {err:#}", name);
+                let safe_fallback =
+                    resolve_provider_path(&abs_workdir, "rules", &name, None, ext);
+                (safe_fallback, Some(err.to_string()))
+            }
+        };
+        let sidecar_base = if path_is_inside(&cache_path, &abs_workdir) {
+            cache_path.clone()
+        } else {
+            // Keep compiled sidecars for external read-only File providers inside workdir/cache/.
+            let safe = sanitize_provider_filename(&name);
+            abs_workdir
+                .join("cache")
+                .join("rules")
+                .join(format!("{safe}.{ext}"))
+        };
         Self {
             name,
             config,
@@ -266,6 +406,8 @@ impl RuleProviderEntry {
             format,
             vehicle_type,
             cache_path,
+            sidecar_base,
+            path_error,
             data: RwLock::new(CompiledRuleSetData::Empty),
             updated_at: RwLock::new(chrono::Utc::now().to_rfc3339()),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -274,15 +416,38 @@ impl RuleProviderEntry {
 
     /// Sibling zero-copy `.fgd` compiled cache path (e.g. `rules/anti-ad.mrs.fgd`).
     pub fn fgd_cache_path(&self) -> PathBuf {
-        let mut os = self.cache_path.as_os_str().to_os_string();
+        let mut os = self.sidecar_base.as_os_str().to_os_string();
         os.push(".fgd");
         PathBuf::from(os)
     }
 
     fn wildcard_sidecar_path(&self) -> PathBuf {
-        let mut os = self.cache_path.as_os_str().to_os_string();
+        let mut os = self.sidecar_base.as_os_str().to_os_string();
         os.push(".fgd.wc");
         PathBuf::from(os)
+    }
+
+    fn meta_sidecar_path(&self) -> PathBuf {
+        let mut os = self.sidecar_base.as_os_str().to_os_string();
+        os.push(".fgd.meta");
+        PathBuf::from(os)
+    }
+
+    fn current_source_meta(&self) -> Option<FgdMetaSidecar> {
+        let md = std::fs::metadata(&self.cache_path).ok()?;
+        let mtime_ns = md
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(FgdMetaSidecar {
+            src_len: md.len(),
+            src_mtime_ns: mtime_ns,
+            behavior: self.behavior.as_str().to_string(),
+            format: self.format.as_str().to_string(),
+        })
     }
 
     pub fn is_fgd_mmap(&self) -> bool {
@@ -291,6 +456,9 @@ impl RuleProviderEntry {
 
     /// Cold-loads from disk, preferring an up-to-date compiled `.fgd` mmap cache (< 0.1 ms, 0 heap).
     pub fn load_from_disk(&self, geo: &Arc<GeoDatabase>) -> Result<usize> {
+        if let Some(ref err) = self.path_error {
+            bail!("rule-provider '{}' rejected unsafe path: {err}", self.name);
+        }
         if self.behavior != RuleBehavior::Classical {
             if let Some(count) = self.try_mount_fresh_fgd_cache() {
                 return Ok(count);
@@ -304,9 +472,10 @@ impl RuleProviderEntry {
 
     fn try_mount_fresh_fgd_cache(&self) -> Option<usize> {
         let fgd_path = self.fgd_cache_path();
-        let src_mtime = std::fs::metadata(&self.cache_path).ok()?.modified().ok()?;
-        let fgd_mtime = std::fs::metadata(&fgd_path).ok()?.modified().ok()?;
-        if fgd_mtime < src_mtime {
+        let expected_meta = self.current_source_meta()?;
+        let meta_raw = std::fs::read(&self.meta_sidecar_path()).ok()?;
+        let saved_meta: FgdMetaSidecar = serde_json::from_slice(&meta_raw).ok()?;
+        if saved_meta != expected_meta {
             return None;
         }
         let fgd = FgdFile::open_mmap(&fgd_path).ok()?;
@@ -319,16 +488,12 @@ impl RuleProviderEntry {
                 let count = fgd.first_geosite_rule_count() as usize;
                 let wc_path = self.wildcard_sidecar_path();
                 let wildcards = if wc_path.exists() {
-                    std::fs::read_to_string(&wc_path)
-                        .ok()
-                        .map(|s| {
-                            s.lines()
-                                .map(str::trim)
-                                .filter(|l| !l.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                    let s = std::fs::read_to_string(&wc_path).ok()?;
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -356,6 +521,9 @@ impl RuleProviderEntry {
     }
 
     pub async fn refresh(&self, dns: &Arc<DnsResolver>, geo: &Arc<GeoDatabase>) -> Result<usize> {
+        if let Some(ref err) = self.path_error {
+            bail!("rule-provider '{}' rejected unsafe path: {err}", self.name);
+        }
         let _guard = self.refresh_lock.lock().await;
         if self.vehicle_type == "HTTP" {
             let url = self
@@ -380,41 +548,39 @@ impl RuleProviderEntry {
         }
     }
 
-    fn persist_and_open_fgd_locked(&self, fgd_bytes: Vec<u8>) -> Result<FgdFile> {
+    fn persist_and_open_fgd_locked(&self, fgd_bytes: Vec<u8>) -> Result<(FgdFile, bool)> {
         let fgd_path = self.fgd_cache_path();
-        if let Some(parent) = fgd_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if std::fs::create_dir_all(parent).is_ok() {
-                    let tmp_path = fgd_path.with_extension("fgd.tmp");
-                    if std::fs::write(&tmp_path, &fgd_bytes).is_ok() {
-                        if fgd_path.exists() {
-                            let _ = std::fs::remove_file(&fgd_path);
-                        }
-                        if std::fs::rename(&tmp_path, &fgd_path).is_ok() {
-                            if let Ok(mapped) = FgdFile::open_mmap(&fgd_path) {
-                                return Ok(mapped);
-                            }
-                        } else {
-                            let _ = std::fs::remove_file(&tmp_path);
-                        }
-                    }
-                }
+        if write_bytes_atomic(&fgd_path, &fgd_bytes).is_ok() {
+            if let Ok(mapped) = FgdFile::open_mmap(&fgd_path) {
+                return Ok((mapped, true));
             }
         }
-        // Fallback for read-only / non-existent directories in synthetic tests
-        FgdFile::from_bytes(fgd_bytes)
+        // Fallback for read-only / non-existent directories in synthetic tests:
+        // never fails when `fgd_bytes` is valid, ensuring `self.data` is never left `Empty`.
+        Ok((FgdFile::from_bytes(fgd_bytes)?, false))
     }
 
-    fn write_wildcard_sidecar(&self, wildcards: &[String]) {
+    fn write_wildcard_sidecar(&self, wildcards: &[String]) -> Result<()> {
         let wc_path = self.wildcard_sidecar_path();
         if wildcards.is_empty() {
-            let _ = std::fs::remove_file(&wc_path);
+            match std::fs::remove_file(&wc_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).with_context(|| {
+                    format!("failed to remove stale wildcard sidecar {}", wc_path.display())
+                }),
+            }
         } else {
-            let _ = write_bytes_atomic(&wc_path, wildcards.join("\n").as_bytes());
+            write_bytes_atomic(&wc_path, wildcards.join("\n").as_bytes()).with_context(|| {
+                format!("failed to write wildcard sidecar {}", wc_path.display())
+            })
         }
     }
 
     pub fn apply_bytes(&self, raw: &[u8], geo: &Arc<GeoDatabase>) -> Result<usize> {
+        if let Some(ref err) = self.path_error {
+            bail!("rule-provider '{}' rejected unsafe path: {err}", self.name);
+        }
         let prepared = self.prepare_bytes(raw, geo)?;
         self.commit_prepared(prepared, None)
     }
@@ -424,74 +590,109 @@ impl RuleProviderEntry {
         prepared: PreparedRuleSet,
         raw_to_cache: Option<&[u8]>,
     ) -> Result<usize> {
-        // Persist raw payload cache atomically before swapping the active mmap image.
+        // Persist raw payload cache and non-mmapped wildcard sidecar BEFORE taking the write lock
+        // so failures leave existing live rules untouched and minimize lock hold time.
         if let Some(bytes) = raw_to_cache {
-            let _ = write_bytes_atomic(&self.cache_path, bytes);
+            if let Err(err) = write_bytes_atomic(&self.cache_path, bytes) {
+                crate::klog_warn!(
+                    "rule-provider '{}' failed to persist raw cache {}: {err}",
+                    self.name,
+                    self.cache_path.display()
+                );
+            }
+        }
+        if let PreparedRuleSet::Domain { ref wildcards, .. } = prepared {
+            self.write_wildcard_sidecar(wildcards)?;
         }
 
-        // Hold `self.data.write()` across releasing the old Windows mmap handle, updating
-        // `<cache>.fgd`, and mounting the new image so readers never observe an Empty window.
-        let mut data_guard = self.data.write();
-        *data_guard = CompiledRuleSetData::Empty;
+        // Validate fallback bytes before unmapping previous Windows mmap handle so we can never
+        // leave `self.data` in `CompiledRuleSetData::Empty` on error.
+        let mut persisted_fgd = false;
+        let count = {
+            let mut data_guard = self.data.write();
+            let prev = std::mem::replace(&mut *data_guard, CompiledRuleSetData::Empty);
 
-        let compiled = match prepared {
-            PreparedRuleSet::Domain {
-                fgd_bytes,
-                wildcards,
-                count,
-            } => {
-                self.write_wildcard_sidecar(&wildcards);
-                let fgd = self.persist_and_open_fgd_locked(fgd_bytes)?;
-                let handle = fgd.resolve_geosite(PROVIDER_SET_NAME);
-                CompiledRuleSetData::DomainFgd {
-                    fgd,
-                    handle,
+            let compiled_res: Result<CompiledRuleSetData> = match prepared {
+                PreparedRuleSet::Domain {
+                    fgd_bytes,
                     wildcards,
                     count,
+                } => {
+                    drop(prev);
+                    let (fgd, on_disk) = self.persist_and_open_fgd_locked(fgd_bytes)?;
+                    persisted_fgd = on_disk;
+                    let handle = fgd.resolve_geosite(PROVIDER_SET_NAME);
+                    Ok(CompiledRuleSetData::DomainFgd {
+                        fgd,
+                        handle,
+                        wildcards,
+                        count,
+                    })
                 }
-            }
-            PreparedRuleSet::IpCidr { fgd_bytes, count } => {
-                let fgd = self.persist_and_open_fgd_locked(fgd_bytes)?;
-                let handle = fgd.resolve_geoip(PROVIDER_SET_NAME);
-                CompiledRuleSetData::IpCidrFgd { fgd, handle, count }
-            }
-            PreparedRuleSet::Classical {
-                fgd_bytes,
-                has_domain_rules,
-                has_ip_rules,
-                fallback,
-                needs_ip,
-                count,
-            } => {
-                let (fgd, gs_handle, gi_handle) = if let Some(bytes) = fgd_bytes {
-                    let f = self.persist_and_open_fgd_locked(bytes)?;
-                    let gsh = if has_domain_rules {
-                        f.resolve_geosite(PROVIDER_SET_NAME)
-                    } else {
-                        None
-                    };
-                    let gih = if has_ip_rules {
-                        f.resolve_geoip(PROVIDER_SET_NAME)
-                    } else {
-                        None
-                    };
-                    (Some(f), gsh, gih)
-                } else {
-                    (None, None, None)
-                };
-                CompiledRuleSetData::Classical {
-                    fgd,
-                    gs_handle,
-                    gi_handle,
+                PreparedRuleSet::IpCidr { fgd_bytes, count } => {
+                    drop(prev);
+                    let (fgd, on_disk) = self.persist_and_open_fgd_locked(fgd_bytes)?;
+                    persisted_fgd = on_disk;
+                    let handle = fgd.resolve_geoip(PROVIDER_SET_NAME);
+                    Ok(CompiledRuleSetData::IpCidrFgd { fgd, handle, count })
+                }
+                PreparedRuleSet::Classical {
+                    fgd_bytes,
+                    has_domain_rules,
+                    has_ip_nores_rules,
+                    has_ip_res_rules,
                     fallback,
                     needs_ip,
                     count,
+                } => {
+                    drop(prev);
+                    let (fgd, gs_handle, gi_nores_handle, gi_res_handle) =
+                        if let Some(bytes) = fgd_bytes {
+                            let (f, on_disk) = self.persist_and_open_fgd_locked(bytes)?;
+                            persisted_fgd = on_disk;
+                            let gsh = if has_domain_rules {
+                                f.resolve_geosite(PROVIDER_SET_NAME)
+                            } else {
+                                None
+                            };
+                            let gin = if has_ip_nores_rules {
+                                f.resolve_geoip(PROVIDER_IP_NORES_NAME)
+                            } else {
+                                None
+                            };
+                            let gir = if has_ip_res_rules {
+                                f.resolve_geoip(PROVIDER_IP_RES_NAME)
+                            } else {
+                                None
+                            };
+                            (Some(f), gsh, gin, gir)
+                        } else {
+                            (None, None, None, None)
+                        };
+                    Ok(CompiledRuleSetData::Classical {
+                        fgd,
+                        gs_handle,
+                        gi_nores_handle,
+                        gi_res_handle,
+                        fallback,
+                        needs_ip,
+                        count,
+                    })
+                }
+            };
+            let compiled = compiled_res?;
+            let count = compiled.count();
+            *data_guard = compiled;
+            count
+        };
+
+        if persisted_fgd {
+            if let Some(meta) = self.current_source_meta() {
+                if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
+                    let _ = write_bytes_atomic(&self.meta_sidecar_path(), &meta_bytes);
                 }
             }
-        };
-        let count = compiled.count();
-        *data_guard = compiled;
-        drop(data_guard);
+        }
         *self.updated_at.write() = chrono::Utc::now().to_rfc3339();
         Ok(count)
     }
@@ -560,24 +761,28 @@ impl RuleProviderEntry {
                 let mut wildcards = Vec::new();
                 let mut count = 0usize;
                 for line in lines {
-                    let p = line
-                        .trim()
+                    let p = strip_inline_comment(line)
                         .trim_matches('\'')
                         .trim_matches('"')
+                        .trim_end_matches('.')
                         .to_ascii_lowercase();
-                    if p.is_empty() || p.starts_with('#') {
+                    if p.is_empty() {
                         continue;
                     }
                     count += 1;
                     if p.contains('*') || p.contains('?') {
                         wildcards.push(p);
                     } else if let Some(root) = p.strip_prefix("+.") {
-                        v2.suffixes.push(FgdGeoSiteV2Entry {
-                            value: root.to_string(),
-                            attr_mask: 0,
-                        });
+                        if !root.is_empty() {
+                            v2.suffixes.push(FgdGeoSiteV2Entry {
+                                value: root.to_string(),
+                                attr_mask: 0,
+                            });
+                        }
                     } else if let Some(rest) = p.strip_prefix('.') {
-                        v2.subonly.push(rest.to_string());
+                        if !rest.is_empty() {
+                            v2.subonly.push(rest.to_string());
+                        }
                     } else {
                         v2.full.push(FgdGeoSiteV2Entry {
                             value: p,
@@ -599,10 +804,12 @@ impl RuleProviderEntry {
             RuleBehavior::IpCidr => {
                 let mut cidrs = Vec::new();
                 for line in lines {
-                    let t = line.trim().trim_matches('\'').trim_matches('"');
+                    let t = strip_inline_comment(line)
+                        .trim_matches('\'')
+                        .trim_matches('"');
                     if let Ok(net) = t.parse::<IpNet>() {
                         cidrs.push(net);
-                    } else if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+                    } else if let Ok(ip) = t.parse::<IpAddr>() {
                         cidrs.push(IpNet::from(ip));
                     }
                 }
@@ -617,15 +824,15 @@ impl RuleProviderEntry {
             }
             RuleBehavior::Classical => {
                 let mut gs_input = FgdGeoSiteV2Input::default();
-                let mut cidrs: Vec<IpNet> = Vec::new();
+                let mut cidrs_nores: Vec<IpNet> = Vec::new();
+                let mut cidrs_res: Vec<IpNet> = Vec::new();
                 let mut fallback_lines: Vec<String> = Vec::new();
                 let mut has_domain_rules = false;
-                let mut ip_needs_resolve = false;
                 let mut fgd_rule_count = 0usize;
 
                 for line in lines {
-                    let t = line.trim();
-                    if t.is_empty() || t.starts_with('#') {
+                    let t = strip_inline_comment(line);
+                    if t.is_empty() {
                         continue;
                     }
                     let mut pushed_to_fgd = false;
@@ -649,21 +856,30 @@ impl RuleProviderEntry {
                         };
                         match rtype.as_str() {
                             "DOMAIN" if !payload.is_empty() => {
-                                gs_input.full.push(FgdGeoSiteV2Entry {
-                                    value: payload.to_ascii_lowercase(),
-                                    attr_mask: 0,
-                                });
-                                has_domain_rules = true;
-                                fgd_rule_count += 1;
+                                let clean = payload.trim_end_matches('.').to_ascii_lowercase();
+                                if !clean.is_empty() {
+                                    gs_input.full.push(FgdGeoSiteV2Entry {
+                                        value: clean,
+                                        attr_mask: 0,
+                                    });
+                                    has_domain_rules = true;
+                                    fgd_rule_count += 1;
+                                }
                                 pushed_to_fgd = true;
                             }
                             "DOMAIN-SUFFIX" if !payload.is_empty() => {
-                                gs_input.suffixes.push(FgdGeoSiteV2Entry {
-                                    value: payload.trim_start_matches('.').to_ascii_lowercase(),
-                                    attr_mask: 0,
-                                });
-                                has_domain_rules = true;
-                                fgd_rule_count += 1;
+                                let clean = payload
+                                    .trim_start_matches('.')
+                                    .trim_end_matches('.')
+                                    .to_ascii_lowercase();
+                                if !clean.is_empty() {
+                                    gs_input.suffixes.push(FgdGeoSiteV2Entry {
+                                        value: clean,
+                                        attr_mask: 0,
+                                    });
+                                    has_domain_rules = true;
+                                    fgd_rule_count += 1;
+                                }
                                 pushed_to_fgd = true;
                             }
                             "DOMAIN-KEYWORD" if !payload.is_empty() => {
@@ -687,10 +903,14 @@ impl RuleProviderEntry {
                                 pushed_to_fgd = true;
                             }
                             "IP-CIDR" | "IP-CIDR6" => {
-                                if let Ok(net) = payload.parse::<IpNet>() {
-                                    cidrs.push(net);
-                                    if !no_resolve {
-                                        ip_needs_resolve = true;
+                                let parsed_net = payload
+                                    .parse::<IpNet>()
+                                    .or_else(|_| payload.parse::<IpAddr>().map(IpNet::from));
+                                if let Ok(net) = parsed_net {
+                                    if no_resolve {
+                                        cidrs_nores.push(net);
+                                    } else {
+                                        cidrs_res.push(net);
                                     }
                                     fgd_rule_count += 1;
                                 }
@@ -710,21 +930,26 @@ impl RuleProviderEntry {
                     }
                 }
 
-                let has_ip_rules = !cidrs.is_empty();
-                let fgd_bytes = if has_domain_rules || has_ip_rules {
+                let has_ip_nores_rules = !cidrs_nores.is_empty();
+                let has_ip_res_rules = !cidrs_res.is_empty();
+                let fgd_bytes = if has_domain_rules || has_ip_nores_rules || has_ip_res_rules {
                     let gs_vec = if has_domain_rules {
                         let (p, cnt) = encode_geosite_v2_payload(&gs_input);
                         vec![(PROVIDER_SET_NAME.to_string(), p, cnt)]
                     } else {
                         Vec::new()
                     };
-                    let gi_vec = if has_ip_rules {
-                        let ip_in = FgdGeoIpInput::from_cidrs(&cidrs, false);
+                    let mut gi_vec = Vec::new();
+                    if has_ip_nores_rules {
+                        let ip_in = FgdGeoIpInput::from_cidrs(&cidrs_nores, false);
                         let (p, cnt) = encode_geoip_payload(&ip_in);
-                        vec![(PROVIDER_SET_NAME.to_string(), p, cnt)]
-                    } else {
-                        Vec::new()
-                    };
+                        gi_vec.push((PROVIDER_IP_NORES_NAME.to_string(), p, cnt));
+                    }
+                    if has_ip_res_rules {
+                        let ip_in = FgdGeoIpInput::from_cidrs(&cidrs_res, false);
+                        let (p, cnt) = encode_geoip_payload(&ip_in);
+                        gi_vec.push((PROVIDER_IP_RES_NAME.to_string(), p, cnt));
+                    }
                     let (bytes, _, _) = assemble_fgd_v2_bytes(gs_vec, gi_vec);
                     Some(bytes)
                 } else {
@@ -737,7 +962,7 @@ impl RuleProviderEntry {
                     None
                 };
                 let fallback_count = fallback.as_ref().map(|e| e.rule_count()).unwrap_or(0);
-                let needs_ip = ip_needs_resolve
+                let needs_ip = has_ip_res_rules
                     || fallback
                         .as_ref()
                         .map(|e| e.any_rule_needs_ip())
@@ -746,7 +971,8 @@ impl RuleProviderEntry {
                 Ok(PreparedRuleSet::Classical {
                     fgd_bytes,
                     has_domain_rules,
-                    has_ip_rules,
+                    has_ip_nores_rules,
+                    has_ip_res_rules,
                     fallback,
                     needs_ip,
                     count: fgd_rule_count + fallback_count,
@@ -830,7 +1056,9 @@ fn extract_rule_payload_lines(text: &str, format: RuleFormat) -> Result<Vec<Stri
     }
     let mut out = Vec::new();
     for line in text.lines() {
-        let t = line.trim().trim_matches('\'').trim_matches('"');
+        let t = strip_inline_comment(line)
+            .trim_matches('\'')
+            .trim_matches('"');
         if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
             continue;
         }
@@ -882,11 +1110,37 @@ impl RuleProviderRegistry {
 
 impl RuleSetLookup for RuleProviderRegistry {
     fn matches_rule_set(&self, name: &str, meta: &Metadata) -> bool {
+        let depth = RULE_SET_DEPTH.with(|d| d.get());
+        if depth >= MAX_RULE_SET_RECURSION {
+            return false;
+        }
         let Some(entry) = self.providers.read().get(name).cloned() else {
             return false;
         };
-        let matched = entry.data.read().matches(meta, &self.geo);
+        RULE_SET_DEPTH.with(|d| d.set(depth + 1));
+        let matched = entry
+            .data
+            .read()
+            .matches_with_rule_sets(meta, &self.geo, Some(self));
+        RULE_SET_DEPTH.with(|d| d.set(depth));
         matched
+    }
+
+    fn matches_rule_set_pre_dns(&self, name: &str, meta: &Metadata) -> Option<bool> {
+        let depth = RULE_SET_DEPTH.with(|d| d.get());
+        if depth >= MAX_RULE_SET_RECURSION {
+            return Some(false);
+        }
+        let Some(entry) = self.providers.read().get(name).cloned() else {
+            return Some(false);
+        };
+        RULE_SET_DEPTH.with(|d| d.set(depth + 1));
+        let res = entry
+            .data
+            .read()
+            .matches_pre_dns(meta, &self.geo, Some(self));
+        RULE_SET_DEPTH.with(|d| d.set(depth));
+        res
     }
 
     fn needs_ip_resolution(&self, name: &str) -> bool {

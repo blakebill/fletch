@@ -118,23 +118,13 @@ impl Sniffer {
     }
 
     pub fn should_skip_domain(&self, domain: &str) -> bool {
-        let d = domain.trim().to_ascii_lowercase();
-        for pat in &self.skip_domains {
-            if let Some(suffix) = pat.strip_prefix("+.") {
-                if d == suffix || d.ends_with(&format!(".{suffix}")) {
-                    return true;
-                }
-            } else if let Some(suffix) = pat.strip_prefix("*.") {
-                if let Some(prefix) = d.strip_suffix(&format!(".{suffix}")) {
-                    if !prefix.contains('.') {
-                        return true;
-                    }
-                }
-            } else if d == *pat {
-                return true;
-            }
+        let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty() {
+            return false;
         }
-        false
+        self.skip_domains
+            .iter()
+            .any(|pat| crate::dns::fakeip::wildcard_domain_match(pat, &d))
     }
 
     pub fn should_sniff_tcp_port(&self, port: u16) -> bool {
@@ -198,21 +188,45 @@ pub fn sniff_http_host(data: &[u8]) -> Option<String> {
     if !METHODS.iter().any(|m| data.starts_with(m)) {
         return None;
     }
-    let text = std::str::from_utf8(data).ok()?;
-    for line in text.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    // Scan only complete `\n`-terminated header lines prior to the empty header/body separator
+    // so binary POST bodies never break UTF-8 decoding and truncated `Host:` lines are ignored.
+    let mut pos = 0usize;
+    let mut is_first_line = true;
+    while pos < data.len() {
+        let Some(nl_rel) = data[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let raw_line = &data[pos..pos + nl_rel];
+        pos += nl_rel + 1;
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if is_first_line {
+            is_first_line = false;
+            continue;
+        }
+        if line_bytes.is_empty() {
             break;
         }
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            continue;
+        };
+        let trimmed = line.trim();
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("host") {
                 let raw = v.trim();
-                let host = if let Some(rest) = raw.strip_prefix('[') {
-                    rest.split(']').next().unwrap_or("")
-                } else {
-                    raw.split(':').next().unwrap_or("")
-                };
-                if !host.is_empty() && host.parse::<IpAddr>().is_err() {
+                // Reject bracketed IPv6 literals (e.g. `[::1]` or `[2001:db8::1]:8080`)
+                if raw.starts_with('[') {
+                    return None;
+                }
+                let host = raw
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('.');
+                if !host.is_empty()
+                    && !host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    && host.parse::<IpAddr>().is_err()
+                {
                     return Some(host.to_ascii_lowercase());
                 }
             }
@@ -225,9 +239,35 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
     if data.len() < 5 || data[0] != 0x16 || data[1] != 0x03 {
         return None;
     }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    let payload = &data[5..data.len().min(5 + rec_len)];
-    sniff_tls_handshake_sni(payload)
+    let first_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let first_end = data.len().min(5 + first_len);
+    let first_payload = &data[5..first_end];
+    if let Some(sni) = sniff_tls_handshake_sni(first_payload) {
+        return Some(sni);
+    }
+    // Reassemble ClientHello split across multiple consecutive TLS Handshake (`0x16 0x03`) records.
+    if first_end < 5 + first_len || first_end + 5 > data.len() {
+        return None;
+    }
+    const MAX_REASSEMBLE: usize = 16 * 1024;
+    let mut assembled = Vec::with_capacity(first_payload.len().min(MAX_REASSEMBLE) + 512);
+    assembled.extend_from_slice(first_payload);
+    let mut pos = first_end;
+    while pos + 5 <= data.len() && assembled.len() < MAX_REASSEMBLE {
+        if data[pos] != 0x16 || data[pos + 1] != 0x03 {
+            break;
+        }
+        let rec_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+        pos += 5;
+        let avail = (data.len() - pos).min(rec_len);
+        let take = avail.min(MAX_REASSEMBLE - assembled.len());
+        assembled.extend_from_slice(&data[pos..pos + take]);
+        pos += avail;
+        if avail < rec_len {
+            break;
+        }
+    }
+    sniff_tls_handshake_sni(&assembled)
 }
 
 pub fn sniff_tls_handshake_sni(handshake: &[u8]) -> Option<String> {
@@ -285,8 +325,9 @@ pub fn sniff_tls_handshake_sni(handshake: &[u8]) -> Option<String> {
                 }
                 if name_type == 0x00 {
                     if let Ok(s) = std::str::from_utf8(&ext_data[ep..ep + name_len]) {
-                        if !s.is_empty() && s.parse::<IpAddr>().is_err() {
-                            return Some(s.to_ascii_lowercase());
+                        let clean = s.trim().trim_end_matches('.');
+                        if !clean.is_empty() && clean.parse::<IpAddr>().is_err() {
+                            return Some(clean.to_ascii_lowercase());
                         }
                     }
                 }
@@ -448,21 +489,70 @@ pub fn sniff_quic_sni(packet: &[u8]) -> Option<String> {
         .decrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut ciphertext)
         .ok()?;
 
-    // Extract CRYPTO frames (type 0x06) and reassemble contiguous stream starting at offset 0
+    // Extract CRYPTO frames (type 0x06) and reassemble contiguous stream starting at offset 0.
+    // Decode frame types as QUIC varints, skip ACK/ACK_ECN frames, and break cleanly on trailing truncation.
     let mut fragments: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut fp = 0;
     while fp < ciphertext.len() {
-        let frame_type = ciphertext[fp];
-        fp += 1;
+        let Some((frame_type, tn)) = read_quic_varint(&ciphertext[fp..]) else {
+            break;
+        };
+        fp += tn;
         match frame_type {
             0x00 | 0x01 => continue, // PADDING / PING
+            0x02 | 0x03 => {
+                // ACK (0x02) / ACK_ECN (0x03)
+                let Some((_, n1)) = read_quic_varint(&ciphertext[fp..]) else { break };
+                fp += n1; // largest_acknowledged
+                let Some((_, n2)) = read_quic_varint(&ciphertext[fp..]) else { break };
+                fp += n2; // ack_delay
+                let Some((range_count, n3)) = read_quic_varint(&ciphertext[fp..]) else { break };
+                fp += n3; // ack_range_count
+                let Some((_, n4)) = read_quic_varint(&ciphertext[fp..]) else { break };
+                fp += n4; // first_ack_range
+                let mut ok = true;
+                for _ in 0..range_count.min(4096) {
+                    let Some((_, ng)) = read_quic_varint(&ciphertext[fp..]) else {
+                        ok = false;
+                        break;
+                    };
+                    fp += ng; // gap
+                    let Some((_, nl)) = read_quic_varint(&ciphertext[fp..]) else {
+                        ok = false;
+                        break;
+                    };
+                    fp += nl; // ack_range_length
+                }
+                if !ok {
+                    break;
+                }
+                if frame_type == 0x03 {
+                    for _ in 0..3 {
+                        let Some((_, ne)) = read_quic_varint(&ciphertext[fp..]) else {
+                            ok = false;
+                            break;
+                        };
+                        fp += ne; // ect0, ect1, ecn_ce
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
             0x06 => {
-                let (off, n1) = read_quic_varint(&ciphertext[fp..])?;
-                fp = fp.checked_add(n1)?;
-                let (len, n2) = read_quic_varint(&ciphertext[fp..])?;
-                fp = fp.checked_add(n2)?;
-                let off_usize = usize::try_from(off).ok()?;
-                let len_usize = usize::try_from(len).ok()?;
+                let Some((off, n1)) = read_quic_varint(&ciphertext[fp..]) else {
+                    break;
+                };
+                fp += n1;
+                let Some((len, n2)) = read_quic_varint(&ciphertext[fp..]) else {
+                    break;
+                };
+                fp += n2;
+                let (Ok(off_usize), Ok(len_usize)) =
+                    (usize::try_from(off), usize::try_from(len))
+                else {
+                    break;
+                };
                 let Some(end) = fp.checked_add(len_usize) else {
                     break;
                 };

@@ -210,16 +210,10 @@ impl SmartEngine {
         if let Some(m) = st.members.get_mut(tag) {
             m.url_test_latency_ms = latency_ms;
             m.has_url_test_prior = true;
-            if m.samples == 0 {
-                m.ewma_ms = latency_ms as f64;
-            }
         }
         if let Some(m) = st.udp_members.get_mut(tag) {
             m.url_test_latency_ms = latency_ms;
             m.has_url_test_prior = true;
-            if m.samples == 0 {
-                m.ewma_ms = latency_ms as f64;
-            }
         }
     }
 
@@ -238,16 +232,18 @@ impl SmartEngine {
     pub fn soft_fail_threshold_ms(&self, tag: &str) -> f64 {
         let st = self.inner.lock();
         match st.members.get(tag) {
-            Some(m) if m.ewma_ms > 0.0 => (m.ewma_ms * st.opts.soft_fail_ratio)
-                .max(m.ewma_ms + st.opts.soft_fail_floor_ms),
+            Some(m) if m.samples >= 2 && m.ewma_ms > 0.0 && m.ewma_ms.is_finite() => {
+                (m.ewma_ms * st.opts.soft_fail_ratio).max(m.ewma_ms + st.opts.soft_fail_floor_ms)
+            }
             _ => 5000.0,
         }
     }
 
     pub fn record_for(&self, target: &str, network: SmartNetwork, tag: &str, outcome: Outcome, rtt_ms: f64) {
+        let safe_rtt = if rtt_ms.is_finite() { rtt_ms.max(0.0) } else { 0.0 };
         self.inner
             .lock()
-            .record_for(target, network, tag, outcome, rtt_ms, Instant::now());
+            .record_for(target, network, tag, outcome, safe_rtt, Instant::now());
     }
 
     pub fn record_first_byte_for(
@@ -258,15 +254,20 @@ impl SmartEngine {
         success: bool,
         latency_ms: f64,
     ) {
+        let safe_lat = if latency_ms.is_finite() { latency_ms.max(0.0) } else { 0.0 };
         self.inner
             .lock()
-            .record_first_byte_for(target, network, tag, success, latency_ms, Instant::now());
+            .record_first_byte_for(target, network, tag, success, safe_lat, Instant::now());
     }
 
     pub fn remember_host_for(&self, host: &str, network: SmartNetwork, tag: &str) {
         self.inner
             .lock()
             .remember_host_for(host, network, tag, Instant::now());
+    }
+
+    pub fn forget_host_for(&self, host: &str, network: SmartNetwork, tag: &str) {
+        self.inner.lock().forget_host_for(host, network, tag);
     }
 
     pub fn select_for(&self, host: &str, network: SmartNetwork) -> Vec<Candidate> {
@@ -421,10 +422,11 @@ impl EngineInner {
     }
 
     fn remember_host_for(&mut self, host: &str, network: SmartNetwork, tag: &str, now: Instant) {
-        if host.is_empty() || tag.is_empty() {
+        let key = target_key(host, network);
+        if key.is_empty() || tag.is_empty() {
             return;
         }
-        if self.hosts.len() >= self.opts.max_hosts {
+        if !self.hosts.contains_key(&key) && self.hosts.len() >= self.opts.max_hosts {
             if let Some(oldest) = self
                 .hosts
                 .iter()
@@ -435,12 +437,22 @@ impl EngineInner {
             }
         }
         self.hosts.insert(
-            target_key(host, network),
+            key,
             HostSticky {
                 tag: tag.to_string(),
                 updated_at: now,
             },
         );
+    }
+
+    fn forget_host_for(&mut self, host: &str, network: SmartNetwork, tag: &str) {
+        let key = target_key(host, network);
+        if key.is_empty() {
+            return;
+        }
+        if self.hosts.get(&key).map(|st| st.tag.as_str()) == Some(tag) {
+            self.hosts.remove(&key);
+        }
     }
 
     fn select_for(&mut self, host: &str, network: SmartNetwork, now: Instant) -> Vec<Candidate> {
@@ -509,13 +521,13 @@ impl EngineInner {
         }
 
         rows.sort_by(|a, b| a.score.total_cmp(&b.score));
+        let orig_best = rows[0].base;
 
-        if !host.is_empty() {
+        if !key.is_empty() {
             if let Some(sticky) = self.hosts.get(&key) {
                 if now.saturating_duration_since(sticky.updated_at) <= opts.host_sticky_ttl {
-                    let best = rows[0].base;
                     if let Some(pos) = rows.iter().position(|r| r.tag == sticky.tag) {
-                        if pos > 0 && rows[pos].base <= best * 2.0 + 50.0 {
+                        if pos > 0 && rows[pos].base <= orig_best * 2.0 + 50.0 {
                             let item = rows.remove(pos);
                             rows.insert(0, item);
                         }
@@ -525,9 +537,8 @@ impl EngineInner {
         }
 
         if !self.preferred.is_empty() {
-            let best = rows[0].base;
             if let Some(pos) = rows.iter().position(|r| r.tag == self.preferred) {
-                if pos > 0 && rows[pos].base <= best * 2.0 + 50.0 {
+                if pos > 0 && rows[pos].base <= orig_best * 2.0 + 50.0 {
                     let item = rows.remove(pos);
                     rows.insert(0, item);
                 }
