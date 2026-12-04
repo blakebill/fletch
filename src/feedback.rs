@@ -7,41 +7,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CAPACITY: usize = 256;
 
-/// Privacy-preserving Fletch Smart dial feedback event (never includes destination host/IP/port or raw error text).
 #[derive(Debug, Clone, Serialize)]
 pub struct DialFeedbackEvent {
     pub sequence: u64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub group: String,
+    #[serde(skip_serializing_if = "String::is_empty")] pub group: String,
     pub proxy: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub network: String,
-    pub phase: String,
-    pub success: bool,
-    #[serde(rename = "durationMs")]
-    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "String::is_empty")] pub network: String,
+    pub phase: String, pub success: bool,
+    #[serde(rename = "durationMs")] pub duration_ms: i64,
     pub timestamp: i64,
-    #[serde(rename = "errorClass")]
-    pub error_class: String,
+    #[serde(rename = "errorClass")] pub error_class: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DialFeedbackSnapshot {
-    pub instance: String,
-    pub sequence: u64,
-    pub events: Vec<DialFeedbackEvent>,
+    pub instance: String, pub sequence: u64, pub events: Vec<DialFeedbackEvent>,
 }
 
 struct StoreInner {
-    detailed: VecDeque<DialFeedbackEvent>,
-    legacy: VecDeque<DialFeedbackEvent>,
-    sequence: u64,
-    capacity: usize,
+    detailed: VecDeque<DialFeedbackEvent>, legacy: VecDeque<DialFeedbackEvent>,
+    sequence: u64, capacity: usize,
 }
+pub struct DialFeedbackStore { instance: String, inner: RwLock<StoreInner> }
 
-pub struct DialFeedbackStore {
-    instance: String,
-    inner: RwLock<StoreInner>,
+fn push_ring<T>(ring: &mut VecDeque<T>, cap: usize, item: T) {
+    if ring.len() == cap { ring.pop_front(); }
+    ring.push_back(item);
 }
 
 impl DialFeedbackStore {
@@ -52,209 +43,80 @@ impl DialFeedbackStore {
         Self {
             instance: hex::encode(id),
             inner: RwLock::new(StoreInner {
-                detailed: VecDeque::with_capacity(cap),
-                legacy: VecDeque::with_capacity(cap),
-                sequence: 0,
-                capacity: cap,
+                detailed: VecDeque::with_capacity(cap), legacy: VecDeque::with_capacity(cap),
+                sequence: 0, capacity: cap,
             }),
         }
     }
-
     pub fn global() -> &'static Self {
         static STORE: OnceLock<DialFeedbackStore> = OnceLock::new();
-        STORE.get_or_init(|| DialFeedbackStore::new(DEFAULT_CAPACITY))
-    }
-
-    pub fn add_legacy_signal(
-        &self,
-        group: &str,
-        outbound: &str,
-        network: &str,
-        signal: &str,
-        success: bool,
-        duration: Duration,
-        error_class: &str,
-    ) {
-        self.add_internal(
-            group,
-            outbound,
-            network,
-            signal,
-            success,
-            duration,
-            duration,
-            error_class,
-            true,
-        );
+        STORE.get_or_init(|| Self::new(DEFAULT_CAPACITY))
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn add_legacy_signal(
+        &self, g: &str, out: &str, net: &str, sig: &str, ok: bool, dur: Duration, err: &str,
+    ) { self.add_internal(g, out, net, sig, ok, dur, dur, err, true); }
+    #[allow(clippy::too_many_arguments)]
     pub fn add_legacy_signal_durations(
-        &self,
-        group: &str,
-        outbound: &str,
-        network: &str,
-        signal: &str,
-        success: bool,
-        detailed_duration: Duration,
-        legacy_duration: Duration,
-        error_class: &str,
-    ) {
-        self.add_internal(
-            group,
-            outbound,
-            network,
-            signal,
-            success,
-            detailed_duration,
-            legacy_duration,
-            error_class,
-            true,
-        );
-    }
-
+        &self, g: &str, out: &str, net: &str, sig: &str, ok: bool, det: Duration, leg: Duration, err: &str,
+    ) { self.add_internal(g, out, net, sig, ok, det, leg, err, true); }
+    #[allow(clippy::too_many_arguments)]
     pub fn add_supplemental_signal(
-        &self,
-        group: &str,
-        outbound: &str,
-        network: &str,
-        signal: &str,
-        success: bool,
-        duration: Duration,
-        error_class: &str,
-    ) {
-        self.add_internal(
-            group,
-            outbound,
-            network,
-            signal,
-            success,
-            duration,
-            duration,
-            error_class,
-            false,
-        );
-    }
+        &self, g: &str, out: &str, net: &str, sig: &str, ok: bool, dur: Duration, err: &str,
+    ) { self.add_internal(g, out, net, sig, ok, dur, dur, err, false); }
 
     #[allow(clippy::too_many_arguments)]
     fn add_internal(
-        &self,
-        group: &str,
-        outbound: &str,
-        network: &str,
-        signal: &str,
-        success: bool,
-        detailed_duration: Duration,
-        legacy_duration: Duration,
-        error_class: &str,
-        legacy: bool,
+        &self, group: &str, outbound: &str, network: &str, signal: &str, success: bool,
+        detailed_dur: Duration, legacy_dur: Duration, error_class: &str, legacy: bool,
     ) {
-        if outbound.is_empty() {
-            return;
-        }
-        let norm_sig = normalize_signal(signal, network).to_string();
-        let norm_err = normalize_error_class(success, error_class).to_string();
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-
+        if outbound.is_empty() { return; }
+        let phase = match signal {
+            "tcp" | "udp" | "handshake" | "first-byte" => signal,
+            _ if network.eq_ignore_ascii_case("udp") => "udp",
+            _ => "tcp",
+        };
+        let err_cls = match (success, error_class) {
+            (true, _) => "",
+            (false, c @ ("canceled" | "network" | "soft-fail" | "timeout")) => c,
+            _ => "unknown",
+        };
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
         let mut st = self.inner.write();
         st.sequence += 1;
-        let seq = st.sequence;
-
-        let detailed_ev = DialFeedbackEvent {
-            sequence: seq,
-            group: group.to_string(),
-            proxy: outbound.to_string(),
-            network: network.to_string(),
-            phase: norm_sig,
-            success,
-            duration_ms: duration_millis(detailed_duration),
-            timestamp: ts,
-            error_class: norm_err,
+        let cap = st.capacity;
+        let ev = DialFeedbackEvent {
+            sequence: st.sequence, group: group.into(), proxy: outbound.into(), network: network.into(),
+            phase: phase.into(), success, duration_ms: duration_millis(detailed_dur),
+            timestamp: ts, error_class: err_cls.into(),
         };
-        if st.detailed.len() == st.capacity {
-            st.detailed.pop_front();
-        }
-        st.detailed.push_back(detailed_ev.clone());
-
         if legacy {
-            let mut leg_ev = detailed_ev;
-            leg_ev.duration_ms = duration_millis(legacy_duration);
-            if st.legacy.len() == st.capacity {
-                st.legacy.pop_front();
-            }
-            st.legacy.push_back(leg_ev);
-        }
+            let mut leg = ev.clone();
+            leg.duration_ms = duration_millis(legacy_dur);
+            push_ring(&mut st.detailed, cap, ev);
+            push_ring(&mut st.legacy, cap, leg);
+        } else { push_ring(&mut st.detailed, cap, ev); }
     }
 
     pub fn snapshot_since(&self, since: u64, detailed: bool) -> DialFeedbackSnapshot {
         let st = self.inner.read();
-        if since >= st.sequence {
-            return DialFeedbackSnapshot {
-                instance: self.instance.clone(),
-                sequence: st.sequence,
-                events: Vec::new(),
-            };
-        }
-        let ring = if detailed { &st.detailed } else { &st.legacy };
-        let events = ring
-            .iter()
-            .filter(|e| e.sequence > since)
-            .cloned()
-            .collect();
-        DialFeedbackSnapshot {
-            instance: self.instance.clone(),
-            sequence: st.sequence,
-            events,
-        }
+        let events = if since >= st.sequence { Vec::new() } else {
+            let ring = if detailed { &st.detailed } else { &st.legacy };
+            ring.iter().filter(|e| e.sequence > since).cloned().collect()
+        };
+        DialFeedbackSnapshot { instance: self.instance.clone(), sequence: st.sequence, events }
     }
 }
 
 fn duration_millis(d: Duration) -> i64 {
-    if d.is_zero() {
-        return 0;
-    }
-    let ms = ((d.as_micros() + 500) / 1000) as i64;
-    ms.max(1)
-}
-
-fn normalize_signal<'a>(signal: &'a str, network: &str) -> &'a str {
-    match signal {
-        "tcp" | "udp" | "handshake" | "first-byte" => signal,
-        _ => {
-            if network.eq_ignore_ascii_case("udp") {
-                "udp"
-            } else {
-                "tcp"
-            }
-        }
-    }
-}
-
-fn normalize_error_class(success: bool, error_class: &str) -> &'static str {
-    if success {
-        return "";
-    }
-    match error_class {
-        "canceled" => "canceled",
-        "network" => "network",
-        "soft-fail" => "soft-fail",
-        "timeout" => "timeout",
-        _ => "unknown",
-    }
+    if d.is_zero() { 0 } else { (((d.as_micros() + 500) / 1000) as i64).max(1) }
 }
 
 pub fn classify_error(err: &anyhow::Error) -> &'static str {
     let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("timeout") || msg.contains("timed out") || msg.contains("deadline") {
-        "timeout"
-    } else if msg.contains("cancel") {
-        "canceled"
-    } else {
-        "network"
-    }
+    if msg.contains("timeout") || msg.contains("timed out") || msg.contains("deadline") { "timeout" }
+    else if msg.contains("cancel") { "canceled" } else { "network" }
 }
 
 pub fn classify_io_error(err: &std::io::Error) -> &'static str {

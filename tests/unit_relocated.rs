@@ -1,0 +1,761 @@
+use anyhow::bail;
+use async_trait::async_trait;
+use bytes::Bytes;
+use fletch::common::stream::BoxedStream;
+use fletch::common::{Metadata, Network, TargetAddr};
+use fletch::config::{DnsConfig, ProxyConfig, RawConfig, StringOrVec, TunConfig};
+use fletch::dns::resolver::{in_dns_detour, DnsDetourDialer};
+use fletch::dns::DnsResolver;
+use fletch::geodata::GeoDatabase;
+use fletch::inbound::tun::stack::{
+    build_icmp_port_unreachable_packet, build_udp_ip_packet, internet_checksum, run_tun_stack,
+};
+use fletch::proxy::outbound::anytls::AnyTlsOutbound;
+use fletch::proxy::{OutboundHandler, PacketRelay};
+use fletch::transport::tls::{build_rustls_client_config, TlsOptions};
+use fletch::tunnel::Tunnel;
+use hickory_proto::op::{Message, MessageType, OpCode};
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{RData, Record};
+use http::header::CONTENT_TYPE;
+use http::Request;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+// =========================================================================
+// Relocated DNS Resolver Unit Tests (4 tests)
+// =========================================================================
+
+fn make_a_response(req_bytes: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let req = Message::from_vec(req_bytes).expect("valid dns query");
+    let q = req.queries()[0].clone();
+    let mut resp = Message::new();
+    resp.set_id(req.id());
+    resp.set_message_type(MessageType::Response);
+    resp.set_op_code(OpCode::Query);
+    resp.set_recursion_desired(true);
+    resp.set_recursion_available(true);
+    resp.add_query(q.clone());
+    resp.add_answer(Record::from_rdata(q.name().clone(), ttl, RData::A(A(ip))));
+    resp.to_vec().expect("encode dns response")
+}
+
+async fn spawn_udp_dns_server(
+    ip: Ipv4Addr,
+    delay: Duration,
+    hits: Arc<AtomicUsize>,
+) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let req = buf[..n].to_vec();
+            hits.fetch_add(1, Ordering::SeqCst);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let resp = make_a_response(&req, ip, 60);
+            let _ = sock.send_to(&resp, peer).await;
+        }
+    });
+    addr
+}
+
+async fn spawn_tcp_dns_server(
+    ip: Ipv4Addr,
+    delay: Duration,
+    hits: Arc<AtomicUsize>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits_c = hits.clone();
+            tokio::spawn(async move {
+                if let Ok(len) = stream.read_u16().await {
+                    let mut req = vec![0u8; len as usize];
+                    if stream.read_exact(&mut req).await.is_ok() {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let resp = make_a_response(&req, ip, 60);
+                        let mut framed = Vec::with_capacity(2 + resp.len());
+                        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&resp);
+                        let _ = stream.write_all(&framed).await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        let mut drain = [0u8; 8];
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            stream.read(&mut drain),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn make_test_resolver(
+    cfg: &DnsConfig,
+    doh_tls_override: Option<Arc<rustls::ClientConfig>>,
+) -> Arc<DnsResolver> {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    DnsResolver::new_with_doh_tls(cfg, &HashMap::new(), geo, false, doh_tls_override)
+}
+
+struct MockRespectRulesDialer {
+    tcp_target: SocketAddr,
+    detour_calls: AtomicUsize,
+    resolver_weak: RwLock<Weak<DnsResolver>>,
+    trigger_nested_resolve: bool,
+}
+
+#[async_trait]
+impl DnsDetourDialer for MockRespectRulesDialer {
+    fn resolve_dns_detour(&self, _network: Network, host: &str, port: u16) -> Option<String> {
+        if host == "1.1.1.1" || port == 1 {
+            Some("PROXY".to_string())
+        } else {
+            None
+        }
+    }
+
+    async fn dial_dns_tcp(
+        &self,
+        _proxy_name: &str,
+        _host: &str,
+        _port: u16,
+    ) -> anyhow::Result<BoxedStream> {
+        self.detour_calls.fetch_add(1, Ordering::SeqCst);
+        if self.trigger_nested_resolve {
+            assert!(
+                in_dns_detour(),
+                "detour dial must execute inside IN_DNS_DETOUR guard"
+            );
+            let res_opt = self.resolver_weak.read().upgrade();
+            if let Some(res) = res_opt {
+                // Nested query on 1.1.1.1/port 1 must NOT re-enter dial_dns_tcp because IN_DNS_DETOUR is active.
+                let _ = res.exchange_wire_for_test("tcp://127.0.0.1:1", "nested.example").await;
+            }
+        }
+        let stream = TcpStream::connect(self.tcp_target).await?;
+        Ok(Box::new(stream))
+    }
+
+    async fn dial_dns_udp(
+        &self,
+        _proxy_name: &str,
+        _host: &str,
+        _port: u16,
+    ) -> anyhow::Result<Arc<dyn PacketRelay>> {
+        bail!("use tcp fallback in mock")
+    }
+}
+
+#[tokio::test]
+async fn respect_rules_routes_via_detour_and_prevents_recursion() {
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(len) = stream.read_u16().await {
+                    let mut req = vec![0u8; len as usize];
+                    if stream.read_exact(&mut req).await.is_ok() {
+                        let resp = make_a_response(&req, Ipv4Addr::new(93, 184, 216, 34), 60);
+                        let mut framed = Vec::with_capacity(2 + resp.len());
+                        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&resp);
+                        let _ = stream.write_all(&framed).await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        let mut drain = [0u8; 8];
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            stream.read(&mut drain),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let direct_udp = spawn_udp_dns_server(
+        Ipv4Addr::new(114, 114, 114, 114),
+        Duration::ZERO,
+        direct_hits.clone(),
+    )
+    .await;
+
+    let mut cfg = DnsConfig::default();
+    cfg.enable = true;
+    cfg.respect_rules = true;
+    cfg.nameserver = vec![format!("udp://{direct_udp}")];
+    cfg.nameserver_policy.insert(
+        "overseas.example".to_string(),
+        StringOrVec::One("tcp://1.1.1.1:53".to_string()),
+    );
+    let resolver = make_test_resolver(&cfg, None);
+    let dialer = Arc::new(MockRespectRulesDialer {
+        tcp_target: tcp_addr,
+        detour_calls: AtomicUsize::new(0),
+        resolver_weak: RwLock::new(Arc::downgrade(&resolver)),
+        trigger_nested_resolve: true,
+    });
+    resolver.set_detour_dialer(Arc::downgrade(&dialer) as Weak<dyn DnsDetourDialer>);
+
+    let overseas_ips = resolver.resolve("overseas.example").await.unwrap();
+    assert_eq!(overseas_ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert_eq!(dialer.detour_calls.load(Ordering::SeqCst), 1);
+
+    let direct_ips = resolver.resolve("local.example").await.unwrap();
+    assert_eq!(direct_ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    assert_eq!(dialer.detour_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let fast_hits = Arc::new(AtomicUsize::new(0));
+    let slow_addr =
+        spawn_tcp_dns_server(Ipv4Addr::new(1, 2, 3, 4), Duration::from_secs(3), slow_hits).await;
+    let fast_addr = spawn_tcp_dns_server(
+        Ipv4Addr::new(93, 184, 216, 34),
+        Duration::from_millis(10),
+        fast_hits,
+    )
+    .await;
+
+    let mut cfg = DnsConfig::default();
+    cfg.enable = true;
+    cfg.nameserver = vec![format!("tcp://{slow_addr}"), format!("tcp://{fast_addr}")];
+    let resolver = make_test_resolver(&cfg, None);
+
+    let t1 = Instant::now();
+    let ips1 = resolver.resolve("race-first.example").await.unwrap();
+    let d1 = t1.elapsed();
+    assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert!(d1 < Duration::from_millis(900), "first staggered race took {d1:?}");
+
+    let t2 = Instant::now();
+    let ips2 = resolver.resolve("race-second.example").await.unwrap();
+    let d2 = t2.elapsed();
+    assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert!(d2 < Duration::from_millis(160), "promoted fast backup took {d2:?}");
+}
+
+#[tokio::test]
+async fn singleflight_deduplicates_concurrent_queries() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let udp_addr =
+        spawn_udp_dns_server(Ipv4Addr::new(203, 0, 113, 7), Duration::from_millis(50), hits.clone())
+            .await;
+
+    let mut cfg = DnsConfig::default();
+    cfg.enable = true;
+    cfg.nameserver = vec![format!("udp://{udp_addr}")];
+    let resolver = make_test_resolver(&cfg, None);
+
+    let futs = (0..8).map(|_| resolver.resolve("coalesce.example"));
+    let results = futures_util::future::join_all(futs).await;
+    for r in results {
+        assert_eq!(r.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "8 concurrent lookups must coalesce into 1 upstream query"
+    );
+}
+
+#[tokio::test]
+async fn doh_h2_connection_reused_across_queries() {
+    fletch::init_crypto_provider();
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+
+    let mut server_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+
+    let client_tls = build_rustls_client_config(&TlsOptions {
+        sni: String::new(),
+        alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+        skip_cert_verify: true,
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_clone = accept_count.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            accept_clone.fetch_add(1, Ordering::SeqCst);
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acc.accept(tcp).await {
+                    let io = TokioIo::new(tls);
+                    let svc = hyper::service::service_fn(
+                        |req: Request<hyper::body::Incoming>| async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let resp_wire =
+                                make_a_response(&body, Ipv4Addr::new(198, 51, 100, 42), 60);
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(CONTENT_TYPE, "application/dns-message")
+                                    .body(Full::new(Bytes::from(resp_wire)))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    let mut cfg = DnsConfig::default();
+    cfg.enable = true;
+    cfg.nameserver = vec![format!("https://127.0.0.1:{}/dns-query", addr.port())];
+    let resolver = make_test_resolver(&cfg, Some(client_tls));
+
+    for i in 0..4 {
+        let ips = resolver.resolve(&format!("h2-reuse-{i}.example")).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
+    }
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "4 sequential DoH queries should reuse a single TLS + HTTP/2 connection"
+    );
+}
+
+// =========================================================================
+// Relocated AnyTLS Session-Liveness Unit Tests (3 tests)
+// =========================================================================
+
+const CMD_SYN: u8 = 1;
+const CMD_PSH: u8 = 2;
+const CMD_FIN: u8 = 3;
+const CMD_SYNACK: u8 = 7;
+const CMD_HEART_REQUEST: u8 = 8;
+const CMD_HEART_RESPONSE: u8 = 9;
+
+fn encode_anytls_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + payload.len());
+    out.push(cmd);
+    out.extend_from_slice(&sid.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn make_self_signed_acceptor() -> TlsAcceptor {
+    fletch::init_crypto_provider();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let srv_cfg = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+                ),
+            )
+            .unwrap(),
+    );
+    TlsAcceptor::from(srv_cfg)
+}
+
+fn make_anytls_test_outbound(
+    port: u16,
+    idle_timeout_ms: u64,
+    reused_timeout: Duration,
+    fresh_timeout: Duration,
+) -> Arc<AnyTlsOutbound> {
+    let dir = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(dir.path()));
+    let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
+    let cfg: ProxyConfig = serde_yaml::from_str(&format!(
+        "name: test-anytls\ntype: anytls\nserver: 127.0.0.1\nport: {port}\npassword: pw\nsni: localhost\nskip-cert-verify: true"
+    ))
+    .unwrap();
+    AnyTlsOutbound::with_timeouts_for_test(
+        &cfg,
+        dns,
+        idle_timeout_ms,
+        reused_timeout,
+        fresh_timeout,
+    )
+    .unwrap()
+}
+
+async fn spawn_mock_anytls_server(
+    stall_second_stream_on_first_session: bool,
+    send_synack: bool,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let acceptor = make_self_signed_acceptor();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_c = accepted.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let sess_idx = accepted_c.fetch_add(1, Ordering::AcqRel);
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let mut pw = [0u8; 32];
+                if tls.read_exact(&mut pw).await.is_err() {
+                    return;
+                }
+                let Ok(pad_len) = tls.read_u16().await else {
+                    return;
+                };
+                let mut pad = vec![0u8; pad_len as usize];
+                if tls.read_exact(&mut pad).await.is_err() {
+                    return;
+                }
+
+                let mut seen_addr: HashMap<u32, bool> = HashMap::new();
+                let mut stream_opens = 0usize;
+                let mut hdr = [0u8; 7];
+                while tls.read_exact(&mut hdr).await.is_ok() {
+                    let cmd = hdr[0];
+                    let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                    let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                    let mut payload = vec![0u8; len];
+                    if len > 0 && tls.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    match cmd {
+                        CMD_SYN => {
+                            stream_opens += 1;
+                            seen_addr.insert(sid, false);
+                            if stall_second_stream_on_first_session
+                                && sess_idx == 0
+                                && stream_opens >= 2
+                            {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                break;
+                            }
+                            if send_synack {
+                                let frame = encode_anytls_frame(CMD_SYNACK, sid, &[]);
+                                if tls.write_all(&frame).await.is_err()
+                                    || tls.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        CMD_PSH => {
+                            let got = seen_addr.entry(sid).or_insert(false);
+                            if !*got {
+                                *got = true;
+                            } else {
+                                let frame = encode_anytls_frame(CMD_PSH, sid, &payload);
+                                if tls.write_all(&frame).await.is_err()
+                                    || tls.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        CMD_FIN => {
+                            seen_addr.remove(&sid);
+                        }
+                        CMD_HEART_REQUEST => {
+                            let frame = encode_anytls_frame(CMD_HEART_RESPONSE, sid, &[]);
+                            if tls.write_all(&frame).await.is_err() || tls.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, accepted)
+}
+
+#[tokio::test]
+async fn concurrent_streams_open_separate_sessions_beyond_eight() {
+    let (addr, accepted) = spawn_mock_anytls_server(false, true).await;
+    let ob = make_anytls_test_outbound(
+        addr.port(),
+        30_000,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    );
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Domain("i.ytimg.com".to_string(), 443),
+    );
+
+    let mut streams = Vec::new();
+    for i in 0..10u8 {
+        let mut dialed = ob.dial_tcp(&meta).await.unwrap();
+        assert!(
+            dialed.needs_handshake_on_first_write,
+            "AnyTLS dial_tcp must defer Smart success until first response byte"
+        );
+        let msg = [b'a' + i; 4];
+        dialed.stream.write_all(&msg).await.unwrap();
+        dialed.stream.flush().await.unwrap();
+        let mut resp = [0u8; 4];
+        dialed.stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, msg);
+        streams.push(dialed);
+    }
+
+    assert_eq!(
+        accepted.load(Ordering::Acquire),
+        10,
+        "10 concurrent active streams must allocate 10 dedicated TLS sessions (no 8-session HoL cap)"
+    );
+    drop(streams);
+}
+
+#[tokio::test]
+async fn expired_idle_session_is_pruned_before_reuse() {
+    let (addr, accepted) = spawn_mock_anytls_server(false, false).await;
+    let ob = make_anytls_test_outbound(
+        addr.port(),
+        80,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    );
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Domain("i.ytimg.com".to_string(), 443),
+    );
+
+    {
+        let mut d1 = ob.dial_tcp(&meta).await.unwrap();
+        d1.stream.write_all(b"one").await.unwrap();
+        let mut r = [0u8; 3];
+        d1.stream.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"one");
+    }
+    assert_eq!(accepted.load(Ordering::Acquire), 1);
+
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    {
+        let mut d2 = ob.dial_tcp(&meta).await.unwrap();
+        d2.stream.write_all(b"two").await.unwrap();
+        let mut r = [0u8; 3];
+        d2.stream.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"two");
+    }
+    assert_eq!(
+        accepted.load(Ordering::Acquire),
+        2,
+        "expired idle session must be pruned before reuse and replaced with a fresh session"
+    );
+}
+
+#[tokio::test]
+async fn stalled_reused_session_times_out_evicts_and_recovers() {
+    let (addr, accepted) = spawn_mock_anytls_server(true, true).await;
+    let ob = make_anytls_test_outbound(
+        addr.port(),
+        30_000,
+        Duration::from_millis(180),
+        Duration::from_secs(5),
+    );
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Domain("i.ytimg.com".to_string(), 443),
+    );
+
+    {
+        let mut d1 = ob.dial_tcp(&meta).await.unwrap();
+        d1.stream.write_all(b"ok1").await.unwrap();
+        let mut r = [0u8; 3];
+        d1.stream.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"ok1");
+    }
+    assert_eq!(accepted.load(Ordering::Acquire), 1);
+
+    {
+        let mut d2 = ob.dial_tcp(&meta).await.unwrap();
+        d2.stream.write_all(b"bad").await.unwrap();
+        let mut r = [0u8; 3];
+        let err = d2.stream.read_exact(&mut r).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "stalled reused session must return TimedOut instead of hanging forever"
+        );
+    }
+
+    {
+        let mut d3 = ob.dial_tcp(&meta).await.unwrap();
+        d3.stream.write_all(b"ok3").await.unwrap();
+        let mut r = [0u8; 3];
+        d3.stream.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"ok3");
+    }
+    assert_eq!(
+        accepted.load(Ordering::Acquire),
+        2,
+        "dead session must be evicted so next dial opens a fresh session"
+    );
+}
+
+// =========================================================================
+// Relocated TUN Stack Unit Tests (2 tests)
+// =========================================================================
+
+#[test]
+fn icmp_port_unreachable_ipv4_and_ipv6_have_valid_headers_and_checksums() {
+    let v4_udp = build_udp_ip_packet(
+        "198.18.0.1:54321".parse().unwrap(),
+        "1.1.1.1:443".parse().unwrap(),
+        b"quic-initial-payload",
+    )
+    .unwrap();
+    let icmp4 = build_icmp_port_unreachable_packet(&v4_udp).unwrap();
+    assert_eq!(icmp4[0] >> 4, 4);
+    assert_eq!(icmp4[9], 1);
+    assert_eq!(&icmp4[12..16], &[1, 1, 1, 1]);
+    assert_eq!(&icmp4[16..20], &[198, 18, 0, 1]);
+    assert_eq!(internet_checksum(0, &icmp4[0..20]), 0);
+    assert_eq!(icmp4[20], 3);
+    assert_eq!(icmp4[21], 3);
+    assert_eq!(internet_checksum(0, &icmp4[20..]), 0);
+    assert_eq!(&icmp4[28..], v4_udp.as_slice());
+    assert!(build_icmp_port_unreachable_packet(&icmp4).is_none());
+
+    let v6_udp = build_udp_ip_packet(
+        "[fdfe:dcba:9876::1]:54321".parse().unwrap(),
+        "[2606:4700:4700::1111]:443".parse().unwrap(),
+        b"quic-v6-initial",
+    )
+    .unwrap();
+    let icmp6 = build_icmp_port_unreachable_packet(&v6_udp).unwrap();
+    assert_eq!(icmp6[0] >> 4, 6);
+    assert_eq!(icmp6[6], 58);
+    assert_eq!(icmp6[40], 1);
+    assert_eq!(icmp6[41], 4);
+    assert_eq!(&icmp6[48..], v6_udp.as_slice());
+    let icmp_len = u16::from_be_bytes([icmp6[4], icmp6[5]]) as u32;
+    let mut pseudo = 0u32;
+    for c in icmp6[8..24].chunks_exact(2) {
+        pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    for c in icmp6[24..40].chunks_exact(2) {
+        pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    pseudo += icmp_len + 58;
+    assert_eq!(internet_checksum(pseudo, &icmp6[40..]), 0);
+    assert!(build_icmp_port_unreachable_packet(&icmp6).is_none());
+}
+
+#[tokio::test]
+async fn tun_stack_udp_reject_sends_icmp_and_reject_drop_stays_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = RawConfig::default();
+    cfg.rules = vec![
+        "DST-PORT,443,REJECT".to_string(),
+        "DST-PORT,444,REJECT-DROP".to_string(),
+        "MATCH,DIRECT".to_string(),
+    ];
+    let tun_cfg = TunConfig::default();
+    let tunnel = Tunnel::from_config(cfg, dir.path()).unwrap();
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(32);
+    let shutdown = CancellationToken::new();
+
+    let stack_task = tokio::spawn(run_tun_stack(
+        tun_cfg,
+        tunnel,
+        in_rx,
+        out_tx,
+        shutdown.clone(),
+    ));
+
+    let quic_pkt = build_udp_ip_packet(
+        "198.18.0.1:50001".parse().unwrap(),
+        "1.1.1.1:443".parse().unwrap(),
+        b"quic-init",
+    )
+    .unwrap();
+    in_tx.send(quic_pkt).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .expect("expected ICMP Port Unreachable within 2s")
+        .expect("outbound channel closed");
+    assert_eq!(reply[0] >> 4, 4);
+    assert_eq!(reply[9], 1);
+    assert_eq!(reply[20], 3);
+    assert_eq!(reply[21], 3);
+    assert_eq!(&reply[12..16], &[1, 1, 1, 1]);
+    assert_eq!(&reply[16..20], &[198, 18, 0, 1]);
+
+    let drop_pkt = build_udp_ip_packet(
+        "198.18.0.1:50002".parse().unwrap(),
+        "1.1.1.1:444".parse().unwrap(),
+        b"drop-init",
+    )
+    .unwrap();
+    in_tx.send(drop_pkt).await.unwrap();
+    let silent = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await;
+    assert!(
+        silent.is_err(),
+        "REJECT-DROP must not inject ICMP Port Unreachable"
+    );
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stack_task).await;
+}

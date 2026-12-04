@@ -2684,3 +2684,531 @@ fn audit_regressions_tun_dns_hijack_packet_validation_and_sniffer() {
         Some("real.example.com")
     );
 }
+
+#[tokio::test]
+async fn outbound_tcp_keepalive_applied_to_os_socket() {
+    use fletch::common::stream::{set_tcp_keepalive_config, tcp_keepalive_config};
+    use fletch::dns::dial_physical_tcp;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut b = [0u8; 8];
+            for _ in 0..2 {
+                if let Ok(n) = s.read(&mut b).await {
+                    if n == 0 { break; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            }
+        }
+        if let Ok((s2, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(s2);
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml("mixed-port: 0\nlog-level: silent\nkeep-alive-idle: 15\nkeep-alive-interval: 15\n").unwrap();
+    let _tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    assert_eq!(tcp_keepalive_config(), (15, 15));
+
+    let mut s_on = dial_physical_tcp(addr, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(
+        socket2::SockRef::from(&s_on).keepalive().unwrap(),
+        true,
+        "outbound TcpStream must have OS SO_KEEPALIVE enabled when keep-alive-idle > 0"
+    );
+    // Confirm delayed async WouldBlock -> wakeup roundtrips work cleanly on Windows after SIO_KEEPALIVE_VALS
+    for msg in [b"ka-ping1", b"ka-ping2"] {
+        s_on.write_all(msg).await.unwrap();
+        let mut r = [0u8; 8];
+        tokio::time::timeout(Duration::from_secs(1), s_on.read_exact(&mut r))
+            .await.expect("outbound keep-alive socket must wake on delayed reply").unwrap();
+        assert_eq!(&r, msg);
+    }
+    drop(s_on);
+
+    set_tcp_keepalive_config(0, 0);
+    let s_off = dial_physical_tcp(addr, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(
+        socket2::SockRef::from(&s_off).keepalive().unwrap(),
+        false,
+        "outbound TcpStream must disable SO_KEEPALIVE when keep-alive-idle == 0"
+    );
+    drop(s_off);
+
+    set_tcp_keepalive_config(15, 15);
+    let _ = accept_task.await;
+}
+
+#[tokio::test]
+async fn l4_only_half_close_io_rst_cancel_and_ai_long_think_preservation() {
+    use fletch::common::stream::DEFAULT_HALF_CLOSE_IDLE_TIMEOUT;
+    use fletch::hub::start_controller;
+    use fletch::inbound::mixed::start_mixed_listener;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    init_crypto_provider();
+    assert_eq!(DEFAULT_HALF_CLOSE_IDLE_TIMEOUT, Duration::from_secs(8));
+
+    // Custom outbound stream for Mode 2: replies once, then raises a real L4 IO ConnectionReset.
+    struct ResetAfterFirstReplyStream(tokio::io::DuplexStream);
+    impl AsyncRead for ResetAfterFirstReplyStream {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            match Pin::new(&mut self.0).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "simulated outbound L4 TCP RST",
+                    )))
+                }
+                other => other,
+            }
+        }
+    }
+    impl AsyncWrite for ResetAfterFirstReplyStream {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    // Scripted mock proxy outbound keyed by dst_ip last octet
+    struct ScriptedL4Outbound;
+    #[async_trait::async_trait]
+    impl fletch::proxy::OutboundHandler for ScriptedL4Outbound {
+        fn name(&self) -> &str { "mock-proxy" }
+        fn proto_type(&self) -> &str { "Trojan" }
+        fn support_udp(&self) -> bool { false }
+        async fn dial_tcp(&self, meta: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
+            let (relay_side, mut peer) = tokio::io::duplex(64 * 1024);
+            let mode = match meta.dst_ip {
+                Some(IpAddr::V4(v4)) => v4.octets()[3],
+                _ => 0,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8 * 1024];
+                match mode {
+                    // 1: Real remote EOF (read == 0) while draining client HTTP/2 PINGs
+                    1 => {
+                        if peer.read(&mut buf).await.unwrap_or(0) > 0 {
+                            let _ = peer.write_all(b"H2-RESP").await;
+                            let _ = peer.flush().await;
+                            let _ = peer.shutdown().await;
+                            while let Ok(k) = peer.read(&mut buf).await {
+                                if k == 0 { break; }
+                            }
+                        }
+                    }
+                    // 2: Writes partial reply then drops peer -> ResetAfterFirstReplyStream emits L4 ConnectionReset
+                    2 => {
+                        if peer.read(&mut buf).await.unwrap_or(0) > 0 {
+                            let _ = peer.write_all(b"PARTIAL").await;
+                            let _ = peer.flush().await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                    // 3: AI assistant (:443) long silent pause + long silent thinking (> 2x half-close timeout)
+                    3 => {
+                        if peer.read(&mut buf).await.unwrap_or(0) > 0 {
+                            let _ = peer.write_all(b"H2-ACK").await;
+                            let _ = peer.flush().await;
+                            if peer.read(&mut buf).await.unwrap_or(0) > 0 {
+                                tokio::time::sleep(Duration::from_millis(380)).await;
+                                let _ = peer.write_all(b"AGY-FIRST-BYTE-OK").await;
+                                let _ = peer.flush().await;
+                                let _ = peer.shutdown().await;
+                                while let Ok(k) = peer.read(&mut buf).await {
+                                    if k == 0 { break; }
+                                }
+                            }
+                        }
+                    }
+                    // 4: Hold open cleanly for DELETE /connections/{id}
+                    4 => {
+                        if peer.read(&mut buf).await.unwrap_or(0) > 0 {
+                            let _ = peer.write_all(b"OK-HOLD").await;
+                            let _ = peer.flush().await;
+                            while let Ok(k) = peer.read(&mut buf).await {
+                                if k == 0 { break; }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            let stream: fletch::common::stream::BoxedStream = if mode == 2 {
+                Box::new(ResetAfterFirstReplyStream(relay_side))
+            } else {
+                Box::new(relay_side)
+            };
+            Ok(fletch::proxy::DialedTcp::simple(stream, "mock-proxy"))
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
+            anyhow::bail!("no udp")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+tun:
+  enable: true
+  device: Fletch TUN
+  mtu: 1500
+rules:
+  - MATCH,mock-proxy
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg.clone(), tmp.path()).unwrap();
+    tunnel.proxies.write().insert("mock-proxy".to_string(), Arc::new(ScriptedL4Outbound));
+    tunnel.set_half_close_timeout(Duration::from_millis(160));
+
+    let shutdown = CancellationToken::new();
+    let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(512);
+    tokio::spawn(run_tun_stack(cfg.tun.clone(), tunnel.clone(), to_stack_rx, from_stack_tx, shutdown.clone()));
+
+    let mixed_addr = start_mixed_listener("127.0.0.1:0".parse().unwrap(), tunnel.clone(), shutdown.clone()).await.unwrap();
+    let ctrl_addr = start_controller("127.0.0.1:0", String::new(), None, tunnel.clone(), None, shutdown.clone()).await.unwrap();
+
+    let mut cli_dev = MockTunDevice::new(1500);
+    let t0 = Instant::now();
+    let now_fn = || SmolInstant::from_millis(t0.elapsed().as_millis() as i64);
+    let mut cli_iface = Interface::new(SmolConfig::new(HardwareAddress::Ip), &mut cli_dev, now_fn());
+    cli_iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 0)); });
+    let _ = cli_iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1));
+    let mut cli_sockets = SocketSet::new(Vec::new());
+
+    fn tcp_flags_of(pkt: &[u8]) -> Option<u8> {
+        if pkt.len() < 20 || (pkt[0] >> 4) != 4 || pkt[9] != 6 { return None; }
+        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+        (pkt.len() >= ihl + 14).then(|| pkt[ihl + 13])
+    }
+
+    async fn pump_client_once(
+        iface: &mut Interface, dev: &mut MockTunDevice, sockets: &mut SocketSet<'_>,
+        to_stack: &mpsc::Sender<Vec<u8>>, from_stack: &mut mpsc::Receiver<Vec<u8>>,
+        now: SmolInstant, saw_rst: &mut bool, saw_fin: &mut bool,
+    ) {
+        let _ = iface.poll(now, dev, sockets);
+        while let Some(pkt) = dev.tx.pop_front() { to_stack.send(pkt).await.unwrap(); }
+        if let Ok(Some(in_pkt)) = tokio::time::timeout(Duration::from_millis(10), from_stack.recv()).await {
+            if let Some(f) = tcp_flags_of(&in_pkt) {
+                if (f & 0x04) != 0 { *saw_rst = true; }
+                if (f & 0x01) != 0 { *saw_fin = true; }
+            }
+            dev.rx.push_back(in_pkt);
+            while let Ok(more) = from_stack.try_recv() {
+                if let Some(f) = tcp_flags_of(&more) {
+                    if (f & 0x04) != 0 { *saw_rst = true; }
+                    if (f & 0x01) != 0 { *saw_fin = true; }
+                }
+                dev.rx.push_back(more);
+            }
+            let _ = iface.poll(now, dev, sockets);
+            while let Some(pkt) = dev.tx.pop_front() { to_stack.send(pkt).await.unwrap(); }
+        }
+    }
+
+    // A) TUN smoltcp: Real remote EOF (read == 0) + client CLOSE_WAIT PINGs -> bounded half-close timeout + RST
+    {
+        let h = cli_sockets.add(TcpSocket::new(TcpSocketBuffer::new(vec![0u8; 16384]), TcpSocketBuffer::new(vec![0u8; 16384])));
+        cli_sockets.get_mut::<TcpSocket>(h).connect(cli_iface.context(), IpEndpoint::new(IpAddress::v4(10, 250, 0, 1), 443), 43001).unwrap();
+        let (mut sent, mut got, mut saw_rst, mut saw_fin) = (false, Vec::new(), false, false);
+        let (mut last_ping, mut eof_at) = (Instant::now(), None);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
+            let s = cli_sockets.get_mut::<TcpSocket>(h);
+            if !sent && s.can_send() { s.send_slice(b"H2-REQ").unwrap(); sent = true; }
+            if s.can_recv() { let _ = s.recv(|d| { got.extend_from_slice(d); (d.len(), ()) }); }
+            if sent && !s.may_recv() && eof_at.is_none() { eof_at = Some(Instant::now()); last_ping = Instant::now(); }
+            if eof_at.is_some() && s.can_send() && last_ping.elapsed() >= Duration::from_millis(45) {
+                let _ = s.send_slice(b"H2-PING01");
+                last_ping = Instant::now();
+            }
+            if s.state() == TcpState::Closed && saw_rst { break; }
+        }
+        assert_eq!(got.as_slice(), b"H2-RESP");
+        assert!(saw_fin, "real remote EOF must first deliver FIN to TUN client");
+        assert!(saw_rst, "half-close timeout must immediately emit smoltcp RST");
+        assert_eq!(cli_sockets.get::<TcpSocket>(h).state(), TcpState::Closed);
+        assert!(eof_at.unwrap().elapsed() < Duration::from_millis(650));
+        cli_sockets.remove(h);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
+    }
+
+    // B) TUN smoltcp: Underlying outbound L4 IO error / RST immediately emits smoltcp RST + zero orphan sockets
+    {
+        let h = cli_sockets.add(TcpSocket::new(TcpSocketBuffer::new(vec![0u8; 16384]), TcpSocketBuffer::new(vec![0u8; 16384])));
+        cli_sockets.get_mut::<TcpSocket>(h).connect(cli_iface.context(), IpEndpoint::new(IpAddress::v4(10, 250, 0, 2), 443), 43002).unwrap();
+        let (mut sent, mut got, mut saw_rst, mut saw_fin) = (false, Vec::new(), false, false);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
+            let s = cli_sockets.get_mut::<TcpSocket>(h);
+            if !sent && s.can_send() { s.send_slice(b"REQ").unwrap(); sent = true; }
+            if s.can_recv() { let _ = s.recv(|d| { got.extend_from_slice(d); (d.len(), ()) }); }
+            if s.state() == TcpState::Closed && saw_rst { break; }
+        }
+        assert_eq!(got.as_slice(), b"PARTIAL");
+        assert!(saw_rst, "underlying outbound L4 IO error/RST must immediately emit smoltcp RST");
+        assert_eq!(cli_sockets.get::<TcpSocket>(h).state(), TcpState::Closed);
+        cli_sockets.remove(h);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
+    }
+
+    // C) AI long-think & silent pause preservation (agy :443) over TUN smoltcp (reusing 4-tuple port 43001 -> proves no orphan!)
+    {
+        let h = cli_sockets.add(TcpSocket::new(TcpSocketBuffer::new(vec![0u8; 16384]), TcpSocketBuffer::new(vec![0u8; 16384])));
+        cli_sockets.get_mut::<TcpSocket>(h).connect(cli_iface.context(), IpEndpoint::new(IpAddress::v4(10, 250, 0, 3), 443), 43001).unwrap();
+        let (mut sent_init, mut sent_prompt, mut got, mut saw_rst, mut saw_fin) = (false, false, Vec::new(), false, false);
+        let mut ack_at: Option<Instant> = None;
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
+            let s = cli_sockets.get_mut::<TcpSocket>(h);
+            if !sent_init && s.can_send() { s.send_slice(b"H2-SETTINGS").unwrap(); sent_init = true; }
+            if s.can_recv() { let _ = s.recv(|d| { got.extend_from_slice(d); (d.len(), ()) }); }
+            if got == b"H2-ACK" && ack_at.is_none() { ack_at = Some(Instant::now()); }
+            // Stay completely silent for 340ms (> 2x half-close timeout), then send prompt and wait 380ms for AI first byte
+            if !sent_prompt && ack_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(340)) && s.can_send() {
+                s.send_slice(b"AGY-PROMPT").unwrap();
+                sent_prompt = true;
+            }
+            if sent_prompt && !s.may_recv() {
+                s.close();
+                break;
+            }
+        }
+        assert_eq!(got.as_slice(), b"H2-ACKAGY-FIRST-BYTE-OK", "AI silent pause + silent thinking on :443 must NEVER be killed");
+        assert!(saw_fin && !saw_rst, "graceful AI completion must finish with FIN and no spurious RST");
+        // Pump final FIN/ACK exchange so smoltcp cleanly reaches Closed/TimeWait
+        for _ in 0..8 {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
+        }
+        cli_sockets.remove(h);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
+    }
+
+    // D) REST API DELETE /connections/{id} immediately emits smoltcp RST + cleans /connections (and allows 4-tuple reuse)
+    {
+        let h = cli_sockets.add(TcpSocket::new(TcpSocketBuffer::new(vec![0u8; 16384]), TcpSocketBuffer::new(vec![0u8; 16384])));
+        cli_sockets.get_mut::<TcpSocket>(h).connect(cli_iface.context(), IpEndpoint::new(IpAddress::v4(10, 250, 0, 4), 443), 43004).unwrap();
+        let (mut sent, mut got, mut saw_rst, mut saw_fin) = (false, Vec::new(), false, false);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl && got != b"OK-HOLD" {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
+            let s = cli_sockets.get_mut::<TcpSocket>(h);
+            if !sent && s.can_send() { s.send_slice(b"INIT").unwrap(); sent = true; }
+            if s.can_recv() { let _ = s.recv(|d| { got.extend_from_slice(d); (d.len(), ()) }); }
+        }
+        assert_eq!(got.as_slice(), b"OK-HOLD");
+        let snap = tunnel.connections.snapshot();
+        assert_eq!(snap.connections.len(), 1);
+        let conn_id = snap.connections[0].id.clone();
+
+        let del_t0 = Instant::now();
+        let mut api = tokio::net::TcpStream::connect(ctrl_addr).await.unwrap();
+        let req = format!("DELETE /connections/{conn_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        api.write_all(req.as_bytes()).await.unwrap();
+        let mut api_resp = Vec::new();
+        let mut tmp_api = [0u8; 256];
+        while !api_resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = api.read(&mut tmp_api).await.unwrap();
+            if n == 0 { break; }
+            api_resp.extend_from_slice(&tmp_api[..n]);
+        }
+        assert!(std::str::from_utf8(&api_resp).unwrap().starts_with("HTTP/1.1 204"));
+
+        let rst_dl = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < rst_dl {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
+            if cli_sockets.get::<TcpSocket>(h).state() == TcpState::Closed && saw_rst { break; }
+        }
+        assert!(saw_rst, "DELETE /connections/{{id}} must immediately emit smoltcp RST");
+        assert_eq!(cli_sockets.get::<TcpSocket>(h).state(), TcpState::Closed);
+        assert!(del_t0.elapsed() < Duration::from_millis(400));
+        assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
+        cli_sockets.remove(h);
+
+        // Immediately reconnect using the exact same 4-tuple (198.18.0.1:43004 -> 10.250.0.4:443) to verify zero orphan socket!
+        let h2 = cli_sockets.add(TcpSocket::new(TcpSocketBuffer::new(vec![0u8; 16384]), TcpSocketBuffer::new(vec![0u8; 16384])));
+        cli_sockets.get_mut::<TcpSocket>(h2).connect(cli_iface.context(), IpEndpoint::new(IpAddress::v4(10, 250, 0, 4), 443), 43004).unwrap();
+        let (mut sent2, mut got2, mut r2, mut f2) = (false, Vec::new(), false, false);
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl2 && got2 != b"OK-HOLD" {
+            pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut r2, &mut f2).await;
+            let s = cli_sockets.get_mut::<TcpSocket>(h2);
+            if !sent2 && s.can_send() { s.send_slice(b"INIT2").unwrap(); sent2 = true; }
+            if s.can_recv() { let _ = s.recv(|d| { got2.extend_from_slice(d); (d.len(), ()) }); }
+        }
+        assert_eq!(got2.as_slice(), b"OK-HOLD", "smoltcp must cleanly accept immediate 4-tuple reuse after RST");
+        tunnel.connections.close_all();
+        cli_sockets.remove(h2);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
+    }
+
+    // E) Mixed inbound: HTTP CONNECT (:8443) real-EOF half-close timeout + SOCKS5 (:443) AI long-think preservation
+    {
+        // E1: Mixed HTTP CONNECT bounded half-close with client PING loop
+        let mut s = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(mixed_addr))
+            .await.expect("connect mixed").unwrap();
+        s.write_all(b"CONNECT 10.250.0.1:8443 HTTP/1.1\r\nHost: 10.250.0.1:8443\r\n\r\n").await.unwrap();
+        let (mut hdr, mut filled) = ([0u8; 256], 0usize);
+        while filled < hdr.len() {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut hdr[filled..])).await.unwrap().unwrap();
+            assert!(n > 0);
+            filled += n;
+            if hdr[..filled].windows(4).any(|w| w == b"\r\n\r\n") { break; }
+        }
+        assert!(std::str::from_utf8(&hdr[..filled]).unwrap().contains("200"));
+        s.write_all(b"\x17\x03\x03\x00\x02h2").await.unwrap();
+        let mut r = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut r)).await.unwrap().unwrap();
+        assert_eq!(&r, b"H2-RESP");
+        let mut eof_b = [0u8; 1];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), s.read(&mut eof_b)).await.unwrap().unwrap(), 0);
+        let t_eof = Instant::now();
+        let mut closed = false;
+        while t_eof.elapsed() < Duration::from_millis(700) {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            if s.write_all(b"H2-PING01").await.is_err() || tunnel.connections.snapshot().connections.is_empty() {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "Mixed half-close must terminate within bounded timeout even with client PINGs");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
+
+        // E2: Mixed SOCKS5 (:443) AI long silent pause + silent thinking must NEVER be cut off
+        let mut s5 = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(mixed_addr))
+            .await.expect("connect mixed socks5").unwrap();
+        s5.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        s5.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+        s5.write_all(&[0x05, 0x01, 0x00, 0x01, 10, 250, 0, 3, 0x01, 0xbb]).await.unwrap();
+        let mut rep = [0u8; 10];
+        s5.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+
+        s5.write_all(b"H2-SETTINGS").await.unwrap();
+        let mut ack = [0u8; 6];
+        s5.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"H2-ACK");
+        tokio::time::sleep(Duration::from_millis(340)).await;
+        s5.write_all(b"AGY-PROMPT").await.unwrap();
+        let mut first = [0u8; 17];
+        tokio::time::timeout(Duration::from_secs(2), s5.read_exact(&mut first)).await.unwrap().unwrap();
+        assert_eq!(&first, b"AGY-FIRST-BYTE-OK");
+    }
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn tun_udp_initial_burst_no_drop_and_egress_refresh_noop_without_tun() {
+    init_crypto_provider();
+    // Without an active TunRouteGuard, egress refresh must be a safe no-op
+    assert!(!fletch::inbound::tun::win_route::refresh_physical_egress());
+    let echo = common::start_udp_echo_server().await;
+
+    // 60ms-slow DNS keeps the first datagram parked in `dial_udp_for_meta` while the burst queues up
+    let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_port = dns_sock.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+            let Ok(mut m) = Message::from_vec(&buf[..n]) else { continue };
+            let name = m.queries()[0].name().clone();
+            m.set_message_type(MessageType::Response)
+                .add_answer(hickory_proto::rr::Record::from_rdata(name, 60, RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::LOCALHOST))));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = dns_sock.send_to(&m.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(&format!(
+        "mode: rule\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  default-nameserver: ['127.0.0.1:{dns_port}']\n  nameserver: ['127.0.0.1:{dns_port}']\ntun:\n  enable: true\n  stack: smoltcp\n  inet4-address: [198.19.250.1/30]\nrules:\n  - MATCH,DIRECT\n"
+    )).unwrap();
+    let tun_cfg = cfg.tun.clone();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let dst = SocketAddr::new(IpAddr::V4(tunnel.dns.fakeip.allocate_v4("burst-udp.tun.example")), echo.port());
+    let ((to_tx, to_rx), (from_tx, mut from_rx), shutdown) = (mpsc::channel(512), mpsc::channel(512), CancellationToken::new());
+    tokio::spawn(run_tun_stack(tun_cfg, tunnel.clone(), to_rx, from_tx, shutdown.clone()));
+
+    const BURST: usize = 64;
+    let src: SocketAddr = "198.19.250.2:54321".parse().unwrap();
+    for seq in 0..BURST {
+        to_tx.send(build_udp_ip_packet(src, dst, format!("BURST-SEQ-{seq:03}").as_bytes()).unwrap()).await.unwrap();
+    }
+    let (mut seen, dl) = (std::collections::HashSet::new(), Instant::now() + Duration::from_secs(3));
+    while seen.len() < BURST {
+        let Ok(Some(pkt)) = tokio::time::timeout(dl.saturating_duration_since(Instant::now()), from_rx.recv()).await else { break };
+        let seq = parse_ip_packet(&pkt).and_then(|p| {
+            std::str::from_utf8(p.payload.get(8..)?).ok()?.strip_prefix("BURST-SEQ-")?.parse::<usize>().ok()
+        });
+        if let Some(s) = seq { seen.insert(s); }
+    }
+    assert_eq!(seen.len(), BURST, "all {BURST} initial UDP burst datagrams must survive session dial without tail-drop");
+
+    // Jumbo burst (64 x 8 KiB = 512 KiB) during 60ms slow DNS must be bounded by the 256 KiB per-session byte cap
+    let big_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let big_port = big_echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16_384];
+        while let Ok((n, peer)) = big_echo.recv_from(&mut buf).await {
+            let _ = big_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+    let big_dst = SocketAddr::new(IpAddr::V4(tunnel.dns.fakeip.allocate_v4("jumbo-udp.tun.example")), big_port);
+    let big_src: SocketAddr = "198.19.250.2:54322".parse().unwrap();
+    for seq in 0..64u16 {
+        let mut body = vec![0x5Au8; 8192];
+        body[0..2].copy_from_slice(&seq.to_be_bytes());
+        to_tx.send(build_udp_ip_packet(big_src, big_dst, &body).unwrap()).await.unwrap();
+    }
+    let mut seen_big = std::collections::HashSet::new();
+    let mut idle_wait = Duration::from_millis(400);
+    while let Ok(Some(pkt)) = tokio::time::timeout(idle_wait, from_rx.recv()).await {
+        if let Some(p) = parse_ip_packet(&pkt) {
+            if p.payload.len() == 8 + 8192 {
+                seen_big.insert(u16::from_be_bytes([p.payload[8], p.payload[9]]));
+                idle_wait = Duration::from_millis(80);
+            }
+        }
+    }
+    assert!(
+        (1..=33).contains(&seen_big.len()),
+        "256 KiB byte cap should bound 64x8KiB stalled burst to <=33 packets, got {}",
+        seen_big.len()
+    );
+    // Session must remain healthy after byte-cap tail drops
+    let mut tail = vec![0xA5u8; 128];
+    tail[0..8].copy_from_slice(b"AFTERCAP");
+    to_tx.send(build_udp_ip_packet(big_src, big_dst, &tail).unwrap()).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), from_rx.recv()).await.unwrap().unwrap();
+    let parsed = parse_ip_packet(&reply).unwrap();
+    assert_eq!(&parsed.payload[8..16], b"AFTERCAP");
+    shutdown.cancel();
+}

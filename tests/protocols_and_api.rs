@@ -3968,3 +3968,369 @@ rules:
         .expect("dropping TuicUdpRelay outside Tokio runtime must not panic");
     }
 }
+
+#[test]
+fn regression_cli_unpack_utf8_multibyte_paths() {
+    use fletch::cli::default_unpack_output_path;
+    use std::path::{Path, PathBuf};
+
+    assert_eq!(default_unpack_output_path(Path::new("a测试")), PathBuf::from("a测试.fgd"));
+    assert_eq!(default_unpack_output_path(Path::new(r"目录\归档文件")), PathBuf::from(r"目录\归档文件.fgd"));
+    assert_eq!(default_unpack_output_path(Path::new(r"目录\规则.fgd.ZST")), PathBuf::from(r"目录\规则.fgd"));
+    assert_eq!(default_unpack_output_path(Path::new(r"目录\规则.fgd")), PathBuf::from(r"目录\规则.fgd.unpacked.fgd"));
+}
+
+#[tokio::test]
+async fn regression_h2_zero_window_suspends_without_busy_spin() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    use tokio::io::AsyncWrite;
+
+    init_crypto_provider();
+    struct CountWaker(AtomicUsize);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+        fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+    }
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = ln.local_addr().unwrap();
+    let (first_rx_tx, first_rx_done) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        let (tcp, _) = ln.accept().await.unwrap();
+        let mut h2_srv = h2::server::Builder::new().initial_window_size(64).handshake::<_, bytes::Bytes>(tcp).await.unwrap();
+        let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+        tokio::spawn(async move { while let Some(_) = h2_srv.accept().await {} });
+        let _ = respond.send_response(http::Response::builder().status(200).body(()).unwrap(), false).unwrap();
+        let mut body = req.into_body();
+        let mut total = Vec::new();
+        while total.len() < 64 {
+            let chunk = body.data().await.unwrap().unwrap();
+            total.extend_from_slice(&chunk);
+        }
+        let _ = first_rx_tx.send(());
+        let _ = release_rx.await;
+        body.flow_control().release_capacity(64).unwrap();
+        while let Some(res) = body.data().await {
+            let chunk = res.unwrap();
+            let n = chunk.len();
+            total.extend_from_slice(&chunk);
+            if n > 0 { let _ = body.flow_control().release_capacity(n); }
+        }
+        total
+    });
+
+    let cli_tcp = TcpStream::connect(h2_addr).await.unwrap();
+    let mut h2_cli = fletch::transport::h2::connect_h2(Box::new(cli_tcp), "localhost", "/flow", Duration::from_secs(2)).await.unwrap();
+    h2_cli.write_all(&[b'A'; 64]).await.unwrap();
+    first_rx_done.await.unwrap();
+
+    let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..3 {
+        let poll = Pin::new(&mut h2_cli).poll_write(&mut cx, &[b'B'; 64]);
+        assert!(matches!(poll, Poll::Pending), "exhausted H2 send window must return Poll::Pending");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "poll_capacity must NOT self-wake in a busy-spin loop");
+    }
+
+    let _ = release_tx.send(());
+    h2_cli.write_all(&[b'B'; 64]).await.unwrap();
+    h2_cli.shutdown().await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), srv_task).await.unwrap().unwrap();
+    assert_eq!(received.len(), 128);
+    assert_eq!(&received[..64], &[b'A'; 64]);
+    assert_eq!(&received[64..], &[b'B'; 64]);
+}
+
+#[tokio::test]
+async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
+    use fletch::dns::bump_egress_generation;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
+
+    let (cert, key) = generate_self_signed_tls();
+    let mut tuic_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.clone_key())
+        .unwrap();
+    tuic_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let qsrv = QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tuic_tls).unwrap()));
+    let ep = Endpoint::server(qsrv, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let tuic_port = ep.local_addr().unwrap().port();
+    let tuic_conns = Arc::new(AtomicUsize::new(0));
+    let tc_cnt = tuic_conns.clone();
+    tokio::spawn(async move {
+        while let Some(inc) = ep.accept().await {
+            if let Ok(conn) = inc.await {
+                tc_cnt.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = conn.accept_uni().await;
+                    while let Ok((mut s, mut r)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let mut hdr = [0u8; 2];
+                            if r.read_exact(&mut hdr).await.is_err() { return; }
+                            let atyp = r.read_u8().await.unwrap_or(0xff);
+                            let skip = match atyp { 0x01 => 6, 0x04 => 18, 0x00 => (r.read_u8().await.unwrap_or(0) as usize) + 2, _ => return };
+                            let mut dummy = vec![0u8; skip];
+                            if r.read_exact(&mut dummy).await.is_err() { return; }
+                            let mut buf = [0u8; 64];
+                            if let Ok(Some(n)) = r.read(&mut buf).await {
+                                if n > 0 { let _ = s.write_all(&buf[..n]).await; let _ = s.finish(); }
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    let any_tls_cfg = Arc::new(
+        rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key).unwrap(),
+    );
+    let any_acceptor = TlsAcceptor::from(any_tls_cfg);
+    let any_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let any_port = any_ln.local_addr().unwrap().port();
+    let any_conns = Arc::new(AtomicUsize::new(0));
+    let ac_cnt = any_conns.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = any_ln.accept().await {
+            let acc = any_acceptor.clone();
+            let cnt = ac_cnt.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acc.accept(tcp).await else { return };
+                cnt.fetch_add(1, Ordering::SeqCst);
+                let mut pw = [0u8; 32];
+                if tls.read_exact(&mut pw).await.is_err() { return; }
+                let Ok(plen) = tls.read_u16().await else { return };
+                let mut pad = vec![0u8; plen as usize];
+                if tls.read_exact(&mut pad).await.is_err() { return; }
+                let mut hdr = [0u8; 7];
+                let mut seen_addr = std::collections::HashSet::new();
+                while tls.read_exact(&mut hdr).await.is_ok() {
+                    let (cmd, sid, len) = (hdr[0], u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), u16::from_be_bytes([hdr[5], hdr[6]]) as usize);
+                    let mut p = vec![0u8; len];
+                    if len > 0 && tls.read_exact(&mut p).await.is_err() { break; }
+                    if cmd == 3 { seen_addr.remove(&sid); }
+                    else if cmd == 2 {
+                        if seen_addr.insert(sid) {
+                            let mut sa = BytesMut::with_capacity(7);
+                            sa.put_u8(7); sa.put_u32(sid); sa.put_u16(0);
+                            if tls.write_all(&sa).await.is_err() || tls.flush().await.is_err() { break; }
+                        } else {
+                            let mut fr = BytesMut::with_capacity(14 + p.len());
+                            fr.put_u8(2); fr.put_u32(sid); fr.put_u16(p.len() as u16); fr.put_slice(&p);
+                            fr.put_u8(3); fr.put_u32(sid); fr.put_u16(0);
+                            if tls.write_all(&fr).await.is_err() || tls.flush().await.is_err() { break; }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let uid = uuid::Uuid::new_v4();
+    let tuic_ob = fletch::proxy::outbound::build_outbound(
+        &serde_yaml::from_str(&format!(
+            "name: tuic-eg\ntype: tuic\nserver: 127.0.0.1\nport: {tuic_port}\nuuid: {uid}\npassword: pw\nsni: localhost\nskip-cert-verify: true"
+        )).unwrap(),
+        dns.clone(), true,
+    ).unwrap();
+    let any_ob = fletch::proxy::outbound::build_outbound(
+        &serde_yaml::from_str(&format!(
+            "name: any-eg\ntype: anytls\nserver: 127.0.0.1\nport: {any_port}\npassword: pw\nsni: localhost\nskip-cert-verify: true"
+        )).unwrap(),
+        dns.clone(), true,
+    ).unwrap();
+    let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip("127.0.0.1:9".parse().unwrap()));
+
+    async fn rt(ob: &Arc<dyn fletch::proxy::OutboundHandler>, meta: &Metadata, msg: &[u8]) {
+        let mut d = ob.dial_tcp(meta).await.unwrap();
+        d.stream.write_all(msg).await.unwrap();
+        d.stream.flush().await.unwrap();
+        let mut b = vec![0u8; msg.len()];
+        d.stream.read_exact(&mut b).await.unwrap();
+        assert_eq!(b, msg);
+    }
+    let conns = || (tuic_conns.load(Ordering::SeqCst), any_conns.load(Ordering::SeqCst));
+    for _ in 0..2 {
+        rt(&tuic_ob, &meta, b"ping").await;
+        rt(&any_ob, &meta, b"pong").await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(conns(), (1, 1), "same egress generation must reuse pooled TUIC / AnyTLS sessions");
+    bump_egress_generation();
+    rt(&tuic_ob, &meta, b"next").await;
+    rt(&any_ob, &meta, b"next").await;
+    assert_eq!(conns(), (2, 2), "egress change must evict stale TUIC / AnyTLS sessions and redial");
+}
+
+#[tokio::test]
+async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
+    use fletch::inbound::LiveInboundRebinder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let echo_addr = start_tcp_echo_server().await;
+    let port1 = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    let port2 = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_port = blocker.local_addr().unwrap().port();
+
+    // Local mock HTTP proxy-provider server counting GET hits across hot-reloads
+    let prov_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prov_port = prov_ln.local_addr().unwrap().port();
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = http_hits.clone();
+    let prov_sd = CancellationToken::new();
+    let prov_sd_c = prov_sd.clone();
+    tokio::spawn(async move {
+        let body = "proxies:\n  - {name: HotDirectNode, type: direct}\n";
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        loop {
+            tokio::select! {
+                _ = prov_sd_c.cancelled() => break,
+                res = prov_ln.accept() => if let Ok((mut s, _)) = res {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut req = [0u8; 1024];
+                    let _ = s.read(&mut req).await;
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                }
+            }
+        }
+    });
+
+    let init_yaml = format!(
+        "mixed-port: {port1}\nallow-lan: false\nmode: rule\ndns:\n  enable: true\n  enhanced-mode: redir-host\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let init_cfg = parse_and_validate_yaml(&init_yaml).unwrap();
+    let tunnel = Tunnel::from_config(init_cfg.clone(), tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let rebinder = LiveInboundRebinder::new(&tunnel, tmp.path().to_path_buf(), shutdown.clone(), false);
+    tunnel.set_inbound_rebinder(rebinder.clone());
+    rebinder.bind_initial_mixed(&init_cfg).await.unwrap();
+    let pm = fletch::provider::ProviderManager::new(&init_cfg, tmp.path(), tunnel.clone());
+    pm.start(shutdown.clone()).await;
+    let ctl_addr = start_controller("127.0.0.1:0", String::new(), None, tunnel.clone(), Some(pm), shutdown.clone()).await.unwrap();
+
+    async fn socks5_echo(proxy_port: u16, host: &str, dst_port: u16, msg: &[u8]) {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g = [0u8; 2];
+        s.read_exact(&mut g).await.unwrap();
+        assert_eq!(g, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&dst_port.to_be_bytes());
+        s.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00, "SOCKS5 dial to {host}:{dst_port} failed with code {}", rep[1]);
+        s.write_all(msg).await.unwrap();
+        let mut out = vec![0u8; msg.len()];
+        s.read_exact(&mut out).await.unwrap();
+        assert_eq!(out, msg);
+    }
+
+    async fn http_req(ctl: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        let mut s = TcpStream::connect(ctl).await.unwrap();
+        let b = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {ctl}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (hdr, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code: u16 = hdr.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (code, rest.to_string())
+    }
+
+    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"init-ok").await;
+    assert!(!tunnel.dns.fakeip.is_enabled());
+    assert!(!tunnel.dns.fakeip.is_fake_ip("198.18.0.5".parse().unwrap()));
+
+    // 1. Disjoint port conflict on PUT /configs must fail cleanly without dropping `port1`
+    let bad_put = serde_json::json!({
+        "payload": format!("mixed-port: {occupied_port}\nmode: rule\nrules:\n  - MATCH,DIRECT\n")
+    }).to_string();
+    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&bad_put)).await.0, 500);
+    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"survived-disjoint-conflict").await;
+
+    // 2. Overlapping-port invalid bind-address on PATCH /configs must rollback to `127.0.0.1:{port1}`
+    let bad_patch = r#"{"allow-lan":true,"bind-address":"203.0.113.199"}"#;
+    assert_eq!(http_req(ctl_addr, "PATCH", "/configs", Some(bad_patch)).await.0, 500);
+    let (_, cfg_json) = http_req(ctl_addr, "GET", "/configs", None).await;
+    assert!(cfg_json.contains(r#""allow-lan":false"#), "failed PATCH must restore config fields: {cfg_json}");
+    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"survived-same-port-rollback").await;
+
+    // 3. Multi-step PUT /configs failure (Mixed port2 succeeds, invalid DNS listen fails) must rollback Mixed + keep Fake-IP disabled
+    let bad_dns_put = serde_json::json!({
+        "payload": format!(
+            "mixed-port: {port2}\nmode: rule\ndns:\n  enable: true\n  listen: 203.0.113.199:5353\n  enhanced-mode: fake-ip\nrules:\n  - MATCH,REJECT\n"
+        )
+    }).to_string();
+    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&bad_dns_put)).await.0, 500);
+    assert!(!tunnel.dns.fakeip.is_enabled(), "failed PUT /configs must NOT mutate Fake-IP or tunnel state");
+    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"survived-multistep-rollback").await;
+
+    // 4. Valid PUT /configs loads HTTP proxy-provider + File rule-provider + IPv4/IPv6 Fake-IP + switches to `port2`
+    std::fs::create_dir_all(tmp.path().join("ruleset")).unwrap();
+    std::fs::write(tmp.path().join("ruleset/hot.yaml"), "payload:\n  - +.hot-reload.test\n").unwrap();
+    let make_yaml = |log_lvl: &str, url_suffix: &str| format!(concat!(
+        "mixed-port: {}\nmode: rule\nlog-level: {}\nhosts: {{app.hot-reload.test: 127.0.0.1}}\n",
+        "dns: {{enable: true, ipv6: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, fake-ip-range6: 'fc00::/18'}}\n",
+        "proxy-providers: {{http_sub: {{type: http, url: 'http://127.0.0.1:{}/sub.yaml{}', path: ./providers/http_sub.yaml}}}}\n",
+        "rule-providers: {{subr: {{type: file, behavior: domain, format: yaml, path: ./ruleset/hot.yaml}}}}\n",
+        "proxy-groups: [{{name: HotGroup, type: select, use: [http_sub]}}]\n",
+        "rules: ['RULE-SET,subr,HotGroup', 'MATCH,REJECT']\n",
+    ), port2, log_lvl, prov_port, url_suffix);
+
+    let good_put = serde_json::json!({ "payload": make_yaml("info", "") }).to_string();
+    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&good_put)).await.0, 204);
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1, "initial HTTP provider must fetch once");
+
+    assert!(tunnel.dns.fakeip.is_enabled());
+    let fip = tunnel.dns.fakeip.allocate_v4("demo.hot-reload.test");
+    assert_eq!(fip.octets()[..2], [198, 18]);
+    assert!(tunnel.dns.fakeip.is_fake_ip(IpAddr::V4(fip)));
+    assert!(tunnel.dns.fakeip.is_fake_ip("fc00::5".parse().unwrap()));
+    assert!(!tunnel.dns.fakeip.is_fake_ip("1.1.1.1".parse().unwrap()));
+    assert!(!tunnel.dns.fakeip.is_fake_ip("2001:4860:4860::8888".parse().unwrap()));
+
+    let (cp, body_p) = http_req(ctl_addr, "GET", "/providers/proxies", None).await;
+    assert_eq!(cp, 200);
+    assert!(body_p.contains("http_sub") && body_p.contains("HotDirectNode"), "proxy-providers must reload: {body_p}");
+    let (cr, body_r) = http_req(ctl_addr, "GET", "/providers/rules", None).await;
+    assert_eq!(cr, 200);
+    assert!(body_r.contains("subr"), "rule-providers must reload: {body_r}");
+    socks5_echo(port2, "app.hot-reload.test", echo_addr.port(), b"hot-reload-providers-ok").await;
+
+    // 5. Reload with unchanged HTTP provider config must REUSE existing provider without re-fetching
+    let unchanged_put = serde_json::json!({ "payload": make_yaml("debug", "") }).to_string();
+    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&unchanged_put)).await.0, 204);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1, "unchanged HTTP provider must be reused without re-fetching");
+    socks5_echo(port2, "app.hot-reload.test", echo_addr.port(), b"reused-provider-still-routes").await;
+
+    // 6. Reload changing HTTP provider URL must re-fetch
+    let changed_put = serde_json::json!({ "payload": make_yaml("debug", "?v=2") }).to_string();
+    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&changed_put)).await.0, 204);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(http_hits.load(Ordering::SeqCst) >= 2, "changed HTTP provider URL must trigger a fresh fetch");
+
+    prov_sd.cancel();
+    shutdown.cancel();
+    rebinder.shutdown_all().await;
+    drop(blocker);
+}

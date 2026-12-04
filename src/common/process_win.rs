@@ -1,369 +1,179 @@
+#[cfg(not(windows))]
 use crate::common::Network;
+#[cfg(not(windows))]
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone)]
-pub struct ProcessInfo {
-    pub pid: u32,
-    pub name: String,
-    pub path: String,
-}
-
-#[cfg(windows)]
-mod win_cache {
-    use super::ProcessInfo;
-    use lru::LruCache;
-    use parking_lot::Mutex;
-    use std::cell::RefCell;
-    use std::num::NonZeroUsize;
-    use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
-
-    const PID_CACHE_TTL: Duration = Duration::from_secs(30);
-
-    thread_local! {
-        // 4-byte aligned buffer (`Vec<u32>`) matching `MIB_*TABLE_OWNER_PID` alignment requirements.
-        pub static TABLE_BUF: RefCell<Vec<u32>> = RefCell::new(Vec::with_capacity(16 * 1024));
-    }
-
-    static PID_CACHE: OnceLock<Mutex<LruCache<u32, (Instant, u64, ProcessInfo)>>> = OnceLock::new();
-
-    fn cache() -> &'static Mutex<LruCache<u32, (Instant, u64, ProcessInfo)>> {
-        PID_CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())))
-    }
-
-    pub fn get_cached_pid(pid: u32, creation_time: u64) -> Option<ProcessInfo> {
-        let mut guard = cache().lock();
-        if let Some((ts, cached_ct, info)) = guard.get(&pid) {
-            if ts.elapsed() <= PID_CACHE_TTL && *cached_ct == creation_time {
-                return Some(info.clone());
-            }
-            guard.pop(&pid);
-        }
-        None
-    }
-
-    pub fn put_cached_pid(creation_time: u64, info: &ProcessInfo) {
-        cache()
-            .lock()
-            .put(info.pid, (Instant::now(), creation_time, info.clone()));
-    }
-}
-
-#[cfg(windows)]
-pub fn find_process_for_socket(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
-    let pid = match (network, src) {
-        (Network::Tcp, SocketAddr::V4(v4)) => find_tcp_v4_pid(v4.ip().octets(), v4.port())
-            .or_else(|| find_tcp_v6_pid(v4.ip().to_ipv6_mapped().octets(), v4.port())),
-        (Network::Tcp, SocketAddr::V6(v6)) => find_tcp_v6_pid(v6.ip().octets(), v6.port())
-            .or_else(|| {
-                v6.ip()
-                    .to_ipv4_mapped()
-                    .and_then(|v4| find_tcp_v4_pid(v4.octets(), v6.port()))
-            }),
-        (Network::Udp, SocketAddr::V4(v4)) => find_udp_v4_pid(v4.ip().octets(), v4.port())
-            .or_else(|| find_udp_v6_pid(v4.ip().to_ipv6_mapped().octets(), v4.port())),
-        (Network::Udp, SocketAddr::V6(v6)) => find_udp_v6_pid(v6.ip().octets(), v6.port())
-            .or_else(|| {
-                v6.ip()
-                    .to_ipv4_mapped()
-                    .and_then(|v4| find_udp_v4_pid(v4.octets(), v6.port()))
-            }),
-    }?;
-    if pid == 0 {
-        return None;
-    }
-    let (creation_time, path) = query_process_identity(pid)?;
-    if path.is_empty() {
-        return None;
-    }
-    if let Some(cached) = win_cache::get_cached_pid(pid, creation_time) {
-        return Some(cached);
-    }
-    let name = std::path::Path::new(&path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let info = ProcessInfo { pid, name, path };
-    win_cache::put_cached_pid(creation_time, &info);
-    Some(info)
-}
+pub struct ProcessInfo { pub pid: u32, pub name: String, pub path: String }
 
 #[cfg(not(windows))]
-pub fn find_process_for_socket(_network: Network, _src: SocketAddr) -> Option<ProcessInfo> {
-    None
-}
+pub fn find_process_for_socket(_network: Network, _src: SocketAddr) -> Option<ProcessInfo> { None }
 
 #[cfg(windows)]
-fn port_to_network_u32(port: u16) -> u32 {
-    u16::to_be(port) as u32
-}
+pub use win::find_process_for_socket;
 
 #[cfg(windows)]
-fn fetch_table_reusable<F>(
-    mut fetch: F,
-    mut inspect: impl FnMut(&[u32], usize) -> Option<u32>,
-) -> Option<u32>
-where
-    F: FnMut(*mut u8, &mut u32) -> u32,
-{
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+mod win {
+    use super::ProcessInfo;
+    use crate::common::Network;
+    use lru::LruCache;
+    use parking_lot::{Mutex, RwLock};
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME},
+        NetworkManagement::IpHelper::*,
+        Networking::WinSock::{AF_INET, AF_INET6},
+        System::Threading::{
+            GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
 
-    win_cache::TABLE_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < 1024 {
-            buf.resize(16 * 1024, 0);
+    const SNAP_TTL: Duration = Duration::from_millis(50);
+    const SNAP_MIN_REFRESH: Duration = Duration::from_millis(2);
+    const PID_FAST_TTL: Duration = Duration::from_secs(2);
+    const PID_CACHE_TTL: Duration = Duration::from_secs(30);
+    const TCP_SKIP: [u32; 3] = [2, 11, 12]; // LISTEN, TIME_WAIT, DELETE_TCB
+
+    #[derive(Default)]
+    struct SocketPidSnapshot {
+        tcp: HashMap<(IpAddr, u16), u32>, udp: HashMap<(IpAddr, u16), u32>,
+        buf: Vec<u32>, built_at: Option<Instant>,
+    }
+    impl SocketPidSnapshot {
+        fn lookup_one(map: &HashMap<(IpAddr, u16), u32>, ip: IpAddr, port: u16, udp: bool) -> Option<u32> {
+            map.get(&(ip, port)).copied().or_else(|| {
+                let any = if ip.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
+                    else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+                udp.then(|| map.get(&(any, port)).copied()).flatten()
+            })
         }
+        fn lookup(&self, network: Network, src: SocketAddr) -> Option<u32> {
+            let (map, udp) = match network {
+                Network::Tcp => (&self.tcp, false), Network::Udp => (&self.udp, true),
+            };
+            let p = src.port();
+            match src.ip() {
+                IpAddr::V4(v4) => Self::lookup_one(map, v4.into(), p, udp)
+                    .or_else(|| Self::lookup_one(map, v4.to_ipv6_mapped().into(), p, udp)),
+                IpAddr::V6(v6) => Self::lookup_one(map, v6.into(), p, udp)
+                    .or_else(|| v6.to_ipv4_mapped().and_then(|v4| Self::lookup_one(map, v4.into(), p, udp))),
+            }
+        }
+        fn refresh(&mut self) {
+            self.tcp.clear(); self.udp.clear();
+            let (buf, tcp, udp) = (&mut self.buf, &mut self.tcp, &mut self.udp);
+            let port = |raw: u32| u16::from_be((raw & 0xFFFF) as u16);
+            macro_rules! scan {
+                ($r:ty, $t:ty, $api:ident, $af:ident, $cls:ident, |$x:ident| $f:expr) => {
+                    scan_table::<$r>(buf, std::mem::offset_of!($t, table),
+                        |p, s| unsafe { $api(p as *mut _, s, 0, $af as u32, $cls, 0) }, |$x| $f)
+                };
+            }
+            let mut add_t = |ip: IpAddr, p, pid, st| if pid != 0 && !TCP_SKIP.contains(&st) {
+                tcp.entry((ip, port(p))).or_insert(pid);
+            };
+            let mut add_u = |ip: IpAddr, p, pid| if pid != 0 { udp.entry((ip, port(p))).or_insert(pid); };
+            scan!(MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, GetExtendedTcpTable, AF_INET,
+                TCP_TABLE_OWNER_PID_ALL, |r| add_t(r.dwLocalAddr.to_ne_bytes().into(),
+                    r.dwLocalPort, r.dwOwningPid, r.dwState));
+            scan!(MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, GetExtendedTcpTable, AF_INET6,
+                TCP_TABLE_OWNER_PID_ALL, |r| add_t(r.ucLocalAddr.into(),
+                    r.dwLocalPort, r.dwOwningPid, r.dwState));
+            scan!(MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, GetExtendedUdpTable, AF_INET,
+                UDP_TABLE_OWNER_PID, |r| add_u(r.dwLocalAddr.to_ne_bytes().into(),
+                    r.dwLocalPort, r.dwOwningPid));
+            scan!(MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, GetExtendedUdpTable, AF_INET6,
+                UDP_TABLE_OWNER_PID, |r| add_u(r.ucLocalAddr.into(), r.dwLocalPort, r.dwOwningPid));
+            self.built_at = Some(Instant::now());
+        }
+    }
+
+    fn scan_table<R>(
+        buf: &mut Vec<u32>, row_off: usize,
+        mut fetch: impl FnMut(*mut u8, &mut u32) -> u32, mut on_row: impl FnMut(R),
+    ) {
+        if buf.len() < 1024 { buf.resize(16 * 1024, 0); }
         for _ in 0..3 {
-            let cap_bytes = buf.len().saturating_mul(std::mem::size_of::<u32>());
-            let mut size = cap_bytes.min(u32::MAX as usize) as u32;
+            let cap = buf.len().saturating_mul(4);
+            let mut size = cap.min(u32::MAX as usize) as u32;
             let rc = fetch(buf.as_mut_ptr() as *mut u8, &mut size);
             if rc == 0 {
-                let valid_bytes = (size as usize).min(cap_bytes);
-                return inspect(&buf, valid_bytes);
+                let (valid, rsz) = ((size as usize).min(cap), std::mem::size_of::<R>());
+                if valid >= 4 && valid >= row_off && rsz > 0 {
+                    let count = (buf[0] as usize).min((valid - row_off) / rsz);
+                    unsafe {
+                        let rows = (buf.as_ptr() as *const u8).add(row_off) as *const R;
+                        for i in 0..count { on_row(rows.add(i).read_unaligned()); }
+                    }
+                }
+                return;
             }
-            if rc == ERROR_INSUFFICIENT_BUFFER {
-                let needed_bytes = (size as usize).saturating_add(4096).min(16 * 1024 * 1024);
-                let needed_u32 = needed_bytes.div_ceil(std::mem::size_of::<u32>());
-                buf.resize(needed_u32, 0);
-                continue;
-            }
-            return None;
+            if rc != ERROR_INSUFFICIENT_BUFFER { return; }
+            buf.resize((size as usize).saturating_add(4096).min(16 * 1024 * 1024).div_ceil(4), 0);
         }
-        None
-    })
-}
-
-/// Safely computes a bounded `(rows_ptr, count)` over a Windows `MIB_*TABLE_OWNER_PID` buffer
-/// without ever creating an out-of-bounds or unaligned `&MIB_*TABLE_OWNER_PID` reference.
-#[cfg(windows)]
-unsafe fn table_rows_bounds<R>(buf: &[u32], valid_bytes: usize, row_off: usize) -> (*const R, usize) {
-    let row_size = std::mem::size_of::<R>();
-    if valid_bytes < std::mem::size_of::<u32>() || valid_bytes < row_off || row_size == 0 {
-        return (std::ptr::null(), 0);
     }
-    let num_entries = buf[0] as usize;
-    let max_rows = (valid_bytes - row_off) / row_size;
-    let count = num_entries.min(max_rows);
-    let ptr = (buf.as_ptr() as *const u8).add(row_off) as *const R;
-    (ptr, count)
-}
 
-#[cfg(windows)]
-const MIB_TCP_STATE_LISTEN: u32 = 2;
-#[cfg(windows)]
-const MIB_TCP_STATE_TIME_WAIT: u32 = 11;
-#[cfg(windows)]
-const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
-
-#[cfg(windows)]
-fn find_tcp_v4_pid(ip: [u8; 4], port: u16) -> Option<u32> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-
-    let target_ip = u32::from_ne_bytes(ip);
-    let target_port = port_to_network_u32(port);
-    fetch_table_reusable(
-        |ptr, size| unsafe {
-            GetExtendedTcpTable(ptr as *mut _, size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
-        },
-        |buf, valid_bytes| unsafe {
-            let row_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-            let (rows_ptr, count) =
-                table_rows_bounds::<MIB_TCPROW_OWNER_PID>(buf, valid_bytes, row_off);
-            for i in 0..count {
-                let row = rows_ptr.add(i).read_unaligned();
-                if row.dwOwningPid == 0
-                    || matches!(
-                        row.dwState,
-                        MIB_TCP_STATE_LISTEN | MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB
-                    )
-                {
-                    continue;
-                }
-                if (row.dwLocalPort & 0xFFFF) == target_port && row.dwLocalAddr == target_ip {
-                    return Some(row.dwOwningPid);
-                }
-            }
-            None
-        },
-    )
-}
-
-#[cfg(windows)]
-fn find_tcp_v6_pid(ip: [u8; 16], port: u16) -> Option<u32> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET6;
-
-    let target_port = port_to_network_u32(port);
-    fetch_table_reusable(
-        |ptr, size| unsafe {
-            GetExtendedTcpTable(ptr as *mut _, size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
-        },
-        |buf, valid_bytes| unsafe {
-            let row_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
-            let (rows_ptr, count) =
-                table_rows_bounds::<MIB_TCP6ROW_OWNER_PID>(buf, valid_bytes, row_off);
-            for i in 0..count {
-                let row = rows_ptr.add(i).read_unaligned();
-                if row.dwOwningPid == 0
-                    || matches!(
-                        row.dwState,
-                        MIB_TCP_STATE_LISTEN | MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB
-                    )
-                {
-                    continue;
-                }
-                if (row.dwLocalPort & 0xFFFF) == target_port && row.ucLocalAddr == ip {
-                    return Some(row.dwOwningPid);
-                }
-            }
-            None
-        },
-    )
-}
-
-#[cfg(windows)]
-fn find_udp_v4_pid(ip: [u8; 4], port: u16) -> Option<u32> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-
-    let target_ip = u32::from_ne_bytes(ip);
-    let target_port = port_to_network_u32(port);
-    fetch_table_reusable(
-        |ptr, size| unsafe {
-            GetExtendedUdpTable(ptr as *mut _, size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
-        },
-        |buf, valid_bytes| unsafe {
-            let row_off = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
-            let (rows_ptr, count) =
-                table_rows_bounds::<MIB_UDPROW_OWNER_PID>(buf, valid_bytes, row_off);
-            let mut wildcard_pid = None;
-            for i in 0..count {
-                let row = rows_ptr.add(i).read_unaligned();
-                if row.dwOwningPid == 0 {
-                    continue;
-                }
-                if (row.dwLocalPort & 0xFFFF) == target_port {
-                    if row.dwLocalAddr == target_ip {
-                        return Some(row.dwOwningPid);
-                    }
-                    if row.dwLocalAddr == 0 {
-                        wildcard_pid.get_or_insert(row.dwOwningPid);
-                    }
-                }
-            }
-            wildcard_pid
-        },
-    )
-}
-
-#[cfg(windows)]
-fn find_udp_v6_pid(ip: [u8; 16], port: u16) -> Option<u32> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET6;
-
-    let target_port = port_to_network_u32(port);
-    fetch_table_reusable(
-        |ptr, size| unsafe {
-            GetExtendedUdpTable(ptr as *mut _, size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
-        },
-        |buf, valid_bytes| unsafe {
-            let row_off = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
-            let (rows_ptr, count) =
-                table_rows_bounds::<MIB_UDP6ROW_OWNER_PID>(buf, valid_bytes, row_off);
-            let mut wildcard_pid = None;
-            for i in 0..count {
-                let row = rows_ptr.add(i).read_unaligned();
-                if row.dwOwningPid == 0 {
-                    continue;
-                }
-                if (row.dwLocalPort & 0xFFFF) == target_port {
-                    if row.ucLocalAddr == ip {
-                        return Some(row.dwOwningPid);
-                    }
-                    if row.ucLocalAddr == [0u8; 16] {
-                        wildcard_pid.get_or_insert(row.dwOwningPid);
-                    }
-                }
-            }
-            wildcard_pid
-        },
-    )
-}
-
-#[cfg(windows)]
-fn query_process_identity(pid: u32) -> Option<(u64, String)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
+    fn lookup_pid(network: Network, src: SocketAddr) -> Option<u32> {
+        static SNAP: OnceLock<RwLock<SocketPidSnapshot>> = OnceLock::new();
+        let lock = SNAP.get_or_init(|| RwLock::new(SocketPidSnapshot::default()));
+        let check = |snap: &SocketPidSnapshot| -> Option<Option<u32>> {
+            let age = Instant::now().saturating_duration_since(snap.built_at?);
+            if age > SNAP_TTL { return None; }
+            snap.lookup(network, src).map(Some).or_else(|| (age < SNAP_MIN_REFRESH).then_some(None))
         };
-        let mut exit_ft = creation;
-        let mut kernel_ft = creation;
-        let mut user_ft = creation;
-        let times_ok = GetProcessTimes(
-            handle,
-            &mut creation,
-            &mut exit_ft,
-            &mut kernel_ft,
-            &mut user_ft,
-        );
-        if times_ok == 0 {
-            CloseHandle(handle);
-            return None;
-        }
-        let creation_time =
-            ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        if let Some(res) = check(&lock.read()) { return res; }
+        let mut snap = lock.write();
+        if let Some(res) = check(&snap) { return res; }
+        snap.refresh();
+        snap.lookup(network, src)
+    }
 
-        // Fast path: if PID + creation_time already cached, avoid querying image path string.
-        if let Some(cached) = win_cache::get_cached_pid(pid, creation_time) {
+    fn resolve_pid_exe(pid: u32) -> Option<ProcessInfo> {
+        static CACHE: OnceLock<Mutex<LruCache<u32, (Instant, u64, ProcessInfo)>>> = OnceLock::new();
+        if pid == 0 { return None; }
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(LruCache::new(std::num::NonZeroUsize::new(512).unwrap()))
+        });
+        let prev = {
+            let mut g = cache.lock();
+            if let Some((ts, ct, info)) = g.get(&pid) {
+                let age = ts.elapsed();
+                if age <= PID_FAST_TTL { return Some(info.clone()); }
+                if age <= PID_CACHE_TTL { Some((*ct, info.clone())) } else { g.pop(&pid); None }
+            } else { None }
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() { return None; }
+            let mut ft = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            if GetProcessTimes(handle, &mut ft[0], &mut ft[1], &mut ft[2], &mut ft[3]) == 0 {
+                CloseHandle(handle); return None;
+            }
+            let ct = ((ft[0].dwHighDateTime as u64) << 32) | (ft[0].dwLowDateTime as u64);
+            if let Some((cached_ct, info)) = prev.filter(|(c, _)| *c == ct) {
+                CloseHandle(handle);
+                cache.lock().put(pid, (Instant::now(), cached_ct, info.clone()));
+                return Some(info);
+            }
+            let query = |b: &mut [u16]| {
+                let mut l = b.len() as u32;
+                (QueryFullProcessImageNameW(handle, 0, b.as_mut_ptr(), &mut l) != 0)
+                    .then(|| String::from_utf16_lossy(&b[..l as usize]))
+            };
+            let path = query(&mut [0u16; 512]).or_else(|| query(&mut vec![0u16; 2048]));
             CloseHandle(handle);
-            return Some((creation_time, cached.path));
+            let path = path.filter(|p| !p.is_empty())?;
+            let name = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let info = ProcessInfo { pid, name: name.to_string(), path };
+            cache.lock().put(pid, (Instant::now(), ct, info.clone()));
+            Some(info)
         }
+    }
 
-        let mut stack_buf = [0u16; 512];
-        let mut len = stack_buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, stack_buf.as_mut_ptr(), &mut len);
-        if ok != 0 {
-            CloseHandle(handle);
-            return Some((
-                creation_time,
-                String::from_utf16_lossy(&stack_buf[..len as usize]),
-            ));
-        }
-        let mut heap_buf = vec![0u16; 2048];
-        let mut heap_len = heap_buf.len() as u32;
-        let ok2 = QueryFullProcessImageNameW(handle, 0, heap_buf.as_mut_ptr(), &mut heap_len);
-        CloseHandle(handle);
-        if ok2 == 0 {
-            return None;
-        }
-        Some((
-            creation_time,
-            String::from_utf16_lossy(&heap_buf[..heap_len as usize]),
-        ))
+    pub fn find_process_for_socket(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
+        resolve_pid_exe(lookup_pid(network, src)?)
     }
 }

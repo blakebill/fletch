@@ -903,3 +903,240 @@ rules:
     );
     println!("==========================================================================\n");
 }
+
+#[tokio::test]
+async fn bench_v0140_hundred_x_hotpaths() {
+    use fletch::common::process_win::find_process_for_socket;
+    use fletch::config::DnsConfig;
+    use fletch::proxy::group::{DynamicProviderLookup, MemberSource};
+    use fletch::proxy::outbound::direct::DirectOutbound;
+    use fletch::proxy::outbound::vmess::vmess_kdf;
+    use fletch::proxy::OutboundHandler;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RecordType};
+    use parking_lot::RwLock;
+    use regex::Regex;
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    init_crypto_provider();
+    fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);
+    println!("\n================== FLETCH 0.14.0 100x HOT-PATH BENCHMARKS ==================");
+
+    // 1. TUN DNS Hijack & Fake-IP Wire Fast-Path (0-alloc inline vs full Hickory async path)
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let mut dns_cfg = DnsConfig::default();
+    dns_cfg.enable = true;
+    dns_cfg.enhanced_mode = "fake-ip".to_string();
+    dns_cfg.fake_ip_filter = vec![
+        "+.lan", "+.local", "*.msftconnecttest.com", "*.msftncsi.com", "time.*.com",
+        "time.*.gov", "time.*.edu.cn", "time.*.apple.com", "ntp.*.com", "+.pool.ntp.org",
+        "localhost.ptlogin2.qq.com", "+.srv.nintendo.net", "+.stun.playstation.net",
+        "xbox.*.microsoft.com", "+.xboxlive.com", "+.battlenet.com.cn", "+.wotgame.cn",
+        "+.wggames.cn", "+.wowsgame.cn", "+.wtpcontent.com", "*.mcdn.bilivideo.cn",
+        "+.media.dssott.com", "shark007.net", "Mijia Cloud", "+.market.xiaomi.com",
+        "+.push.apple.com", "+.qq.com", "+.tencent.com", "+.weixin.qq.com", "+.alipay.com",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let dns = DnsResolver::new(&dns_cfg, &HashMap::new(), geo.clone(), false);
+
+    let mut qmsg = Message::new();
+    qmsg.set_id(0x4242);
+    qmsg.set_message_type(MessageType::Query);
+    qmsg.set_op_code(OpCode::Query);
+    qmsg.set_recursion_desired(true);
+    qmsg.add_query(Query::query(Name::from_str("api.openai.com.").unwrap(), RecordType::A));
+    let wire_req = qmsg.to_vec().unwrap();
+
+    let mut out = [0u8; 512];
+    let n_fast = dns.try_handle_dns_wire_fast(&wire_req, &mut out).expect("fast path must hit");
+    assert!(n_fast >= wire_req.len() + 16);
+
+    const DNS_FAST_ITERS: usize = 100_000;
+    let t_fast = Instant::now();
+    for _ in 0..DNS_FAST_ITERS {
+        let n = dns.try_handle_dns_wire_fast(black_box(&wire_req), black_box(&mut out));
+        black_box(n);
+    }
+    let fast_ns = t_fast.elapsed().as_nanos() as f64 / DNS_FAST_ITERS as f64;
+
+    const DNS_FULL_ITERS: usize = 5_000;
+    let t_full = Instant::now();
+    for _ in 0..DNS_FULL_ITERS {
+        let resp = dns.handle_dns_packet(black_box(&wire_req)).await;
+        let _ = black_box(resp);
+    }
+    let full_ns = t_full.elapsed().as_nanos() as f64 / DNS_FULL_ITERS as f64;
+    println!(
+        "[1. TUN DNS Fake-IP Wire Fast-Path (30 filters)]\n  Inline zero-alloc fast-path : {fast_ns:.1} ns/op ({:.2} M qps)\n  Async handle_dns_packet     : {full_ns:.1} ns/op\n  Speedup vs async path       : {:.1}x",
+        1000.0 / fast_ns,
+        full_ns / fast_ns.max(1.0)
+    );
+    assert!(fast_ns < 1_000.0, "TUN DNS wire fast-path should be sub-microsecond, got {fast_ns:.1} ns");
+
+    // 2. RuleEngine 50,000-rule Full Indexing (IP-CIDR resolving, IP-CIDR6, DST-PORT, PROCESS-NAME)
+    let mut rules = Vec::with_capacity(50_005);
+    for i in 0..20_000u32 {
+        let a = 11 + ((i >> 16) & 0x3f);
+        let b = (i >> 8) & 0xff;
+        let c = i & 0xff;
+        rules.push(format!("IP-CIDR,{a}.{b}.{c}.0/24,PROXY"));
+    }
+    for i in 0..10_000u32 {
+        rules.push(format!("IP-CIDR6,2001:db8:{:x}::/48,PROXY", i + 1));
+    }
+    for i in 0..5_000u32 {
+        rules.push(format!("DST-PORT,{},DIRECT", 10_000 + i));
+    }
+    for i in 0..5_000u32 {
+        rules.push(format!("PROCESS-NAME,app{i}.exe,DIRECT"));
+    }
+    for i in 0..10_000u32 {
+        rules.push(format!("DOMAIN-SUFFIX,s{i}.example.net,PROXY"));
+    }
+    rules.push("IP-CIDR,203.0.113.0/24,HIT_V4".to_string());
+    rules.push("IP-CIDR6,2606:4700:4700::/48,HIT_V6".to_string());
+    rules.push("DST-PORT,59999,HIT_PORT".to_string());
+    rules.push("PROCESS-NAME,target.exe,HIT_PROC".to_string());
+    rules.push("MATCH,DIRECT".to_string());
+
+    let engine = RuleEngine::compile(&rules, geo.clone());
+    let mut meta_v4 = Metadata::from_target(
+        Network::Tcp,
+        "tun",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 443)),
+    );
+    meta_v4.process_name = Some("chrome.exe".to_string());
+
+    let (idx_target, _, _) = engine.match_rule_sync(&meta_v4, None);
+    let (lin_target, _, _) = engine.match_rule_linear_reference(&meta_v4, None);
+    assert_eq!(idx_target, "HIT_V4");
+    assert_eq!(idx_target, lin_target);
+
+    const RULE_IDX_ITERS: usize = 50_000;
+    let t_ridx = Instant::now();
+    for _ in 0..RULE_IDX_ITERS {
+        black_box(engine.match_rule_sync(black_box(&meta_v4), None));
+    }
+    let ridx_ns = t_ridx.elapsed().as_nanos() as f64 / RULE_IDX_ITERS as f64;
+
+    const RULE_LIN_ITERS: usize = 500;
+    let t_rlin = Instant::now();
+    for _ in 0..RULE_LIN_ITERS {
+        black_box(engine.match_rule_linear_reference(black_box(&meta_v4), None));
+    }
+    let rlin_ns = t_rlin.elapsed().as_nanos() as f64 / RULE_LIN_ITERS as f64;
+    let rule_speedup = rlin_ns / ridx_ns.max(1.0);
+    println!(
+        "[2. RuleEngine 50,005 Mixed Rules (Resolving IPv4/IPv6/Port/Process/Domain)]\n  Full-Index O(1)/O(prefix)   : {ridx_ns:.1} ns/op\n  Linear O(N) reference scan  : {rlin_ns:.1} ns/op\n  Speedup                     : {rule_speedup:.1}x"
+    );
+    assert!(rule_speedup >= 50.0, "expected >=50x indexed rule speedup on 50k rules, got {rule_speedup:.1}x");
+
+    // 3. MemberSource Generation-Cached Resolution (100 provider proxies + regex filter/exclude)
+    struct MockProv { proxies: Vec<Arc<dyn OutboundHandler>> }
+    impl DynamicProviderLookup for MockProv {
+        fn provider_proxies(&self, _: &str) -> Vec<Arc<dyn OutboundHandler>> { self.proxies.clone() }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> { self.proxies.clone() }
+        fn generation(&self) -> u64 { 1 }
+    }
+    let proxies: Vec<Arc<dyn OutboundHandler>> = (0..100)
+        .map(|i| DirectOutbound::new(&format!("HK-Node-{i:03}"), dns.clone(), false) as Arc<dyn OutboundHandler>)
+        .collect();
+    let prov: Arc<dyn DynamicProviderLookup> = Arc::new(MockProv { proxies });
+    let src = MemberSource::new(
+        vec![],
+        vec!["sub".to_string()],
+        false,
+        false,
+        vec![],
+        Some(Regex::new("HK-Node-0[0-7]").unwrap()),
+        Some(Regex::new("007|013").unwrap()),
+        Some("reject"),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(Some(prov))),
+    );
+    assert_eq!(src.resolve().len(), 78);
+
+    const MEM_CACHED_ITERS: usize = 50_000;
+    let t_mc = Instant::now();
+    for _ in 0..MEM_CACHED_ITERS {
+        black_box(src.resolve());
+    }
+    let mc_ns = t_mc.elapsed().as_nanos() as f64 / MEM_CACHED_ITERS as f64;
+
+    const MEM_UNCACHED_ITERS: usize = 1_000;
+    let t_mu = Instant::now();
+    for _ in 0..MEM_UNCACHED_ITERS {
+        src.invalidate();
+        black_box(src.resolve());
+    }
+    let mu_ns = t_mu.elapsed().as_nanos() as f64 / MEM_UNCACHED_ITERS as f64;
+    println!(
+        "[3. MemberSource / SmartGroup Candidate Resolution (100 proxies + 2 regexes)]\n  Generation-cached resolve   : {mc_ns:.1} ns/op\n  Uncached regex rebuild      : {mu_ns:.1} ns/op\n  Speedup                     : {:.1}x",
+        mu_ns / mc_ns.max(1.0)
+    );
+
+    // 4. Windows find_process_for_socket Micro-TTL Snapshot Cache (burst lookup)
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ln_addr = ln.local_addr().unwrap();
+    let cli = tokio::net::TcpStream::connect(ln_addr).await.unwrap();
+    let _srv = ln.accept().await.unwrap();
+    let cli_local = cli.local_addr().unwrap();
+    let t_proc_cold = Instant::now();
+    let pinfo = find_process_for_socket(Network::Tcp, cli_local);
+    let cold_ns = t_proc_cold.elapsed().as_nanos() as f64;
+    assert!(pinfo.is_some(), "process lookup should find current test binary");
+
+    const PROC_ITERS: usize = 10_000;
+    let t_proc_hot = Instant::now();
+    for _ in 0..PROC_ITERS {
+        black_box(find_process_for_socket(Network::Tcp, black_box(cli_local)));
+    }
+    let hot_ns = t_proc_hot.elapsed().as_nanos() as f64 / PROC_ITERS as f64;
+    println!(
+        "[4. Windows Socket-to-PID Lookup (50ms Snapshot + 2s PID_CACHE)]\n  Cold kernel table dump      : {cold_ns:.0} ns/op\n  Warm snapshot burst lookup  : {hot_ns:.1} ns/op\n  Burst speedup               : {:.1}x",
+        cold_ns / hot_ns.max(1.0)
+    );
+
+    // 5. VMess KDF Precomputed Sha256 Midstate (0 heap allocs)
+    let key = [0x42u8; 16];
+    const KDF_ITERS: usize = 50_000;
+    let t_kdf = Instant::now();
+    for _ in 0..KDF_ITERS {
+        black_box(vmess_kdf(black_box(&key), &[b"AES Auth ID Encryption"]));
+    }
+    let kdf_ns = t_kdf.elapsed().as_nanos() as f64 / KDF_ITERS as f64;
+    println!(
+        "[5. VMess AEAD KDF (Precomputed Midstate, 0 Heap Allocs)]\n  vmess_kdf                   : {kdf_ns:.1} ns/op ({:.2} M ops/s)",
+        1000.0 / kdf_ns
+    );
+
+    // 6. Atomic Fake-IP Range Check & Non-Fake Lookup Fast-Path (0 ArcSwap, 0 Mutex)
+    let fake_v4 = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 55));
+    let real_v4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    assert!(dns.fakeip.is_fake_ip(fake_v4));
+    assert!(!dns.fakeip.is_fake_ip(real_v4));
+    assert!(dns.fakeip.lookup(real_v4).is_none());
+    const FIP_ITERS: usize = 500_000;
+    let t_fip = Instant::now();
+    for _ in 0..FIP_ITERS {
+        black_box(dns.fakeip.is_fake_ip(black_box(real_v4)));
+        black_box(dns.fakeip.is_fake_ip(black_box(fake_v4)));
+    }
+    let fip_ns = t_fip.elapsed().as_nanos() as f64 / (FIP_ITERS * 2) as f64;
+    let t_lk = Instant::now();
+    for _ in 0..FIP_ITERS {
+        black_box(dns.fakeip.lookup(black_box(real_v4)));
+    }
+    let lk_ns = t_lk.elapsed().as_nanos() as f64 / FIP_ITERS as f64;
+    println!(
+        "[6. Atomic Fake-IP Range & Non-Fake Lookup (0 ArcSwap / 0 Mutex)]\n  is_fake_ip                  : {fip_ns:.2} ns/op ({:.1} M ops/s)\n  lookup(non-fake IP)         : {lk_ns:.2} ns/op ({:.1} M ops/s)",
+        1000.0 / fip_ns.max(0.01),
+        1000.0 / lk_ns.max(0.01)
+    );
+    println!("============================================================================\n");
+}
