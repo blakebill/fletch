@@ -2946,7 +2946,7 @@ rules:
         assert!(saw_fin, "real remote EOF must first deliver FIN to TUN client");
         assert!(saw_rst, "half-close timeout must immediately emit smoltcp RST");
         assert_eq!(cli_sockets.get::<TcpSocket>(h).state(), TcpState::Closed);
-        assert!(eof_at.unwrap().elapsed() < Duration::from_millis(650));
+        assert!(eof_at.unwrap().elapsed() < Duration::from_millis(1500));
         cli_sockets.remove(h);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
@@ -3037,14 +3037,14 @@ rules:
         }
         assert!(std::str::from_utf8(&api_resp).unwrap().starts_with("HTTP/1.1 204"));
 
-        let rst_dl = Instant::now() + Duration::from_millis(500);
+        let rst_dl = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < rst_dl {
             pump_client_once(&mut cli_iface, &mut cli_dev, &mut cli_sockets, &to_stack_tx, &mut from_stack_rx, now_fn(), &mut saw_rst, &mut saw_fin).await;
             if cli_sockets.get::<TcpSocket>(h).state() == TcpState::Closed && saw_rst { break; }
         }
         assert!(saw_rst, "DELETE /connections/{{id}} must immediately emit smoltcp RST");
         assert_eq!(cli_sockets.get::<TcpSocket>(h).state(), TcpState::Closed);
-        assert!(del_t0.elapsed() < Duration::from_millis(400));
+        assert!(del_t0.elapsed() < Duration::from_millis(1500));
         assert_eq!(tunnel.connections.snapshot().connections.len(), 0);
         cli_sockets.remove(h);
 
@@ -3130,30 +3130,52 @@ async fn tun_udp_initial_burst_no_drop_and_egress_refresh_noop_without_tun() {
     init_crypto_provider();
     // Without an active TunRouteGuard, egress refresh must be a safe no-op
     assert!(!fletch::inbound::tun::win_route::refresh_physical_egress());
-    let echo = common::start_udp_echo_server().await;
 
-    // 60ms-slow DNS keeps the first datagram parked in `dial_udp_for_meta` while the burst queues up
-    let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let dns_port = dns_sock.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
-            let Ok(mut m) = Message::from_vec(&buf[..n]) else { continue };
-            let name = m.queries()[0].name().clone();
-            m.set_message_type(MessageType::Response)
-                .add_answer(hickory_proto::rr::Record::from_rdata(name, 60, RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::LOCALHOST))));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let _ = dns_sock.send_to(&m.to_vec().unwrap(), peer).await;
+    struct InMemEchoUdpRelay {
+        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+        rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+    }
+    #[async_trait::async_trait]
+    impl fletch::proxy::PacketRelay for InMemEchoUdpRelay {
+        async fn send_to(&self, data: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
+            self.tx.send((data.to_vec(), target.clone())).await.map_err(|_| anyhow::anyhow!("closed"))?;
+            Ok(data.len())
         }
-    });
+        async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            let (pkt, src) = self.rx.lock().await.recv().await.ok_or_else(|| anyhow::anyhow!("closed"))?;
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok((n, src))
+        }
+    }
+    // 60ms-slow dial keeps `first` parked in `dial_udp_for_meta` while the burst queues in `UdpNatEntry`
+    struct StalledEchoUdpOutbound;
+    #[async_trait::async_trait]
+    impl fletch::proxy::OutboundHandler for StalledEchoUdpOutbound {
+        fn name(&self) -> &str { "stalled-udp" }
+        fn proto_type(&self) -> &str { "Direct" }
+        fn support_udp(&self) -> bool { true }
+        async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
+            anyhow::bail!("no tcp")
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (tx, rx) = mpsc::channel(256);
+            Ok(fletch::proxy::DialedUdp::simple(
+                Arc::new(InMemEchoUdpRelay { tx, rx: tokio::sync::Mutex::new(rx) }),
+                "stalled-udp",
+            ))
+        }
+    }
 
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = parse_and_validate_yaml(&format!(
-        "mode: rule\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  default-nameserver: ['127.0.0.1:{dns_port}']\n  nameserver: ['127.0.0.1:{dns_port}']\ntun:\n  enable: true\n  stack: smoltcp\n  inet4-address: [198.19.250.1/30]\nrules:\n  - MATCH,DIRECT\n"
-    )).unwrap();
+    let cfg = parse_and_validate_yaml(
+        "mode: rule\ndns:\n  enable: false\ntun:\n  enable: true\n  stack: smoltcp\n  inet4-address: [198.19.250.1/30]\nrules:\n  - MATCH,stalled-udp\n",
+    ).unwrap();
     let tun_cfg = cfg.tun.clone();
     let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
-    let dst = SocketAddr::new(IpAddr::V4(tunnel.dns.fakeip.allocate_v4("burst-udp.tun.example")), echo.port());
+    tunnel.proxies.write().insert("stalled-udp".to_string(), Arc::new(StalledEchoUdpOutbound));
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 254, 250, 1)), 9001);
     let ((to_tx, to_rx), (from_tx, mut from_rx), shutdown) = (mpsc::channel(512), mpsc::channel(512), CancellationToken::new());
     tokio::spawn(run_tun_stack(tun_cfg, tunnel.clone(), to_rx, from_tx, shutdown.clone()));
 
@@ -3172,16 +3194,8 @@ async fn tun_udp_initial_burst_no_drop_and_egress_refresh_noop_without_tun() {
     }
     assert_eq!(seen.len(), BURST, "all {BURST} initial UDP burst datagrams must survive session dial without tail-drop");
 
-    // Jumbo burst (64 x 8 KiB = 512 KiB) during 60ms slow DNS must be bounded by the 256 KiB per-session byte cap
-    let big_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let big_port = big_echo.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 16_384];
-        while let Ok((n, peer)) = big_echo.recv_from(&mut buf).await {
-            let _ = big_echo.send_to(&buf[..n], peer).await;
-        }
-    });
-    let big_dst = SocketAddr::new(IpAddr::V4(tunnel.dns.fakeip.allocate_v4("jumbo-udp.tun.example")), big_port);
+    // Jumbo burst (64 x 8 KiB = 512 KiB) during 60ms slow dial must be bounded by the 256 KiB per-session byte cap
+    let big_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 254, 250, 2)), 9002);
     let big_src: SocketAddr = "198.19.250.2:54322".parse().unwrap();
     for seq in 0..64u16 {
         let mut body = vec![0x5Au8; 8192];

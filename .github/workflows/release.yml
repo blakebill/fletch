@@ -125,9 +125,9 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo test --release --locked --target x86_64-pc-windows-msvc
+            cargo test --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
           } else {
-            cargo test --release --target x86_64-pc-windows-msvc
+            cargo test --release --target x86_64-pc-windows-msvc -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 

@@ -150,7 +150,7 @@ impl CompactAnswers {
     }
 }
 struct CompactDnsRecord {
-    id: u64, unix_ms: i64, domain: Box<str>, qtype: u16, source: &'static str,
+    id: u64, unix_ms: i64, domain: String, qtype: u16, source: &'static str,
     answers: CompactAnswers, upstream: Cow<'static, str>, latency_ms: u32, cached: bool,
 }
 #[derive(Default)]
@@ -298,6 +298,7 @@ fn build_mutable_config(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec
 }
 pub struct DnsResolver {
     pub ipv6: bool, pub fakeip: Arc<FakeIpPool>,
+    has_hosts: AtomicBool, ipv6_on: AtomicBool,
     cfg: RwLock<Arc<DnsMutableConfig>>, geo: Arc<GeoDatabase>,
     rule_sets: RwLock<Option<Arc<dyn RuleSetLookup>>>,
     detour_dialer: RwLock<Option<Weak<dyn DnsDetourDialer>>>, self_weak: RwLock<Weak<Self>>,
@@ -328,8 +329,11 @@ impl DnsResolver {
             (mk(Vec::new()), doh_tls.unwrap_or_else(|| mk(vec!["h2".into(), "http/1.1".into()])));
         let fakeip = Arc::new(FakeIpPool::new(false, &cfg.fake_ip_range, None, "", Vec::new(), geo.clone(), None));
         apply_fakeip_config(&fakeip, cfg, store_fake_ip.then(|| geo.workdir().join("fake-ip-cache.json")));
+        let mcfg = build_mutable_config(cfg, hosts);
+        let has_hosts = AtomicBool::new(!mcfg.hosts.is_empty() || !mcfg.wildcard_hosts.is_empty());
+        let ipv6_on = AtomicBool::new(mcfg.ipv6);
         let r = Arc::new(Self {
-            ipv6: cfg.ipv6, fakeip, cfg: RwLock::new(build_mutable_config(cfg, hosts)), geo,
+            ipv6: cfg.ipv6, fakeip, has_hosts, ipv6_on, cfg: RwLock::new(mcfg), geo,
             rule_sets: RwLock::new(None), detour_dialer: RwLock::new(None),
             self_weak: RwLock::new(Weak::new()),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
@@ -341,9 +345,12 @@ impl DnsResolver {
     }
     pub fn reload_from_config(&self, cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>, store_fake_ip: bool) {
         apply_fakeip_config(&self.fakeip, cfg, store_fake_ip.then(|| self.geo.workdir().join("fake-ip-cache.json")));
-        *self.cfg.write() = build_mutable_config(cfg, raw_hosts); self.flush_cache();
+        let mcfg = build_mutable_config(cfg, raw_hosts);
+        self.has_hosts.store(!mcfg.hosts.is_empty() || !mcfg.wildcard_hosts.is_empty(), Ordering::Release);
+        self.ipv6_on.store(mcfg.ipv6, Ordering::Release);
+        *self.cfg.write() = mcfg; self.flush_cache();
     }
-    #[inline] pub fn is_ipv6(&self) -> bool { self.cfg.read().ipv6 }
+    #[inline] pub fn is_ipv6(&self) -> bool { self.ipv6_on.load(Ordering::Acquire) }
     pub fn set_rule_sets(&self, rs: Option<Arc<dyn RuleSetLookup>>) {
         self.fakeip.set_rule_sets(rs.clone()); *self.rule_sets.write() = rs;
     }
@@ -432,7 +439,7 @@ impl DnsResolver {
         let (cache_count, fake_ip_count) = (self.cache.lock().len(), self.fakeip.len());
         let h = self.history.lock();
         let records = h.records.iter().rev().map(|r| DnsQueryRecord {
-            id: r.id, domain: r.domain.to_string(), qtype: format_qtype(r.qtype),
+            id: r.id, domain: r.domain.clone(), qtype: format_qtype(r.qtype),
             time: chrono::DateTime::from_timestamp_millis(r.unix_ms)
                 .unwrap_or(chrono::DateTime::UNIX_EPOCH).to_rfc3339(),
             source: r.source.into(), answers: r.answers.to_strings(),
@@ -454,10 +461,16 @@ impl DnsResolver {
         if cached { h.cache_hits = h.cache_hits.saturating_add(1); }
         if source == "fake-ip" { h.fake_ip_hits = h.fake_ip_hits.saturating_add(1); }
         if source == "error" { h.error_count = h.error_count.saturating_add(1); }
-        if h.records.len() >= MAX_DNS_RECORDS { h.records.pop_front(); }
+        let mut dom = if h.records.len() >= MAX_DNS_RECORDS {
+            let mut s = h.records.pop_front().unwrap().domain;
+            s.clear(); s
+        } else {
+            String::with_capacity(domain.len().max(64))
+        };
+        dom.push_str(domain);
         let id = h.next_id;
         h.records.push_back(CompactDnsRecord {
-            id, unix_ms, domain: Box::from(domain), qtype, source, answers, upstream,
+            id, unix_ms, domain: dom, qtype, source, answers, upstream,
             latency_ms: latency_ms.min(u32::MAX as u64) as u32, cached,
         });
     }
@@ -477,7 +490,7 @@ impl DnsResolver {
         }
     }
     fn lookup_hosts_direct_in<'a>(cfg: &'a DnsMutableConfig, d: &str) -> Option<&'a [IpAddr]> {
-        cfg.hosts.get(d).map(Vec::as_slice).or_else(|| {
+        (!cfg.hosts.is_empty()).then(|| cfg.hosts.get(d).map(Vec::as_slice)).flatten().or_else(|| {
             cfg.wildcard_hosts.iter().find_map(|(p, i)| wildcard_domain_match(p, d).then_some(i.as_slice()))
         })
     }
@@ -498,6 +511,7 @@ impl DnsResolver {
         cur
     }
     fn lookup_hosts_in(cfg: &DnsMutableConfig, d: &str) -> Option<Vec<IpAddr>> {
+        if cfg.hosts.is_empty() && cfg.wildcard_hosts.is_empty() { return None; }
         if let Some(ips) = Self::lookup_hosts_direct_in(cfg, d) { return Some(ips.to_vec()); }
         if cfg.host_aliases.is_empty() && cfg.wildcard_host_aliases.is_empty() { return None; }
         let c = Self::resolve_host_alias_in(cfg, d);
@@ -723,11 +737,13 @@ impl DnsResolver {
     pub fn try_handle_dns_wire_fast(&self, wire_req: &[u8], out: &mut [u8]) -> Option<usize> {
         let mut nb = [0u8; 256];
         let (qe, rd, qt, qn) = parse_wire_q1(wire_req, &mut nb)?;
-        let (hosts_hit, ipv6_on) = { let c = self.cfg.read(); (Self::lookup_hosts_in(&c, qn), c.ipv6) };
-        if let Some(ref hips) = hosts_hit {
-            if !matches!(qt, 1 | 28) { return None; }
-            let n = write_fast_resp(wire_req, qe, rd, 0, qt, 60, hips, out)?;
-            self.record_ips(qn, qt, "hosts", hips, Cow::Borrowed("hosts"), 0, false); return Some(n);
+        let ipv6_on = self.ipv6_on.load(Ordering::Relaxed);
+        if self.has_hosts.load(Ordering::Acquire) {
+            if let Some(hips) = Self::lookup_hosts_in(&self.cfg.read(), qn) {
+                if !matches!(qt, 1 | 28) { return None; }
+                let n = write_fast_resp(wire_req, qe, rd, 0, qt, 60, &hips, out)?;
+                self.record_ips(qn, qt, "hosts", &hips, Cow::Borrowed("hosts"), 0, false); return Some(n);
+            }
         }
         if self.fakeip.should_fake(qn) {
             let (ip_opt, src, ttl) = self.fakeip_answer(qn, qt, ipv6_on);

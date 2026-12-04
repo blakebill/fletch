@@ -88,10 +88,11 @@ impl<U: IpOrd> BiLruPool<U> {
     }
 }
 
+struct GlobFilter { pre: Box<[u8]>, suf: Box<[u8]>, pat: Box<[u8]> }
 #[derive(Default)]
 struct FilterIndex {
-    exact: HashSet<String>, plus: HashSet<String>, dot: HashSet<String>,
-    globs: Vec<String>, geosites: Vec<String>, rulesets: Vec<String>,
+    exact: HashSet<String>, plus: HashSet<String>, dot: HashSet<String>, star: HashSet<String>,
+    globs: Vec<GlobFilter>, geosites: Vec<String>, rulesets: Vec<String>,
 }
 impl FilterIndex {
     fn build(patterns: Vec<String>) -> Self {
@@ -107,20 +108,35 @@ impl FilterIndex {
             let p = t.trim_end_matches('.');
             if p.is_empty() { continue; }
             let (set, root) = if let Some(r) = p.strip_prefix("+.") { (&mut idx.plus, r) }
-            else if let Some(r) = p.strip_prefix('.') { (&mut idx.dot, r) } else { (&mut idx.exact, p) };
+            else if let Some(r) = p.strip_prefix('.') { (&mut idx.dot, r) }
+            else if let Some(r) = p.strip_prefix("*.") {
+                if !r.is_empty() && !has_glob(r.as_bytes()) { idx.star.insert(r.into()); continue; }
+                (&mut idx.exact, p)
+            } else { (&mut idx.exact, p) };
             if !root.is_empty() {
-                if has_glob(root.as_bytes()) { idx.globs.push(p.into()); } else { set.insert(root.into()); }
+                if has_glob(root.as_bytes()) {
+                    let pb = p.as_bytes();
+                    let body = pb.strip_prefix(b"+.").or_else(|| pb.strip_prefix(b".")).unwrap_or(pb);
+                    let pre = if body.len() == pb.len() {
+                        &pb[..pb.iter().position(|&c| c == b'*' || c == b'?').unwrap_or(pb.len())]
+                    } else { &[][..] };
+                    let suf = body.iter().rposition(|&c| c == b'*' || c == b'?').map_or(&[][..], |i| &body[i + 1..]);
+                    idx.globs.push(GlobFilter { pre: pre.into(), suf: suf.into(), pat: pb.into() });
+                } else { set.insert(root.into()); }
             }
         }
         idx
     }
     fn matches(&self, d: &str, geo: &GeoDatabase, rs: &RwLock<Option<Arc<dyn RuleSetLookup>>>) -> bool {
         if self.exact.contains(d) || self.plus.contains(d) { return true; }
+        if !self.star.is_empty() && d.split_once('.').is_some_and(|(_, r)| self.star.contains(r)) { return true; }
         if (!self.plus.is_empty() || !self.dot.is_empty()) && d.as_bytes().iter().enumerate()
             .any(|(i, &b)| b == b'.' && (self.plus.contains(&d[i + 1..]) || self.dot.contains(&d[i + 1..])))
         { return true; }
-        if self.globs.iter().any(|p| wildcard_bytes_match(p.as_bytes(), d.as_bytes()))
-            || self.geosites.iter().any(|gs| geo.match_geosite(gs, d))
+        let db = d.as_bytes();
+        if self.globs.iter().any(|g| {
+            db.starts_with(&g.pre) && db.ends_with(&g.suf) && wildcard_bytes_match(&g.pat, db)
+        }) || self.geosites.iter().any(|gs| geo.match_geosite(gs, d))
         { return true; }
         if self.rulesets.is_empty() { return false; }
         rs.read().as_ref().is_some_and(|lk| {
@@ -238,7 +254,7 @@ impl FakeIpPool {
         if !self.enabled.load(Ordering::Acquire) { return false; }
         let c = self.cfg.load();
         c.enabled && with_norm(domain, |d| {
-            !d.is_empty() && d.parse::<IpAddr>().is_err()
+            !d.is_empty() && !is_ip_literal(d)
                 && (c.filters.matches(d, &self.geo, &self.rule_sets)
                     == (c.filter_mode == FakeIpFilterMode::Whitelist))
         })
@@ -271,6 +287,12 @@ impl FakeIpPool {
             let _ = write_bytes_atomic(p, j.as_bytes());
         }
     }
+}
+#[inline]
+fn is_ip_literal(d: &str) -> bool {
+    let b = d.as_bytes();
+    !b.is_empty() && (b.contains(&b':') || b.iter().all(|c| c.is_ascii_digit() || *c == b'.'))
+        && d.parse::<IpAddr>().is_ok()
 }
 #[inline] fn has_glob(b: &[u8]) -> bool { b.iter().any(|&c| c == b'*' || c == b'?') }
 #[inline] fn ends_with_dot_root(d: &[u8], r: &[u8]) -> bool {

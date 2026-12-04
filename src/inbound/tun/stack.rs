@@ -13,7 +13,7 @@ use smoltcp::{
 use std::{
     collections::{HashMap, VecDeque}, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, pin::Pin,
-    sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}, Arc, OnceLock},
+    sync::{atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering}, Arc, OnceLock},
     task::{Context, Poll, Waker}, time::{Duration, Instant},
 };
 use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, sync::{mpsc, Notify, Semaphore}};
@@ -492,7 +492,7 @@ fn is_tun_self_ip(ip: IpAddr, v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> boo
 struct TcpBridge {
     handle: SocketHandle, key: (SocketAddr, SocketAddr), to_app_tx: Option<mpsc::Sender<Bytes>>,
     from_app_rx: mpsc::Receiver<Bytes>, tx_waker: Arc<SyncMutex<Option<Waker>>>, pending_tx: Bytes,
-    app_closed_tx: bool, sent_any_tx: bool, aborted: Arc<AtomicBool>,
+    app_closed_tx: bool, sent_any_tx: bool, aborted: Arc<AtomicU8>,
     closing_since: Option<Instant>, created_at: Instant,
 }
 impl TcpBridge {
@@ -796,7 +796,7 @@ impl SmolShard<'_> {
                         let h = self.sockets.add(sock);
                         let ((to_tx, to_rx), (from_tx, from_rx)) = (mpsc::channel(TUN_CHANNEL_CAPACITY), mpsc::channel(TUN_CHANNEL_CAPACITY));
                         let tx_waker = Arc::new(SyncMutex::new(None));
-                        let aborted = Arc::new(AtomicBool::new(false));
+                        let aborted = Arc::new(AtomicU8::new(0));
                         self.active_tcp_keys.insert(key, h);
                         self.tcp_bridges.push(TcpBridge {
                             handle: h, key, to_app_tx: Some(to_tx), from_app_rx: from_rx, tx_waker: tx_waker.clone(),
@@ -809,13 +809,16 @@ impl SmolShard<'_> {
                         tokio::spawn(async move {
                             if dns {
                                 tokio::select! {
-                                    _ = sd.cancelled() => { aborted.store(true, Ordering::Release); wake.notify_one(); }
+                                    _ = sd.cancelled() => { aborted.store(2, Ordering::Release); wake.notify_one(); }
                                     _ = crate::dns::serve_dns_stream(app, &tun.dns, 4096) => {}
                                 }
-                            } else if tun.handle_tcp_stream(
+                            } else if let Err(err) = tun.handle_tcp_stream(
                                 Box::new(app), Metadata::from_target(Network::Tcp, "tun", Some(src), TargetAddr::Ip(dst)),
-                            ).await.is_err() {
-                                aborted.store(true, Ordering::Release);
+                            ).await {
+                                let imm = err.downcast_ref::<io::Error>().is_some_and(|e| {
+                                    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted)
+                                });
+                                aborted.store(if imm { 2 } else { 1 }, Ordering::Release);
                                 wake.notify_one();
                             }
                         });
@@ -855,7 +858,8 @@ impl SmolShard<'_> {
                 if br.to_app_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
                     br.to_app_tx = None;
                 }
-                if br.aborted.load(Ordering::Acquire) {
+                let ab = br.aborted.load(Ordering::Acquire);
+                if ab == 2 {
                     br.pending_tx = Bytes::new();
                     br.to_app_tx = None;
                     br.app_closed_tx = true;
@@ -864,6 +868,11 @@ impl SmolShard<'_> {
                         active = true;
                     }
                     continue;
+                }
+                if ab == 1 {
+                    br.to_app_tx = None;
+                    br.app_closed_tx = true;
+                    br.closing_since.get_or_insert_with(Instant::now);
                 }
                 while sock.can_recv() {
                     if br.to_app_tx.as_ref().is_some_and(|tx| tx.is_closed()) { br.to_app_tx = None; break; }
@@ -882,11 +891,17 @@ impl SmolShard<'_> {
                         match br.from_app_rx.try_recv() {
                             Ok(b) => {
                                 if let Some(w) = br.tx_waker.lock().take() { w.wake(); }
-                                if b.is_empty() { br.close_app_tx(sock, true); active = true; break; }
+                                if b.is_empty() {
+                                    if ab == 0 { br.close_app_tx(sock, true); active = true; }
+                                    break;
+                                }
                                 br.pending_tx = b;
                             }
                             Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => { br.close_app_tx(sock, false); active = true; break; }
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                if ab == 0 { br.close_app_tx(sock, false); active = true; }
+                                break;
+                            }
                         }
                     }
                     let budget = max_tx.saturating_sub(sock.send_queue());
@@ -897,14 +912,21 @@ impl SmolShard<'_> {
                         _ => break,
                     }
                 }
-                if !br.app_closed_tx && br.pending_tx.is_empty() && br.from_app_rx.is_closed() && br.from_app_rx.is_empty() {
+                if ab == 1 && br.pending_tx.is_empty() && br.from_app_rx.is_empty() && sock.send_queue() == 0 {
+                    if sock.state() != TcpState::Closed {
+                        sock.abort();
+                        active = true;
+                    }
+                    continue;
+                }
+                if ab == 0 && !br.app_closed_tx && br.pending_tx.is_empty() && br.from_app_rx.is_closed() && br.from_app_rx.is_empty() {
                     br.close_app_tx(sock, false); active = true;
                 }
                 let st = sock.state();
                 if matches!(st, TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::TimeWait | TcpState::Closed)
                     && !sock.can_recv() && br.to_app_tx.is_some()
                 { br.to_app_tx = None; active = true; }
-                if st == TcpState::CloseWait && br.app_closed_tx { br.closing_since.get_or_insert_with(Instant::now); sock.close(); }
+                if ab == 0 && st == TcpState::CloseWait && br.app_closed_tx { br.closing_since.get_or_insert_with(Instant::now); sock.close(); }
                 let app_gone = (br.app_closed_tx || br.from_app_rx.is_closed()) && br.to_app_tx.is_none();
                 if matches!(st, TcpState::TimeWait | TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck) || app_gone {
                     let since = *br.closing_since.get_or_insert_with(Instant::now);

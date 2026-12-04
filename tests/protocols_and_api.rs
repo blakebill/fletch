@@ -2804,7 +2804,11 @@ async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
         s.write_all(req.as_bytes()).await.unwrap();
         s.flush().await.unwrap();
         let mut raw = Vec::new();
-        s.read_to_end(&mut raw).await.unwrap();
+        if let Err(e) = s.read_to_end(&mut raw).await {
+            if raw.is_empty() || e.kind() != std::io::ErrorKind::ConnectionReset {
+                panic!("raw_http_req read_to_end failed: {e:?}");
+            }
+        }
         let text = String::from_utf8_lossy(&raw).into_owned();
         let status: u16 = text
             .lines()
@@ -3994,13 +3998,11 @@ async fn regression_h2_zero_window_suspends_without_busy_spin() {
         fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
     }
 
-    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let h2_addr = ln.local_addr().unwrap();
+    let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
     let (first_rx_tx, first_rx_done) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_task = tokio::spawn(async move {
-        let (tcp, _) = ln.accept().await.unwrap();
-        let mut h2_srv = h2::server::Builder::new().initial_window_size(64).handshake::<_, bytes::Bytes>(tcp).await.unwrap();
+        let mut h2_srv = h2::server::Builder::new().initial_window_size(64).handshake::<_, bytes::Bytes>(srv_io).await.unwrap();
         let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
         tokio::spawn(async move { while let Some(_) = h2_srv.accept().await {} });
         let _ = respond.send_response(http::Response::builder().status(200).body(()).unwrap(), false).unwrap();
@@ -4022,8 +4024,7 @@ async fn regression_h2_zero_window_suspends_without_busy_spin() {
         total
     });
 
-    let cli_tcp = TcpStream::connect(h2_addr).await.unwrap();
-    let mut h2_cli = fletch::transport::h2::connect_h2(Box::new(cli_tcp), "localhost", "/flow", Duration::from_secs(2)).await.unwrap();
+    let mut h2_cli = fletch::transport::h2::connect_h2(Box::new(cli_io), "localhost", "/flow", Duration::from_secs(2)).await.unwrap();
     h2_cli.write_all(&[b'A'; 64]).await.unwrap();
     first_rx_done.await.unwrap();
 
@@ -4062,8 +4063,11 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
         .unwrap();
     tuic_tls.alpn_protocols = vec![b"h3".to_vec()];
     let qsrv = QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tuic_tls).unwrap()));
-    let ep = Endpoint::server(qsrv, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let tuic_port = ep.local_addr().unwrap().port();
+    let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let tuic_port = std_udp.local_addr().unwrap().port();
+    let runtime = quinn::default_runtime().unwrap();
+    let obf_sock = Arc::new(SalamanderUdpSocket::new(runtime.wrap_udp_socket(std_udp).unwrap(), b"eg-sal".to_vec()));
+    let ep = Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(qsrv), obf_sock, runtime).unwrap();
     let tuic_conns = Arc::new(AtomicUsize::new(0));
     let tc_cnt = tuic_conns.clone();
     tokio::spawn(async move {
@@ -4138,7 +4142,7 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
     let uid = uuid::Uuid::new_v4();
     let tuic_ob = fletch::proxy::outbound::build_outbound(
         &serde_yaml::from_str(&format!(
-            "name: tuic-eg\ntype: tuic\nserver: 127.0.0.1\nport: {tuic_port}\nuuid: {uid}\npassword: pw\nsni: localhost\nskip-cert-verify: true"
+            "name: tuic-eg\ntype: tuic\nserver: 127.0.0.1\nport: {tuic_port}\nuuid: {uid}\npassword: pw\nobfs: salamander\nobfs-password: eg-sal\nsni: localhost\nskip-cert-verify: true"
         )).unwrap(),
         dns.clone(), true,
     ).unwrap();
@@ -4248,8 +4252,13 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
             b.len()
         );
         s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
         let mut raw = Vec::new();
-        s.read_to_end(&mut raw).await.unwrap();
+        if let Err(e) = s.read_to_end(&mut raw).await {
+            if raw.is_empty() || e.kind() != std::io::ErrorKind::ConnectionReset {
+                panic!("http_req read_to_end failed: {e:?}");
+            }
+        }
         let text = String::from_utf8_lossy(&raw).into_owned();
         let (hdr, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
         let code: u16 = hdr.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
