@@ -1,6 +1,8 @@
 pub mod h2;
+pub mod reality;
 pub mod tcp;
 pub mod tls;
+pub mod vision;
 pub mod ws;
 
 use crate::{common::stream::BoxedStream, config::ProxyConfig, dns::DnsResolver};

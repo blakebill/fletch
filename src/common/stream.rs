@@ -21,7 +21,7 @@ pub fn tcp_keepalive_config() -> (u64, u64) {
 #[inline]
 pub fn tune_tcp_socket(sock: &socket2::Socket) {
     let sr = socket2::SockRef::from(sock);
-    let _ = sr.set_nodelay(true);
+    let _ = sr.set_tcp_nodelay(true);
     let idle = TCP_KEEPALIVE_IDLE_SECS.load(Ordering::Relaxed);
     if idle > 0 {
         let _ = sr.set_keepalive(true);

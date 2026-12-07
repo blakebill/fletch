@@ -16,6 +16,7 @@ pub mod tunnel;
 
 use std::sync::Once;
 
+#[allow(deprecated)] // Intentionally pinned to ring backend (never aws-lc-rs).
 pub fn init_crypto_provider() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {

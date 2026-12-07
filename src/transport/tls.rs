@@ -31,6 +31,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         Ok(HandshakeSignatureValid::assertion())
     }
+    #[allow(deprecated)] // Intentionally pinned to ring backend (never aws-lc-rs).
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
     }

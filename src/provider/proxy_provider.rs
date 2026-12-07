@@ -268,6 +268,9 @@ fn apply_common_transport(cfg: &mut ProxyConfig, q: &HashMap<String, String>) {
     if let Some(sni) = q.get("sni").or_else(|| q.get("peer")).filter(|s| !s.is_empty()) {
         cfg.sni = Some(sni.clone());
     }
+    if let Some(fp) = q.get("fp").or_else(|| q.get("client-fingerprint")).filter(|s| !s.is_empty()) {
+        cfg.client_fingerprint = Some(fp.clone());
+    }
     if let Some(alpn) = q.get("alpn").and_then(|s| parse_alpn_csv(s)) { cfg.alpn = Some(alpn); }
     let insec = q.get("allowinsecure").or_else(|| q.get("insecure"));
     if insec.is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes")) { cfg.skip_cert_verify = Some(true); }
@@ -284,9 +287,20 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
     let mut cfg = match url.scheme().to_ascii_lowercase().as_str() {
         "vless" => {
             let sec = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            if sec == "reality" || q.contains_key("pbk") { bail!("unsupported vless:// security=reality"); }
+            let is_reality = sec == "reality" || q.get("pbk").is_some_and(|s| !s.is_empty());
             let mut c = base_proxy_from_url(&url, "vless", "vless", 443)?;
-            c.uuid = Some(pct_decode(url.username())); c.tls = Some(sec == "tls"); c.flow = ne("flow"); c
+            c.uuid = Some(pct_decode(url.username()));
+            c.tls = Some(sec == "tls" || is_reality);
+            c.flow = ne("flow");
+            c.packet_encoding = ne("packetencoding").or_else(|| ne("packet-encoding"));
+            if is_reality {
+                let pbk = ne("pbk").ok_or_else(|| anyhow!("vless:// reality link missing pbk"))?;
+                let sid = ne("sid").unwrap_or_default();
+                let _ = crate::transport::reality::parse_reality_public_key(&pbk)?;
+                let _ = crate::transport::reality::parse_reality_short_id(&sid)?;
+                c.reality_opts = Some(crate::config::RealityOpts { public_key: pbk, short_id: sid });
+            }
+            c
         }
         "trojan" => {
             let mut c = base_proxy_from_url(&url, "trojan", "trojan", 443)?;

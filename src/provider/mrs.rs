@@ -4,7 +4,7 @@ use crate::geodata::fgd::{
 use crate::rules::HostLower;
 use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
-use ruzstd::StreamingDecoder;
+use ruzstd::decoding::StreamingDecoder;
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

@@ -1363,17 +1363,27 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     );
     let _ = cyclic_engine.match_rule_sync(&mk_dom("loop.test", 443), Some(&CyclicRuleSet(geo.clone())));
 
-    // 3. ProxyProvider: SS %3D padded userinfo, ?plugin= skip, VLESS security=reality skip
+    // 3. ProxyProvider: SS %3D padded userinfo, ?plugin= skip, VLESS invalid reality pbk skip & valid reality parse
     let sub_lines = "\
         ss://YWVzLTEyOC1nY206cGFzc3dvcmQ%3D@10.0.0.1:8388#SS-Padded\n\
         ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@10.0.0.2:8388/?plugin=obfs-local%3Bobfs%3Dhttp#SS-Plugin\n\
         vless://11111111-1111-1111-1111-111111111111@10.0.0.3:443?security=reality&pbk=abc#VLESS-Reality\n\
+        vless://11111111-1111-1111-1111-111111111111@10.0.0.5:443?security=reality&pbk=JIW9uxUzrvRXHKaPfzkSDrqrunIUelrajXlOSTk2EUU&sid=0123456789abcdef&sni=www.example.com&fp=firefox&flow=xtls-rprx-vision&packetEncoding=xudp#VLESS-Reality-OK\n\
         vless://22222222-2222-2222-2222-222222222222@10.0.0.4:443?security=tls&sni=ok.example#VLESS-OK\n";
     let parsed_proxies = parse_proxy_provider_payload(sub_lines).unwrap();
     let names: Vec<&str> = parsed_proxies.iter().map(|p| p.name.as_str()).collect();
     assert!(names.contains(&"SS-Padded"), "SS %3D padded base64 must parse: {names:?}");
     assert!(!names.contains(&"SS-Plugin"), "SS ?plugin= must be skipped: {names:?}");
-    assert!(!names.contains(&"VLESS-Reality"), "VLESS reality must be skipped: {names:?}");
+    assert!(!names.contains(&"VLESS-Reality"), "invalid VLESS reality pbk must be skipped: {names:?}");
+    assert!(names.contains(&"VLESS-Reality-OK"), "valid VLESS reality must parse: {names:?}");
+    let vr = parsed_proxies.iter().find(|p| p.name == "VLESS-Reality-OK").unwrap();
+    assert_eq!(vr.tls, Some(true));
+    assert_eq!(vr.flow.as_deref(), Some("xtls-rprx-vision"));
+    assert_eq!(vr.client_fingerprint.as_deref(), Some("firefox"));
+    assert_eq!(vr.packet_encoding.as_deref(), Some("xudp"));
+    let ro = vr.reality_opts.as_ref().expect("reality-opts parsed");
+    assert_eq!(ro.public_key, "JIW9uxUzrvRXHKaPfzkSDrqrunIUelrajXlOSTk2EUU");
+    assert_eq!(ro.short_id, "0123456789abcdef");
     assert!(names.contains(&"VLESS-OK"), "valid VLESS TLS must parse: {names:?}");
 
     // 4. RuleEngine: nested parens AND/OR/NOT, multi-port, prefixless IP-CIDR, ::ffff:, empty rules -> DIRECT

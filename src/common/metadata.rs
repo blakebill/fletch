@@ -99,6 +99,31 @@ impl TargetAddr {
     pub fn write_socks5(&self, b: &mut BytesMut) -> Result<()> { self.wire(b, [1, 3, 4], false, "SOCKS5") }
     pub fn parse_socks5_slice(d: &[u8]) -> Result<(Self, usize)> { parse_wire_slice(d, 1, 3, 4, "SOCKS5") }
     pub fn write_vless(&self, b: &mut BytesMut) -> Result<()> { self.wire(b, [1, 2, 3], true, "VLESS/VMess") }
+    pub fn parse_vless_slice(d: &[u8]) -> Result<(Self, usize)> {
+        if d.len() < 3 { bail!("truncated VLESS address"); }
+        let port = u16::from_be_bytes([d[0], d[1]]);
+        match d[2] {
+            1 => {
+                if d.len() < 7 { bail!("truncated VLESS IPv4 address"); }
+                let ip = Ipv4Addr::new(d[3], d[4], d[5], d[6]);
+                Ok((Self::Ip(SocketAddr::new(IpAddr::V4(ip), port)), 7))
+            }
+            2 => {
+                let len = *d.get(3).ok_or_else(|| anyhow::anyhow!("truncated VLESS domain len"))? as usize;
+                if len == 0 { bail!("empty VLESS domain"); }
+                if d.len() < 4 + len { bail!("truncated VLESS domain payload"); }
+                let host = String::from_utf8(d[4..4 + len].to_vec())?;
+                if host.trim().is_empty() { bail!("empty VLESS domain"); }
+                Ok((Self::Domain(host, port), 4 + len))
+            }
+            3 => {
+                if d.len() < 19 { bail!("truncated VLESS IPv6 address"); }
+                let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&d[3..19]).unwrap());
+                Ok((Self::Ip(SocketAddr::new(IpAddr::V6(ip), port)), 19))
+            }
+            atyp => bail!("invalid VLESS address type: 0x{atyp:02x}"),
+        }
+    }
     pub fn write_tuic(&self, b: &mut BytesMut) -> Result<()> { self.wire(b, [1, 0, 2], false, "TUIC") }
     pub fn parse_tuic_slice(d: &[u8]) -> Result<(Option<Self>, usize)> {
         if d.first() == Some(&0xff) { return Ok((None, 1)); }

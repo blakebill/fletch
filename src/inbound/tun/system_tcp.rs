@@ -518,7 +518,7 @@ pub async fn run_system_tcp_self_probe(nat: &SystemTcpNat, total_budget: Duratio
         let res = tokio::time::timeout(rem.min(Duration::from_millis(400)), async {
             let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
             sock.set_nonblocking(true)?;
-            let _ = sock.set_nodelay(true);
+            let _ = sock.set_tcp_nodelay(true);
             sock.bind(&SocketAddr::V4(SocketAddrV4::new(nat.tun_v4, 0)).into())?;
             let mut stream: TcpStream = tokio::net::TcpSocket::from_std_stream(sock.into())
                 .connect(SocketAddr::V4(nat.probe_dst_v4)).await?;

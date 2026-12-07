@@ -855,7 +855,7 @@ rules:
     )
     .unwrap();
     sock.set_nonblocking(true).unwrap();
-    let _ = sock.set_nodelay(true);
+    let _ = sock.set_tcp_nodelay(true);
     sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, 0)).into()).unwrap();
     let cli_addr = sock.local_addr().unwrap().as_socket().unwrap();
     sys_handle.nat.insert_test_session_v4_port(

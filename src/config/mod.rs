@@ -94,19 +94,23 @@ cfg_struct!(WsOpts {
 cfg_struct!(H2Opts { path: String, host: Vec<String> });
 cfg_struct!(HttpOpts { method: String, path: Vec<String>, headers: HashMap<String, StringOrVec> });
 cfg_struct!(GrpcOpts { grpc_service_name: String });
+cfg_struct!(RealityOpts {
+    public_key: String,
+    #[serde(default, deserialize_with = "de_string_lenient")] short_id: String,
+});
 
 cfg_struct!(ProxyConfig {
     (name, server): String, #[serde(rename = "type")] proto: String,
     #[serde(deserialize_with = "de_u16_lenient")] port: u16,
-    (cipher, uuid, network, sni, servername, client_fingerprint, flow, plugin, obfs,
-     congestion_controller, udp_relay_mode): Option<String>,
+    (cipher, uuid, network, sni, servername, client_fingerprint, flow, packet_encoding,
+     plugin, obfs, congestion_controller, udp_relay_mode): Option<String>,
     #[serde(default, deserialize_with = "de_opt_string_lenient")]
     (password, username, obfs_password, up, down): Option<String>,
     #[serde(rename = "alterId", alias = "alter-id", default, deserialize_with = "de_opt_u16_lenient")]
     alter_id: Option<u16>,
     alpn: Option<Vec<String>>, (tls, skip_cert_verify, udp, disable_reuse): Option<bool>,
     plugin_opts: Option<HashMap<String, Value>>, ws_opts: Option<WsOpts>, h2_opts: Option<H2Opts>,
-    http_opts: Option<HttpOpts>, grpc_opts: Option<GrpcOpts>,
+    http_opts: Option<HttpOpts>, grpc_opts: Option<GrpcOpts>, reality_opts: Option<RealityOpts>,
     (idle_session_check_interval, idle_session_timeout): Option<u64>,
     min_idle_session: Option<usize>, #[serde(flatten)] extra: HashMap<String, Value>,
 });

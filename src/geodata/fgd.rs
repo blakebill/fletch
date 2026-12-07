@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
 use parking_lot::RwLock;
 use regex::Regex;
-use ruzstd::StreamingDecoder;
+use ruzstd::decoding::StreamingDecoder;
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};

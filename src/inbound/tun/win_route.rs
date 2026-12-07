@@ -66,8 +66,8 @@ impl EgressWatcher {
     fn start() -> Self {
         let (mut ih, mut rh): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
         unsafe {
-            if NotifyIpInterfaceChange(AF_UNSPEC, Some(on_net_change::<MIB_IPINTERFACE_ROW>), std::ptr::null(), 0, &mut ih) != NO_ERROR { ih = std::ptr::null_mut(); }
-            if NotifyRouteChange2(AF_UNSPEC, Some(on_net_change::<MIB_IPFORWARD_ROW2>), std::ptr::null(), 0, &mut rh) != NO_ERROR { rh = std::ptr::null_mut(); }
+            if NotifyIpInterfaceChange(AF_UNSPEC, Some(on_net_change::<MIB_IPINTERFACE_ROW>), std::ptr::null(), false, &mut ih) != NO_ERROR { ih = std::ptr::null_mut(); }
+            if NotifyRouteChange2(AF_UNSPEC, Some(on_net_change::<MIB_IPFORWARD_ROW2>), std::ptr::null(), false, &mut rh) != NO_ERROR { rh = std::ptr::null_mut(); }
         }
         Self([ih as usize, rh as usize])
     }
@@ -209,7 +209,7 @@ fn discover_best_interface(family: u16, probe: IpAddr, skip_luid: u64) -> u32 {
             if row.DestinationPrefix.PrefixLength > 1 || row.InterfaceLuid.Value == skip_luid || row.InterfaceIndex == 0 { continue; }
             let mut iface: MIB_IPINTERFACE_ROW = zeroed();
             (iface.Family, iface.InterfaceLuid) = (family, row.InterfaceLuid);
-            if GetIpInterfaceEntry(&mut iface) != NO_ERROR || iface.Connected == 0 { continue; }
+            if GetIpInterfaceEntry(&mut iface) != NO_ERROR || !iface.Connected { continue; }
             let has_gw = if family == AF_INET { row.NextHop.Ipv4.sin_addr.S_un.S_addr != 0 }
                 else { row.NextHop.Ipv6.sin6_addr.u.Byte.iter().any(|&b| b != 0) };
             let score = (if has_gw { 0 } else { 1_000_000 })
@@ -255,7 +255,7 @@ fn configure_interface_mtu_and_metric(luid: &NET_LUID_LH, family: u16, mtu: u32,
     let mut row: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
     (row.Family, row.InterfaceLuid) = (family, *luid);
     if unsafe { GetIpInterfaceEntry(&mut row) } == NO_ERROR {
-        (row.UseAutomaticMetric, row.Metric) = (0, metric);
+        (row.UseAutomaticMetric, row.Metric) = (false, metric);
         if mtu >= 1280 { row.NlMtu = mtu; }
         if family == AF_INET { row.SitePrefixLength = 0; }
         let _ = unsafe { SetIpInterfaceEntry(&mut row) };
