@@ -7,7 +7,9 @@ use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 use base64::Engine;
 use bytes::{BufMut, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
-use common::{generate_self_signed_tls, inc_nonce_le, start_tcp_echo_server, start_udp_echo_server};
+use common::{
+    generate_self_signed_tls, inc_nonce_le, start_tcp_echo_server, start_udp_echo_server,
+};
 use fletch::cli::{CliArgs, FLETCH_VERSION};
 use fletch::common::{Metadata, Network, TargetAddr};
 use fletch::config::parse_and_validate_yaml;
@@ -163,16 +165,38 @@ fn sniffer_http_and_tls_extract_host() {
 
 #[test]
 fn smart_engine_ranking_failover_and_preferred_pin() {
-    let tags = vec!["Node-A".to_string(), "Node-B".to_string(), "Node-C".to_string()];
+    let tags = vec![
+        "Node-A".to_string(),
+        "Node-B".to_string(),
+        "Node-C".to_string(),
+    ];
     let eng = SmartEngine::new(&tags, SmartOptions::for_mode("balanced"));
     eng.set_url_test_prior("Node-A", 78);
     eng.set_url_test_prior("Node-B", 45);
     eng.set_url_test_prior("Node-C", 320);
 
     for _ in 0..5 {
-        eng.record_for("example.com", SmartNetwork::Tcp, "Node-B", Outcome::Success, 42.0);
-        eng.record_for("example.com", SmartNetwork::Tcp, "Node-A", Outcome::Success, 78.0);
-        eng.record_for("example.com", SmartNetwork::Tcp, "Node-C", Outcome::Failure, 0.0);
+        eng.record_for(
+            "example.com",
+            SmartNetwork::Tcp,
+            "Node-B",
+            Outcome::Success,
+            42.0,
+        );
+        eng.record_for(
+            "example.com",
+            SmartNetwork::Tcp,
+            "Node-A",
+            Outcome::Success,
+            78.0,
+        );
+        eng.record_for(
+            "example.com",
+            SmartNetwork::Tcp,
+            "Node-C",
+            Outcome::Failure,
+            0.0,
+        );
     }
     let ranked = eng.select_for("example.com", SmartNetwork::Tcp);
     assert_eq!(ranked[0].tag, "Node-B");
@@ -363,7 +387,9 @@ rules:
                 match s.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() =>
+                    {
                         break;
                     }
                     Err(_) if attempt < 2 => {
@@ -391,7 +417,13 @@ rules:
     assert_eq!(info_json["version"], FLETCH_VERSION);
     assert_eq!(info_json["smart"], true);
 
-    let fb_resp = api_request(api_addr, "GET", "/fletch/dial-feedback?since=0&signals=1", None).await;
+    let fb_resp = api_request(
+        api_addr,
+        "GET",
+        "/fletch/dial-feedback?since=0&signals=1",
+        None,
+    )
+    .await;
     let fb_body = fb_resp.split("\r\n\r\n").nth(1).unwrap();
     let fb_json: serde_json::Value = serde_json::from_str(fb_body).unwrap();
     let events = fb_json["events"].as_array().unwrap();
@@ -399,7 +431,9 @@ rules:
     assert!(events.iter().any(|e| e["proxy"] == "Working-Direct"
         && e["success"] == true
         && !e["phase"].as_str().unwrap_or("").is_empty()));
-    assert!(events.iter().any(|e| e["proxy"] == "Dead-Node" && e["success"] == false));
+    assert!(events
+        .iter()
+        .any(|e| e["proxy"] == "Dead-Node" && e["success"] == false));
 
     let delay_path = format!(
         "/proxies/Working-Direct/delay?url=http://127.0.0.1:{}/generate_204&timeout=3000",
@@ -446,7 +480,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
 
             let mut enc_len = [0u8; 18];
             s.read_exact(&mut enc_len).await.unwrap();
-            let len_plain = dec.decrypt(Nonce::from_slice(&[0u8; 12]), &enc_len[..]).unwrap();
+            let len_plain = dec
+                .decrypt(Nonce::from_slice(&[0u8; 12]), &enc_len[..])
+                .unwrap();
             let clen = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
             let mut enc_body = vec![0u8; clen + 16];
             s.read_exact(&mut enc_body).await.unwrap();
@@ -464,7 +500,10 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             hk2.expand(b"ss-subkey", &mut rsub).unwrap();
             let enc = Aes128Gcm::new_from_slice(&rsub).unwrap();
             let rlen = enc
-                .encrypt(Nonce::from_slice(&[0u8; 12]), &(payload.len() as u16).to_be_bytes()[..])
+                .encrypt(
+                    Nonce::from_slice(&[0u8; 12]),
+                    &(payload.len() as u16).to_be_bytes()[..],
+                )
                 .unwrap();
             let rbody = enc.encrypt(Nonce::from_slice(&n1), payload).unwrap();
             s.write_all(&resp_salt).await.unwrap();
@@ -508,7 +547,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
 
             let mut enc_fixed = [0u8; 11 + 16];
             s.read_exact(&mut enc_fixed).await.unwrap();
-            let fixed = dec.decrypt(Nonce::from_slice(&[0u8; 12]), &enc_fixed[..]).unwrap();
+            let fixed = dec
+                .decrypt(Nonce::from_slice(&[0u8; 12]), &enc_fixed[..])
+                .unwrap();
             assert_eq!(fixed[0], 0x00);
             let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
             let mut enc_var = vec![0u8; vlen + 16];
@@ -536,7 +577,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             rfixed.put_u64(now_ts);
             rfixed.put_slice(&salt);
             rfixed.put_u16(payload.len() as u16);
-            let enc_rfixed = enc.encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref()).unwrap();
+            let enc_rfixed = enc
+                .encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref())
+                .unwrap();
             let enc_rbody = enc.encrypt(Nonce::from_slice(&n1), payload).unwrap();
             s.write_all(&resp_salt).await.unwrap();
             s.write_all(&enc_rfixed).await.unwrap();
@@ -641,9 +684,11 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             let mut reply = Vec::new();
             reply.extend_from_slice(&[0x00, 0x00]); // VLESS response header
             reply.extend_from_slice(&data);
-            ws.send(tokio_tungstenite::tungstenite::Message::Binary(reply.into()))
-                .await
-                .unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+                reply.into(),
+            ))
+            .await
+            .unwrap();
             let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
         });
 
@@ -678,7 +723,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             // Verify AuthID decrypts cleanly with AES Auth ID Encryption key
             let auth_key = vmess_kdf(&cmd_key, &[b"AES Auth ID Encryption"]);
             let mut blk = aes::Block::from(auth_id);
-            Aes128::new_from_slice(&auth_key[..16]).unwrap().decrypt_block(&mut blk);
+            Aes128::new_from_slice(&auth_key[..16])
+                .unwrap()
+                .decrypt_block(&mut blk);
             let crc = u32::from_be_bytes([blk[12], blk[13], blk[14], blk[15]]);
             assert_eq!(crc, crc32fast::hash(&blk[..12]));
 
@@ -686,25 +733,40 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             s.read_exact(&mut enc_len).await.unwrap();
             let mut conn_nonce = [0u8; 8];
             s.read_exact(&mut conn_nonce).await.unwrap();
-            let lkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
-            let liv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+            let lkey = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce],
+            );
+            let liv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce],
+            );
             let lplain = Aes128Gcm::new_from_slice(&lkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&liv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_len, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_len,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let hlen = u16::from_be_bytes([lplain[0], lplain[1]]) as usize;
             let mut enc_hdr = vec![0u8; hlen + 16];
             s.read_exact(&mut enc_hdr).await.unwrap();
             let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
-            let hiv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+            let hiv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce],
+            );
             let hplain = Aes128Gcm::new_from_slice(&hkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&hiv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_hdr, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_hdr,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let req_iv: [u8; 16] = hplain[1..17].try_into().unwrap();
@@ -820,7 +882,9 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
                         tls.write_all(&frame).await.unwrap();
                         tls.flush().await.unwrap();
                         let mut drain = [0u8; 8];
-                        let _ = tokio::time::timeout(Duration::from_millis(100), tls.read(&mut drain)).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(100), tls.read(&mut drain))
+                                .await;
                         break;
                     }
                 }
@@ -849,17 +913,13 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             .with_single_cert(vec![cert], key)
             .unwrap();
         srv_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let qsrv = QuinnServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(srv_tls).unwrap(),
-        ));
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
         let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let srv_addr = std_udp.local_addr().unwrap();
         let runtime = quinn::default_runtime().unwrap();
         let base_sock = runtime.wrap_udp_socket(std_udp).unwrap();
-        let obf_sock = Arc::new(SalamanderUdpSocket::new(
-            base_sock,
-            b"sal-pw".to_vec(),
-        ));
+        let obf_sock = Arc::new(SalamanderUdpSocket::new(base_sock, b"sal-pw".to_vec()));
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some(qsrv),
@@ -932,9 +992,8 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
             .with_single_cert(vec![cert], key)
             .unwrap();
         srv_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let qsrv = QuinnServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(srv_tls).unwrap(),
-        ));
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
         let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let srv_addr = std_udp.local_addr().unwrap();
         let runtime = quinn::default_runtime().unwrap();
@@ -1003,12 +1062,7 @@ async fn multi_session_concurrent_udp_demux_hy2_and_tuic() {
     init_crypto_provider();
     let tmp = tempfile::tempdir().unwrap();
     let geo = Arc::new(GeoDatabase::open(tmp.path()));
-    let dns = DnsResolver::new(
-        &Default::default(),
-        &Default::default(),
-        geo,
-        false,
-    );
+    let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
 
     // --- A) Hysteria2 8 concurrent UDP sessions on 1 shared QUIC connection ---
     {
@@ -1018,9 +1072,8 @@ async fn multi_session_concurrent_udp_demux_hy2_and_tuic() {
             .with_single_cert(vec![cert], key)
             .unwrap();
         srv_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let qsrv = QuinnServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(srv_tls).unwrap(),
-        ));
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
         let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let srv_addr = std_udp.local_addr().unwrap();
         let runtime = quinn::default_runtime().unwrap();
@@ -1138,9 +1191,8 @@ async fn multi_session_concurrent_udp_demux_hy2_and_tuic() {
             .with_single_cert(vec![cert], key)
             .unwrap();
         srv_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let qsrv = QuinnServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(srv_tls).unwrap(),
-        ));
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
         let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let srv_addr = std_udp.local_addr().unwrap();
         let runtime = quinn::default_runtime().unwrap();
@@ -1266,7 +1318,9 @@ async fn aead_in_place_and_server_first_protocol_stress() {
             s.read_exact(&mut dbuf).await.unwrap();
             assert_eq!(&dbuf, b"ssh.stress.local");
             // Immediately send VLESS resp header + SSH server banner without waiting for client payload!
-            s.write_all(b"\x00\x00SSH-2.0-FletchVLESS\r\n").await.unwrap();
+            s.write_all(b"\x00\x00SSH-2.0-FletchVLESS\r\n")
+                .await
+                .unwrap();
             s.flush().await.unwrap();
             let _ = s.shutdown().await;
             let mut drain = [0u8; 16];
@@ -1282,10 +1336,13 @@ async fn aead_in_place_and_server_first_protocol_stress() {
         let mut dialed = ob.dial_tcp(&meta).await.unwrap();
         assert!(dialed.needs_handshake_on_first_write);
         let mut banner = [0u8; 21];
-        tokio::time::timeout(Duration::from_secs(3), dialed.stream.read_exact(&mut banner))
-            .await
-            .expect("VLESS server-speaks-first timed out")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            dialed.stream.read_exact(&mut banner),
+        )
+        .await
+        .expect("VLESS server-speaks-first timed out")
+        .unwrap();
         assert_eq!(&banner, b"SSH-2.0-FletchVLESS\r\n");
     }
 
@@ -1329,10 +1386,13 @@ async fn aead_in_place_and_server_first_protocol_stress() {
         let mut dialed = ob.dial_tcp(&meta).await.unwrap();
         assert!(dialed.needs_handshake_on_first_write);
         let mut banner = [0u8; 22];
-        tokio::time::timeout(Duration::from_secs(3), dialed.stream.read_exact(&mut banner))
-            .await
-            .expect("Trojan server-speaks-first timed out")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            dialed.stream.read_exact(&mut banner),
+        )
+        .await
+        .expect("Trojan server-speaks-first timed out")
+        .unwrap();
         assert_eq!(&banner, b"SSH-2.0-FletchTrojan\r\n");
     }
 
@@ -1357,17 +1417,24 @@ async fn aead_in_place_and_server_first_protocol_stress() {
             let mut dnonce = [0u8; 12];
             let mut enc_fixed = [0u8; 11 + 16];
             s.read_exact(&mut enc_fixed).await.unwrap();
-            let fixed = dec.decrypt(Nonce::from_slice(&dnonce), &enc_fixed[..]).unwrap();
+            let fixed = dec
+                .decrypt(Nonce::from_slice(&dnonce), &enc_fixed[..])
+                .unwrap();
             inc_nonce_le(&mut dnonce);
             let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
             let mut enc_var = vec![0u8; vlen + 16];
             s.read_exact(&mut enc_var).await.unwrap();
-            let var = dec.decrypt(Nonce::from_slice(&dnonce), &enc_var[..]).unwrap();
+            let var = dec
+                .decrypt(Nonce::from_slice(&dnonce), &enc_var[..])
+                .unwrap();
             inc_nonce_le(&mut dnonce);
             let (_, off) = TargetAddr::parse_socks5_slice(&var).unwrap();
             let pad_len = u16::from_be_bytes([var[off], var[off + 1]]) as usize;
             let init_payload = &var[off + 2 + pad_len..];
-            assert!(init_payload.is_empty(), "server-first should arrive with empty initial payload");
+            assert!(
+                init_payload.is_empty(),
+                "server-first should arrive with empty initial payload"
+            );
 
             let resp_salt = [0x99u8; 16];
             let mut rmat = Vec::with_capacity(32);
@@ -1387,9 +1454,13 @@ async fn aead_in_place_and_server_first_protocol_stress() {
             rfixed.put_u64(now_ts);
             rfixed.put_slice(&salt);
             rfixed.put_u16(banner.len() as u16);
-            let enc_rfixed = enc.encrypt(Nonce::from_slice(&enonce), rfixed.as_ref()).unwrap();
+            let enc_rfixed = enc
+                .encrypt(Nonce::from_slice(&enonce), rfixed.as_ref())
+                .unwrap();
             inc_nonce_le(&mut enonce);
-            let enc_banner = enc.encrypt(Nonce::from_slice(&enonce), &banner[..]).unwrap();
+            let enc_banner = enc
+                .encrypt(Nonce::from_slice(&enonce), &banner[..])
+                .unwrap();
             inc_nonce_le(&mut enonce);
             s.write_all(&resp_salt).await.unwrap();
             s.write_all(&enc_rfixed).await.unwrap();
@@ -1404,7 +1475,9 @@ async fn aead_in_place_and_server_first_protocol_stress() {
                 if s.read_exact(&mut enc_len).await.is_err() {
                     break;
                 }
-                let plain_len = dec.decrypt(Nonce::from_slice(&dnonce), &enc_len[..]).unwrap();
+                let plain_len = dec
+                    .decrypt(Nonce::from_slice(&dnonce), &enc_len[..])
+                    .unwrap();
                 inc_nonce_le(&mut dnonce);
                 let clen = u16::from_be_bytes([plain_len[0], plain_len[1]]) as usize;
                 body_buf.resize(clen + 16, 0);
@@ -1455,10 +1528,13 @@ async fn aead_in_place_and_server_first_protocol_stress() {
 
         // First: read server-first banner BEFORE writing anything!
         let mut banner = [0u8; 20];
-        tokio::time::timeout(Duration::from_secs(3), dialed.stream.read_exact(&mut banner))
-            .await
-            .expect("SS2022 server-speaks-first timed out")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            dialed.stream.read_exact(&mut banner),
+        )
+        .await
+        .expect("SS2022 server-speaks-first timed out")
+        .unwrap();
         assert_eq!(&banner, b"SSH-2.0-FletchSS22\r\n");
 
         // Second: stream 2 MiB with irregular chunk sizes concurrently
@@ -1519,25 +1595,40 @@ async fn aead_in_place_and_server_first_protocol_stress() {
             s.read_exact(&mut enc_len).await.unwrap();
             let mut conn_nonce = [0u8; 8];
             s.read_exact(&mut conn_nonce).await.unwrap();
-            let lkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
-            let liv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+            let lkey = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce],
+            );
+            let liv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce],
+            );
             let lplain = Aes128Gcm::new_from_slice(&lkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&liv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_len, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_len,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let hlen = u16::from_be_bytes([lplain[0], lplain[1]]) as usize;
             let mut enc_hdr = vec![0u8; hlen + 16];
             s.read_exact(&mut enc_hdr).await.unwrap();
             let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
-            let hiv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+            let hiv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce],
+            );
             let hplain = Aes128Gcm::new_from_slice(&hkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&hiv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_hdr, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_hdr,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let req_iv: [u8; 16] = hplain[1..17].try_into().unwrap();
@@ -1696,7 +1787,10 @@ async fn aead_in_place_and_server_first_protocol_stress() {
             let enc = Aes256Gcm::new_from_slice(&rsub).unwrap();
             let mut enonce = [0u8; 12];
             let rl = enc
-                .encrypt(Nonce::from_slice(&enonce), &(msg.len() as u16).to_be_bytes()[..])
+                .encrypt(
+                    Nonce::from_slice(&enonce),
+                    &(msg.len() as u16).to_be_bytes()[..],
+                )
                 .unwrap();
             inc_nonce_le(&mut enonce);
             let rb = enc.encrypt(Nonce::from_slice(&enonce), msg).unwrap();
@@ -1731,6 +1825,8 @@ async fn full_pipeline_audit_regressions() {
     use fletch::common::stream::{BoxedStream, FirstByteObserveStream};
     use fletch::dns::fakeip::{wildcard_domain_match, FakeIpPool};
     use fletch::dns::resolver::{dial_physical_tcp, EGRESS_IPV6_IF_INDEX, TUN_IPV6_ACTIVE};
+    use fletch::provider::proxy_provider::{parse_single_share_link, ProxyProviderEntry};
+    use fletch::provider::rule_provider::RuleProviderEntry;
     use fletch::proxy::group::smart::SmartGroup;
     use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
     use fletch::proxy::group::MemberSource;
@@ -1740,8 +1836,6 @@ async fn full_pipeline_audit_regressions() {
     };
     use fletch::proxy::outbound::vmess::{vmess_kdf, VmessSecurity, VmessStream};
     use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler};
-    use fletch::provider::proxy_provider::{parse_single_share_link, ProxyProviderEntry};
-    use fletch::provider::rule_provider::RuleProviderEntry;
     use fletch::rules::parse_rule_line;
     use fletch::sniffer::sniff_quic_sni;
     use fletch::transport::h2::{connect_grpc, decode_grpc_gun_frames};
@@ -1770,7 +1864,11 @@ async fn full_pipeline_audit_regressions() {
             Some(store.clone()),
         );
         let first_v4 = pool.allocate_v4("first.audit.test");
-        assert_eq!(first_v4, Ipv4Addr::new(198, 18, 0, 4), "must skip 198.18.0.3 broadcast");
+        assert_eq!(
+            first_v4,
+            Ipv4Addr::new(198, 18, 0, 4),
+            "must skip 198.18.0.3 broadcast"
+        );
         let first_v6 = pool.allocate_v6("first.audit.test").unwrap();
         assert_eq!(first_v6, "fc00::4".parse::<std::net::Ipv6Addr>().unwrap());
         pool.persist();
@@ -1794,20 +1892,34 @@ async fn full_pipeline_audit_regressions() {
             Some(store),
         );
         assert!(
-            reloaded.lookup(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3))).is_none(),
+            reloaded
+                .lookup(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)))
+                .is_none(),
             "stale 198.18.0.3 must be ignored on reload"
         );
         let second_v6 = reloaded.allocate_v6("second.audit.test").unwrap();
-        assert_ne!(second_v6, first_v6, "IPv6 cursor must advance past persisted entries");
+        assert_ne!(
+            second_v6, first_v6,
+            "IPv6 cursor must advance past persisted entries"
+        );
         assert_eq!(
             reloaded.lookup(IpAddr::V6(first_v6)).as_deref(),
             Some("first.audit.test")
         );
 
-        assert!(wildcard_domain_match("host?.example.com", "host1.example.com"));
-        assert!(!wildcard_domain_match("host?.example.com", "host12.example.com"));
+        assert!(wildcard_domain_match(
+            "host?.example.com",
+            "host1.example.com"
+        ));
+        assert!(!wildcard_domain_match(
+            "host?.example.com",
+            "host12.example.com"
+        ));
         assert!(wildcard_domain_match("time*.com", "time123.com"));
-        assert!(wildcard_domain_match("ad-*.example.com", "ad-banner.example.com"));
+        assert!(wildcard_domain_match(
+            "ad-*.example.com",
+            "ad-banner.example.com"
+        ));
         assert!(wildcard_domain_match("**.example.com", "a.b.c.example.com"));
         assert!(!wildcard_domain_match("**.example.com", "example.com"));
         assert!(!wildcard_domain_match("*.example.com", "a.b.example.com"));
@@ -1824,7 +1936,10 @@ async fn full_pipeline_audit_regressions() {
         .await;
         TUN_IPV6_ACTIVE.store(prev_v6_active, Ordering::Relaxed);
         EGRESS_IPV6_IF_INDEX.store(prev_v6_if, Ordering::Relaxed);
-        assert!(res.is_err(), "direct IPv6 dial must fail fast when TUN IPv6 has no egress");
+        assert!(
+            res.is_err(),
+            "direct IPv6 dial must fail fast when TUN IPv6 has no egress"
+        );
     }
 
     // 3) SmartGroup total_ms RTT (no 0.05ms poisoning), SmartEngine decay & global failures, FirstByteObserveStream
@@ -1865,13 +1980,15 @@ async fn full_pipeline_audit_regressions() {
             }
         }
 
-        let reg: Arc<parking_lot::RwLock<std::collections::HashMap<String, Arc<dyn OutboundHandler>>>> =
-            Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+        let reg: Arc<
+            parking_lot::RwLock<std::collections::HashMap<String, Arc<dyn OutboundHandler>>>,
+        > = Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
         let slow_node: Arc<dyn OutboundHandler> = Arc::new(DelayedHandshakeOutbound {
             name: "Slow-Overseas".to_string(),
             dial_delay: Duration::from_millis(120),
         });
-        reg.write().insert("Slow-Overseas".to_string(), slow_node.clone());
+        reg.write()
+            .insert("Slow-Overseas".to_string(), slow_node.clone());
         let src = MemberSource::new(
             vec!["Slow-Overseas".to_string()],
             vec![],
@@ -1914,7 +2031,10 @@ async fn full_pipeline_audit_regressions() {
             "Smart EWMA must record dial+write RTT (~120ms), got {:.2}ms",
             stats[0].ewma_ms
         );
-        assert_eq!(stats[0].consecutive_fails, 0, "second 120ms dial must NOT soft-fail");
+        assert_eq!(
+            stats[0].consecutive_fails, 0,
+            "second 120ms dial must NOT soft-fail"
+        );
 
         // SmartEngine penalty decay must not compound on repeated reads, and global failures must apply to unseen domains
         let eng = SmartEngine::new(
@@ -1924,7 +2044,13 @@ async fn full_pipeline_audit_regressions() {
         eng.set_url_test_prior("Dead", 30);
         eng.set_url_test_prior("Alive", 80);
         for _ in 0..3 {
-            eng.record_for("site-a.com", SmartNetwork::Tcp, "Dead", Outcome::Failure, 0.0);
+            eng.record_for(
+                "site-a.com",
+                SmartNetwork::Tcp,
+                "Dead",
+                Outcome::Failure,
+                0.0,
+            );
         }
         let p_before = eng.snapshot(SmartNetwork::Tcp)[0].penalty;
         assert!(p_before >= 3.5);
@@ -1993,7 +2119,10 @@ rules:
         let cfg = parse_and_validate_yaml(fwd_yaml).unwrap();
         let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
         assert_eq!(
-            tun.get_proxy("PROXY").unwrap().current_selected().as_deref(),
+            tun.get_proxy("PROXY")
+                .unwrap()
+                .current_selected()
+                .as_deref(),
             Some("Auto"),
             "forward-referenced child group must be selected instead of DIRECT"
         );
@@ -2008,7 +2137,10 @@ proxy-groups:
     type: select
     proxies: [A]
 "#;
-        assert!(parse_and_validate_yaml(cyclic_yaml).is_err(), "A->B->A cycle must be rejected");
+        assert!(
+            parse_and_validate_yaml(cyclic_yaml).is_err(),
+            "A->B->A cycle must be rejected"
+        );
 
         let global_cycle_yaml = r#"
 proxies: []
@@ -2053,7 +2185,9 @@ proxy-groups:
             let dec = Aes128Gcm::new_from_slice(&sub[..16]).unwrap();
             let mut enc_fixed = [0u8; 27];
             s.read_exact(&mut enc_fixed).await.unwrap();
-            let fixed = dec.decrypt(Nonce::from_slice(&[0u8; 12]), &enc_fixed[..]).unwrap();
+            let fixed = dec
+                .decrypt(Nonce::from_slice(&[0u8; 12]), &enc_fixed[..])
+                .unwrap();
             let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
             let mut enc_var = vec![0u8; vlen + 16];
             s.read_exact(&mut enc_var).await.unwrap();
@@ -2074,17 +2208,24 @@ proxy-groups:
             rfixed.put_u64(now_ts);
             rfixed.put_slice(&salt);
             rfixed.put_u16(0);
-            let ef = enc.encrypt(Nonce::from_slice(&enonce), rfixed.as_ref()).unwrap();
+            let ef = enc
+                .encrypt(Nonce::from_slice(&enonce), rfixed.as_ref())
+                .unwrap();
             inc_nonce_le(&mut enonce);
             s.write_all(&resp_salt).await.unwrap();
             s.write_all(&ef).await.unwrap();
 
             for chunk in [&c1, &c2] {
                 let el = enc
-                    .encrypt(Nonce::from_slice(&enonce), &(chunk.len() as u16).to_be_bytes()[..])
+                    .encrypt(
+                        Nonce::from_slice(&enonce),
+                        &(chunk.len() as u16).to_be_bytes()[..],
+                    )
                     .unwrap();
                 inc_nonce_le(&mut enonce);
-                let eb = enc.encrypt(Nonce::from_slice(&enonce), chunk.as_slice()).unwrap();
+                let eb = enc
+                    .encrypt(Nonce::from_slice(&enonce), chunk.as_slice())
+                    .unwrap();
                 inc_nonce_le(&mut enonce);
                 s.write_all(&el).await.unwrap();
                 s.write_all(&eb).await.unwrap();
@@ -2125,8 +2266,17 @@ proxy-groups:
         assert!(check_h3_status_233(&qpack_plain_233));
         // Must reject `:status: 404` even if padding header contains "233"
         let qpack_404_with_233_pad = [
-            0x00u8, 0x00, 0xc0 | 27, // indexed :status 404
-            0x23, b'p', b'a', b'd', 0x03, b'2', b'3', b'3',
+            0x00u8,
+            0x00,
+            0xc0 | 27, // indexed :status 404
+            0x23,
+            b'p',
+            b'a',
+            b'd',
+            0x03,
+            b'2',
+            b'3',
+            b'3',
         ];
         assert!(!check_h3_status_233(&qpack_404_with_233_pad));
 
@@ -2149,10 +2299,12 @@ proxy-groups:
         let srv_addr = std_udp.local_addr().unwrap();
         let rt = quinn::default_runtime().unwrap();
         let base_sock = rt.wrap_udp_socket(std_udp).unwrap();
-        let obf_sock = Arc::new(fletch::proxy::outbound::hysteria2::SalamanderUdpSocket::new(
-            base_sock,
-            b"audit-sal".to_vec(),
-        ));
+        let obf_sock = Arc::new(
+            fletch::proxy::outbound::hysteria2::SalamanderUdpSocket::new(
+                base_sock,
+                b"audit-sal".to_vec(),
+            ),
+        );
         let ep = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(qsrv),
@@ -2169,8 +2321,7 @@ proxy-groups:
             ctrl.read_exact(&mut settings).await.unwrap();
             assert_eq!(settings, [0x00, 0x04, 0x00]);
             // Verify control stream does NOT receive FIN during handshake
-            let fin_check =
-                tokio::time::timeout(Duration::from_millis(60), ctrl.read_u8()).await;
+            let fin_check = tokio::time::timeout(Duration::from_millis(60), ctrl.read_u8()).await;
             ctrl_flag.store(fin_check.is_err(), Ordering::Release);
 
             let (mut auth_s, mut auth_r) = conn.accept_bi().await.unwrap();
@@ -2334,7 +2485,12 @@ proxy-groups:
     // 8) gRPC lazy response headers (no deadlock) + 256 KiB upload (no backpressure duplication) + varint overflow safety
     {
         // Varint overflow must return Err(InvalidData), NEVER panic
-        let mut hostile = BytesMut::from(&[0x00, 0x00, 0x00, 0x00, 0x0c, 0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00][..]);
+        let mut hostile = BytesMut::from(
+            &[
+                0x00, 0x00, 0x00, 0x00, 0x0c, 0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0x01, 0x00,
+            ][..],
+        );
         let mut decoded = BytesMut::new();
         assert!(decode_grpc_gun_frames(&mut hostile, &mut decoded).is_err());
 
@@ -2345,9 +2501,7 @@ proxy-groups:
         let srv_task = tokio::spawn(async move {
             let mut conn = h2::server::handshake(s_io).await.unwrap();
             let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let driver = tokio::spawn(async move {
-                while let Some(_) = conn.accept().await {}
-            });
+            let driver = tokio::spawn(async move { while let Some(_) = conn.accept().await {} });
             let mut body = req.into_body();
             let mut raw = BytesMut::new();
             let mut out = BytesMut::new();
@@ -2379,9 +2533,14 @@ proxy-groups:
             let _ = driver.await;
         });
 
-        let mut grpc = connect_grpc(Box::new(c_io), "grpc.local", "GunService", Duration::from_secs(5))
-            .await
-            .unwrap();
+        let mut grpc = connect_grpc(
+            Box::new(c_io),
+            "grpc.local",
+            "GunService",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
         grpc.write_all(&upload_payload).await.unwrap();
         grpc.shutdown().await.unwrap();
         let mut ack = [0u8; 2];
@@ -2440,25 +2599,40 @@ proxy-groups:
             s_io.read_exact(&mut enc_len).await.unwrap();
             let mut conn_nonce = [0u8; 8];
             s_io.read_exact(&mut conn_nonce).await.unwrap();
-            let lkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
-            let liv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+            let lkey = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce],
+            );
+            let liv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce],
+            );
             let lplain = Aes128Gcm::new_from_slice(&lkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&liv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_len, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_len,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let hlen = u16::from_be_bytes([lplain[0], lplain[1]]) as usize;
             let mut enc_hdr = vec![0u8; hlen + 16];
             s_io.read_exact(&mut enc_hdr).await.unwrap();
             let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
-            let hiv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+            let hiv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce],
+            );
             let hplain = Aes128Gcm::new_from_slice(&hkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&hiv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_hdr, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_hdr,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let req_iv: [u8; 16] = hplain[1..17].try_into().unwrap();
@@ -2514,7 +2688,11 @@ proxy-groups:
         .unwrap();
         let mut b = [0u8; 64];
         let n1 = vs.read(&mut b).await.unwrap();
-        assert_eq!(&b[..n1], b"PKT-1", "UDP packet 1 must not coalesce with packet 2");
+        assert_eq!(
+            &b[..n1],
+            b"PKT-1",
+            "UDP packet 1 must not coalesce with packet 2"
+        );
         let n2 = vs.read(&mut b).await.unwrap();
         assert_eq!(&b[..n2], b"PKT-TWO");
         let n3 = vs.read(&mut b).await.unwrap();
@@ -2540,7 +2718,10 @@ dns:
         q.set_id(0x1111);
         q.set_message_type(MessageType::Query);
         q.set_op_code(OpCode::Query);
-        q.add_query(Query::query(Name::from_str("pinned.local.").unwrap(), RecordType::A));
+        q.add_query(Query::query(
+            Name::from_str("pinned.local.").unwrap(),
+            RecordType::A,
+        ));
         let wire_r = dns_h.handle_dns_packet(&q.to_vec().unwrap()).await.unwrap();
         let rmsg = Message::from_vec(&wire_r).unwrap();
         match rmsg.answers()[0].data() {
@@ -2586,7 +2767,10 @@ proxy-groups:
 "#;
         let parsed_complex = parse_and_validate_yaml(complex_yaml).unwrap();
         assert_eq!(parsed_complex.secret, "123456");
-        assert_eq!(parsed_complex.proxies[0].password.as_deref(), Some("987654321"));
+        assert_eq!(
+            parsed_complex.proxies[0].password.as_deref(),
+            Some("987654321")
+        );
         assert_eq!(parsed_complex.proxies[0].port, 8388);
         assert_eq!(
             parsed_complex.proxy_groups[0].expected_status.as_deref(),
@@ -2594,7 +2778,8 @@ proxy-groups:
         );
 
         // DOMAIN-REGEX with `{1,5}` comma quantifier
-        let regex_rule = parse_rule_line(r"DOMAIN-REGEX,^api-[a-z]{1,5}\.example\.com$,PROXY").unwrap();
+        let regex_rule =
+            parse_rule_line(r"DOMAIN-REGEX,^api-[a-z]{1,5}\.example\.com$,PROXY").unwrap();
         assert_eq!(regex_rule.target, "PROXY");
         let meta_re = Metadata::from_target(
             Network::Tcp,
@@ -2637,7 +2822,8 @@ proxy-groups:
                 });
             }
         });
-        let dns_local = DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
+        let dns_local =
+            DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
         let rp_cfg: fletch::config::RuleProviderConfig = serde_yaml::from_str(&format!(
             "type: http\nbehavior: domain\nformat: yaml\nurl: http://{html_addr}/bad.yaml\npath: atomic_rules.yaml"
         ))
@@ -2647,7 +2833,11 @@ proxy-groups:
         std::fs::write(&rp.cache_path, good_rules).unwrap();
         assert_eq!(rp.load_from_disk(&geo).unwrap(), 1);
         assert!(rp.refresh(&dns_local, &geo).await.is_err());
-        assert_eq!(rp.data.read().count(), 1, "HTML error must NOT wipe live rule-provider");
+        assert_eq!(
+            rp.data.read().count(),
+            1,
+            "HTML error must NOT wipe live rule-provider"
+        );
         assert_eq!(
             std::fs::read(&rp.cache_path).unwrap(),
             good_rules,
@@ -2663,7 +2853,11 @@ proxy-groups:
         std::fs::write(&pp.cache_path, good_proxies).unwrap();
         assert_eq!(pp.load_from_disk(&dns_local, true).unwrap(), 1);
         assert!(pp.refresh(&dns_local, true).await.is_err());
-        assert_eq!(pp.proxies.read().len(), 1, "HTML error must NOT wipe live proxy-provider");
+        assert_eq!(
+            pp.proxies.read().len(),
+            1,
+            "HTML error must NOT wipe live proxy-provider"
+        );
         assert_eq!(
             std::fs::read(&pp.cache_path).unwrap(),
             good_proxies,
@@ -2706,11 +2900,19 @@ async fn scoped_proxy_server_policy_and_hosts_alias_chain_isolates_private_dns()
                 resp.set_recursion_desired(req.recursion_desired());
                 resp.set_recursion_available(true);
                 if let Some(q) = req.queries().first().cloned() {
-                    let qname = q.name().to_utf8().trim_end_matches('.').to_ascii_lowercase();
+                    let qname = q
+                        .name()
+                        .to_utf8()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
                     resp.add_query(q.clone());
                     if let Some((_, ip)) = records.iter().find(|(d, _)| *d == qname) {
                         if q.query_type() == RecordType::A {
-                            resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(*ip))));
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(*ip)),
+                            ));
                         }
                         resp.set_response_code(ResponseCode::NoError);
                     } else {
@@ -2772,7 +2974,10 @@ dns:
     );
 
     // 2. Proxy server alias expands to real-node.vendor.example and routes strictly to private DNS
-    let node_ips = dns.resolve_proxy_server("alias-node.vendor.example").await.unwrap();
+    let node_ips = dns
+        .resolve_proxy_server("alias-node.vendor.example")
+        .await
+        .unwrap();
     assert_eq!(node_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
 
     // 3. Normal browsing resolves via public DNS and never leaks to private DNS
@@ -2811,8 +3016,14 @@ async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
                 match s.read(&mut buf).await {
                     Ok(0) => break !raw.is_empty() || attempt == 5,
                     Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => break true,
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 => break false,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() =>
+                    {
+                        break true
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 => {
+                        break false
+                    }
                     Err(e) => panic!("raw_http_req read failed: {e:?}"),
                 }
             };
@@ -2847,7 +3058,10 @@ async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
     let binds_lan = resolve_inbound_bind_ips(true, "*", false);
     assert_eq!(binds_lan, vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true)]);
     let binds_specific = resolve_inbound_bind_ips(true, "127.0.0.1", true);
-    assert_eq!(binds_specific, vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), true)]);
+    assert_eq!(
+        binds_specific,
+        vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), true)]
+    );
     let binds_invalid = resolve_inbound_bind_ips(false, "not-an-ip", false);
     assert_eq!(binds_invalid, vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), true)]);
 
@@ -2880,7 +3094,8 @@ async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
                     let mut req_buf = Vec::with_capacity(512);
                     let mut chunk = [0u8; 512];
                     while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 8192 {
-                        match tokio::time::timeout(Duration::from_secs(2), s.read(&mut chunk)).await {
+                        match tokio::time::timeout(Duration::from_secs(2), s.read(&mut chunk)).await
+                        {
                             Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                             Ok(Ok(n)) => req_buf.extend_from_slice(&chunk[..n]),
                         }
@@ -2897,7 +3112,8 @@ async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
                     if s.write_all(resp.as_bytes()).await.is_ok() {
                         let _ = s.flush().await;
                         let _ = s.shutdown().await;
-                        let _ = tokio::time::timeout(Duration::from_millis(50), s.read(&mut chunk)).await;
+                        let _ = tokio::time::timeout(Duration::from_millis(50), s.read(&mut chunk))
+                            .await;
                     }
                 });
             }
@@ -2968,8 +3184,17 @@ log-level: silent
                     match c.read(&mut buf).await {
                         Ok(0) => break !raw.is_empty() || attempt == 5,
                         Ok(n) => raw.extend_from_slice(&buf[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => break true,
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 => break false,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ConnectionReset
+                                && !raw.is_empty() =>
+                        {
+                            break true
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 =>
+                        {
+                            break false
+                        }
                         Err(e) => panic!("Host rewrite check failed: {e:?}"),
                     }
                 };
@@ -3002,8 +3227,17 @@ log-level: silent
                     match c.read(&mut buf).await {
                         Ok(0) => break !raw.is_empty() || attempt == 5,
                         Ok(n) => raw.extend_from_slice(&buf[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => break true,
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 => break false,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ConnectionReset
+                                && !raw.is_empty() =>
+                        {
+                            break true
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 5 =>
+                        {
+                            break false
+                        }
                         Err(e) => panic!("bare-LF smuggling check failed: {e:?}"),
                     }
                 };
@@ -3116,7 +3350,8 @@ rules:
         shut_auth.cancel();
 
         // B) Empty secret controller blocks non-localhost Origin header (403)
-        let cfg_open = parse_and_validate_yaml("mixed-port: 0\nmode: rule\nlog-level: silent\n").unwrap();
+        let cfg_open =
+            parse_and_validate_yaml("mixed-port: 0\nmode: rule\nlog-level: silent\n").unwrap();
         let tun_open = Tunnel::from_config(cfg_open, tmp.path()).unwrap();
         let hub_port_open = {
             let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3167,7 +3402,11 @@ rules:
                 resp.set_recursion_desired(true);
                 resp.set_recursion_available(true);
                 if let Some(q) = req.queries().first().cloned() {
-                    let qname = q.name().to_utf8().trim_end_matches('.').to_ascii_lowercase();
+                    let qname = q
+                        .name()
+                        .to_utf8()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
                     resp.add_query(q.clone());
                     if qname == "ttl0.test" && q.query_type() == RecordType::A {
                         hits_clone.fetch_add(1, Ordering::Relaxed);
@@ -3200,9 +3439,7 @@ rules:
 
         let tmp = tempfile::tempdir().unwrap();
         let geo = Arc::new(GeoDatabase::open(tmp.path()));
-        let yaml = format!(
-            "dns:\n  enable: true\n  nameserver:\n    - {mock_addr}\n"
-        );
+        let yaml = format!("dns:\n  enable: true\n  nameserver:\n    - {mock_addr}\n");
         let cfg = parse_and_validate_yaml(&yaml).unwrap();
         let dns = DnsResolver::new(&cfg.dns, &cfg.hosts, geo, false);
 
@@ -3210,15 +3447,24 @@ rules:
         let mut fake_resp = Message::new();
         fake_resp.set_id(0x4242);
         fake_resp.set_message_type(MessageType::Response);
-        fake_resp.add_query(Query::query(Name::from_str("example.com.").unwrap(), RecordType::A));
-        assert!(dns.handle_dns_packet(&fake_resp.to_vec().unwrap()).await.is_err());
+        fake_resp.add_query(Query::query(
+            Name::from_str("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        assert!(dns
+            .handle_dns_packet(&fake_resp.to_vec().unwrap())
+            .await
+            .is_err());
 
         // TTL=0 is never cached -> 2 resolves = 2 upstream queries
         let ip1 = dns.resolve("ttl0.test").await.unwrap();
         let ip2 = dns.resolve("ttl0.test").await.unwrap();
         assert_eq!(ip1, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
         assert_eq!(ip2, ip1);
-        assert!(dns_hits.load(Ordering::Relaxed) >= 2, "TTL=0 record must not be cached");
+        assert!(
+            dns_hits.load(Ordering::Relaxed) >= 2,
+            "TTL=0 record must not be cached"
+        );
 
         // CNAME chain resolution without inline A record chases CNAME to final IP
         let cname_ips = dns.resolve("alias.cname.test").await.unwrap();
@@ -3228,7 +3474,13 @@ rules:
     // 6. SmartEngine prior preservation, samples>=2 soft-fail threshold, and probe_proxy_delay records 0 on dead node
     {
         let eng = SmartEngine::new(&["node-a".to_string()], SmartOptions::for_mode("balanced"));
-        eng.record_for("example.com:443", SmartNetwork::Tcp, "node-a", Outcome::Success, 120.0);
+        eng.record_for(
+            "example.com:443",
+            SmartNetwork::Tcp,
+            "node-a",
+            Outcome::Success,
+            120.0,
+        );
         // Prior MUST NOT overwrite measured EWMA!
         eng.set_url_test_prior("node-a", 30);
         let snap = eng.snapshot(SmartNetwork::Tcp);
@@ -3238,7 +3490,13 @@ rules:
         );
         // Single sample (samples == 1) must keep default 5000ms threshold
         assert_eq!(eng.soft_fail_threshold_ms("node-a"), 5000.0);
-        eng.record_for("example.com:443", SmartNetwork::Tcp, "node-a", Outcome::Success, 120.0);
+        eng.record_for(
+            "example.com:443",
+            SmartNetwork::Tcp,
+            "node-a",
+            Outcome::Success,
+            120.0,
+        );
         assert!(eng.soft_fail_threshold_ms("node-a") < 500.0);
 
         // probe_proxy_delay on dead node records 0 (alive = false) instead of leaving stale non-zero delay
@@ -3295,7 +3553,9 @@ rules:
                         return;
                     }
                     let _ = TargetAddr::read_socks5(&mut s).await;
-                    let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await;
+                    let _ = s
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await;
                     let _ = s.write_all(b"GOOD-OK").await;
                 });
             }
@@ -3335,7 +3595,10 @@ proxy-groups:
         // First attempt may pick BadTrojan; trigger write+read EOF (auth failure)
         let mut sd = sgrp.dial_tcp(&smeta).await.unwrap();
         let first_picked = sd.chain.last().cloned().unwrap_or_default();
-        sd.stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        sd.stream
+            .write_all(b"GET / HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         sd.stream.flush().await.unwrap();
         let mut sbuf = [0u8; 32];
         let _ = sd.stream.read(&mut sbuf).await;
@@ -3433,7 +3696,9 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             rfixed.put_u64(stale_ts);
             rfixed.put_slice(&salt);
             rfixed.put_u16(0);
-            let ef = enc.encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref()).unwrap();
+            let ef = enc
+                .encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref())
+                .unwrap();
             let _ = s.write_all(&resp_salt).await;
             let _ = s.write_all(&ef).await;
             let _ = s.flush().await;
@@ -3443,7 +3708,8 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             "name: ss-stale\ntype: ss\nserver: 127.0.0.1\nport: {stale_port}\ncipher: 2022-blake3-aes-128-gcm\npassword: {psk_b64}"
         ))
         .unwrap();
-        let ob_stale = fletch::proxy::outbound::build_outbound(&cfg_stale, dns.clone(), true).unwrap();
+        let ob_stale =
+            fletch::proxy::outbound::build_outbound(&cfg_stale, dns.clone(), true).unwrap();
         let mut d_stale = ob_stale.dial_tcp(&meta).await.unwrap();
         d_stale.stream.write_all(b"hi").await.unwrap();
         d_stale.stream.flush().await.unwrap();
@@ -3483,7 +3749,9 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             id_mat.extend_from_slice(&salt);
             let id_subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &id_mat);
             let mut blk = aes::Block::from(eih);
-            Aes128::new_from_slice(&id_subkey[..16]).unwrap().decrypt_block(&mut blk);
+            Aes128::new_from_slice(&id_subkey[..16])
+                .unwrap()
+                .decrypt_block(&mut blk);
             assert_eq!(&blk[..], &blake3::hash(&upsk).as_bytes()[..16]);
 
             // Decrypt client fixed+var headers with uPSK
@@ -3494,7 +3762,9 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             let dec = Aes128Gcm::new_from_slice(&sub[..16]).unwrap();
             let mut fixed_ct = [0u8; 27];
             s.read_exact(&mut fixed_ct).await.unwrap();
-            let fixed = dec.decrypt(Nonce::from_slice(&[0u8; 12]), &fixed_ct[..]).unwrap();
+            let fixed = dec
+                .decrypt(Nonce::from_slice(&[0u8; 12]), &fixed_ct[..])
+                .unwrap();
             let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
             let mut var_ct = vec![0u8; vlen + 16];
             s.read_exact(&mut var_ct).await.unwrap();
@@ -3520,7 +3790,9 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             rfixed.put_u64(now_ts);
             rfixed.put_slice(&salt);
             rfixed.put_u16(payload.len() as u16);
-            let ef = enc.encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref()).unwrap();
+            let ef = enc
+                .encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref())
+                .unwrap();
             let eb = enc.encrypt(Nonce::from_slice(&n1), payload).unwrap();
             s.write_all(&resp_salt).await.unwrap();
             s.write_all(&ef).await.unwrap();
@@ -3549,9 +3821,13 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             while let Ok((n, peer)) = u_eih.recv_from(&mut buf).await {
                 // Separate header (16B, enc with iPSK) + EIH (16B, enc with iPSK) + body (enc with uPSK)
                 let mut hdr_blk = *aes::Block::from_slice(&buf[..16]);
-                Aes128::new_from_slice(&ipsk).unwrap().decrypt_block(&mut hdr_blk);
+                Aes128::new_from_slice(&ipsk)
+                    .unwrap()
+                    .decrypt_block(&mut hdr_blk);
                 let mut eih_blk = *aes::Block::from_slice(&buf[16..32]);
-                Aes128::new_from_slice(&ipsk).unwrap().decrypt_block(&mut eih_blk);
+                Aes128::new_from_slice(&ipsk)
+                    .unwrap()
+                    .decrypt_block(&mut eih_blk);
                 let mut expected_eih = [0u8; 16];
                 let upsk_hash = blake3::hash(&upsk);
                 for j in 0..16 {
@@ -3570,7 +3846,8 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
                     .unwrap();
                 assert_eq!(plain[0], 0x00);
                 let pad_len = u16::from_be_bytes([plain[9], plain[10]]) as usize;
-                let (addr, consumed) = TargetAddr::parse_socks5_slice(&plain[11 + pad_len..]).unwrap();
+                let (addr, consumed) =
+                    TargetAddr::parse_socks5_slice(&plain[11 + pad_len..]).unwrap();
                 let payload = &plain[11 + pad_len + consumed..];
 
                 // Build valid server response (type 0x01, fresh ts, client_sid, distinct server_sid)
@@ -3599,7 +3876,9 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
                     .encrypt(Nonce::from_slice(&rhdr[4..16]), rbody.as_ref())
                     .unwrap();
                 let mut rblk = aes::Block::from(rhdr);
-                Aes128::new_from_slice(&upsk).unwrap().encrypt_block(&mut rblk);
+                Aes128::new_from_slice(&upsk)
+                    .unwrap()
+                    .encrypt_block(&mut rblk);
                 let mut resp = Vec::new();
                 resp.extend_from_slice(&rblk);
                 resp.extend_from_slice(&enc_body);
@@ -3610,7 +3889,8 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             "name: ss-ueih\ntype: ss\nserver: 127.0.0.1\nport: {u_port}\ncipher: 2022-blake3-aes-128-gcm\npassword: \"{multi_pw}\""
         ))
         .unwrap();
-        let ob_ueih = fletch::proxy::outbound::build_outbound(&cfg_ueih, dns.clone(), true).unwrap();
+        let ob_ueih =
+            fletch::proxy::outbound::build_outbound(&cfg_ueih, dns.clone(), true).unwrap();
         let umeta = Metadata::from_target(
             Network::Udp,
             "test",
@@ -3659,25 +3939,40 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             server_io.read_exact(&mut enc_len).await.unwrap();
             let mut conn_nonce = [0u8; 8];
             server_io.read_exact(&mut conn_nonce).await.unwrap();
-            let lkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
-            let liv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+            let lkey = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce],
+            );
+            let liv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce],
+            );
             let ldec = Aes128Gcm::new_from_slice(&lkey[..16]).unwrap();
             let plen = ldec
                 .decrypt(
                     Nonce::from_slice(&liv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_len, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_len,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let hlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
             let mut enc_hdr = vec![0u8; hlen + 16];
             server_io.read_exact(&mut enc_hdr).await.unwrap();
             let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
-            let hiv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+            let hiv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce],
+            );
             let hdec = Aes128Gcm::new_from_slice(&hkey[..16]).unwrap();
             let hdr = hdec
                 .decrypt(
                     Nonce::from_slice(&hiv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_hdr, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_hdr,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let req_iv: [u8; 16] = hdr[1..17].try_into().unwrap();
@@ -3715,9 +4010,14 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             let data_enc = Aes128Gcm::new_from_slice(rkey).unwrap();
             let mut dnonce = [0u8; 12];
             dnonce[2..12].copy_from_slice(&riv[2..12]);
-            let ct = data_enc.encrypt(Nonce::from_slice(&dnonce), &body[..]).unwrap();
+            let ct = data_enc
+                .encrypt(Nonce::from_slice(&dnonce), &body[..])
+                .unwrap();
             let masked_len = (ct.len() as u16) ^ u16::from_be_bytes(m);
-            server_io.write_all(&masked_len.to_be_bytes()).await.unwrap();
+            server_io
+                .write_all(&masked_len.to_be_bytes())
+                .await
+                .unwrap();
             server_io.write_all(&ct).await.unwrap();
             server_io.flush().await.unwrap();
             server_io.shutdown().await.unwrap();
@@ -3745,28 +4045,46 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             s_zero.read_exact(&mut enc_len).await.unwrap();
             let mut conn_nonce = [0u8; 8];
             s_zero.read_exact(&mut conn_nonce).await.unwrap();
-            let lkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
-            let liv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+            let lkey = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce],
+            );
+            let liv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce],
+            );
             let plen = Aes128Gcm::new_from_slice(&lkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&liv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_len, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_len,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
             let hlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
             let mut enc_hdr = vec![0u8; hlen + 16];
             s_zero.read_exact(&mut enc_hdr).await.unwrap();
             let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
-            let hiv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+            let hiv = vmess_kdf(
+                &cmd_key,
+                &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce],
+            );
             let hdr = Aes128Gcm::new_from_slice(&hkey[..16])
                 .unwrap()
                 .decrypt(
                     Nonce::from_slice(&hiv[..12]),
-                    aes_gcm::aead::Payload { msg: &enc_hdr, aad: &auth_id },
+                    aes_gcm::aead::Payload {
+                        msg: &enc_hdr,
+                        aad: &auth_id,
+                    },
                 )
                 .unwrap();
-            assert_eq!(hdr[34], 0x00, "VMess Zero mode must send option 0x00 (unframed)");
+            assert_eq!(
+                hdr[34], 0x00,
+                "VMess Zero mode must send option 0x00 (unframed)"
+            );
             let req_iv: [u8; 16] = hdr[1..17].try_into().unwrap();
             let req_key: [u8; 16] = hdr[17..33].try_into().unwrap();
             let resp_v = hdr[33];
@@ -3902,13 +4220,11 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
         let mut seen = std::collections::HashMap::new();
         for _ in 0..2 {
             let mut buf = [0u8; 64];
-            let (n, src) = tokio::time::timeout(
-                Duration::from_secs(2),
-                dialed.conn.recv_from(&mut buf),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (n, src) =
+                tokio::time::timeout(Duration::from_secs(2), dialed.conn.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
             seen.insert(src, buf[..n].to_vec());
         }
         assert_eq!(seen.get(&t1).map(|v| v.as_slice()), Some(&b"pkt-one"[..]));
@@ -3938,10 +4254,16 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
                 let n = s.read(&mut tmp).await.unwrap();
                 req.extend_from_slice(&tmp[..n]);
             }
-            let first_line = String::from_utf8_lossy(&req).lines().next().unwrap().to_string();
+            let first_line = String::from_utf8_lossy(&req)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string();
             let dst = first_line.split_whitespace().nth(1).unwrap();
             let mut up = TcpStream::connect(dst).await.unwrap();
-            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
             let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
         });
 
@@ -3959,7 +4281,9 @@ async fn audit_regressions_protocols_ss2022_vmess_vless_relay_and_tuic_drop() {
             s.read_exact(&mut req).await.unwrap();
             let dst = TargetAddr::read_socks5(&mut s).await.unwrap();
             let mut up = TcpStream::connect(dst.host_port_string()).await.unwrap();
-            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
             let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
         });
 
@@ -4012,9 +4336,8 @@ rules:
             .with_single_cert(vec![cert], key)
             .unwrap();
         srv_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let qsrv = QuinnServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(srv_tls).unwrap(),
-        ));
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
         let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let srv_port = std_udp.local_addr().unwrap().port();
         let runtime = quinn::default_runtime().unwrap();
@@ -4064,10 +4387,22 @@ fn regression_cli_unpack_utf8_multibyte_paths() {
     use fletch::cli::default_unpack_output_path;
     use std::path::{Path, PathBuf};
 
-    assert_eq!(default_unpack_output_path(Path::new("a测试")), PathBuf::from("a测试.fgd"));
-    assert_eq!(default_unpack_output_path(Path::new(r"目录\归档文件")), PathBuf::from(r"目录\归档文件.fgd"));
-    assert_eq!(default_unpack_output_path(Path::new(r"目录\规则.fgd.ZST")), PathBuf::from(r"目录\规则.fgd"));
-    assert_eq!(default_unpack_output_path(Path::new(r"目录\规则.fgd")), PathBuf::from(r"目录\规则.fgd.unpacked.fgd"));
+    assert_eq!(
+        default_unpack_output_path(Path::new("a测试")),
+        PathBuf::from("a测试.fgd")
+    );
+    assert_eq!(
+        default_unpack_output_path(Path::new(r"目录\归档文件")),
+        PathBuf::from(r"目录\归档文件.fgd")
+    );
+    assert_eq!(
+        default_unpack_output_path(Path::new(r"目录\规则.fgd.ZST")),
+        PathBuf::from(r"目录\规则.fgd")
+    );
+    assert_eq!(
+        default_unpack_output_path(Path::new(r"目录\规则.fgd")),
+        PathBuf::from(r"目录\规则.fgd.unpacked.fgd")
+    );
 }
 
 #[tokio::test]
@@ -4080,18 +4415,31 @@ async fn regression_h2_zero_window_suspends_without_busy_spin() {
     init_crypto_provider();
     struct CountWaker(AtomicUsize);
     impl Wake for CountWaker {
-        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
-        fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
     let (first_rx_tx, first_rx_done) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_task = tokio::spawn(async move {
-        let mut h2_srv = h2::server::Builder::new().initial_window_size(64).handshake::<_, bytes::Bytes>(srv_io).await.unwrap();
+        let mut h2_srv = h2::server::Builder::new()
+            .initial_window_size(64)
+            .handshake::<_, bytes::Bytes>(srv_io)
+            .await
+            .unwrap();
         let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
         tokio::spawn(async move { while let Some(_) = h2_srv.accept().await {} });
-        let _ = respond.send_response(http::Response::builder().status(200).body(()).unwrap(), false).unwrap();
+        let _ = respond
+            .send_response(
+                http::Response::builder().status(200).body(()).unwrap(),
+                false,
+            )
+            .unwrap();
         let mut body = req.into_body();
         let mut total = Vec::new();
         while total.len() < 64 {
@@ -4105,12 +4453,21 @@ async fn regression_h2_zero_window_suspends_without_busy_spin() {
             let chunk = res.unwrap();
             let n = chunk.len();
             total.extend_from_slice(&chunk);
-            if n > 0 { let _ = body.flow_control().release_capacity(n); }
+            if n > 0 {
+                let _ = body.flow_control().release_capacity(n);
+            }
         }
         total
     });
 
-    let mut h2_cli = fletch::transport::h2::connect_h2(Box::new(cli_io), "localhost", "/flow", Duration::from_secs(2)).await.unwrap();
+    let mut h2_cli = fletch::transport::h2::connect_h2(
+        Box::new(cli_io),
+        "localhost",
+        "/flow",
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
     h2_cli.write_all(&[b'A'; 64]).await.unwrap();
     first_rx_done.await.unwrap();
 
@@ -4119,14 +4476,24 @@ async fn regression_h2_zero_window_suspends_without_busy_spin() {
     let mut cx = Context::from_waker(&waker);
     for _ in 0..3 {
         let poll = Pin::new(&mut h2_cli).poll_write(&mut cx, &[b'B'; 64]);
-        assert!(matches!(poll, Poll::Pending), "exhausted H2 send window must return Poll::Pending");
-        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "poll_capacity must NOT self-wake in a busy-spin loop");
+        assert!(
+            matches!(poll, Poll::Pending),
+            "exhausted H2 send window must return Poll::Pending"
+        );
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "poll_capacity must NOT self-wake in a busy-spin loop"
+        );
     }
 
     let _ = release_tx.send(());
     h2_cli.write_all(&[b'B'; 64]).await.unwrap();
     h2_cli.shutdown().await.unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(2), srv_task).await.unwrap().unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), srv_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(received.len(), 128);
     assert_eq!(&received[..64], &[b'A'; 64]);
     assert_eq!(&received[64..], &[b'B'; 64]);
@@ -4148,12 +4515,22 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
         .with_single_cert(vec![cert.clone()], key.clone_key())
         .unwrap();
     tuic_tls.alpn_protocols = vec![b"h3".to_vec()];
-    let qsrv = QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tuic_tls).unwrap()));
+    let qsrv =
+        QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tuic_tls).unwrap()));
     let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let tuic_port = std_udp.local_addr().unwrap().port();
     let runtime = quinn::default_runtime().unwrap();
-    let obf_sock = Arc::new(SalamanderUdpSocket::new(runtime.wrap_udp_socket(std_udp).unwrap(), b"eg-sal".to_vec()));
-    let ep = Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(qsrv), obf_sock, runtime).unwrap();
+    let obf_sock = Arc::new(SalamanderUdpSocket::new(
+        runtime.wrap_udp_socket(std_udp).unwrap(),
+        b"eg-sal".to_vec(),
+    ));
+    let ep = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        Some(qsrv),
+        obf_sock,
+        runtime,
+    )
+    .unwrap();
     let tuic_conns = Arc::new(AtomicUsize::new(0));
     let tc_cnt = tuic_conns.clone();
     tokio::spawn(async move {
@@ -4165,14 +4542,26 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
                     while let Ok((mut s, mut r)) = conn.accept_bi().await {
                         tokio::spawn(async move {
                             let mut hdr = [0u8; 2];
-                            if r.read_exact(&mut hdr).await.is_err() { return; }
+                            if r.read_exact(&mut hdr).await.is_err() {
+                                return;
+                            }
                             let atyp = r.read_u8().await.unwrap_or(0xff);
-                            let skip = match atyp { 0x01 => 6, 0x04 => 18, 0x00 => (r.read_u8().await.unwrap_or(0) as usize) + 2, _ => return };
+                            let skip = match atyp {
+                                0x01 => 6,
+                                0x04 => 18,
+                                0x00 => (r.read_u8().await.unwrap_or(0) as usize) + 2,
+                                _ => return,
+                            };
                             let mut dummy = vec![0u8; skip];
-                            if r.read_exact(&mut dummy).await.is_err() { return; }
+                            if r.read_exact(&mut dummy).await.is_err() {
+                                return;
+                            }
                             let mut buf = [0u8; 64];
                             if let Ok(Some(n)) = r.read(&mut buf).await {
-                                if n > 0 { let _ = s.write_all(&buf[..n]).await; let _ = s.finish(); }
+                                if n > 0 {
+                                    let _ = s.write_all(&buf[..n]).await;
+                                    let _ = s.finish();
+                                }
                             }
                         });
                     }
@@ -4182,7 +4571,10 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
     });
 
     let any_tls_cfg = Arc::new(
-        rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key).unwrap(),
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
     );
     let any_acceptor = TlsAcceptor::from(any_tls_cfg);
     let any_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4194,30 +4586,56 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
             let acc = any_acceptor.clone();
             let cnt = ac_cnt.clone();
             tokio::spawn(async move {
-                let Ok(mut tls) = acc.accept(tcp).await else { return };
+                let Ok(mut tls) = acc.accept(tcp).await else {
+                    return;
+                };
                 cnt.fetch_add(1, Ordering::SeqCst);
                 let mut pw = [0u8; 32];
-                if tls.read_exact(&mut pw).await.is_err() { return; }
-                let Ok(plen) = tls.read_u16().await else { return };
+                if tls.read_exact(&mut pw).await.is_err() {
+                    return;
+                }
+                let Ok(plen) = tls.read_u16().await else {
+                    return;
+                };
                 let mut pad = vec![0u8; plen as usize];
-                if tls.read_exact(&mut pad).await.is_err() { return; }
+                if tls.read_exact(&mut pad).await.is_err() {
+                    return;
+                }
                 let mut hdr = [0u8; 7];
                 let mut seen_addr = std::collections::HashSet::new();
                 while tls.read_exact(&mut hdr).await.is_ok() {
-                    let (cmd, sid, len) = (hdr[0], u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), u16::from_be_bytes([hdr[5], hdr[6]]) as usize);
+                    let (cmd, sid, len) = (
+                        hdr[0],
+                        u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]),
+                        u16::from_be_bytes([hdr[5], hdr[6]]) as usize,
+                    );
                     let mut p = vec![0u8; len];
-                    if len > 0 && tls.read_exact(&mut p).await.is_err() { break; }
-                    if cmd == 3 { seen_addr.remove(&sid); }
-                    else if cmd == 2 {
+                    if len > 0 && tls.read_exact(&mut p).await.is_err() {
+                        break;
+                    }
+                    if cmd == 3 {
+                        seen_addr.remove(&sid);
+                    } else if cmd == 2 {
                         if seen_addr.insert(sid) {
                             let mut sa = BytesMut::with_capacity(7);
-                            sa.put_u8(7); sa.put_u32(sid); sa.put_u16(0);
-                            if tls.write_all(&sa).await.is_err() || tls.flush().await.is_err() { break; }
+                            sa.put_u8(7);
+                            sa.put_u32(sid);
+                            sa.put_u16(0);
+                            if tls.write_all(&sa).await.is_err() || tls.flush().await.is_err() {
+                                break;
+                            }
                         } else {
                             let mut fr = BytesMut::with_capacity(14 + p.len());
-                            fr.put_u8(2); fr.put_u32(sid); fr.put_u16(p.len() as u16); fr.put_slice(&p);
-                            fr.put_u8(3); fr.put_u32(sid); fr.put_u16(0);
-                            if tls.write_all(&fr).await.is_err() || tls.flush().await.is_err() { break; }
+                            fr.put_u8(2);
+                            fr.put_u32(sid);
+                            fr.put_u16(p.len() as u16);
+                            fr.put_slice(&p);
+                            fr.put_u8(3);
+                            fr.put_u32(sid);
+                            fr.put_u16(0);
+                            if tls.write_all(&fr).await.is_err() || tls.flush().await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -4238,7 +4656,12 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
         )).unwrap(),
         dns.clone(), true,
     ).unwrap();
-    let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip("127.0.0.1:9".parse().unwrap()));
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Ip("127.0.0.1:9".parse().unwrap()),
+    );
 
     async fn rt(ob: &Arc<dyn fletch::proxy::OutboundHandler>, meta: &Metadata, msg: &[u8]) {
         let mut d = ob.dial_tcp(meta).await.unwrap();
@@ -4248,17 +4671,30 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
         d.stream.read_exact(&mut b).await.unwrap();
         assert_eq!(b, msg);
     }
-    let conns = || (tuic_conns.load(Ordering::SeqCst), any_conns.load(Ordering::SeqCst));
+    let conns = || {
+        (
+            tuic_conns.load(Ordering::SeqCst),
+            any_conns.load(Ordering::SeqCst),
+        )
+    };
     for _ in 0..2 {
         rt(&tuic_ob, &meta, b"ping").await;
         rt(&any_ob, &meta, b"pong").await;
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert_eq!(conns(), (1, 1), "same egress generation must reuse pooled TUIC / AnyTLS sessions");
+    assert_eq!(
+        conns(),
+        (1, 1),
+        "same egress generation must reuse pooled TUIC / AnyTLS sessions"
+    );
     bump_egress_generation();
     rt(&tuic_ob, &meta, b"next").await;
     rt(&any_ob, &meta, b"next").await;
-    assert_eq!(conns(), (2, 2), "egress change must evict stale TUIC / AnyTLS sessions and redial");
+    assert_eq!(
+        conns(),
+        (2, 2),
+        "egress change must evict stale TUIC / AnyTLS sessions and redial"
+    );
 }
 
 #[tokio::test]
@@ -4269,8 +4705,14 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
     init_crypto_provider();
     let tmp = tempfile::tempdir().unwrap();
     let echo_addr = start_tcp_echo_server().await;
-    let port1 = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
-    let port2 = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    let port1 = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let port2 = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
     let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_port = blocker.local_addr().unwrap().port();
 
@@ -4320,12 +4762,22 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
     let init_cfg = parse_and_validate_yaml(&init_yaml).unwrap();
     let tunnel = Tunnel::from_config(init_cfg.clone(), tmp.path()).unwrap();
     let shutdown = CancellationToken::new();
-    let rebinder = LiveInboundRebinder::new(&tunnel, tmp.path().to_path_buf(), shutdown.clone(), false);
+    let rebinder =
+        LiveInboundRebinder::new(&tunnel, tmp.path().to_path_buf(), shutdown.clone(), false);
     tunnel.set_inbound_rebinder(rebinder.clone());
     rebinder.bind_initial_mixed(&init_cfg).await.unwrap();
     let pm = fletch::provider::ProviderManager::new(&init_cfg, tmp.path(), tunnel.clone());
     pm.start(shutdown.clone()).await;
-    let ctl_addr = start_controller("127.0.0.1:0", String::new(), None, tunnel.clone(), Some(pm), shutdown.clone()).await.unwrap();
+    let ctl_addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tunnel.clone(),
+        Some(pm),
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
 
     async fn socks5_echo(proxy_port: u16, host: &str, dst_port: u16, msg: &[u8]) {
         let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
@@ -4339,14 +4791,23 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
         s.write_all(&req).await.unwrap();
         let mut rep = [0u8; 10];
         s.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x00, "SOCKS5 dial to {host}:{dst_port} failed with code {}", rep[1]);
+        assert_eq!(
+            rep[1], 0x00,
+            "SOCKS5 dial to {host}:{dst_port} failed with code {}",
+            rep[1]
+        );
         s.write_all(msg).await.unwrap();
         let mut out = vec![0u8; msg.len()];
         s.read_exact(&mut out).await.unwrap();
         assert_eq!(out, msg);
     }
 
-    async fn http_req(ctl: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    async fn http_req(
+        ctl: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
         let req = match body {
             Some(b) => format!(
                 "{method} {path} HTTP/1.1\r\nHost: {ctl}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -4367,8 +4828,14 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
                 match s.read(&mut buf).await {
                     Ok(0) => break true,
                     Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => break true,
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 7 => break false,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() =>
+                    {
+                        break true
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && attempt < 7 => {
+                        break false
+                    }
                     Err(e) => panic!("http_req read failed: {e:?}"),
                 }
             };
@@ -4379,7 +4846,15 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
         }
         let text = String::from_utf8_lossy(&raw).into_owned();
         let (hdr, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-        let code: u16 = hdr.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let code: u16 = hdr
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
         (code, rest.to_string())
     }
 
@@ -4390,16 +4865,42 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
     // 1. Disjoint port conflict on PUT /configs must fail cleanly without dropping `port1`
     let bad_put = serde_json::json!({
         "payload": format!("mixed-port: {occupied_port}\nmode: rule\nrules:\n  - MATCH,DIRECT\n")
-    }).to_string();
-    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&bad_put)).await.0, 500);
-    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"survived-disjoint-conflict").await;
+    })
+    .to_string();
+    assert_eq!(
+        http_req(ctl_addr, "PUT", "/configs", Some(&bad_put))
+            .await
+            .0,
+        500
+    );
+    socks5_echo(
+        port1,
+        "127.0.0.1",
+        echo_addr.port(),
+        b"survived-disjoint-conflict",
+    )
+    .await;
 
     // 2. Overlapping-port invalid bind-address on PATCH /configs must rollback to `127.0.0.1:{port1}`
     let bad_patch = r#"{"allow-lan":true,"bind-address":"203.0.113.199"}"#;
-    assert_eq!(http_req(ctl_addr, "PATCH", "/configs", Some(bad_patch)).await.0, 500);
+    assert_eq!(
+        http_req(ctl_addr, "PATCH", "/configs", Some(bad_patch))
+            .await
+            .0,
+        500
+    );
     let (_, cfg_json) = http_req(ctl_addr, "GET", "/configs", None).await;
-    assert!(cfg_json.contains(r#""allow-lan":false"#), "failed PATCH must restore config fields: {cfg_json}");
-    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"survived-same-port-rollback").await;
+    assert!(
+        cfg_json.contains(r#""allow-lan":false"#),
+        "failed PATCH must restore config fields: {cfg_json}"
+    );
+    socks5_echo(
+        port1,
+        "127.0.0.1",
+        echo_addr.port(),
+        b"survived-same-port-rollback",
+    )
+    .await;
 
     // 3. Multi-step PUT /configs failure (Mixed port2 succeeds, invalid DNS listen fails) must rollback Mixed + keep Fake-IP disabled
     let bad_dns_put = serde_json::json!({
@@ -4407,25 +4908,54 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
             "mixed-port: {port2}\nmode: rule\ndns:\n  enable: true\n  listen: 203.0.113.199:5353\n  enhanced-mode: fake-ip\nrules:\n  - MATCH,REJECT\n"
         )
     }).to_string();
-    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&bad_dns_put)).await.0, 500);
-    assert!(!tunnel.dns.fakeip.is_enabled(), "failed PUT /configs must NOT mutate Fake-IP or tunnel state");
-    socks5_echo(port1, "127.0.0.1", echo_addr.port(), b"survived-multistep-rollback").await;
+    assert_eq!(
+        http_req(ctl_addr, "PUT", "/configs", Some(&bad_dns_put))
+            .await
+            .0,
+        500
+    );
+    assert!(
+        !tunnel.dns.fakeip.is_enabled(),
+        "failed PUT /configs must NOT mutate Fake-IP or tunnel state"
+    );
+    socks5_echo(
+        port1,
+        "127.0.0.1",
+        echo_addr.port(),
+        b"survived-multistep-rollback",
+    )
+    .await;
 
     // 4. Valid PUT /configs loads HTTP proxy-provider + File rule-provider + IPv4/IPv6 Fake-IP + switches to `port2`
     std::fs::create_dir_all(tmp.path().join("ruleset")).unwrap();
-    std::fs::write(tmp.path().join("ruleset/hot.yaml"), "payload:\n  - +.hot-reload.test\n").unwrap();
-    let make_yaml = |log_lvl: &str, url_suffix: &str| format!(concat!(
+    std::fs::write(
+        tmp.path().join("ruleset/hot.yaml"),
+        "payload:\n  - +.hot-reload.test\n",
+    )
+    .unwrap();
+    let make_yaml = |log_lvl: &str, url_suffix: &str| {
+        format!(concat!(
         "mixed-port: {}\nmode: rule\nlog-level: {}\nhosts: {{app.hot-reload.test: 127.0.0.1}}\n",
         "dns: {{enable: true, ipv6: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, fake-ip-range6: 'fc00::/18'}}\n",
         "proxy-providers: {{http_sub: {{type: http, url: 'http://127.0.0.1:{}/sub.yaml{}', path: ./providers/http_sub.yaml}}}}\n",
         "rule-providers: {{subr: {{type: file, behavior: domain, format: yaml, path: ./ruleset/hot.yaml}}}}\n",
         "proxy-groups: [{{name: HotGroup, type: select, use: [http_sub]}}]\n",
         "rules: ['RULE-SET,subr,HotGroup', 'MATCH,REJECT']\n",
-    ), port2, log_lvl, prov_port, url_suffix);
+    ), port2, log_lvl, prov_port, url_suffix)
+    };
 
     let good_put = serde_json::json!({ "payload": make_yaml("info", "") }).to_string();
-    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&good_put)).await.0, 204);
-    assert_eq!(http_hits.load(Ordering::SeqCst), 1, "initial HTTP provider must fetch once");
+    assert_eq!(
+        http_req(ctl_addr, "PUT", "/configs", Some(&good_put))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        1,
+        "initial HTTP provider must fetch once"
+    );
 
     assert!(tunnel.dns.fakeip.is_enabled());
     let fip = tunnel.dns.fakeip.allocate_v4("demo.hot-reload.test");
@@ -4433,28 +4963,66 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
     assert!(tunnel.dns.fakeip.is_fake_ip(IpAddr::V4(fip)));
     assert!(tunnel.dns.fakeip.is_fake_ip("fc00::5".parse().unwrap()));
     assert!(!tunnel.dns.fakeip.is_fake_ip("1.1.1.1".parse().unwrap()));
-    assert!(!tunnel.dns.fakeip.is_fake_ip("2001:4860:4860::8888".parse().unwrap()));
+    assert!(!tunnel
+        .dns
+        .fakeip
+        .is_fake_ip("2001:4860:4860::8888".parse().unwrap()));
 
     let (cp, body_p) = http_req(ctl_addr, "GET", "/providers/proxies", None).await;
     assert_eq!(cp, 200);
-    assert!(body_p.contains("http_sub") && body_p.contains("HotDirectNode"), "proxy-providers must reload: {body_p}");
+    assert!(
+        body_p.contains("http_sub") && body_p.contains("HotDirectNode"),
+        "proxy-providers must reload: {body_p}"
+    );
     let (cr, body_r) = http_req(ctl_addr, "GET", "/providers/rules", None).await;
     assert_eq!(cr, 200);
-    assert!(body_r.contains("subr"), "rule-providers must reload: {body_r}");
-    socks5_echo(port2, "app.hot-reload.test", echo_addr.port(), b"hot-reload-providers-ok").await;
+    assert!(
+        body_r.contains("subr"),
+        "rule-providers must reload: {body_r}"
+    );
+    socks5_echo(
+        port2,
+        "app.hot-reload.test",
+        echo_addr.port(),
+        b"hot-reload-providers-ok",
+    )
+    .await;
 
     // 5. Reload with unchanged HTTP provider config must REUSE existing provider without re-fetching
     let unchanged_put = serde_json::json!({ "payload": make_yaml("debug", "") }).to_string();
-    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&unchanged_put)).await.0, 204);
+    assert_eq!(
+        http_req(ctl_addr, "PUT", "/configs", Some(&unchanged_put))
+            .await
+            .0,
+        204
+    );
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(http_hits.load(Ordering::SeqCst), 1, "unchanged HTTP provider must be reused without re-fetching");
-    socks5_echo(port2, "app.hot-reload.test", echo_addr.port(), b"reused-provider-still-routes").await;
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        1,
+        "unchanged HTTP provider must be reused without re-fetching"
+    );
+    socks5_echo(
+        port2,
+        "app.hot-reload.test",
+        echo_addr.port(),
+        b"reused-provider-still-routes",
+    )
+    .await;
 
     // 6. Reload changing HTTP provider URL must re-fetch
     let changed_put = serde_json::json!({ "payload": make_yaml("debug", "?v=2") }).to_string();
-    assert_eq!(http_req(ctl_addr, "PUT", "/configs", Some(&changed_put)).await.0, 204);
+    assert_eq!(
+        http_req(ctl_addr, "PUT", "/configs", Some(&changed_put))
+            .await
+            .0,
+        204
+    );
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(http_hits.load(Ordering::SeqCst) >= 2, "changed HTTP provider URL must trigger a fresh fetch");
+    assert!(
+        http_hits.load(Ordering::SeqCst) >= 2,
+        "changed HTTP provider URL must trigger a fresh fetch"
+    );
 
     prov_sd.cancel();
     shutdown.cancel();
@@ -4485,19 +5053,36 @@ fn build_mock_reality_ed25519_cert(ed_pub: &[u8; 32], sig64: &[u8; 64]) -> Vec<u
     let alg_ed = der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70]));
     let ver = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
     let serial = der_tlv(0x02, &[0x01]);
-    let cn = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &[
-        der_tlv(0x06, &[0x55, 0x04, 0x03]),
-        der_tlv(0x0c, b"www.example.com"),
-    ].concat())));
-    let validity = der_tlv(0x30, &[
-        der_tlv(0x17, b"240101000000Z"),
-        der_tlv(0x17, b"350101000000Z"),
-    ].concat());
+    let cn = der_tlv(
+        0x30,
+        &der_tlv(
+            0x31,
+            &der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                    der_tlv(0x0c, b"www.example.com"),
+                ]
+                .concat(),
+            ),
+        ),
+    );
+    let validity = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x17, b"240101000000Z"),
+            der_tlv(0x17, b"350101000000Z"),
+        ]
+        .concat(),
+    );
     let mut pk_bits = Vec::with_capacity(33);
     pk_bits.push(0x00);
     pk_bits.extend_from_slice(ed_pub);
     let spki = der_tlv(0x30, &[alg_ed.clone(), der_tlv(0x03, &pk_bits)].concat());
-    let tbs = der_tlv(0x30, &[ver, serial, alg_ed.clone(), cn.clone(), validity, cn, spki].concat());
+    let tbs = der_tlv(
+        0x30,
+        &[ver, serial, alg_ed.clone(), cn.clone(), validity, cn, spki].concat(),
+    );
     let mut sig_bits = Vec::with_capacity(65);
     sig_bits.push(0x00);
     sig_bits.extend_from_slice(sig64);
@@ -4513,33 +5098,74 @@ fn tls13_hkdf_expand_label_256(secret: &[u8], label: &[u8], ctx: &[u8], len: usi
     info.push(ctx.len() as u8);
     info.extend_from_slice(ctx);
     let mut out = vec![0u8; len];
-    Hkdf::<Sha256>::from_prk(secret).unwrap().expand(&info, &mut out).unwrap();
+    Hkdf::<Sha256>::from_prk(secret)
+        .unwrap()
+        .expand(&info, &mut out)
+        .unwrap();
     out
 }
 
-fn tls13_seal_256(key: &Aes128Gcm, iv: &[u8; 12], seq: &mut u64, inner_type: u8, payload: &[u8]) -> Vec<u8> {
+fn tls13_seal_256(
+    key: &Aes128Gcm,
+    iv: &[u8; 12],
+    seq: &mut u64,
+    inner_type: u8,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut nonce = *iv;
     let sb = seq.to_be_bytes();
-    for i in 0..8 { nonce[4 + i] ^= sb[i]; }
+    for i in 0..8 {
+        nonce[4 + i] ^= sb[i];
+    }
     *seq += 1;
     let enc_len = payload.len() + 1 + 16;
-    let hdr = [0x17, 0x03, 0x03, ((enc_len >> 8) & 0xff) as u8, (enc_len & 0xff) as u8];
+    let hdr = [
+        0x17,
+        0x03,
+        0x03,
+        ((enc_len >> 8) & 0xff) as u8,
+        (enc_len & 0xff) as u8,
+    ];
     let mut pt = Vec::with_capacity(payload.len() + 1);
     pt.extend_from_slice(payload);
     pt.push(inner_type);
-    let ct = key.encrypt(Nonce::from_slice(&nonce), aes_gcm::aead::Payload { msg: &pt, aad: &hdr }).unwrap();
+    let ct = key
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            aes_gcm::aead::Payload {
+                msg: &pt,
+                aad: &hdr,
+            },
+        )
+        .unwrap();
     let mut out = Vec::with_capacity(5 + ct.len());
     out.extend_from_slice(&hdr);
     out.extend_from_slice(&ct);
     out
 }
 
-fn tls13_open_256(key: &Aes128Gcm, iv: &[u8; 12], seq: &mut u64, hdr: &[u8; 5], body: &[u8]) -> (u8, Vec<u8>) {
+fn tls13_open_256(
+    key: &Aes128Gcm,
+    iv: &[u8; 12],
+    seq: &mut u64,
+    hdr: &[u8; 5],
+    body: &[u8],
+) -> (u8, Vec<u8>) {
     let mut nonce = *iv;
     let sb = seq.to_be_bytes();
-    for i in 0..8 { nonce[4 + i] ^= sb[i]; }
+    for i in 0..8 {
+        nonce[4 + i] ^= sb[i];
+    }
     *seq += 1;
-    let pt = key.decrypt(Nonce::from_slice(&nonce), aes_gcm::aead::Payload { msg: body, aad: hdr }).unwrap();
+    let pt = key
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            aes_gcm::aead::Payload {
+                msg: body,
+                aad: hdr,
+            },
+        )
+        .unwrap();
     let idx = pt.iter().rposition(|&b| b != 0).unwrap();
     (pt[idx], pt[..idx].to_vec())
 }
@@ -4614,7 +5240,9 @@ async fn read_tls_server_flight(up: &mut TcpStream) -> std::io::Result<Vec<u8>> 
         up.read_exact(&mut body).await?;
         out.extend_from_slice(&hdr);
         out.extend_from_slice(&body);
-        if hdr[0] == 0x17 { seen_app = true; }
+        if hdr[0] == 0x17 {
+            seen_app = true;
+        }
     }
     Ok(out)
 }
@@ -4634,16 +5262,48 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
 
     // 1. RFC 7748 X25519 official test vectors + ring::agreement cross-check + low-order rejection
     {
-        let s1: [u8; 32] = hex::decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4").unwrap().try_into().unwrap();
-        let u1: [u8; 32] = hex::decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c").unwrap().try_into().unwrap();
-        let exp1: [u8; 32] = hex::decode("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552").unwrap().try_into().unwrap();
+        let s1: [u8; 32] =
+            hex::decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let u1: [u8; 32] =
+            hex::decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let exp1: [u8; 32] =
+            hex::decode("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+                .unwrap()
+                .try_into()
+                .unwrap();
         assert_eq!(x25519(s1, u1), exp1, "RFC 7748 §5.2 vector 1 failed");
 
-        let alice_priv: [u8; 32] = hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a").unwrap().try_into().unwrap();
-        let alice_pub: [u8; 32] = hex::decode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a").unwrap().try_into().unwrap();
-        let bob_priv: [u8; 32] = hex::decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb").unwrap().try_into().unwrap();
-        let bob_pub: [u8; 32] = hex::decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f").unwrap().try_into().unwrap();
-        let shared: [u8; 32] = hex::decode("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742").unwrap().try_into().unwrap();
+        let alice_priv: [u8; 32] =
+            hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let alice_pub: [u8; 32] =
+            hex::decode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let bob_priv: [u8; 32] =
+            hex::decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let bob_pub: [u8; 32] =
+            hex::decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let shared: [u8; 32] =
+            hex::decode("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+                .unwrap()
+                .try_into()
+                .unwrap();
         assert_eq!(x25519_basepoint(alice_priv), alice_pub);
         assert_eq!(x25519_basepoint(bob_priv), bob_pub);
         assert_eq!(x25519_checked(alice_priv, bob_pub).unwrap(), shared);
@@ -4651,28 +5311,52 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
 
         // Cross-check against ring::agreement::X25519
         let rng = ring::rand::SystemRandom::new();
-        let r_priv = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &rng).unwrap();
-        let r_pub: [u8; 32] = r_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
+        let r_priv =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &rng).unwrap();
+        let r_pub: [u8; 32] = r_priv
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
         let our_shared = x25519_checked(alice_priv, r_pub).unwrap();
         let ring_shared: [u8; 32] = ring::agreement::agree_ephemeral(
             r_priv,
             &ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, &alice_pub),
             |k| k.try_into().unwrap(),
-        ).unwrap();
-        assert_eq!(our_shared, ring_shared, "X25519 must match ring::agreement bit-for-bit");
-        assert!(x25519_checked(alice_priv, [0u8; 32]).is_err(), "low-order all-zero point must be rejected");
+        )
+        .unwrap();
+        assert_eq!(
+            our_shared, ring_shared,
+            "X25519 must match ring::agreement bit-for-bit"
+        );
+        assert!(
+            x25519_checked(alice_priv, [0u8; 32]).is_err(),
+            "low-order all-zero point must be rejected"
+        );
     }
 
     // 2. Config validation: YAML numeric short-id, URL-safe/standard base64 pubkey, Vision constraints
     let tmp_geo = tempfile::tempdir().unwrap();
-    let dns = DnsResolver::new(&Default::default(), &Default::default(), Arc::new(GeoDatabase::open(tmp_geo.path())), false);
+    let dns = DnsResolver::new(
+        &Default::default(),
+        &Default::default(),
+        Arc::new(GeoDatabase::open(tmp_geo.path())),
+        false,
+    );
     let uid = uuid::Uuid::new_v4();
     let srv_priv: [u8; 32] = [0x42; 32];
     let srv_pub = x25519_basepoint(srv_priv);
     let srv_pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(srv_pub);
     assert_eq!(parse_reality_public_key(&srv_pub_b64).unwrap(), srv_pub);
-    assert_eq!(parse_reality_short_id("12345678").unwrap(), [0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]);
-    assert_eq!(parse_reality_short_id("abc").unwrap(), [0xab, 0xc0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        parse_reality_short_id("12345678").unwrap(),
+        [0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        parse_reality_short_id("abc").unwrap(),
+        [0xab, 0xc0, 0, 0, 0, 0, 0, 0]
+    );
     assert!(parse_reality_short_id("zzzz").is_err());
 
     let numeric_sid_cfg: fletch::config::ProxyConfig = serde_yaml::from_str(&format!(
@@ -4703,8 +5387,12 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 if let Ok(mut ts) = acc.accept(s).await {
                     let mut buf = [0u8; 8192];
                     while let Ok(n) = ts.read(&mut buf).await {
-                        if n == 0 { break; }
-                        if ts.write_all(&buf[..n]).await.is_err() || ts.flush().await.is_err() { break; }
+                        if n == 0 {
+                            break;
+                        }
+                        if ts.write_all(&buf[..n]).await.is_err() || ts.flush().await.is_err() {
+                            break;
+                        }
                     }
                     let _ = ts.shutdown().await;
                 }
@@ -4732,7 +5420,10 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             let obs_xudp = obs_xudp_c.clone();
             tokio::spawn(async move {
                 // Read ClientHello TLS record
-                let (ch_hdr, ch) = match read_tls_rec(&mut s).await { Ok(v) => v, Err(_) => return };
+                let (ch_hdr, ch) = match read_tls_rec(&mut s).await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
                 assert_eq!(ch_hdr[0], 0x16);
                 assert_eq!(ch[0], 0x01);
                 let client_random: [u8; 32] = ch[6..38].try_into().unwrap();
@@ -4750,9 +5441,14 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 let auth_aead = Aes256Gcm::new_from_slice(&auth_key).unwrap();
                 let dec_sid = auth_aead.decrypt(
                     Nonce::from_slice(&client_random[20..32]),
-                    aes_gcm::aead::Payload { msg: &sealed_sid, aad: &aad },
+                    aes_gcm::aead::Payload {
+                        msg: &sealed_sid,
+                        aad: &aad,
+                    },
                 );
-                let is_authed = dec_sid.as_ref().is_ok_and(|pt| pt.len() == 16 && pt[8..16] == expected_sid);
+                let is_authed = dec_sid
+                    .as_ref()
+                    .is_ok_and(|pt| pt.len() == 16 && pt[8..16] == expected_sid);
 
                 // ServerHello (TLS 1.3 + AES_128_GCM_SHA256 + X25519)
                 let srv_eph_priv: [u8; 32] = rand::random();
@@ -4771,12 +5467,25 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 sh_exts.extend_from_slice(&srv_eph_pub);
                 sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
                 sh_body.extend_from_slice(&sh_exts);
-                let mut sh = vec![0x02, 0, (sh_body.len() >> 8) as u8, (sh_body.len() & 0xff) as u8];
+                let mut sh = vec![
+                    0x02,
+                    0,
+                    (sh_body.len() >> 8) as u8,
+                    (sh_body.len() & 0xff) as u8,
+                ];
                 sh.extend_from_slice(&sh_body);
-                let mut sh_rec = vec![0x16, 0x03, 0x03, (sh.len() >> 8) as u8, (sh.len() & 0xff) as u8];
+                let mut sh_rec = vec![
+                    0x16,
+                    0x03,
+                    0x03,
+                    (sh.len() >> 8) as u8,
+                    (sh.len() & 0xff) as u8,
+                ];
                 sh_rec.extend_from_slice(&sh);
                 sh_rec.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
-                if s.write_all(&sh_rec).await.is_err() { return; }
+                if s.write_all(&sh_rec).await.is_err() {
+                    return;
+                }
 
                 // Key schedule (SHA-256)
                 let mut tr = Sha256::new();
@@ -4790,17 +5499,26 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 let (hs_sec, _) = Hkdf::<Sha256>::extract(Some(&d1), &tls_shared);
                 let c_hs = tls13_hkdf_expand_label_256(&hs_sec, b"c hs traffic", &th_sh, 32);
                 let s_hs = tls13_hkdf_expand_label_256(&hs_sec, b"s hs traffic", &th_sh, 32);
-                let s_hs_key = Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&s_hs, b"key", &[], 16)).unwrap();
-                let s_hs_iv: [u8; 12] = tls13_hkdf_expand_label_256(&s_hs, b"iv", &[], 12).try_into().unwrap();
-                let c_hs_key = Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&c_hs, b"key", &[], 16)).unwrap();
-                let c_hs_iv: [u8; 12] = tls13_hkdf_expand_label_256(&c_hs, b"iv", &[], 12).try_into().unwrap();
+                let s_hs_key =
+                    Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&s_hs, b"key", &[], 16))
+                        .unwrap();
+                let s_hs_iv: [u8; 12] = tls13_hkdf_expand_label_256(&s_hs, b"iv", &[], 12)
+                    .try_into()
+                    .unwrap();
+                let c_hs_key =
+                    Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&c_hs, b"key", &[], 16))
+                        .unwrap();
+                let c_hs_iv: [u8; 12] = tls13_hkdf_expand_label_256(&c_hs, b"iv", &[], 12)
+                    .try_into()
+                    .unwrap();
                 let (mut s_hs_seq, mut c_hs_seq) = (0u64, 0u64);
 
                 // EncryptedExtensions + Certificate (valid REALITY HMAC if is_authed, else decoy invalid sig) + CertVerify + Finished
                 let ee = vec![0x08, 0, 0, 2, 0, 0];
                 tr.update(&ee);
 
-                let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+                let pkcs8 =
+                    Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
                 let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
                 let ed_pub: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
                 let sig64: [u8; 64] = if is_authed {
@@ -4811,14 +5529,30 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     [0xde; 64] // Decoy / non-REALITY signature
                 };
                 let cert_der = build_mock_reality_ed25519_cert(&ed_pub, &sig64);
-                assert_eq!(extract_ed25519_cert_pubkey_and_sig(&cert_der).unwrap(), (ed_pub, sig64));
+                assert_eq!(
+                    extract_ed25519_cert_pubkey_and_sig(&cert_der).unwrap(),
+                    (ed_pub, sig64)
+                );
                 let mut cert_body = vec![0x00]; // empty context
                 let entry_len = 3 + cert_der.len() + 2;
-                cert_body.extend_from_slice(&[(entry_len >> 16) as u8, (entry_len >> 8) as u8, (entry_len & 0xff) as u8]);
-                cert_body.extend_from_slice(&[(cert_der.len() >> 16) as u8, (cert_der.len() >> 8) as u8, (cert_der.len() & 0xff) as u8]);
+                cert_body.extend_from_slice(&[
+                    (entry_len >> 16) as u8,
+                    (entry_len >> 8) as u8,
+                    (entry_len & 0xff) as u8,
+                ]);
+                cert_body.extend_from_slice(&[
+                    (cert_der.len() >> 16) as u8,
+                    (cert_der.len() >> 8) as u8,
+                    (cert_der.len() & 0xff) as u8,
+                ]);
                 cert_body.extend_from_slice(&cert_der);
                 cert_body.extend_from_slice(&[0x00, 0x00]);
-                let mut cert_msg = vec![0x0b, (cert_body.len() >> 16) as u8, (cert_body.len() >> 8) as u8, (cert_body.len() & 0xff) as u8];
+                let mut cert_msg = vec![
+                    0x0b,
+                    (cert_body.len() >> 16) as u8,
+                    (cert_body.len() >> 8) as u8,
+                    (cert_body.len() & 0xff) as u8,
+                ];
                 cert_msg.extend_from_slice(&cert_body);
                 tr.update(&cert_msg);
                 let th_cert = tr.clone().finalize().to_vec();
@@ -4827,7 +5561,16 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 cv_input.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
                 cv_input.extend_from_slice(&th_cert);
                 let cv_sig = kp.sign(&cv_input);
-                let mut cv_msg = vec![0x0f, 0, 0, (4 + cv_sig.as_ref().len()) as u8, 0x08, 0x07, 0, cv_sig.as_ref().len() as u8];
+                let mut cv_msg = vec![
+                    0x0f,
+                    0,
+                    0,
+                    (4 + cv_sig.as_ref().len()) as u8,
+                    0x08,
+                    0x07,
+                    0,
+                    cv_sig.as_ref().len() as u8,
+                ];
                 cv_msg.extend_from_slice(cv_sig.as_ref());
                 tr.update(&cv_msg);
                 let th_cv = tr.clone().finalize().to_vec();
@@ -4847,14 +5590,17 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 flight.extend_from_slice(&cv_msg);
                 flight.extend_from_slice(&s_fin);
                 let enc_flight = tls13_seal_256(&s_hs_key, &s_hs_iv, &mut s_hs_seq, 0x16, &flight);
-                if s.write_all(&enc_flight).await.is_err() { return; }
+                if s.write_all(&enc_flight).await.is_err() {
+                    return;
+                }
 
                 // Read client CCS + Finished
                 let client_fin_ok = loop {
                     match read_tls_rec(&mut s).await {
                         Ok((h, _)) if h[0] == 0x14 => continue,
                         Ok((h, b)) if h[0] == 0x17 => {
-                            let (it, _) = tls13_open_256(&c_hs_key, &c_hs_iv, &mut c_hs_seq, &h, &b);
+                            let (it, _) =
+                                tls13_open_256(&c_hs_key, &c_hs_iv, &mut c_hs_seq, &h, &b);
                             break it == 0x16;
                         }
                         _ => break false,
@@ -4873,25 +5619,49 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 let (master, _) = Hkdf::<Sha256>::extract(Some(&d2), &[0u8; 32]);
                 let c_ap = tls13_hkdf_expand_label_256(&master, b"c ap traffic", &th_sfin, 32);
                 let s_ap = tls13_hkdf_expand_label_256(&master, b"s ap traffic", &th_sfin, 32);
-                let s_ap_key = Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&s_ap, b"key", &[], 16)).unwrap();
-                let s_ap_iv: [u8; 12] = tls13_hkdf_expand_label_256(&s_ap, b"iv", &[], 12).try_into().unwrap();
-                let c_ap_key = Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&c_ap, b"key", &[], 16)).unwrap();
-                let c_ap_iv: [u8; 12] = tls13_hkdf_expand_label_256(&c_ap, b"iv", &[], 12).try_into().unwrap();
+                let s_ap_key =
+                    Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&s_ap, b"key", &[], 16))
+                        .unwrap();
+                let s_ap_iv: [u8; 12] = tls13_hkdf_expand_label_256(&s_ap, b"iv", &[], 12)
+                    .try_into()
+                    .unwrap();
+                let c_ap_key =
+                    Aes128Gcm::new_from_slice(&tls13_hkdf_expand_label_256(&c_ap, b"key", &[], 16))
+                        .unwrap();
+                let c_ap_iv: [u8; 12] = tls13_hkdf_expand_label_256(&c_ap, b"iv", &[], 12)
+                    .try_into()
+                    .unwrap();
                 let (mut s_ap_seq, mut c_ap_seq) = (0u64, 0u64);
 
                 let fake_nst = [0x04, 0, 0, 4, 0, 0, 0, 1];
-                let _ = s.write_all(&tls13_seal_256(&s_ap_key, &s_ap_iv, &mut s_ap_seq, 0x16, &fake_nst)).await;
+                let _ = s
+                    .write_all(&tls13_seal_256(
+                        &s_ap_key,
+                        &s_ap_iv,
+                        &mut s_ap_seq,
+                        0x16,
+                        &fake_nst,
+                    ))
+                    .await;
 
                 // Read first VLESS + Vision application record from client
                 let mut plain_buf = BytesMut::new();
-                async fn read_app(s: &mut TcpStream, key: &Aes128Gcm, iv: &[u8; 12], seq: &mut u64) -> std::io::Result<Vec<u8>> {
+                async fn read_app(
+                    s: &mut TcpStream,
+                    key: &Aes128Gcm,
+                    iv: &[u8; 12],
+                    seq: &mut u64,
+                ) -> std::io::Result<Vec<u8>> {
                     let (h, b) = read_tls_rec(s).await?;
                     let (it, p) = tls13_open_256(key, iv, seq, &h, &b);
                     assert_eq!(it, 0x17);
                     Ok(p)
                 }
                 while plain_buf.len() < 40 {
-                    let p = match read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await { Ok(v) => v, Err(_) => return };
+                    let p = match read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
                     plain_buf.extend_from_slice(&p);
                 }
                 assert_eq!(plain_buf[0], 0x00);
@@ -4906,7 +5676,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     // XUDP over Vision!
                     let _ = plain_buf.split_to(pos);
                     while plain_buf.len() < 21 {
-                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                            .await
+                            .unwrap();
                         plain_buf.extend_from_slice(&p);
                     }
                     assert_eq!(&plain_buf[..16], &uid_bytes);
@@ -4916,7 +5688,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     let plen = u16::from_be_bytes([plain_buf[19], plain_buf[20]]) as usize;
                     let _ = plain_buf.split_to(21);
                     while plain_buf.len() < clen + plen {
-                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                            .await
+                            .unwrap();
                         plain_buf.extend_from_slice(&p);
                     }
                     let mut xudp_stream = plain_buf.split_to(clen);
@@ -4928,13 +5702,17 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                         while xudp_stream.len() < 2 {
                             xudp_stream.extend_from_slice(&plain_buf.split());
                             if xudp_stream.len() < 2 {
-                                let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                                let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                                    .await
+                                    .unwrap();
                                 xudp_stream.extend_from_slice(&p);
                             }
                         }
                         let mlen = u16::from_be_bytes([xudp_stream[0], xudp_stream[1]]) as usize;
                         while xudp_stream.len() < 2 + mlen + 2 {
-                            let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                            let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                                .await
+                                .unwrap();
                             xudp_stream.extend_from_slice(&p);
                         }
                         let meta = &xudp_stream[2..2 + mlen];
@@ -4943,11 +5721,19 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                         assert_eq!(meta[4], 0x02);
                         let (target, consumed) = TargetAddr::parse_vless_slice(&meta[5..]).unwrap();
                         if pkt_idx == 0 {
-                            assert_eq!(meta.len() - 5 - consumed, 8, "XUDP New frame must carry 8-byte GlobalID");
+                            assert_eq!(
+                                meta.len() - 5 - consumed,
+                                8,
+                                "XUDP New frame must carry 8-byte GlobalID"
+                            );
                         }
-                        let dlen = u16::from_be_bytes([xudp_stream[2 + mlen], xudp_stream[3 + mlen]]) as usize;
+                        let dlen =
+                            u16::from_be_bytes([xudp_stream[2 + mlen], xudp_stream[3 + mlen]])
+                                as usize;
                         while xudp_stream.len() < 4 + mlen + dlen {
-                            let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                            let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                                .await
+                                .unwrap();
                             xudp_stream.extend_from_slice(&p);
                         }
                         let data = xudp_stream[4 + mlen..4 + mlen + dlen].to_vec();
@@ -4958,7 +5744,12 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                         let mut rbuf = [0u8; 2048];
                         let (rn, rsrc) = loop {
                             udp_sock.send_to(&data, dst).await.unwrap();
-                            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(250), udp_sock.recv_from(&mut rbuf)).await {
+                            if let Ok(Ok(res)) = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                udp_sock.recv_from(&mut rbuf),
+                            )
+                            .await
+                            {
                                 break res;
                             }
                         };
@@ -4988,7 +5779,8 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                         } else {
                             out_plain.put_slice(&rframe);
                         }
-                        let rec = tls13_seal_256(&s_ap_key, &s_ap_iv, &mut s_ap_seq, 0x17, &out_plain);
+                        let rec =
+                            tls13_seal_256(&s_ap_key, &s_ap_iv, &mut s_ap_seq, 0x17, &out_plain);
                         s.write_all(&rec).await.unwrap();
                     }
                     return;
@@ -5003,7 +5795,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
 
                 // Read client's first Vision frame (UUID + cmd + clen + plen + content + pad)
                 while plain_buf.len() < 21 {
-                    let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                    let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                        .await
+                        .unwrap();
                     plain_buf.extend_from_slice(&p);
                 }
                 assert_eq!(&plain_buf[..16], &uid_bytes);
@@ -5012,7 +5806,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 let plen1 = u16::from_be_bytes([plain_buf[19], plain_buf[20]]) as usize;
                 let _ = plain_buf.split_to(21);
                 while plain_buf.len() < clen1 + plen1 {
-                    let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                    let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                        .await
+                        .unwrap();
                     plain_buf.extend_from_slice(&p);
                 }
                 let content1 = plain_buf.split_to(clen1);
@@ -5059,7 +5855,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 // Read client Vision frames until client emits CMD_DIRECT (0x02) on its inner TLS 1.3 Finished/AppData!
                 loop {
                     while plain_buf.len() < 5 {
-                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                            .await
+                            .unwrap();
                         plain_buf.extend_from_slice(&p);
                     }
                     let vcmd = plain_buf[0];
@@ -5067,7 +5865,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     let plen = u16::from_be_bytes([plain_buf[3], plain_buf[4]]) as usize;
                     let _ = plain_buf.split_to(5);
                     while plain_buf.len() < clen + plen {
-                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq).await.unwrap();
+                        let p = read_app(&mut s, &c_ap_key, &c_ap_iv, &mut c_ap_seq)
+                            .await
+                            .unwrap();
                         plain_buf.extend_from_slice(&p);
                     }
                     let content = plain_buf.split_to(clen);
@@ -5090,14 +5890,27 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             "name: vl-reality\ntype: vless\nserver: 127.0.0.1\nport: {reality_port}\nuuid: {uid}\ntls: true\nservername: www.example.com\nclient-fingerprint: chrome\nflow: xtls-rprx-vision\nreality-opts:\n  public-key: {srv_pub_b64}\n  short-id: '0123456789abcdef'\n"
         )).unwrap();
         let ob = fletch::proxy::outbound::build_outbound(&cfg, dns.clone(), true).unwrap();
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], inner_tls_port))));
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], inner_tls_port))),
+        );
         let dialed = ob.dial_tcp(&meta).await.unwrap();
         let inner_tls = fletch::transport::tls::connect_tls(
             dialed.stream,
-            &fletch::transport::tls::TlsOptions { sni: "inner.vision.test".into(), alpn: vec![], skip_cert_verify: true },
+            &fletch::transport::tls::TlsOptions {
+                sni: "inner.vision.test".into(),
+                alpn: vec![],
+                skip_cert_verify: true,
+            },
             Duration::from_secs(5),
-        ).await.unwrap();
-        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        )
+        .await
+        .unwrap();
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
         let (mut r, mut w) = tokio::io::split(inner_tls);
         let p_tx = payload.clone();
         let tx_task = tokio::spawn(async move {
@@ -5107,8 +5920,14 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
         let mut got = vec![0u8; payload.len()];
         r.read_exact(&mut got).await.unwrap();
         tx_task.await.unwrap();
-        assert_eq!(got, payload, "128 KiB inner TLS 1.3 payload over REALITY+Vision must match byte-for-byte");
-        assert!(observed_direct_splice.load(Ordering::SeqCst), "Vision CMD_DIRECT (0x02) raw TCP splice must engage");
+        assert_eq!(
+            got, payload,
+            "128 KiB inner TLS 1.3 payload over REALITY+Vision must match byte-for-byte"
+        );
+        assert!(
+            observed_direct_splice.load(Ordering::SeqCst),
+            "Vision CMD_DIRECT (0x02) raw TCP splice must engage"
+        );
     }
 
     // (b) Plain TCP/HTTP over VLESS + REALITY + Vision (firefox fingerprint -> CMD_END 0x01)
@@ -5117,7 +5936,8 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             "name: vl-reality-ff\ntype: vless\nserver: 127.0.0.1\nport: {reality_port}\nuuid: {uid}\ntls: true\nservername: www.example.com\nclient-fingerprint: firefox\nflow: xtls-rprx-vision\nreality-opts:\n  public-key: {srv_pub_b64}\n  short-id: '0123456789abcdef'\n"
         )).unwrap();
         let ob = fletch::proxy::outbound::build_outbound(&cfg, dns.clone(), true).unwrap();
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
+        let meta =
+            Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
         let mut dialed = ob.dial_tcp(&meta).await.unwrap();
         let req = b"PLAIN-VISION-ECHO-PAYLOAD-0123456789-ABCDEFGHIJK";
         dialed.stream.write_all(req).await.unwrap();
@@ -5125,7 +5945,10 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
         let mut got = vec![0u8; req.len()];
         dialed.stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, req);
-        assert!(observed_plain_end.load(Ordering::SeqCst), "Plain HTTP over Vision must trigger CMD_END (0x01)");
+        assert!(
+            observed_plain_end.load(Ordering::SeqCst),
+            "Plain HTTP over Vision must trigger CMD_END (0x01)"
+        );
     }
 
     // (c) Decoy fallback / wrong short-id MUST fail handshake with 0 VLESS UUID bytes leaked
@@ -5134,11 +5957,23 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             "name: vl-bad-sid\ntype: vless\nserver: 127.0.0.1\nport: {reality_port}\nuuid: {uid}\ntls: true\nservername: www.example.com\nflow: xtls-rprx-vision\nreality-opts:\n  public-key: {srv_pub_b64}\n  short-id: 'deadbeef'\n"
         )).unwrap();
         let ob = fletch::proxy::outbound::build_outbound(&cfg, dns.clone(), true).unwrap();
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
-        let err = ob.dial_tcp(&meta).await.err().expect("wrong short-id must be rejected on REALITY cert HMAC");
-        assert!(err.to_string().contains("REALITY"), "unexpected error: {err}");
+        let meta =
+            Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
+        let err = ob
+            .dial_tcp(&meta)
+            .await
+            .err()
+            .expect("wrong short-id must be rejected on REALITY cert HMAC");
+        assert!(
+            err.to_string().contains("REALITY"),
+            "unexpected error: {err}"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(observed_decoy_post_hs_bytes.load(Ordering::SeqCst), 0, "must abort before sending Client Finished or VLESS UUID");
+        assert_eq!(
+            observed_decoy_post_hs_bytes.load(Ordering::SeqCst),
+            0,
+            "must abort before sending Client Finished or VLESS UUID"
+        );
     }
 
     // (d) XUDP multi-target UDP over REALITY+Vision + UDP :443 block check
@@ -5147,21 +5982,43 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             "name: vl-xudp\ntype: vless\nserver: 127.0.0.1\nport: {reality_port}\nuuid: {uid}\ntls: true\nudp: true\nservername: www.example.com\nflow: xtls-rprx-vision\nreality-opts:\n  public-key: {srv_pub_b64}\n  short-id: '0123456789abcdef'\n"
         )).unwrap();
         let ob = fletch::proxy::outbound::build_outbound(&cfg, dns.clone(), true).unwrap();
-        let meta_443 = Metadata::from_target(Network::Udp, "test", None, TargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 443))));
-        assert!(ob.dial_udp(&meta_443).await.is_err(), "xtls-rprx-vision must block UDP :443 (QUIC)");
+        let meta_443 = Metadata::from_target(
+            Network::Udp,
+            "test",
+            None,
+            TargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 443))),
+        );
+        assert!(
+            ob.dial_udp(&meta_443).await.is_err(),
+            "xtls-rprx-vision must block UDP :443 (QUIC)"
+        );
 
         let meta_u = Metadata::from_target(Network::Udp, "test", None, TargetAddr::Ip(udp_echo_1));
         let dialed = ob.dial_udp(&meta_u).await.unwrap();
-        dialed.conn.send_to(b"xudp-one", &TargetAddr::Ip(udp_echo_1)).await.unwrap();
+        dialed
+            .conn
+            .send_to(b"xudp-one", &TargetAddr::Ip(udp_echo_1))
+            .await
+            .unwrap();
         let mut rbuf = [0u8; 256];
-        let (n1, src1) = tokio::time::timeout(Duration::from_secs(5), dialed.conn.recv_from(&mut rbuf))
-            .await.expect("e2e stage (d) XUDP #1 timed out").unwrap();
+        let (n1, src1) =
+            tokio::time::timeout(Duration::from_secs(5), dialed.conn.recv_from(&mut rbuf))
+                .await
+                .expect("e2e stage (d) XUDP #1 timed out")
+                .unwrap();
         assert_eq!(&rbuf[..n1], b"xudp-one");
         assert_eq!(src1, TargetAddr::Ip(udp_echo_1));
 
-        dialed.conn.send_to(b"xudp-two", &TargetAddr::Ip(udp_echo_2)).await.unwrap();
-        let (n2, src2) = tokio::time::timeout(Duration::from_secs(5), dialed.conn.recv_from(&mut rbuf))
-            .await.expect("e2e stage (d) XUDP #2 timed out").unwrap();
+        dialed
+            .conn
+            .send_to(b"xudp-two", &TargetAddr::Ip(udp_echo_2))
+            .await
+            .unwrap();
+        let (n2, src2) =
+            tokio::time::timeout(Duration::from_secs(5), dialed.conn.recv_from(&mut rbuf))
+                .await
+                .expect("e2e stage (d) XUDP #2 timed out")
+                .unwrap();
         assert_eq!(&rbuf[..n2], b"xudp-two");
         assert_eq!(src2, TargetAddr::Ip(udp_echo_2));
         assert_eq!(observed_xudp_targets.load(Ordering::SeqCst), 2);
@@ -5185,14 +6042,22 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     conn.write_tls(&mut out).unwrap();
                     s.write_all(&out).await.unwrap();
                 }
-                if !conn.is_handshaking() { break; }
+                if !conn.is_handshaking() {
+                    break;
+                }
                 while raw_in.len() < 5 {
-                    let n = match s.read(&mut tmp).await { Ok(n) if n > 0 => n, _ => return };
+                    let n = match s.read(&mut tmp).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
                     raw_in.extend_from_slice(&tmp[..n]);
                 }
                 let rl = u16::from_be_bytes([raw_in[3], raw_in[4]]) as usize;
                 while raw_in.len() < 5 + rl {
-                    let n = match s.read(&mut tmp).await { Ok(n) if n > 0 => n, _ => return };
+                    let n = match s.read(&mut tmp).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
                     raw_in.extend_from_slice(&tmp[..n]);
                 }
                 let rec = raw_in.split_to(5 + rl);
@@ -5205,7 +6070,11 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 conn.write_tls(&mut out).unwrap();
                 s.write_all(&out).await.unwrap();
             }
-            async fn read_one(s: &mut TcpStream, raw_in: &mut BytesMut, conn: &mut rustls::ServerConnection) -> std::io::Result<Vec<u8>> {
+            async fn read_one(
+                s: &mut TcpStream,
+                raw_in: &mut BytesMut,
+                conn: &mut rustls::ServerConnection,
+            ) -> std::io::Result<Vec<u8>> {
                 let mut t = [0u8; 4096];
                 loop {
                     let mut out = [0u8; 4096];
@@ -5215,13 +6084,23 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     }
                     while raw_in.len() < 5 {
                         let n = s.read(&mut t).await?;
-                        if n == 0 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF")); }
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "EOF",
+                            ));
+                        }
                         raw_in.extend_from_slice(&t[..n]);
                     }
                     let rl = u16::from_be_bytes([raw_in[3], raw_in[4]]) as usize;
                     while raw_in.len() < 5 + rl {
                         let n = s.read(&mut t).await?;
-                        if n == 0 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF")); }
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "EOF",
+                            ));
+                        }
                         raw_in.extend_from_slice(&t[..n]);
                     }
                     let rec = raw_in.split_to(5 + rl);
@@ -5232,7 +6111,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             }
             let mut pb = BytesMut::new();
             while pb.len() < 40 {
-                let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else { return };
+                let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else {
+                    return;
+                };
                 pb.extend_from_slice(&chunk);
             }
             let addons_len = pb[17] as usize;
@@ -5241,14 +6122,18 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             let _ = pb.split_to(pos + consumed);
             let mut up = TcpStream::connect(target.host_port_string()).await.unwrap();
             while pb.len() < 21 {
-                let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else { return };
+                let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else {
+                    return;
+                };
                 pb.extend_from_slice(&chunk);
             }
             let clen = u16::from_be_bytes([pb[17], pb[18]]) as usize;
             let plen = u16::from_be_bytes([pb[19], pb[20]]) as usize;
             let _ = pb.split_to(21);
             while pb.len() < clen + plen {
-                let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else { return };
+                let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else {
+                    return;
+                };
                 pb.extend_from_slice(&chunk);
             }
             let ch_inner = pb.split_to(clen);
@@ -5271,7 +6156,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             }
             loop {
                 while pb.len() < 5 {
-                    let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else { return };
+                    let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else {
+                        return;
+                    };
                     pb.extend_from_slice(&chunk);
                 }
                 let vcmd = pb[0];
@@ -5279,7 +6166,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                 let pl = u16::from_be_bytes([pb[3], pb[4]]) as usize;
                 let _ = pb.split_to(5);
                 while pb.len() < cl + pl {
-                    let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else { return };
+                    let Ok(chunk) = read_one(&mut s, &mut raw_in, &mut conn).await else {
+                        return;
+                    };
                     pb.extend_from_slice(&chunk);
                 }
                 let c = pb.split_to(cl);
@@ -5290,7 +6179,9 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
                     break;
                 }
             }
-            if !raw_in.is_empty() { up.write_all(&raw_in).await.unwrap(); }
+            if !raw_in.is_empty() {
+                up.write_all(&raw_in).await.unwrap();
+            }
             let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
         });
 
@@ -5298,14 +6189,27 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
             "name: vl-std-vision\ntype: vless\nserver: 127.0.0.1\nport: {std_port}\nuuid: {uid}\ntls: true\nskip-cert-verify: true\nservername: outer.vision.test\nflow: xtls-rprx-vision-udp443\n"
         )).unwrap();
         let ob = fletch::proxy::outbound::build_outbound(&cfg, dns.clone(), true).unwrap();
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], inner_tls_port))));
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], inner_tls_port))),
+        );
         let dialed = ob.dial_tcp(&meta).await.unwrap();
         let inner_tls = fletch::transport::tls::connect_tls(
             dialed.stream,
-            &fletch::transport::tls::TlsOptions { sni: "inner.vision.test".into(), alpn: vec![], skip_cert_verify: true },
+            &fletch::transport::tls::TlsOptions {
+                sni: "inner.vision.test".into(),
+                alpn: vec![],
+                skip_cert_verify: true,
+            },
             Duration::from_secs(5),
-        ).await.unwrap();
-        let payload: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        )
+        .await
+        .unwrap();
+        let payload: Vec<u8> = (0..(64 * 1024))
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
         let (mut r, mut w) = tokio::io::split(inner_tls);
         let p_tx = payload.clone();
         let tx = tokio::spawn(async move {
@@ -5316,7 +6220,10 @@ async fn vless_reality_vision_utls_and_xudp_e2e() {
         r.read_exact(&mut got).await.unwrap();
         tx.await.unwrap();
         assert_eq!(got, payload);
-        assert!(std_direct.load(Ordering::SeqCst), "Standard TLS + Vision must also engage CMD_DIRECT raw splice");
+        assert!(
+            std_direct.load(Ordering::SeqCst),
+            "Standard TLS + Vision must also engage CMD_DIRECT raw splice"
+        );
     }
 }
 
@@ -5359,8 +6266,12 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
                 if let Ok(mut ts) = acc.accept(s).await {
                     let mut buf = [0u8; 8192];
                     while let Ok(n) = ts.read(&mut buf).await {
-                        if n == 0 { break; }
-                        if ts.write_all(&buf[..n]).await.is_err() || ts.flush().await.is_err() { break; }
+                        if n == 0 {
+                            break;
+                        }
+                        if ts.write_all(&buf[..n]).await.is_err() || ts.flush().await.is_err() {
+                            break;
+                        }
                     }
                     let _ = ts.shutdown().await;
                 }
@@ -5432,9 +6343,17 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready, "sing-box REALITY inbound did not start listening on 127.0.0.1:{sb_port}");
+    assert!(
+        ready,
+        "sing-box REALITY inbound did not start listening on 127.0.0.1:{sb_port}"
+    );
 
-    let dns = DnsResolver::new(&Default::default(), &Default::default(), Arc::new(GeoDatabase::open(tmp.path())), false);
+    let dns = DnsResolver::new(
+        &Default::default(),
+        &Default::default(),
+        Arc::new(GeoDatabase::open(tmp.path())),
+        false,
+    );
     let cfg: fletch::config::ProxyConfig = serde_yaml::from_str(&format!(
         "name: sb-reality\ntype: vless\nserver: 127.0.0.1\nport: {sb_port}\nuuid: {sb_uuid}\ntls: true\nudp: true\nservername: www.example.com\nclient-fingerprint: chrome\nflow: xtls-rprx-vision\nreality-opts:\n  public-key: {sb_pub}\n  short-id: '0123456789abcdef'\n"
     )).unwrap();
@@ -5442,7 +6361,12 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
 
     // 1. Live sing-box REALITY + Vision + Inner TLS 1.3 (128 KiB direct splice!)
     {
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], inner_tls_port))));
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], inner_tls_port))),
+        );
         let dialed = ob.dial_tcp(&meta).await.unwrap_or_else(|e| {
             let log = std::fs::read_to_string(&sb_log_path).unwrap_or_default();
             panic!("live sing-box REALITY handshake failed: {e}\nsing-box log:\n{log}");
@@ -5455,7 +6379,9 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
             let log = std::fs::read_to_string(&sb_log_path).unwrap_or_default();
             panic!("inner TLS 1.3 handshake over live sing-box REALITY+Vision failed: {e}\nsing-box log:\n{log}");
         });
-        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
         let (mut r, mut w) = tokio::io::split(inner_tls);
         let p_tx = payload.clone();
         let tx = tokio::spawn(async move {
@@ -5463,26 +6389,36 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
             w.flush().await.unwrap();
         });
         let mut got = vec![0u8; payload.len()];
-        tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got)).await.unwrap_or_else(|_| {
-            let log = std::fs::read_to_string(&sb_log_path).unwrap_or_default();
-            panic!("stage 1 timed out waiting for 128 KiB echo\nsing-box log:\n{log}");
-        }).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got))
+            .await
+            .unwrap_or_else(|_| {
+                let log = std::fs::read_to_string(&sb_log_path).unwrap_or_default();
+                panic!("stage 1 timed out waiting for 128 KiB echo\nsing-box log:\n{log}");
+            })
+            .unwrap();
         tx.await.unwrap();
-        assert_eq!(got, payload, "live sing-box REALITY+Vision 128 KiB inner TLS 1.3 payload mismatch");
+        assert_eq!(
+            got, payload,
+            "live sing-box REALITY+Vision 128 KiB inner TLS 1.3 payload mismatch"
+        );
     }
 
     // 2. Live sing-box REALITY + Vision plain TCP (CMD_END 0x01)
     {
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
+        let meta =
+            Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
         let mut dialed = ob.dial_tcp(&meta).await.unwrap();
         let req = b"PLAIN-SINGBOX-VISION-ECHO-0123456789-ABCDEF";
         dialed.stream.write_all(req).await.unwrap();
         dialed.stream.flush().await.unwrap();
         let mut got = vec![0u8; req.len()];
-        tokio::time::timeout(Duration::from_secs(5), dialed.stream.read_exact(&mut got)).await.unwrap_or_else(|_| {
-            let log = std::fs::read_to_string(&sb_log_path).unwrap_or_default();
-            panic!("stage 2 plain TCP timed out\nsing-box log:\n{log}");
-        }).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dialed.stream.read_exact(&mut got))
+            .await
+            .unwrap_or_else(|_| {
+                let log = std::fs::read_to_string(&sb_log_path).unwrap_or_default();
+                panic!("stage 2 plain TCP timed out\nsing-box log:\n{log}");
+            })
+            .unwrap();
         assert_eq!(&got, req, "live sing-box REALITY+Vision plain TCP mismatch");
     }
 
@@ -5493,8 +6429,15 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
         let mut rbuf = [0u8; 256];
         let mut got1 = None;
         for _ in 0..4 {
-            dialed.conn.send_to(b"sb-xudp-1", &TargetAddr::Ip(udp_echo_1)).await.unwrap();
-            if let Ok(res) = tokio::time::timeout(Duration::from_millis(600), dialed.conn.recv_from(&mut rbuf)).await {
+            dialed
+                .conn
+                .send_to(b"sb-xudp-1", &TargetAddr::Ip(udp_echo_1))
+                .await
+                .unwrap();
+            if let Ok(res) =
+                tokio::time::timeout(Duration::from_millis(600), dialed.conn.recv_from(&mut rbuf))
+                    .await
+            {
                 got1 = Some(res.unwrap());
                 break;
             }
@@ -5508,8 +6451,15 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
 
         let mut got2 = None;
         for _ in 0..4 {
-            dialed.conn.send_to(b"sb-xudp-2", &TargetAddr::Ip(udp_echo_2)).await.unwrap();
-            if let Ok(res) = tokio::time::timeout(Duration::from_millis(600), dialed.conn.recv_from(&mut rbuf)).await {
+            dialed
+                .conn
+                .send_to(b"sb-xudp-2", &TargetAddr::Ip(udp_echo_2))
+                .await
+                .unwrap();
+            if let Ok(res) =
+                tokio::time::timeout(Duration::from_millis(600), dialed.conn.recv_from(&mut rbuf))
+                    .await
+            {
                 got2 = Some(res.unwrap());
                 break;
             }
@@ -5528,8 +6478,467 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
             "name: sb-bad-sid\ntype: vless\nserver: 127.0.0.1\nport: {sb_port}\nuuid: {sb_uuid}\ntls: true\nservername: www.example.com\nflow: xtls-rprx-vision\nreality-opts:\n  public-key: {sb_pub}\n  short-id: 'ffffffff'\n"
         )).unwrap();
         let bad_ob = fletch::proxy::outbound::build_outbound(&bad_cfg, dns.clone(), true).unwrap();
-        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
-        let err = bad_ob.dial_tcp(&meta).await.err().expect("sing-box decoy fallback must be rejected");
-        assert!(err.to_string().contains("REALITY"), "unexpected decoy rejection error: {err}");
+        let meta =
+            Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(plain_echo_addr));
+        let err = bad_ob
+            .dial_tcp(&meta)
+            .await
+            .err()
+            .expect("sing-box decoy fallback must be rejected");
+        assert!(
+            err.to_string().contains("REALITY"),
+            "unexpected decoy rejection error: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn regression_v0161_anytls_fin_order_http_uri_hub_host_relay_lb_and_smart() {
+    use fletch::proxy::group::smart::SmartGroup;
+    use fletch::proxy::group::smart_engine::SmartNetwork;
+    use fletch::proxy::group::MemberSource;
+    use fletch::proxy::outbound::direct::DirectOutbound;
+    use fletch::proxy::OutboundHandler;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    async fn send_raw_http(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => out.extend_from_slice(&tmp[..n]),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let dns = DnsResolver::new(&Default::default(), &Default::default(), geo.clone(), false);
+
+    // A. AnyTLS rapid write + immediate shutdown(): CMD_FIN must NEVER overtake CMD_SYN/CMD_PSH
+    {
+        let (cert, key) = generate_self_signed_tls();
+        let srv_tls = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        );
+        let acc = TlsAcceptor::from(srv_tls);
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let violations = Arc::new(AtomicUsize::new(0));
+        let v_srv = violations.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = ln.accept().await {
+                let acc = acc.clone();
+                let v = v_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut pw = [0u8; 32];
+                    if tls.read_exact(&mut pw).await.is_err() {
+                        return;
+                    }
+                    let Ok(plen) = tls.read_u16().await else {
+                        return;
+                    };
+                    let mut pad = vec![0u8; plen as usize];
+                    if tls.read_exact(&mut pad).await.is_err() {
+                        return;
+                    }
+                    let mut opened = std::collections::HashSet::<u32>::new();
+                    let mut got_payload = std::collections::HashMap::<u32, Vec<u8>>::new();
+                    let mut seen_addr = std::collections::HashSet::<u32>::new();
+                    let mut hdr = [0u8; 7];
+                    while tls.read_exact(&mut hdr).await.is_ok() {
+                        let cmd = hdr[0];
+                        let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                        let dlen = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                        let mut body = vec![0u8; dlen];
+                        if dlen > 0 && tls.read_exact(&mut body).await.is_err() {
+                            break;
+                        }
+                        match cmd {
+                            1 => {
+                                opened.insert(sid);
+                            }
+                            2 => {
+                                if !opened.contains(&sid) {
+                                    v.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if seen_addr.insert(sid) {
+                                    // First PSH carries SOCKS5 target address (+ possibly coalesced payload)
+                                    let (_, off) = TargetAddr::parse_socks5_slice(&body).unwrap();
+                                    got_payload
+                                        .entry(sid)
+                                        .or_default()
+                                        .extend_from_slice(&body[off..]);
+                                } else {
+                                    got_payload.entry(sid).or_default().extend_from_slice(&body);
+                                }
+                            }
+                            3 => {
+                                // CMD_FIN must arrive AFTER CMD_SYN and full "HELLO-ANYTLS" payload!
+                                let buf = got_payload.remove(&sid).unwrap_or_default();
+                                if !opened.remove(&sid) || buf != b"HELLO-ANYTLS" {
+                                    v.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let mut resp = Vec::with_capacity(16);
+                                resp.push(2);
+                                resp.extend_from_slice(&sid.to_be_bytes());
+                                resp.extend_from_slice(&2u16.to_be_bytes());
+                                resp.extend_from_slice(b"OK");
+                                resp.push(3);
+                                resp.extend_from_slice(&sid.to_be_bytes());
+                                resp.extend_from_slice(&0u16.to_be_bytes());
+                                let _ = tls.write_all(&resp).await;
+                                let _ = tls.flush().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        let cfg: fletch::config::ProxyConfig = serde_yaml::from_str(&format!(
+            "name: any-ord\ntype: anytls\nserver: 127.0.0.1\nport: {port}\npassword: pw\nskip-cert-verify: true\n"
+        )).unwrap();
+        let ob = fletch::proxy::outbound::build_outbound(&cfg, dns.clone(), true).unwrap();
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Ip("127.0.0.1:80".parse().unwrap()),
+        );
+        for _ in 0..16 {
+            let mut d = ob.dial_tcp(&meta).await.unwrap();
+            d.stream.write_all(b"HELLO-ANYTLS").await.unwrap();
+            d.stream.shutdown().await.unwrap();
+            let mut ok = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(3), d.stream.read_exact(&mut ok))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&ok, b"OK");
+        }
+        assert_eq!(
+            violations.load(Ordering::SeqCst),
+            0,
+            "AnyTLS CMD_FIN overtook CMD_SYN/CMD_PSH"
+        );
+    }
+
+    // B. Mixed HTTP inbound origin-form query containing `://` + port 0 rejection
+    {
+        let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_ln.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_ln.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let first = std::str::from_utf8(&buf)
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}",
+                        first.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        let cfg =
+            parse_and_validate_yaml("mixed-port: 0\nmode: direct\nlog-level: silent\n").unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let sd = CancellationToken::new();
+        let mixed_addr = fletch::inbound::mixed::start_mixed_listener(
+            "127.0.0.1:0".parse().unwrap(),
+            tun,
+            sd.clone(),
+        )
+        .await
+        .unwrap();
+        let req = format!("GET /cb?url=https://example.com/a HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nConnection: close\r\n\r\n");
+        let resp = send_raw_http(mixed_addr, &req).await;
+        assert!(
+            resp.contains("GET /cb?url=https://example.com/a HTTP/1.1"),
+            "origin-form query with :// dropped: {resp}"
+        );
+        let mut s0 = TcpStream::connect(mixed_addr).await.unwrap();
+        s0.write_all(b"CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b0 = [0u8; 64];
+        let n0 = tokio::time::timeout(Duration::from_secs(2), s0.read(&mut b0))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert!(
+            !std::str::from_utf8(&b0[..n0]).unwrap_or("").contains("200"),
+            "port 0 CONNECT must be rejected"
+        );
+        sd.cancel();
+    }
+
+    // C. Hub API unauthenticated DNS-rebinding Host header guard
+    {
+        let cfg = parse_and_validate_yaml("mixed-port: 0\nlog-level: silent\n").unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let sd = CancellationToken::new();
+        let ctl = fletch::hub::start_controller(
+            "127.0.0.1:0",
+            String::new(),
+            None,
+            tun,
+            None,
+            sd.clone(),
+        )
+        .await
+        .unwrap();
+        let bad = send_raw_http(ctl, "GET /version HTTP/1.1\r\nHost: evil.attacker.example:9090\r\nConnection: close\r\n\r\n").await;
+        assert!(
+            bad.starts_with("HTTP/1.1 403"),
+            "DNS-rebinding Host must be 403: {bad}"
+        );
+        let ok_ip = send_raw_http(
+            ctl,
+            &format!(
+                "GET /version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                ctl.port()
+            ),
+        )
+        .await;
+        assert!(
+            ok_ip.starts_with("HTTP/1.1 200"),
+            "loopback IP Host must be 200: {ok_ip}"
+        );
+        let ok_lh = send_raw_http(
+            ctl,
+            &format!(
+                "GET /version HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+                ctl.port()
+            ),
+        )
+        .await;
+        assert!(
+            ok_lh.starts_with("HTTP/1.1 200"),
+            "localhost Host must be 200: {ok_lh}"
+        );
+        sd.cancel();
+    }
+
+    // D. RelayGroup with LoadBalanceGroup (round-robin) as Hop 1: TCP target & auth handshake must hit same node
+    {
+        async fn spawn_auth_socks5(expected_user: &'static str) -> u16 {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = ln.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = ln.accept().await {
+                    tokio::spawn(async move {
+                        let mut g = [0u8; 2];
+                        if s.read_exact(&mut g).await.is_err() {
+                            return;
+                        }
+                        let mut m = vec![0u8; g[1] as usize];
+                        if s.read_exact(&mut m).await.is_err() {
+                            return;
+                        }
+                        if !m.contains(&0x02) {
+                            let _ = s.write_all(&[0x05, 0xff]).await;
+                            return;
+                        }
+                        let _ = s.write_all(&[0x05, 0x02]).await;
+                        let mut uh = [0u8; 2];
+                        if s.read_exact(&mut uh).await.is_err() {
+                            return;
+                        }
+                        let mut u = vec![0u8; uh[1] as usize];
+                        if s.read_exact(&mut u).await.is_err() {
+                            return;
+                        }
+                        let Ok(pl) = s.read_u8().await else { return };
+                        let mut p = vec![0u8; pl as usize];
+                        if s.read_exact(&mut p).await.is_err() {
+                            return;
+                        }
+                        if u != expected_user.as_bytes() {
+                            let _ = s.write_all(&[0x01, 0x01]).await;
+                            return;
+                        }
+                        let _ = s.write_all(&[0x01, 0x00]).await;
+                        let mut req = [0u8; 3];
+                        if s.read_exact(&mut req).await.is_err() {
+                            return;
+                        }
+                        let Ok(tgt) = TargetAddr::read_socks5(&mut s).await else {
+                            return;
+                        };
+                        let Ok(mut up) = TcpStream::connect(tgt.to_string()).await else {
+                            return;
+                        };
+                        let _ = s
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                    });
+                }
+            });
+            port
+        }
+        let echo_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_ln.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 32];
+                    if let Ok(n) = s.read(&mut b).await {
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+        let entry_port = spawn_auth_socks5("entry").await;
+        let exit_a = spawn_auth_socks5("exit-a").await;
+        let exit_b = spawn_auth_socks5("exit-b").await;
+        let relay_yaml = format!(
+            r#"
+mixed-port: 0
+log-level: silent
+proxies:
+  - {{ name: Entry, type: socks5, server: 127.0.0.1, port: {entry_port}, username: entry, password: p }}
+  - {{ name: ExitA, type: socks5, server: 127.0.0.1, port: {exit_a}, username: exit-a, password: p }}
+  - {{ name: ExitB, type: socks5, server: 127.0.0.1, port: {exit_b}, username: exit-b, password: p }}
+proxy-groups:
+  - name: ExitLB
+    type: load-balance
+    strategy: round-robin
+    proxies: [ExitA, ExitB]
+  - name: Chain
+    type: relay
+    proxies: [Entry, ExitLB]
+"#
+        );
+        let cfg = parse_and_validate_yaml(&relay_yaml).unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let chain_ob = tun.get_proxy("Chain").unwrap();
+        let meta = Metadata::from_target(Network::Tcp, "test", None, TargetAddr::Ip(echo_addr));
+        for i in 0..6 {
+            let mut d = chain_ob
+                .dial_tcp(&meta)
+                .await
+                .unwrap_or_else(|e| panic!("relay hop #{i} mismatched: {e:#}"));
+            d.stream.write_all(b"RELAY-OK").await.unwrap();
+            let mut got = [0u8; 8];
+            d.stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"RELAY-OK");
+        }
+    }
+
+    // E. SmartGroup deferred-handshake slow origin TTFB must record Success (0 false SoftFail)
+    {
+        struct DeferredOriginOutbound {
+            call: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl fletch::proxy::OutboundHandler for DeferredOriginOutbound {
+            fn name(&self) -> &str {
+                "DeferredNode"
+            }
+            fn proto_type(&self) -> &str {
+                "Vless"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
+                let n = self.call.fetch_add(1, Ordering::SeqCst);
+                let delay_ms = if n < 2 { 15 } else { 350 };
+                let (cli, mut srv) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4];
+                    if srv.read_exact(&mut b).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let _ = srv.write_all(&b).await;
+                    }
+                });
+                Ok(fletch::proxy::DialedTcp {
+                    stream: Box::new(cli),
+                    chain: vec!["DeferredNode".into()],
+                    needs_handshake_on_first_write: true,
+                })
+            }
+            async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
+                anyhow::bail!("no udp")
+            }
+        }
+        let ob: Arc<dyn fletch::proxy::OutboundHandler> = Arc::new(DeferredOriginOutbound {
+            call: AtomicUsize::new(0),
+        });
+        let reg = Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
+            ("DeferredNode".to_string(), ob.clone()),
+        ])));
+        let src = MemberSource::new(
+            vec!["DeferredNode".into()],
+            vec![],
+            false,
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            reg,
+            Arc::new(parking_lot::RwLock::new(None)),
+        );
+        let smart = SmartGroup::new(
+            "SmartSlowOrigin".into(),
+            "balanced".into(),
+            String::new(),
+            false,
+            false,
+            None,
+            src,
+            DirectOutbound::new("DIRECT", dns, true),
+        );
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "test",
+            None,
+            TargetAddr::Domain("slow.origin.test".into(), 443),
+        );
+        for _ in 0..3 {
+            let mut d = smart.dial_tcp(&meta).await.unwrap();
+            d.stream.write_all(b"ping").await.unwrap();
+            let mut out = [0u8; 4];
+            d.stream.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"ping");
+        }
+        let snap = smart.engine().snapshot(SmartNetwork::Tcp);
+        assert_eq!(
+            snap[0].consecutive_fails, 0,
+            "slow origin TTFB on deferred proxy must NOT trigger SoftFail"
+        );
+        assert_eq!(
+            snap[0].penalty, 0.0,
+            "slow origin TTFB must not add penalty"
+        );
     }
 }

@@ -97,8 +97,10 @@ async fn quantitative_performance_and_memory_benchmark() {
     }
 
     // Build equivalent legacy `.dat` bytes to compare on-disk size
-    let dat_dom_refs: Vec<(u64, &str, &[&str])> =
-        domains_20k.iter().map(|s| (2u64, s.as_str(), &[][..])).collect();
+    let dat_dom_refs: Vec<(u64, &str, &[&str])> = domains_20k
+        .iter()
+        .map(|s| (2u64, s.as_str(), &[][..]))
+        .collect();
     let gs_dat = build_geosite_dat(&[("bench-cn", &dat_dom_refs)]);
     let gi_dat = build_geoip_dat(&[("CN", &cidrs_10k, false)]);
     let legacy_dat_total = gs_dat.len() + gi_dat.len();
@@ -112,7 +114,10 @@ async fn quantitative_performance_and_memory_benchmark() {
                 ..Default::default()
             },
         )],
-        &[("cn".to_string(), FgdGeoIpInput::from_cidrs(&cidrs_10k, false))],
+        &[(
+            "cn".to_string(),
+            FgdGeoIpInput::from_cidrs(&cidrs_10k, false),
+        )],
     );
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
     let fgd_path = tmp.path().join("bench.fgd");
@@ -128,7 +133,10 @@ async fn quantitative_performance_and_memory_benchmark() {
         fgd.match_geosite("bench-cn", "sub.app-19999.region-31.example-cdn.com"),
         Some(true)
     );
-    assert_eq!(fgd.match_geosite("bench-cn", "miss.unrelated.org"), Some(false));
+    assert_eq!(
+        fgd.match_geosite("bench-cn", "miss.unrelated.org"),
+        Some(false)
+    );
     assert_eq!(
         fgd.match_geoip("cn", IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))),
         Some(true)
@@ -152,7 +160,10 @@ async fn quantitative_performance_and_memory_benchmark() {
     let (ws_before_hs, priv_before_hs) = process_memory_bytes();
     let mut legacy_set: HashSet<String> = HashSet::with_capacity(50_000);
     for i in 0..50_000usize {
-        legacy_set.insert(format!("service-{i}.cluster-{}.legacy-geo.example.com", i % 97));
+        legacy_set.insert(format!(
+            "service-{i}.cluster-{}.legacy-geo.example.com",
+            i % 97
+        ));
     }
     black_box(&legacy_set);
     let (ws_after_hs, priv_after_hs) = process_memory_bytes();
@@ -182,12 +193,16 @@ async fn quantitative_performance_and_memory_benchmark() {
 
         let mut enc_fixed = [0u8; 27];
         s.read_exact(&mut enc_fixed).await.unwrap();
-        let fixed = dec.decrypt(Nonce::from_slice(&dnonce), &enc_fixed[..]).unwrap();
+        let fixed = dec
+            .decrypt(Nonce::from_slice(&dnonce), &enc_fixed[..])
+            .unwrap();
         inc_nonce_le(&mut dnonce);
         let vlen = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
         let mut enc_var = vec![0u8; vlen + 16];
         s.read_exact(&mut enc_var).await.unwrap();
-        let var = dec.decrypt(Nonce::from_slice(&dnonce), &enc_var[..]).unwrap();
+        let var = dec
+            .decrypt(Nonce::from_slice(&dnonce), &enc_var[..])
+            .unwrap();
         inc_nonce_le(&mut dnonce);
         let (_, off) = TargetAddr::parse_socks5_slice(&var).unwrap();
         let pad_len = u16::from_be_bytes([var[off], var[off + 1]]) as usize;
@@ -197,7 +212,9 @@ async fn quantitative_performance_and_memory_benchmark() {
         let mut body = vec![0u8; 65536 + 16];
         while recvd < XFER_BYTES {
             s.read_exact(&mut enc_len).await.unwrap();
-            let pl = dec.decrypt(Nonce::from_slice(&dnonce), &enc_len[..]).unwrap();
+            let pl = dec
+                .decrypt(Nonce::from_slice(&dnonce), &enc_len[..])
+                .unwrap();
             inc_nonce_le(&mut dnonce);
             let clen = u16::from_be_bytes([pl[0], pl[1]]) as usize;
             s.read_exact(&mut body[..clen + 16]).await.unwrap();
@@ -230,7 +247,9 @@ async fn quantitative_performance_and_memory_benchmark() {
         rfixed.put_u64(now_ts);
         rfixed.put_slice(&salt);
         rfixed.put_u16(2);
-        let ef = enc.encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref()).unwrap();
+        let ef = enc
+            .encrypt(Nonce::from_slice(&[0u8; 12]), rfixed.as_ref())
+            .unwrap();
         let mut n1 = [0u8; 12];
         n1[0] = 1;
         let eb = enc.encrypt(Nonce::from_slice(&n1), b"OK".as_ref()).unwrap();
@@ -323,7 +342,10 @@ async fn quantitative_performance_and_memory_benchmark() {
     // Sanity assertions (conservative so even debug builds pass; real numbers come from `--release`)
     assert!(dom_cnt == 20_000);
     assert!(fast_ns < lin_ns, "indexed RuleEngine must beat linear scan");
-    assert!(fgd_bytes.len() < legacy_dat_total, ".fgd must be smaller than protobuf .dat");
+    assert!(
+        fgd_bytes.len() < legacy_dat_total,
+        ".fgd must be smaller than protobuf .dat"
+    );
 }
 
 #[test]
@@ -332,10 +354,14 @@ fn rule_engine_50k_equivalence_and_speed_benchmark() {
     let geo = Arc::new(GeoDatabase::open(tmp.path()));
     let mut rules = Vec::with_capacity(50_010);
     for i in 0..25_000 {
-        rules.push(format!("DOMAIN,exact-host-{i:05}.blocked-bench.example,REJECT"));
+        rules.push(format!(
+            "DOMAIN,exact-host-{i:05}.blocked-bench.example,REJECT"
+        ));
     }
     for i in 0..15_000 {
-        rules.push(format!("DOMAIN-SUFFIX,suffix-{i:05}.blocked-bench.example,REJECT"));
+        rules.push(format!(
+            "DOMAIN-SUFFIX,suffix-{i:05}.blocked-bench.example,REJECT"
+        ));
     }
     for i in 0..500 {
         rules.push(format!("DOMAIN-KEYWORD,kw-bench-nomatch-{i:04},REJECT"));
@@ -366,20 +392,31 @@ fn rule_engine_50k_equivalence_and_speed_benchmark() {
             Network::Tcp,
             "Socks5",
             None,
-            TargetAddr::Domain(format!("exact-host-{:05}.blocked-bench.example", i * 240), 443),
+            TargetAddr::Domain(
+                format!("exact-host-{:05}.blocked-bench.example", i * 240),
+                443,
+            ),
         ));
         probes.push(Metadata::from_target(
             Network::Tcp,
             "Socks5",
             None,
-            TargetAddr::Domain(format!("sub.suffix-{:05}.blocked-bench.example", i * 140), 443),
+            TargetAddr::Domain(
+                format!("sub.suffix-{:05}.blocked-bench.example", i * 140),
+                443,
+            ),
         ));
         probes.push(Metadata::from_target(
             Network::Tcp,
             "Socks5",
             None,
             TargetAddr::Ip(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(10, ((i * 90) / 250 + 1) as u8, ((i * 90) % 250) as u8, 42)),
+                IpAddr::V4(Ipv4Addr::new(
+                    10,
+                    ((i * 90) / 250 + 1) as u8,
+                    ((i * 90) % 250) as u8,
+                    42,
+                )),
                 443,
             )),
         ));
@@ -469,7 +506,10 @@ fn rule_engine_50k_equivalence_and_speed_benchmark() {
         "[v0.6.1 RuleEngine 50k] compile={compile_ms:.2}ms | IPv4-hit={ip_hit_ns:.0}ns | IPv4-miss={ip_miss_ns:.0}ns | Domain-50k={dom_hit_ns:.0}ns | Linear={lin_ns:.0}ns ({:.0}x speedup)",
         lin_ns / ip_miss_ns.max(1.0)
     );
-    assert!(ip_miss_ns < lin_ns / 10.0, "50k indexed IPv4 match should be >10x faster than linear");
+    assert!(
+        ip_miss_ns < lin_ns / 10.0,
+        "50k indexed IPv4 match should be >10x faster than linear"
+    );
 }
 
 struct BenchUdpEcho {
@@ -479,11 +519,20 @@ struct BenchUdpEcho {
 #[async_trait::async_trait]
 impl fletch::proxy::PacketRelay for BenchUdpEcho {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
-        self.tx.send((data.to_vec(), target.clone())).await.map_err(|_| anyhow::anyhow!("closed"))?;
+        self.tx
+            .send((data.to_vec(), target.clone()))
+            .await
+            .map_err(|_| anyhow::anyhow!("closed"))?;
         Ok(data.len())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
-        let (pkt, src) = self.rx.lock().await.recv().await.ok_or_else(|| anyhow::anyhow!("closed"))?;
+        let (pkt, src) = self
+            .rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("closed"))?;
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         Ok((n, src))
@@ -492,9 +541,15 @@ impl fletch::proxy::PacketRelay for BenchUdpEcho {
 struct BenchLoopOutbound(usize);
 #[async_trait::async_trait]
 impl fletch::proxy::OutboundHandler for BenchLoopOutbound {
-    fn name(&self) -> &str { "bench-loop" }
-    fn proto_type(&self) -> &str { "Direct" }
-    fn support_udp(&self) -> bool { true }
+    fn name(&self) -> &str {
+        "bench-loop"
+    }
+    fn proto_type(&self) -> &str {
+        "Direct"
+    }
+    fn support_udp(&self) -> bool {
+        true
+    }
     async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
         let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
         let mut rem = self.0;
@@ -502,18 +557,26 @@ impl fletch::proxy::OutboundHandler for BenchLoopOutbound {
             let chunk = [0x5Au8; 64 * 1024];
             while rem > 0 {
                 let w = rem.min(chunk.len());
-                if server_side.write_all(&chunk[..w]).await.is_err() { break; }
+                if server_side.write_all(&chunk[..w]).await.is_err() {
+                    break;
+                }
                 rem -= w;
             }
             let _ = server_side.flush().await;
             let _ = server_side.shutdown().await;
         });
-        Ok(fletch::proxy::DialedTcp::simple(Box::new(client_side), "bench-loop"))
+        Ok(fletch::proxy::DialedTcp::simple(
+            Box::new(client_side),
+            "bench-loop",
+        ))
     }
     async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
         let (tx, rx) = mpsc::channel(256);
         Ok(fletch::proxy::DialedUdp::simple(
-            Arc::new(BenchUdpEcho { tx, rx: tokio::sync::Mutex::new(rx) }),
+            Arc::new(BenchUdpEcho {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }),
             "bench-loop",
         ))
     }
@@ -545,7 +608,10 @@ rules:
     let cfg = parse_and_validate_yaml(&yaml).unwrap();
     let tun_cfg = cfg.tun.clone();
     let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
-    tunnel.proxies.write().insert("bench-loop".to_string(), Arc::new(BenchLoopOutbound(bytes_per_stream)));
+    tunnel.proxies.write().insert(
+        "bench-loop".to_string(),
+        Arc::new(BenchLoopOutbound(bytes_per_stream)),
+    );
     let shutdown = CancellationToken::new();
     let rx_pool = Arc::new(PacketPool::new(512));
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4096);
@@ -573,7 +639,8 @@ rules:
     let now_smol = || SmolInstant::from_millis(start.elapsed().as_millis() as i64);
     let mut client_iface = Interface::new(c_cfg, &mut client_dev, now_smol());
     client_iface.update_ip_addrs(|a| {
-        a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 30)).unwrap();
+        a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 30))
+            .unwrap();
     });
     client_iface
         .routes_mut()
@@ -607,9 +674,7 @@ rules:
         for (i, &h) in handles.iter().enumerate() {
             let s = client_sockets.get_mut::<TcpSocket>(h);
             while s.can_recv() {
-                let n = s
-                    .recv(|d| (d.len(), d.len()))
-                    .unwrap_or(0);
+                let n = s.recv(|d| (d.len(), d.len())).unwrap_or(0);
                 if n == 0 {
                     break;
                 }
@@ -689,8 +754,14 @@ rules:
     let cfg = parse_and_validate_yaml(yaml).unwrap();
     let tun_cfg = cfg.tun.clone();
     let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
-    tunnel.proxies.write().insert("bench-loop".to_string(), Arc::new(BenchLoopOutbound(0)));
-    tunnel.proxies.write().insert("sys-bulk".to_string(), Arc::new(BenchLoopOutbound(128 * 1024 * 1024)));
+    tunnel
+        .proxies
+        .write()
+        .insert("bench-loop".to_string(), Arc::new(BenchLoopOutbound(0)));
+    tunnel.proxies.write().insert(
+        "sys-bulk".to_string(),
+        Arc::new(BenchLoopOutbound(128 * 1024 * 1024)),
+    );
     let shutdown = CancellationToken::new();
     let rx_pool = Arc::new(PacketPool::new(512));
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4096);
@@ -707,7 +778,10 @@ rules:
 
     let client_udp = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 54001);
     let dst_udp = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 254, 254, 10)), 9053);
-    for (label, pkt_size, count) in [("64B Game/DNS", 64usize, 1000usize), ("1200B QUIC", 1200usize, 1000usize)] {
+    for (label, pkt_size, count) in [
+        ("64B Game/DNS", 64usize, 1000usize),
+        ("1200B QUIC", 1200usize, 1000usize),
+    ] {
         let mut payload = vec![0x42u8; pkt_size];
         let mut lats_us = Vec::with_capacity(count);
         let t_all = Instant::now();
@@ -856,7 +930,8 @@ rules:
     .unwrap();
     sock.set_nonblocking(true).unwrap();
     let _ = sock.set_tcp_nodelay(true);
-    sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, 0)).into()).unwrap();
+    sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, 0)).into())
+        .unwrap();
     let cli_addr = sock.local_addr().unwrap().as_socket().unwrap();
     sys_handle.nat.insert_test_session_v4_port(
         cli_addr.port(),
@@ -915,13 +990,36 @@ async fn bench_v0140_hundred_x_hotpaths() {
     dns_cfg.enable = true;
     dns_cfg.enhanced_mode = "fake-ip".to_string();
     dns_cfg.fake_ip_filter = vec![
-        "+.lan", "+.local", "*.msftconnecttest.com", "*.msftncsi.com", "time.*.com",
-        "time.*.gov", "time.*.edu.cn", "time.*.apple.com", "ntp.*.com", "+.pool.ntp.org",
-        "localhost.ptlogin2.qq.com", "+.srv.nintendo.net", "+.stun.playstation.net",
-        "xbox.*.microsoft.com", "+.xboxlive.com", "+.battlenet.com.cn", "+.wotgame.cn",
-        "+.wggames.cn", "+.wowsgame.cn", "+.wtpcontent.com", "*.mcdn.bilivideo.cn",
-        "+.media.dssott.com", "shark007.net", "Mijia Cloud", "+.market.xiaomi.com",
-        "+.push.apple.com", "+.qq.com", "+.tencent.com", "+.weixin.qq.com", "+.alipay.com",
+        "+.lan",
+        "+.local",
+        "*.msftconnecttest.com",
+        "*.msftncsi.com",
+        "time.*.com",
+        "time.*.gov",
+        "time.*.edu.cn",
+        "time.*.apple.com",
+        "ntp.*.com",
+        "+.pool.ntp.org",
+        "localhost.ptlogin2.qq.com",
+        "+.srv.nintendo.net",
+        "+.stun.playstation.net",
+        "xbox.*.microsoft.com",
+        "+.xboxlive.com",
+        "+.battlenet.com.cn",
+        "+.wotgame.cn",
+        "+.wggames.cn",
+        "+.wowsgame.cn",
+        "+.wtpcontent.com",
+        "*.mcdn.bilivideo.cn",
+        "+.media.dssott.com",
+        "shark007.net",
+        "Mijia Cloud",
+        "+.market.xiaomi.com",
+        "+.push.apple.com",
+        "+.qq.com",
+        "+.tencent.com",
+        "+.weixin.qq.com",
+        "+.alipay.com",
     ]
     .into_iter()
     .map(String::from)
@@ -933,11 +1031,16 @@ async fn bench_v0140_hundred_x_hotpaths() {
     qmsg.set_message_type(MessageType::Query);
     qmsg.set_op_code(OpCode::Query);
     qmsg.set_recursion_desired(true);
-    qmsg.add_query(Query::query(Name::from_str("api.openai.com.").unwrap(), RecordType::A));
+    qmsg.add_query(Query::query(
+        Name::from_str("api.openai.com.").unwrap(),
+        RecordType::A,
+    ));
     let wire_req = qmsg.to_vec().unwrap();
 
     let mut out = [0u8; 512];
-    let n_fast = dns.try_handle_dns_wire_fast(&wire_req, &mut out).expect("fast path must hit");
+    let n_fast = dns
+        .try_handle_dns_wire_fast(&wire_req, &mut out)
+        .expect("fast path must hit");
     assert!(n_fast >= wire_req.len() + 16);
 
     for _ in 0..256 {
@@ -966,7 +1069,10 @@ async fn bench_v0140_hundred_x_hotpaths() {
         1000.0 / fast_ns,
         full_ns / fast_ns.max(1.0)
     );
-    assert!(fast_ns < 2_500.0, "TUN DNS wire fast-path regressed: got {fast_ns:.1} ns");
+    assert!(
+        fast_ns < 2_500.0,
+        "TUN DNS wire fast-path regressed: got {fast_ns:.1} ns"
+    );
 
     // 2. RuleEngine 50,000-rule Full Indexing (IP-CIDR resolving, IP-CIDR6, DST-PORT, PROCESS-NAME)
     let mut rules = Vec::with_capacity(50_005);
@@ -999,7 +1105,10 @@ async fn bench_v0140_hundred_x_hotpaths() {
         Network::Tcp,
         "tun",
         None,
-        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 443)),
+        TargetAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
+            443,
+        )),
     );
     meta_v4.process_name = Some("chrome.exe".to_string());
 
@@ -1025,17 +1134,31 @@ async fn bench_v0140_hundred_x_hotpaths() {
     println!(
         "[2. RuleEngine 50,005 Mixed Rules (Resolving IPv4/IPv6/Port/Process/Domain)]\n  Full-Index O(1)/O(prefix)   : {ridx_ns:.1} ns/op\n  Linear O(N) reference scan  : {rlin_ns:.1} ns/op\n  Speedup                     : {rule_speedup:.1}x"
     );
-    assert!(rule_speedup >= 50.0, "expected >=50x indexed rule speedup on 50k rules, got {rule_speedup:.1}x");
+    assert!(
+        rule_speedup >= 50.0,
+        "expected >=50x indexed rule speedup on 50k rules, got {rule_speedup:.1}x"
+    );
 
     // 3. MemberSource Generation-Cached Resolution (100 provider proxies + regex filter/exclude)
-    struct MockProv { proxies: Vec<Arc<dyn OutboundHandler>> }
+    struct MockProv {
+        proxies: Vec<Arc<dyn OutboundHandler>>,
+    }
     impl DynamicProviderLookup for MockProv {
-        fn provider_proxies(&self, _: &str) -> Vec<Arc<dyn OutboundHandler>> { self.proxies.clone() }
-        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> { self.proxies.clone() }
-        fn generation(&self) -> u64 { 1 }
+        fn provider_proxies(&self, _: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            self.proxies.clone()
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.proxies.clone()
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
     }
     let proxies: Vec<Arc<dyn OutboundHandler>> = (0..100)
-        .map(|i| DirectOutbound::new(&format!("HK-Node-{i:03}"), dns.clone(), false) as Arc<dyn OutboundHandler>)
+        .map(|i| {
+            DirectOutbound::new(&format!("HK-Node-{i:03}"), dns.clone(), false)
+                as Arc<dyn OutboundHandler>
+        })
         .collect();
     let prov: Arc<dyn DynamicProviderLookup> = Arc::new(MockProv { proxies });
     let src = MemberSource::new(
@@ -1080,7 +1203,10 @@ async fn bench_v0140_hundred_x_hotpaths() {
     let t_proc_cold = Instant::now();
     let pinfo = find_process_for_socket(Network::Tcp, cli_local);
     let cold_ns = t_proc_cold.elapsed().as_nanos() as f64;
-    assert!(pinfo.is_some(), "process lookup should find current test binary");
+    assert!(
+        pinfo.is_some(),
+        "process lookup should find current test binary"
+    );
 
     const PROC_ITERS: usize = 10_000;
     let t_proc_hot = Instant::now();

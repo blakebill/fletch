@@ -1,1424 +1,2423 @@
-use crate::common::{stream::BoxedStream, Metadata, Network, TargetAddr};
-use crate::{config::{DnsConfig, StringOrVec}, dns::fakeip::{wildcard_domain_match, FakeIpPool}};
-use crate::{geodata::GeoDatabase, proxy::PacketRelay, rules::RuleSetLookup};
-use anyhow::{anyhow, bail, Result};
-use async_trait::async_trait;
-use bytes::Bytes;
-use futures_util::stream::{FuturesUnordered, StreamExt};
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{rdata::{A, AAAA}, Name, RData, Record, RecordType};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{header::{ACCEPT, CONTENT_TYPE}, Method, Request};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use ipnet::IpNet;
-use lru::LruCache;
-use parking_lot::{Mutex, RwLock};
-use rustls::pki_types::ServerName;
-use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}, Arc, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{borrow::Cow, future::Future, num::NonZeroUsize, path::PathBuf, str::FromStr};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::{net::{TcpStream, UdpSocket}, time::timeout};
-use tokio_rustls::TlsConnector;
-
+use crate::common::{
+    stream::{self as cs, BoxedStream},
+    Metadata, Network, TargetAddr,
+};
+use crate::{
+    config::{DnsConfig, StringOrVec},
+    geodata::GeoDatabase,
+    proxy::PacketRelay,
+};
+use crate::{
+    dns::fakeip::{wildcard_domain_match, FakeIpPool},
+    rules::RuleSetLookup,
+};
+use hickory_proto::op::{
+    Message, MessageType, OpCode, Query,
+    ResponseCode::{self as RC, *},
+};
+use hickory_proto::rr::{
+    rdata::{A, AAAA},
+    Name, RData, Record, RecordType as RT,
+};
+use hyper::{
+    client::conn::{http1, http2},
+    header::{ACCEPT, CONTENT_TYPE},
+    Method, Request,
+};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*},
+    Arc, Weak,
+};
+use std::{borrow::Cow, cmp::Reverse, collections::HashMap, future::Future, mem::MaybeUninit};
+use std::{
+    net::{
+        IpAddr::{self, V4, V6},
+        Ipv4Addr, Ipv6Addr, SocketAddr,
+    },
+    num::NonZeroUsize,
+};
+use std::{
+    path::PathBuf,
+    str::FromStr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+};
+use {
+    anyhow::{anyhow, bail, Result},
+    async_trait::async_trait,
+    bytes::Bytes,
+    ipnet::IpNet,
+};
+use {
+    futures_util::stream::{FuturesUnordered, StreamExt},
+    lru::LruCache,
+    serde::Serialize,
+};
+use {
+    http_body_util::{BodyExt, Full, Limited},
+    hyper_util::rt::{TokioExecutor, TokioIo},
+};
+use {
+    parking_lot::{Mutex, RwLock},
+    rustls::pki_types::ServerName,
+    tokio_rustls::TlsConnector,
+};
+use {
+    socket2::{Domain, Protocol, Socket, Type},
+    tokio::{runtime::Handle, sync::watch, time::timeout},
+};
 trait DnsStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> DnsStream for T {}
-
 tokio::task_local! { static IN_DNS_DETOUR: bool; }
-#[inline] pub fn in_dns_detour() -> bool { IN_DNS_DETOUR.try_with(|v| *v).unwrap_or(false) }
-
+#[inline]
+pub fn in_dns_detour() -> bool {
+    IN_DNS_DETOUR.try_with(|v| *v).unwrap_or(false)
+}
 #[async_trait]
 pub trait DnsDetourDialer: Send + Sync {
-    fn resolve_dns_detour(&self, network: Network, host: &str, port: u16) -> Option<String> {
-        let _ = (network, host, port); None
+    fn resolve_dns_detour(&self, _net: Network, _host: &str, _port: u16) -> Option<String> {
+        None
     }
     async fn dial_dns_tcp(&self, proxy_name: &str, host: &str, port: u16) -> Result<BoxedStream>;
-    async fn dial_dns_udp(&self, proxy_name: &str, host: &str, port: u16) -> Result<Arc<dyn PacketRelay>>;
+    async fn dial_dns_udp(
+        &self,
+        proxy: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Arc<dyn PacketRelay>>;
 }
-
 pub static EGRESS_IPV4_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 pub static EGRESS_IPV6_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Bumped whenever the physical egress changes so pooled sockets/sessions bound to the old interface are dropped.
 pub static EGRESS_GENERATION: AtomicU64 = AtomicU64::new(1);
-#[inline] pub fn current_egress_generation() -> u64 { EGRESS_GENERATION.load(Ordering::Acquire) }
-#[inline] pub fn bump_egress_generation() { EGRESS_GENERATION.fetch_add(1, Ordering::AcqRel); }
-
-#[derive(Debug, Clone)]
-pub enum UpstreamKind {
-    System, Udp(String, u16), Tcp(String, u16),
-    Tls { host: String, port: u16, sni: String },
-    Doh { url: String, host: String, port: u16, path: String },
+#[inline]
+pub fn current_egress_generation() -> u64 {
+    EGRESS_GENERATION.load(Acquire)
+}
+#[inline]
+pub fn bump_egress_generation() {
+    EGRESS_GENERATION.fetch_add(1, AcqRel);
 }
 #[derive(Debug, Clone)]
-pub struct DnsServerSpec { pub raw: String, pub kind: UpstreamKind, pub detour: Option<String> }
-impl DnsServerSpec {
+pub enum UpstreamKind {
+    System,
+    Udp(String, u16),
+    Tcp(String, u16),
+    Tls {
+        host: String,
+        port: u16,
+        sni: String,
+    },
+    Doh {
+        url: String,
+        host: String,
+        port: u16,
+        path: String,
+    },
+}
+use UpstreamKind as UK;
+type Spec = DnsServerSpec;
+#[derive(Debug, Clone)]
+pub struct DnsServerSpec {
+    pub raw: String,
+    pub kind: UpstreamKind,
+    pub detour: Option<String>,
+}
+impl Spec {
     pub fn upstream_endpoint(&self) -> Option<(Network, &str, u16)> {
         match &self.kind {
-            UpstreamKind::System => None,
-            UpstreamKind::Udp(h, p) => Some((Network::Udp, h.as_str(), *p)),
-            UpstreamKind::Tcp(h, p) | UpstreamKind::Tls { host: h, port: p, .. }
-            | UpstreamKind::Doh { host: h, port: p, .. } => Some((Network::Tcp, h.as_str(), *p)),
+            UK::System => None,
+            UK::Udp(h, p) => Some((Network::Udp, h, *p)),
+            UK::Tcp(h, p)
+            | UK::Tls {
+                host: h, port: p, ..
+            }
+            | UK::Doh {
+                host: h, port: p, ..
+            } => Some((Network::Tcp, h, *p)),
         }
     }
     pub fn parse(raw: &str) -> Option<Self> {
         let t = raw.trim();
-        if t.is_empty() { return None; }
-        let (addr, frag) = t.split_once('#').map_or((t, None), |(a, f)| (a.trim(), Some(f.trim())));
-        let detour = frag.and_then(|f| {
-            let s = f.split('&').next().unwrap_or("").trim();
-            (!s.is_empty() && !s.contains('=')).then(|| s.to_string())
-        });
-        let kind = if addr.eq_ignore_ascii_case("system") || addr.starts_with("dhcp://") {
-            UpstreamKind::System
-        } else if addr.starts_with("https://") {
-            let u = url::Url::parse(addr).ok()?;
-            let (host, port) = (strip_brackets(u.host_str()?).to_string(), u.port().unwrap_or(443));
-            let mut path: String = if addr[8..].contains('/') && !u.path().is_empty() { u.path().into() }
-            else { "/dns-query".into() };
-            if let Some(q) = u.query() { path.push('?'); path.push_str(q); }
-            UpstreamKind::Doh { url: addr.into(), host, port, path }
-        } else if let Some(r) = addr.strip_prefix("tls://") {
-            let (host, port) = split_host_port_default(r, 853)?;
-            UpstreamKind::Tls { sni: host.clone(), host, port }
-        } else if let Some(r) = addr.strip_prefix("tcp://") {
-            let (h, p) = split_host_port_default(r, 53)?; UpstreamKind::Tcp(h, p)
-        } else {
-            let (h, p) = split_host_port_default(addr.strip_prefix("udp://").unwrap_or(addr), 53)?;
-            UpstreamKind::Udp(h, p)
+        if t.is_empty() {
+            return None;
+        }
+        let (a, f) = t
+            .split_once('#')
+            .map_or((t, None), |(a, f)| (a.trim(), Some(f.trim())));
+        let detour = f
+            .and_then(|s| s.split('&').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('='))
+            .map(Into::into);
+        let (sc, r) = a
+            .split_once("://")
+            .unwrap_or(if a.eq_ignore_ascii_case("system") {
+                ("dhcp", "")
+            } else {
+                ("udp", a)
+            });
+        let kind = match sc.to_ascii_lowercase().as_str() {
+            "dhcp" => UK::System,
+            "https" => {
+                let u = url::Url::parse(a).ok()?;
+                let mut path: String = match u.path() {
+                    "" | "/" => "/dns-query",
+                    p => p,
+                }
+                .into();
+                if let Some(q) = u.query() {
+                    path.push('?');
+                    path.push_str(q);
+                }
+                UK::Doh {
+                    url: a.into(),
+                    host: strip_b(u.host_str()?).into(),
+                    port: u.port().unwrap_or(443),
+                    path,
+                }
+            }
+            "tls" => {
+                let (h, p) = split_hp(r, 853)?;
+                UK::Tls {
+                    sni: h.clone(),
+                    host: h,
+                    port: p,
+                }
+            }
+            "tcp" => {
+                let (h, p) = split_hp(r, 53)?;
+                UK::Tcp(h, p)
+            }
+            "udp" => {
+                let (h, p) = split_hp(r, 53)?;
+                UK::Udp(h, p)
+            }
+            _ => return None,
         };
-        Some(Self { raw: t.into(), kind, detour })
+        Some(Self {
+            raw: t.into(),
+            kind,
+            detour,
+        })
     }
 }
-#[inline] fn strip_brackets(s: &str) -> &str { s.trim().trim_start_matches('[').trim_end_matches(']') }
-#[inline] fn norm_domain(s: &str) -> String { s.trim().trim_end_matches('.').to_ascii_lowercase() }
-fn split_host_port_default(raw: &str, default_port: u16) -> Option<(String, u16)> {
+#[inline]
+fn strip_b(s: &str) -> &str {
+    s.trim().trim_start_matches('[').trim_end_matches(']')
+}
+#[inline]
+fn norm_dom(s: &str) -> String {
+    s.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+#[inline]
+fn ms_since(t: Instant) -> u64 {
+    t.elapsed().as_millis() as u64
+}
+#[inline]
+fn auth_rc(rc: RC) -> bool {
+    matches!(rc, NoError | NXDomain)
+}
+#[inline]
+fn strip_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+    s.get(..p.len())
+        .is_some_and(|x| x.eq_ignore_ascii_case(p))
+        .then(|| s[p.len()..].trim())
+}
+fn split_hp(raw: &str, def: u16) -> Option<(String, u16)> {
     let s = raw.trim();
-    if s.is_empty() { return None; }
+    if s.is_empty() {
+        return None;
+    }
     if let Some(r) = s.strip_prefix('[') {
         let i = r.find(']')?;
-        let p = r[i + 1..].strip_prefix(':').and_then(|v| v.parse().ok()).unwrap_or(default_port);
+        let p = r[i + 1..]
+            .strip_prefix(':')
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(def);
         return Some((r[..i].into(), p));
     }
-    if s.parse::<Ipv6Addr>().is_ok() { return Some((s.into(), default_port)); }
-    if let Some((h, p)) = s.rsplit_once(':').and_then(|(h, p)| p.parse().ok().map(|p| (h, p))) {
-        return Some((h.into(), p));
-    }
-    Some((s.into(), default_port))
+    Some(
+        (if s.parse::<Ipv6Addr>().is_ok() {
+            None
+        } else {
+            s.rsplit_once(':')
+        })
+        .and_then(|(h, p)| Some((h.into(), p.parse().ok()?)))
+        .unwrap_or((s.into(), def)),
+    )
 }
-const MAX_DNS_RECORDS: usize = 500;
-const DOH_POOL_MAX_ENTRIES: usize = 32;
-const DNS_RACE_MAX_IN_FLIGHT: usize = 3;
-const DOH_POOL_MAX_AGE: Duration = Duration::from_secs(90);
-const DOH_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
-const DNS_RACE_STAGGER: Duration = Duration::from_millis(180);
-#[derive(Debug, Clone, Serialize)] #[serde(rename_all = "camelCase")]
+const MAX_REC: usize = 500;
+const DOH_MAX: usize = 32;
+const RACE_MAX: usize = 3;
+const DOH_CT: &str = "application/dns-message";
+const RACE_STAG: Duration = Duration::from_millis(180);
+const DOH_AGE: Duration = Duration::from_secs(90);
+const DOH_IDLE: Duration = Duration::from_secs(30);
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DnsQueryRecord {
-    pub id: u64, pub time: String, pub domain: String, pub qtype: String,
-    pub source: String, pub answers: Vec<String>, pub upstream: String,
-    pub latency_ms: u64, pub cached: bool,
+    pub id: u64,
+    pub time: String,
+    pub domain: String,
+    pub qtype: String,
+    pub source: String,
+    pub answers: Vec<String>,
+    pub upstream: String,
+    pub latency_ms: u64,
+    pub cached: bool,
 }
-#[derive(Debug, Clone, Serialize)] #[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DnsRecordsSnapshot {
-    pub fake_ip_enabled: bool, pub cache_count: usize, pub fake_ip_count: usize,
-    pub total_queries: u64, pub cache_hits: u64, pub fake_ip_hits: u64,
-    pub error_count: u64, pub records: Vec<DnsQueryRecord>,
+    pub fake_ip_enabled: bool,
+    pub cache_count: usize,
+    pub fake_ip_count: usize,
+    pub total_queries: u64,
+    pub cache_hits: u64,
+    pub fake_ip_hits: u64,
+    pub error_count: u64,
+    pub records: Vec<DnsQueryRecord>,
 }
-enum CompactAnswers { Empty, One(IpAddr), Ips(Vec<IpAddr>), Strs(Vec<String>) }
-impl CompactAnswers {
+enum Ans {
+    Empty,
+    One(IpAddr),
+    Ips(Vec<IpAddr>),
+    Strs(Vec<String>),
+}
+impl Ans {
     fn from_ips(ips: &[IpAddr], qt: u16) -> Self {
-        if qt == 0 {
-            return match ips { [] => Self::Empty, [ip] => Self::One(*ip), m => Self::Ips(m.to_vec()) };
-        }
-        let (mut first, mut vec): (Option<IpAddr>, Option<Vec<IpAddr>>) = (None, None);
-        for &ip in ips {
-            if !matches!((qt, ip), (1, IpAddr::V4(_)) | (28, IpAddr::V6(_))) { continue; }
-            if let Some(ref mut v) = vec { v.push(ip); }
-            else if let Some(p) = first { vec = Some(vec![p, ip]); } else { first = Some(ip); }
-        }
-        vec.map(Self::Ips).or_else(|| first.map(Self::One)).unwrap_or(Self::Empty)
-    }
-    fn to_strings(&self) -> Vec<String> {
-        match self {
-            Self::Empty => Vec::new(), Self::One(ip) => vec![ip.to_string()],
-            Self::Ips(ips) => ips.iter().map(ToString::to_string).collect(), Self::Strs(s) => s.clone(),
+        let mut it = ips
+            .iter()
+            .copied()
+            .filter(|ip| qt == 0 || matches!((qt, ip), (1, V4(_)) | (28, V6(_))));
+        match (it.next(), it.next()) {
+            (None, _) => Self::Empty,
+            (Some(a), None) => Self::One(a),
+            (Some(a), Some(b)) => Self::Ips([a, b].into_iter().chain(it).collect()),
         }
     }
 }
-struct CompactDnsRecord {
-    id: u64, unix_ms: i64, domain: String, qtype: u16, source: &'static str,
-    answers: CompactAnswers, upstream: Cow<'static, str>, latency_ms: u32, cached: bool,
+struct Rec {
+    id: u64,
+    unix_ms: i64,
+    dom_buf: [u8; 64],
+    dom_len: u8,
+    dom_heap: Option<Box<str>>,
+    qtype: u16,
+    source: &'static str,
+    answers: Ans,
+    up: Cow<'static, str>,
+    lat_ms: u32,
+    cached: bool,
 }
 #[derive(Default)]
-struct DnsHistoryState {
-    next_id: u64, total_queries: u64, cache_hits: u64, fake_ip_hits: u64, error_count: u64,
-    records: VecDeque<CompactDnsRecord>,
+struct History {
+    next_id: u64,
+    total: u64,
+    cache_hits: u64,
+    fake_hits: u64,
+    errors: u64,
+    ring: Vec<Rec>,
+    head: usize,
+    len: usize,
 }
-#[derive(Debug, Clone)]
-struct CacheEntry { ips: Vec<IpAddr>, rcode: ResponseCode, expires_at: Instant, stale_until: Instant }
-#[derive(Debug, Clone, Default)]
-struct UpstreamHealth { consecutive_failures: u32, cooldown_until: Option<Instant>, ewma_rtt_ms: Option<u32> }
-type DohH2Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
-struct PooledDohH2 { sender: DohH2Sender, created_at: Instant, last_used: Instant, egress_gen: u64 }
-impl PooledDohH2 {
-    fn is_fresh(&self, now: Instant, gen: u64) -> bool {
-        !self.sender.is_closed() && self.egress_gen == gen
-            && now.saturating_duration_since(self.created_at) <= DOH_POOL_MAX_AGE
-            && now.saturating_duration_since(self.last_used) <= DOH_POOL_MAX_IDLE
-    }
+#[derive(Clone)]
+struct CacheEnt {
+    ips: Vec<IpAddr>,
+    rc: RC,
+    exp: Instant,
+    stale: Instant,
 }
-#[derive(Debug, Clone)]
-struct FlightOutcome {
-    ips: Vec<IpAddr>, source: &'static str, upstream: String, rcode: ResponseCode, ttl: u32,
+#[derive(Clone, Default)]
+struct UpHealth {
+    fails: u32,
+    cd: Option<Instant>,
+    ewma: Option<u32>,
 }
-type FlightResult = std::result::Result<FlightOutcome, String>;
-type FlightRx = tokio::sync::watch::Receiver<Option<FlightResult>>;
-type InflightMap = Mutex<HashMap<String, FlightRx>>;
-struct FlightGuard<'a> {
-    map: &'a InflightMap, key: String, tx: Option<tokio::sync::watch::Sender<Option<FlightResult>>>,
+type DohH2 = http2::SendRequest<Full<Bytes>>;
+struct PooledDoh {
+    s: DohH2,
+    exp: Instant,
+    idle: Instant,
+    g: u64,
 }
-impl FlightGuard<'_> {
-    fn complete(mut self, result: FlightResult) {
-        self.map.lock().remove(&self.key);
-        if let Some(tx) = self.tx.take() { let _ = tx.send(Some(result)); }
-    }
+#[derive(Clone)]
+struct FOut {
+    ips: Vec<IpAddr>,
+    src: &'static str,
+    up: String,
+    rc: RC,
+    ttl: u32,
 }
-impl Drop for FlightGuard<'_> {
-    fn drop(&mut self) { if self.tx.is_some() { self.map.lock().remove(&self.key); } }
-}
-enum FlightSlot<'a> { Leader(FlightGuard<'a>), Follower(FlightRx) }
-enum FlightHit { Computed, Cached, Coalesced }
-enum RaceAccept<T> { Win(T), Continue }
-async fn wait_for_flight(mut rx: FlightRx) -> Option<FlightResult> {
-    if let Some(r) = rx.borrow().clone() { return Some(r); }
-    while rx.changed().await.is_ok() { if let Some(r) = rx.borrow_and_update().clone() { return Some(r); } }
-    rx.borrow().clone()
-}
-#[derive(Debug, Clone)]
-struct PolicyEntry { matchers: Vec<String>, servers: Vec<DnsServerSpec> }
-struct DnsMutableConfig {
-    ipv6: bool, respect_rules: bool, direct_nameserver_follow_policy: bool, fallback_geoip: bool,
-    hosts: HashMap<String, Vec<IpAddr>>, wildcard_hosts: Vec<(String, Vec<IpAddr>)>,
-    host_aliases: HashMap<String, String>, wildcard_host_aliases: Vec<(String, String)>,
-    default_nameservers: Vec<DnsServerSpec>, proxy_server_nameservers: Vec<DnsServerSpec>,
-    proxy_server_policies: Vec<PolicyEntry>, direct_nameservers: Vec<DnsServerSpec>,
-    nameservers: Vec<DnsServerSpec>, fallbacks: Vec<DnsServerSpec>, policies: Vec<PolicyEntry>,
-    fallback_geoip_code: String, fallback_cidrs: Vec<IpNet>, fallback_domains: Vec<String>,
-}
-fn is_wildcard_host_pattern(pat: &str) -> bool {
-    pat.contains('*') || pat.contains('?') || pat.starts_with("+.") || pat.starts_with('.')
-}
-fn wildcard_host_sort_key(pat: &str) -> (u8, std::cmp::Reverse<usize>, String) {
-    let sub = pat.starts_with("+.") || pat.starts_with('.');
-    let tier = if pat.contains("**") || (sub && (pat.contains('*') || pat.contains('?'))) { 2 }
-    else if sub { 1 } else { 0 };
-    (tier, std::cmp::Reverse(pat.chars().filter(|c| !matches!(c, '*' | '?' | '+')).count()), pat.into())
-}
-fn load_system_hosts_into(hosts: &mut HashMap<String, Vec<IpAddr>>) {
-    #[cfg(windows)]
-    let path = std::env::var_os("SystemRoot").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join(r"System32\drivers\etc\hosts");
-    #[cfg(not(windows))]
-    let path = PathBuf::from("/etc/hosts");
-    let Ok(raw) = std::fs::read_to_string(&path) else { return; };
-    for line in raw.lines() {
-        let mut parts = line.split('#').next().unwrap_or("").split_whitespace();
-        let Some(Ok(ip)) = parts.next().map(str::parse::<IpAddr>) else { continue; };
-        for n in parts.map(norm_domain).filter(|n| !n.is_empty() && !is_wildcard_host_pattern(n)) {
-            let e = hosts.entry(n).or_default(); if !e.contains(&ip) { e.push(ip); }
+type FRes = std::result::Result<FOut, String>;
+type FMap = Mutex<HashMap<String, watch::Receiver<Option<FRes>>>>;
+struct Fg<'a>(&'a FMap, String, Option<watch::Sender<Option<FRes>>>);
+impl Fg<'_> {
+    fn done(&mut self, r: FRes) {
+        if let Some(tx) = self.2.take() {
+            self.0.lock().remove(&self.1);
+            let _ = tx.send(Some(r));
         }
     }
 }
-fn build_mutable_config(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<DnsMutableConfig> {
-    let (mut hosts, mut wildcard_hosts) = (HashMap::new(), Vec::new());
-    let (mut host_aliases, mut wildcard_host_aliases) = (HashMap::new(), Vec::new());
-    if cfg.use_hosts {
-        if cfg.use_system_hosts { load_system_hosts_into(&mut hosts); }
-        for (k, v) in raw_hosts {
-            let kn = norm_domain(k);
-            if kn.is_empty() { continue; }
-            let vals = v.as_vec();
-            let ips: Vec<IpAddr> = vals.iter().filter_map(|s| s.trim().parse().ok()).collect();
-            if !ips.is_empty() {
-                if is_wildcard_host_pattern(&kn) { wildcard_hosts.push((kn, ips)); }
-                else { hosts.insert(kn, ips); }
-            } else if let Some(tgt) = vals.iter().map(|s| norm_domain(s))
-                .find(|t| !t.is_empty() && t != &kn && !t.contains(char::is_whitespace))
-            {
-                if is_wildcard_host_pattern(&kn) { wildcard_host_aliases.push((kn, tgt)); }
-                else { host_aliases.insert(kn, tgt); }
+impl Drop for Fg<'_> {
+    fn drop(&mut self) {
+        if self.2.is_some() {
+            self.0.lock().remove(&self.1);
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sc {
+    Std,
+    Dir,
+    Proxy,
+    Boot(u8),
+}
+type CnameVia = Option<(&'static str, String)>;
+type QOut = (Vec<IpAddr>, RC, Option<u32>, CnameVia);
+enum Mat {
+    Geo(String),
+    Rule(String),
+    Dom(String),
+}
+struct Pol {
+    ms: Vec<Mat>,
+    servers: Vec<Spec>,
+}
+enum Hv {
+    Ips(Vec<IpAddr>),
+    Alias(String),
+}
+#[derive(Default)]
+struct Cfg {
+    ipv6: bool,
+    respect_rules: bool,
+    direct_follow: bool,
+    fb_geoip: bool,
+    exp_proxy_ns: bool,
+    hosts: HashMap<String, Hv>,
+    whosts: Vec<(String, Hv)>,
+    def_ns: Vec<Spec>,
+    proxy_ns: Vec<Spec>,
+    proxy_pol: Vec<Pol>,
+    direct_ns: Vec<Spec>,
+    ns: Vec<Spec>,
+    fb: Vec<Spec>,
+    pol: Vec<Pol>,
+    fb_code: String,
+    fb_cidrs: Vec<IpNet>,
+    fb_doms: Vec<String>,
+}
+#[inline]
+fn has_hosts(c: &Cfg) -> bool {
+    !c.hosts.is_empty() || !c.whosts.is_empty()
+}
+fn is_wc(p: &str) -> bool {
+    p.contains(['*', '?']) || p.starts_with("+.") || p.starts_with('.')
+}
+fn wc_key(p: &str) -> (u8, Reverse<usize>, String) {
+    let sub = p.starts_with("+.") || p.starts_with('.');
+    let t = if p.contains("**") || (sub && p.contains(['*', '?'])) {
+        2
+    } else {
+        sub as u8
+    };
+    (
+        t,
+        Reverse(p.chars().filter(|c| !matches!(c, '*' | '?' | '+')).count()),
+        p.into(),
+    )
+}
+fn host_chain<'a>(c: &'a Cfg, dom: &str) -> (String, Option<&'a [IpAddr]>) {
+    let mut cur = norm_dom(dom);
+    if cur.is_empty() || !has_hosts(c) {
+        return (cur, None);
+    }
+    let mut seen = Vec::with_capacity(6);
+    for hops in 0..=6 {
+        let hit = c.hosts.get(&cur).or_else(|| {
+            c.whosts
+                .iter()
+                .find(|(p, _)| wildcard_domain_match(p, &cur))
+                .map(|(_, v)| v)
+        });
+        match hit {
+            Some(Hv::Ips(ips)) => return (cur, Some(ips)),
+            Some(Hv::Alias(n)) if hops < 6 && n != &cur && !seen.contains(n) => {
+                seen.push(cur);
+                cur = n.clone();
+            }
+            _ => return (cur, None),
+        }
+    }
+    (cur, None)
+}
+fn build_cfg(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<Cfg> {
+    let (mut hosts, mut whosts) = (HashMap::new(), Vec::new());
+    if cfg.use_hosts && cfg.use_system_hosts {
+        #[cfg(windows)]
+        let p = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| r"C:\Windows".into())
+            .join(r"System32\drivers\etc\hosts");
+        #[cfg(not(windows))]
+        let p = PathBuf::from("/etc/hosts");
+        for l in std::fs::read_to_string(&p).unwrap_or_default().lines() {
+            let mut ps = l.split('#').next().unwrap_or("").split_whitespace();
+            let Some(Ok(ip)) = ps.next().map(str::parse::<IpAddr>) else {
+                continue;
+            };
+            for n in ps.map(norm_dom).filter(|n| !n.is_empty() && !is_wc(n)) {
+                if let Hv::Ips(v) = hosts.entry(n).or_insert_with(|| Hv::Ips(vec![])) {
+                    if !v.contains(&ip) {
+                        v.push(ip);
+                    }
+                }
             }
         }
     }
-    wildcard_hosts.sort_by_cached_key(|(k, _)| wildcard_host_sort_key(k));
-    wildcard_host_aliases.sort_by_cached_key(|(k, _)| wildcard_host_sort_key(k));
-    let parse_l = |l: &[String]| l.iter().filter_map(|s| DnsServerSpec::parse(s)).collect::<Vec<_>>();
-    let mut default_nameservers = parse_l(&cfg.default_nameserver);
-    if default_nameservers.is_empty() {
-        default_nameservers = ["223.5.5.5", "119.29.29.29"].into_iter()
-            .filter_map(DnsServerSpec::parse).collect();
+    if cfg.use_hosts {
+        for (k, v) in raw_hosts {
+            let kn = norm_dom(k);
+            if kn.is_empty() {
+                continue;
+            }
+            let vs = v.as_vec();
+            let ips: Vec<_> = vs.iter().filter_map(|s| s.trim().parse().ok()).collect();
+            let (val, ov) = if !ips.is_empty() {
+                (Hv::Ips(ips), true)
+            } else if let Some(t) = vs
+                .iter()
+                .map(|s| norm_dom(s))
+                .find(|t| !t.is_empty() && t != &kn && !t.contains(char::is_whitespace))
+            {
+                (Hv::Alias(t), false)
+            } else {
+                continue;
+            };
+            if is_wc(&kn) {
+                whosts.push((kn, val));
+            } else if ov {
+                hosts.insert(kn, val);
+            } else {
+                hosts.entry(kn).or_insert(val);
+            }
+        }
     }
-    let or_fb = |s: &[String], fb: &[DnsServerSpec]| {
-        let l = parse_l(s); if l.is_empty() { fb.to_vec() } else { l }
+    whosts.sort_by_cached_key(|(k, v)| (wc_key(k), matches!(v, Hv::Alias(_))));
+    let pl = |l: &[String]| l.iter().filter_map(|s| Spec::parse(s)).collect::<Vec<_>>();
+    let or_fb = |s: &[String], f: &[Spec]| {
+        let l = pl(s);
+        if l.is_empty() {
+            f.to_vec()
+        } else {
+            l
+        }
     };
-    let nameservers = or_fb(&cfg.nameserver, &default_nameservers);
-    let parse_pol = |raw: &HashMap<String, StringOrVec>| -> Vec<PolicyEntry> {
-        let mut out: Vec<PolicyEntry> = raw.iter().filter_map(|(k, v)| {
-            let (servers, matchers): (_, Vec<_>) =
-                (parse_l(&v.as_vec()), k.split(',').map(norm_domain).filter(|s| !s.is_empty()).collect());
-            (!servers.is_empty() && !matchers.is_empty()).then_some(PolicyEntry { matchers, servers })
-        }).collect();
+    let def_ns = or_fb(
+        &cfg.default_nameserver,
+        &[
+            Spec::parse("223.5.5.5").unwrap(),
+            Spec::parse("119.29.29.29").unwrap(),
+        ],
+    );
+    let (ns, exp, ff) = (
+        or_fb(&cfg.nameserver, &def_ns),
+        pl(&cfg.proxy_server_nameserver),
+        &cfg.fallback_filter,
+    );
+    let pp = |raw: &HashMap<String, StringOrVec>| -> Vec<Pol> {
+        let mut out: Vec<_> = raw
+            .iter()
+            .filter_map(|(k, v)| {
+                let (servers, mut pref, mut ms) = (pl(&v.as_vec()), None, Vec::new());
+                for p in k.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
+                        (Some(true), r)
+                    } else if let Some(r) = strip_ci(p, "geosite:") {
+                        (Some(false), r)
+                    } else if !is_wc(p) && pref.is_some() {
+                        (pref, p)
+                    } else {
+                        (None, p)
+                    };
+                    pref = rs;
+                    match rs {
+                        Some(true) => {
+                            if !r.is_empty() {
+                                ms.push(Mat::Rule(r.into()));
+                            }
+                        }
+                        Some(false) => {
+                            if !r.is_empty() {
+                                ms.push(Mat::Geo(r.to_ascii_lowercase()));
+                            }
+                        }
+                        None => {
+                            let d = norm_dom(r);
+                            if !d.is_empty() {
+                                ms.push(Mat::Dom(d));
+                            }
+                        }
+                    }
+                }
+                (!servers.is_empty() && !ms.is_empty()).then_some(Pol { ms, servers })
+            })
+            .collect();
         out.sort_by_key(|p| {
-            let tier = p.matchers.iter().map(|m| {
-                if m.starts_with("geosite:") || m.starts_with("rule-set:") { 2u8 }
-                else if is_wildcard_host_pattern(m) { 1u8 } else { 0u8 }
-            }).min().unwrap_or(2);
-            (tier, std::cmp::Reverse(p.matchers.iter().map(String::len).max().unwrap_or(0)))
+            (
+                p.ms.iter()
+                    .map(|m| match m {
+                        Mat::Dom(d) => is_wc(d) as u8,
+                        _ => 2,
+                    })
+                    .min()
+                    .unwrap_or(2),
+                Reverse(
+                    p.ms.iter()
+                        .map(|m| match m {
+                            Mat::Dom(d) => d.len(),
+                            Mat::Geo(s) => s.len() + 8,
+                            Mat::Rule(s) => s.len() + 9,
+                        })
+                        .max()
+                        .unwrap_or(0),
+                ),
+            )
         });
         out
     };
-    let ff = &cfg.fallback_filter;
-    Arc::new(DnsMutableConfig {
-        ipv6: cfg.ipv6, respect_rules: cfg.respect_rules,
-        direct_nameserver_follow_policy: cfg.direct_nameserver_follow_policy, fallback_geoip: ff.geoip,
-        hosts, wildcard_hosts, host_aliases, wildcard_host_aliases,
-        proxy_server_nameservers: or_fb(&cfg.proxy_server_nameserver, &default_nameservers),
-        direct_nameservers: or_fb(&cfg.direct_nameserver, &nameservers),
-        default_nameservers, nameservers, fallbacks: parse_l(&cfg.fallback),
-        proxy_server_policies: parse_pol(&cfg.proxy_server_nameserver_policy),
-        policies: parse_pol(&cfg.nameserver_policy),
-        fallback_geoip_code: if ff.geoip_code.is_empty() { "CN".into() } else { ff.geoip_code.clone() },
-        fallback_cidrs: ff.ipcidr.iter().filter_map(|s| s.trim().parse().ok()).collect(),
-        fallback_domains: ff.domain.iter().map(|s| s.trim().to_ascii_lowercase()).collect(),
+    let exp_proxy_ns = !exp.is_empty();
+    Arc::new(Cfg {
+        ipv6: cfg.ipv6,
+        respect_rules: cfg.respect_rules,
+        fb_geoip: ff.geoip,
+        direct_follow: cfg.direct_nameserver_follow_policy,
+        exp_proxy_ns,
+        hosts,
+        whosts,
+        proxy_ns: if exp_proxy_ns { exp } else { def_ns.clone() },
+        direct_ns: or_fb(&cfg.direct_nameserver, &ns),
+        def_ns,
+        ns,
+        fb: pl(&cfg.fallback),
+        proxy_pol: pp(&cfg.proxy_server_nameserver_policy),
+        pol: pp(&cfg.nameserver_policy),
+        fb_code: if ff.geoip_code.is_empty() {
+            "CN".into()
+        } else {
+            ff.geoip_code.clone()
+        },
+        fb_cidrs: ff
+            .ipcidr
+            .iter()
+            .filter_map(|s| s.trim().parse().ok())
+            .collect(),
+        fb_doms: ff
+            .domain
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect(),
     })
 }
 pub struct DnsResolver {
-    pub ipv6: bool, pub fakeip: Arc<FakeIpPool>,
-    has_hosts: AtomicBool, ipv6_on: AtomicBool,
-    cfg: RwLock<Arc<DnsMutableConfig>>, geo: Arc<GeoDatabase>,
+    pub ipv6: bool,
+    pub fakeip: Arc<FakeIpPool>,
+    has_hosts: AtomicBool,
+    ipv6_on: AtomicBool,
+    cached_unix_ms: AtomicI64,
+    cfg: RwLock<Arc<Cfg>>,
+    geo: Arc<GeoDatabase>,
     rule_sets: RwLock<Option<Arc<dyn RuleSetLookup>>>,
-    detour_dialer: RwLock<Option<Weak<dyn DnsDetourDialer>>>, self_weak: RwLock<Weak<Self>>,
-    cache: Mutex<LruCache<String, CacheEntry>>, upstream_health: Mutex<HashMap<String, UpstreamHealth>>,
-    inflight: InflightMap, doh_h2_pool: Mutex<HashMap<String, PooledDohH2>>,
-    history: Mutex<DnsHistoryState>,
-    tls_config: Arc<rustls::ClientConfig>, doh_tls_config: Arc<rustls::ClientConfig>,
-}
-fn apply_fakeip_config(pool: &FakeIpPool, cfg: &DnsConfig, store: Option<PathBuf>) {
-    let v6_r = (cfg.ipv6 && !cfg.fake_ip_range6.is_empty()).then_some(cfg.fake_ip_range6.as_str());
-    let on = cfg.enable && cfg.enhanced_mode.eq_ignore_ascii_case("fake-ip");
-    pool.reload(on, &cfg.fake_ip_range, v6_r, &cfg.fake_ip_filter_mode, cfg.fake_ip_filter.clone(), store);
+    detour: RwLock<Option<Weak<dyn DnsDetourDialer>>>,
+    self_weak: RwLock<Weak<Self>>,
+    cache: Mutex<LruCache<String, CacheEnt>>,
+    inflight: FMap,
+    health: Mutex<HashMap<String, UpHealth>>,
+    doh_pool: Mutex<HashMap<String, PooledDoh>>,
+    history: Mutex<History>,
+    tls_cfg: Arc<rustls::ClientConfig>,
+    doh_tls: Arc<rustls::ClientConfig>,
 }
 impl DnsResolver {
     pub fn new(
-        cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>, geo: Arc<GeoDatabase>, store_fake_ip: bool,
-    ) -> Arc<Self> { Self::new_with_doh_tls(cfg, raw_hosts, geo, store_fake_ip, None) }
-    pub fn new_with_doh_tls(
-        cfg: &DnsConfig, hosts: &HashMap<String, StringOrVec>, geo: Arc<GeoDatabase>,
-        store_fake_ip: bool, doh_tls: Option<Arc<rustls::ClientConfig>>,
+        cfg: &DnsConfig,
+        hosts: &HashMap<String, StringOrVec>,
+        geo: Arc<GeoDatabase>,
+        store: bool,
     ) -> Arc<Self> {
-        use crate::transport::tls::{build_rustls_client_config, TlsOptions};
+        Self::new_with_doh_tls(cfg, hosts, geo, store, None)
+    }
+    pub fn new_with_doh_tls(
+        cfg: &DnsConfig,
+        hosts: &HashMap<String, StringOrVec>,
+        geo: Arc<GeoDatabase>,
+        store: bool,
+        doh_tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> Arc<Self> {
+        use crate::transport::tls::{build_rustls_client_config as mk_tls, TlsOptions};
+        fn d<T: Default>() -> T {
+            T::default()
+        }
         crate::init_crypto_provider();
         let mk = |alpn| {
-            build_rustls_client_config(&TlsOptions { sni: String::new(), alpn, skip_cert_verify: false })
+            mk_tls(&TlsOptions {
+                sni: String::new(),
+                alpn,
+                skip_cert_verify: false,
+            })
         };
-        let (tls_config, doh_tls_config) =
-            (mk(Vec::new()), doh_tls.unwrap_or_else(|| mk(vec!["h2".into(), "http/1.1".into()])));
-        let fakeip = Arc::new(FakeIpPool::new(false, &cfg.fake_ip_range, None, "", Vec::new(), geo.clone(), None));
-        apply_fakeip_config(&fakeip, cfg, store_fake_ip.then(|| geo.workdir().join("fake-ip-cache.json")));
-        let mcfg = build_mutable_config(cfg, hosts);
-        let has_hosts = AtomicBool::new(!mcfg.hosts.is_empty() || !mcfg.wildcard_hosts.is_empty());
-        let ipv6_on = AtomicBool::new(mcfg.ipv6);
+        let ring = (0..MAX_REC)
+            .map(|_| Rec {
+                id: 0,
+                unix_ms: 0,
+                dom_buf: [0; 64],
+                dom_len: 0,
+                dom_heap: None,
+                qtype: 0,
+                source: "",
+                answers: Ans::Empty,
+                up: "".into(),
+                lat_ms: 0,
+                cached: false,
+            })
+            .collect();
         let r = Arc::new(Self {
-            ipv6: cfg.ipv6, fakeip, has_hosts, ipv6_on, cfg: RwLock::new(mcfg), geo,
-            rule_sets: RwLock::new(None), detour_dialer: RwLock::new(None),
-            self_weak: RwLock::new(Weak::new()),
+            ipv6: cfg.ipv6,
+            has_hosts: false.into(),
+            ipv6_on: false.into(),
+            fakeip: Arc::new(FakeIpPool::new(
+                false,
+                &cfg.fake_ip_range,
+                None,
+                "",
+                vec![],
+                geo.clone(),
+                None,
+            )),
+            cached_unix_ms: 0.into(),
+            cfg: d(),
+            geo,
+            rule_sets: d(),
+            detour: d(),
+            self_weak: d(),
+            health: d(),
+            inflight: d(),
+            doh_pool: d(),
+            tls_cfg: mk(vec![]),
+            doh_tls: doh_tls.unwrap_or_else(|| mk(vec!["h2".into(), "http/1.1".into()])),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
-            upstream_health: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()),
-            doh_h2_pool: Mutex::new(HashMap::new()), history: Mutex::new(DnsHistoryState::default()),
-            tls_config, doh_tls_config,
+            history: Mutex::new(History { ring, ..d() }),
         });
-        *r.self_weak.write() = Arc::downgrade(&r); r
+        *r.self_weak.write() = Arc::downgrade(&r);
+        r.reload_from_config(cfg, hosts, store);
+        r
     }
-    pub fn reload_from_config(&self, cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>, store_fake_ip: bool) {
-        apply_fakeip_config(&self.fakeip, cfg, store_fake_ip.then(|| self.geo.workdir().join("fake-ip-cache.json")));
-        let mcfg = build_mutable_config(cfg, raw_hosts);
-        self.has_hosts.store(!mcfg.hosts.is_empty() || !mcfg.wildcard_hosts.is_empty(), Ordering::Release);
-        self.ipv6_on.store(mcfg.ipv6, Ordering::Release);
-        *self.cfg.write() = mcfg; self.flush_cache();
+    pub fn reload_from_config(
+        &self,
+        cfg: &DnsConfig,
+        hosts: &HashMap<String, StringOrVec>,
+        st: bool,
+    ) {
+        let v6 =
+            (cfg.ipv6 && !cfg.fake_ip_range6.is_empty()).then_some(cfg.fake_ip_range6.as_str());
+        self.fakeip.reload(
+            cfg.enable && cfg.enhanced_mode.eq_ignore_ascii_case("fake-ip"),
+            &cfg.fake_ip_range,
+            v6,
+            &cfg.fake_ip_filter_mode,
+            cfg.fake_ip_filter.clone(),
+            st.then(|| self.geo.workdir().join("fake-ip-cache.json")),
+        );
+        let c = build_cfg(cfg, hosts);
+        self.has_hosts.store(has_hosts(&c), Release);
+        self.ipv6_on.store(c.ipv6, Release);
+        *self.cfg.write() = c;
+        self.flush_cache();
     }
-    #[inline] pub fn is_ipv6(&self) -> bool { self.ipv6_on.load(Ordering::Acquire) }
+    #[inline]
+    pub fn is_ipv6(&self) -> bool {
+        self.ipv6_on.load(Acquire)
+    }
     pub fn set_rule_sets(&self, rs: Option<Arc<dyn RuleSetLookup>>) {
-        self.fakeip.set_rule_sets(rs.clone()); *self.rule_sets.write() = rs;
+        self.fakeip.set_rule_sets(rs.clone());
+        *self.rule_sets.write() = rs;
     }
-    pub fn set_detour_dialer(&self, d: Weak<dyn DnsDetourDialer>) { *self.detour_dialer.write() = Some(d); }
-    fn detour_dialer(&self) -> Option<Arc<dyn DnsDetourDialer>> {
-        self.detour_dialer.read().as_ref().and_then(Weak::upgrade)
+    pub fn set_detour_dialer(&self, d: Weak<dyn DnsDetourDialer>) {
+        *self.detour.write() = Some(d);
     }
     pub fn lookup_cached_ips_any(&self, host: &str) -> Vec<IpAddr> {
-        let mut out = self.lookup_hosts(host).unwrap_or_default();
-        let h = norm_domain(host);
-        if h.is_empty() { return out; }
-        let (now, mut cache) = (Instant::now(), self.cache.lock());
-        for key in [h.clone(), format!("direct:{h}"), format!("proxy:{h}")] {
-            if let Some(e) = cache.get(&key).filter(|e| e.expires_at > now) {
-                for &ip in &e.ips { if !out.contains(&ip) { out.push(ip); } }
+        let (mut out, h) = (self.lookup_hosts(host).unwrap_or_default(), norm_dom(host));
+        if h.is_empty() {
+            return out;
+        }
+        let (now, mut c) = (Instant::now(), self.cache.lock());
+        for k in [h.clone(), format!("direct:{h}"), format!("proxy:{h}")] {
+            if let Some(e) = c.get(&k).filter(|e| e.exp > now) {
+                for &ip in &e.ips {
+                    if !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
             }
         }
         out
     }
     pub fn flush_cache(&self) {
-        self.cache.lock().clear(); self.upstream_health.lock().clear(); self.doh_h2_pool.lock().clear();
+        self.cache.lock().clear();
+        self.health.lock().clear();
+        self.doh_pool.lock().clear();
     }
-    fn acquire_flight(&self, key: &str) -> FlightSlot<'_> {
-        let mut map = self.inflight.lock();
-        if let Some(rx) = map.get(key) { return FlightSlot::Follower(rx.clone()); }
-        let (tx, rx) = tokio::sync::watch::channel(None); map.insert(key.into(), rx);
-        FlightSlot::Leader(FlightGuard { map: &self.inflight, key: key.into(), tx: Some(tx) })
+    fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {
+        if srvs.len() <= 1 {
+            return srvs.to_vec();
+        }
+        let (now, hl) = (Instant::now(), self.health.lock());
+        let mut k: Vec<_> = srvs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let v = hl.get(&s.raw).map_or((false, 150), |h| {
+                    (
+                        h.cd.is_some_and(|t| t > now),
+                        h.ewma
+                            .unwrap_or(150)
+                            .saturating_add(h.fails.saturating_mul(500)),
+                    )
+                });
+                (v.0, v.1, i)
+            })
+            .collect();
+        drop(hl);
+        k.sort_unstable();
+        k.into_iter().map(|x| srvs[x.2].clone()).collect()
     }
-    fn order_servers(&self, servers: &[DnsServerSpec]) -> Vec<DnsServerSpec> {
-        if servers.len() <= 1 { return servers.to_vec(); }
-        let (now, health) = (Instant::now(), self.upstream_health.lock());
-        let mut keyed: Vec<(bool, u32, usize)> = servers.iter().enumerate().map(|(i, s)| {
-            let (cd, sc) = health.get(&s.raw).map_or((false, 150), |h| (
-                h.cooldown_until.is_some_and(|t| t > now),
-                h.ewma_rtt_ms.unwrap_or(150).saturating_add(h.consecutive_failures.saturating_mul(500)),
-            ));
-            (cd, sc, i)
-        }).collect();
-        drop(health); keyed.sort_unstable();
-        keyed.into_iter().map(|(_, _, i)| servers[i].clone()).collect()
-    }
-    fn update_health(&self, raw: &str, f: impl FnOnce(&mut UpstreamHealth)) {
-        let mut h = self.upstream_health.lock();
+    fn note_health(&self, raw: &str, rtt: Option<u32>, failed: bool) {
+        let (now, mut h) = (Instant::now(), self.health.lock());
         if h.len() >= 128 && !h.contains_key(raw) {
-            let now = Instant::now(); h.retain(|_, v| v.cooldown_until.is_some_and(|t| t > now));
+            h.retain(|_, v| v.cd.is_some_and(|t| t > now));
         }
-        f(h.entry(raw.into()).or_default());
-    }
-    fn record_upstream_success(&self, raw: &str, rtt_ms: u32) {
-        let c = rtt_ms.clamp(1, 10_000);
-        self.update_health(raw, |e| {
-            e.consecutive_failures = 0; e.cooldown_until = None;
-            e.ewma_rtt_ms = Some(e.ewma_rtt_ms.map_or(c, |p| ((p as u64 * 3 + c as u64) / 4) as u32));
-        });
-    }
-    fn record_upstream_failure(&self, raw: &str) {
-        self.update_health(raw, |e| {
-            e.consecutive_failures = e.consecutive_failures.saturating_add(1);
-            let s = (10u64 << e.consecutive_failures.min(3).saturating_sub(1)).min(60);
-            e.cooldown_until = Some(Instant::now() + Duration::from_secs(s));
-            e.ewma_rtt_ms = Some(e.ewma_rtt_ms.unwrap_or(1500).max(1500));
-        });
-    }
-    fn note_upstream_slow(&self, raw: &str) {
-        self.update_health(raw, |e| e.ewma_rtt_ms = Some(e.ewma_rtt_ms.unwrap_or(400).max(400)));
-    }
-    fn take_pooled_doh_h2(&self, key: &str) -> Option<DohH2Sender> {
-        let (now, gen, mut pool) = (Instant::now(), current_egress_generation(), self.doh_h2_pool.lock());
-        let e = pool.get_mut(key)?;
-        if !e.is_fresh(now, gen) { pool.remove(key); return None; }
-        e.last_used = now; Some(e.sender.clone())
-    }
-    fn put_pooled_doh_h2(&self, key: String, sender: DohH2Sender, egress_gen: u64) {
-        if sender.is_closed() || egress_gen != current_egress_generation() { return; }
-        let (now, mut pool) = (Instant::now(), self.doh_h2_pool.lock());
-        pool.retain(|_, e| e.is_fresh(now, egress_gen));
-        if pool.len() >= DOH_POOL_MAX_ENTRIES && !pool.contains_key(&key) {
-            if let Some(old) = pool.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
-                pool.remove(&old);
-            }
-        }
-        pool.insert(key, PooledDohH2 { sender, created_at: now, last_used: now, egress_gen });
-    }
-    pub fn clear_records(&self) { self.history.lock().records.clear(); }
-    pub fn records_snapshot(&self) -> DnsRecordsSnapshot {
-        let (cache_count, fake_ip_count) = (self.cache.lock().len(), self.fakeip.len());
-        let h = self.history.lock();
-        let records = h.records.iter().rev().map(|r| DnsQueryRecord {
-            id: r.id, domain: r.domain.clone(), qtype: format_qtype(r.qtype),
-            time: chrono::DateTime::from_timestamp_millis(r.unix_ms)
-                .unwrap_or(chrono::DateTime::UNIX_EPOCH).to_rfc3339(),
-            source: r.source.into(), answers: r.answers.to_strings(),
-            upstream: r.upstream.to_string(), latency_ms: r.latency_ms as u64, cached: r.cached,
-        }).collect();
-        DnsRecordsSnapshot {
-            fake_ip_enabled: self.fakeip.is_enabled(), cache_count, fake_ip_count,
-            total_queries: h.total_queries, cache_hits: h.cache_hits,
-            fake_ip_hits: h.fake_ip_hits, error_count: h.error_count, records,
-        }
-    }
-    fn record_query(
-        &self, domain: &str, qtype: u16, source: &'static str, answers: CompactAnswers,
-        upstream: Cow<'static, str>, latency_ms: u64, cached: bool,
-    ) {
-        let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        let mut h = self.history.lock();
-        h.next_id = h.next_id.wrapping_add(1); h.total_queries = h.total_queries.saturating_add(1);
-        if cached { h.cache_hits = h.cache_hits.saturating_add(1); }
-        if source == "fake-ip" { h.fake_ip_hits = h.fake_ip_hits.saturating_add(1); }
-        if source == "error" { h.error_count = h.error_count.saturating_add(1); }
-        let mut dom = if h.records.len() >= MAX_DNS_RECORDS {
-            let mut s = h.records.pop_front().unwrap().domain;
-            s.clear(); s
+        let e = h.entry(raw.into()).or_default();
+        if let Some(ms) = rtt {
+            let c = ms.clamp(1, 10_000);
+            e.fails = 0;
+            e.cd = None;
+            e.ewma = Some(e.ewma.map_or(c, |p| ((p as u64 * 3 + c as u64) / 4) as u32));
         } else {
-            String::with_capacity(domain.len().max(64))
-        };
-        dom.push_str(domain);
-        let id = h.next_id;
-        h.records.push_back(CompactDnsRecord {
-            id, unix_ms, domain: dom, qtype, source, answers, upstream,
-            latency_ms: latency_ms.min(u32::MAX as u64) as u32, cached,
-        });
-    }
-    fn record_ips(
-        &self, dom: &str, qt: u16, src: &'static str, ips: &[IpAddr],
-        up: Cow<'static, str>, lat: u64, cached: bool,
-    ) { self.record_query(dom, qt, src, CompactAnswers::from_ips(ips, qt), up, lat, cached); }
-    fn record_err(&self, dom: &str, qt: u16, servers: &[DnsServerSpec], started: Instant) {
-        let up = Cow::Owned(Self::format_servers_label(servers));
-        let lat = started.elapsed().as_millis() as u64;
-        self.record_query(dom, qt, "error", CompactAnswers::Empty, up, lat, false);
-    }
-    fn format_servers_label(servers: &[DnsServerSpec]) -> String {
-        match servers.first() {
-            Some(f) if servers.len() > 1 => format!("{} (+{})", f.raw, servers.len() - 1),
-            Some(f) => f.raw.clone(), None => "system".into(),
-        }
-    }
-    fn lookup_hosts_direct_in<'a>(cfg: &'a DnsMutableConfig, d: &str) -> Option<&'a [IpAddr]> {
-        (!cfg.hosts.is_empty()).then(|| cfg.hosts.get(d).map(Vec::as_slice)).flatten().or_else(|| {
-            cfg.wildcard_hosts.iter().find_map(|(p, i)| wildcard_domain_match(p, d).then_some(i.as_slice()))
-        })
-    }
-    fn resolve_host_alias_in(cfg: &DnsMutableConfig, domain: &str) -> String {
-        let mut cur = norm_domain(domain);
-        if cur.is_empty() || (cfg.host_aliases.is_empty() && cfg.wildcard_host_aliases.is_empty()) {
-            return cur;
-        }
-        let mut seen: Vec<String> = Vec::with_capacity(6);
-        for _ in 0..6 {
-            let next = cfg.host_aliases.get(&cur).map(String::as_str).or_else(|| {
-                cfg.wildcard_host_aliases.iter()
-                    .find_map(|(p, t)| wildcard_domain_match(p, &cur).then_some(t.as_str()))
-            });
-            let Some(nd) = next.filter(|&n| n != cur && !seen.iter().any(|v| v == n)) else { break; };
-            seen.push(cur); cur = nd.into();
-        }
-        cur
-    }
-    fn lookup_hosts_in(cfg: &DnsMutableConfig, d: &str) -> Option<Vec<IpAddr>> {
-        if cfg.hosts.is_empty() && cfg.wildcard_hosts.is_empty() { return None; }
-        if let Some(ips) = Self::lookup_hosts_direct_in(cfg, d) { return Some(ips.to_vec()); }
-        if cfg.host_aliases.is_empty() && cfg.wildcard_host_aliases.is_empty() { return None; }
-        let c = Self::resolve_host_alias_in(cfg, d);
-        (c != d).then(|| Self::lookup_hosts_direct_in(cfg, &c).map(<[IpAddr]>::to_vec)).flatten()
-    }
-    pub fn resolve_host_alias(&self, d: &str) -> String { Self::resolve_host_alias_in(&self.cfg.read(), d) }
-    pub fn lookup_hosts(&self, d: &str) -> Option<Vec<IpAddr>> {
-        Self::lookup_hosts_in(&self.cfg.read(), &norm_domain(d))
-    }
-    fn server_host_equals(srv: &DnsServerSpec, h1: &str, h2: &str) -> bool {
-        srv.upstream_endpoint().is_some_and(|(_, h, _)| {
-            let n = strip_brackets(h).trim_end_matches('.');
-            n.eq_ignore_ascii_case(h1) || n.eq_ignore_ascii_case(h2)
-        })
-    }
-    fn match_policy_alias<'a>(
-        &self, list: &'a [PolicyEntry], host: &str, alias: &str, allow_geo: bool,
-    ) -> Option<&'a [DnsServerSpec]> {
-        self.match_policy_in(list, host, allow_geo)
-            .or_else(|| (alias != host).then(|| self.match_policy_in(list, alias, allow_geo)).flatten())
-    }
-    fn try_resolve_static(&self, host: &str) -> Option<Vec<IpAddr>> {
-        if let Ok(ip) = strip_brackets(host).parse::<IpAddr>() { return Some(vec![ip]); }
-        let ips = self.lookup_hosts(host)?;
-        self.record_ips(host, 0, "hosts", &ips, Cow::Borrowed("hosts"), 0, false); Some(ips)
-    }
-    fn check_cached(
-        &self, key: &str, cached_up: &'static str, allow_empty: bool,
-    ) -> Result<Option<FlightOutcome>> {
-        let Some((ips, rcode, ttl)) = self.get_cached_entry(key) else { return Ok(None); };
-        if allow_empty || !ips.is_empty() {
-            return Ok(Some(FlightOutcome { ips, source: "cache", upstream: cached_up.into(), rcode, ttl }));
-        }
-        if rcode == ResponseCode::NXDomain { bail!("cached NXDomain for {key}"); }
-        Ok(None)
-    }
-    async fn resolve_cached_flight<F, Fut>(
-        &self, fk: &str, ck: &str, up: &'static str, allow_empty: bool, compute: F,
-    ) -> Result<(FlightOutcome, FlightHit)>
-    where F: FnOnce() -> Fut, Fut: Future<Output = Result<FlightOutcome>> {
-        if let Some(o) = self.check_cached(ck, up, allow_empty)? { return Ok((o, FlightHit::Cached)); }
-        let mut compute = Some(compute);
-        for _ in 0..2 {
-            match self.acquire_flight(fk) {
-                FlightSlot::Follower(rx) => if let Some(r) = wait_for_flight(rx).await {
-                    return r.map(|o| (o, FlightHit::Coalesced)).map_err(|m| anyhow!(m));
-                },
-                FlightSlot::Leader(guard) => {
-                    match self.check_cached(ck, up, allow_empty) {
-                        Ok(Some(o)) => { guard.complete(Ok(o.clone())); return Ok((o, FlightHit::Cached)); }
-                        Err(e) => { guard.complete(Err(format!("{e:#}"))); return Err(e); }
-                        Ok(None) => {}
-                    }
-                    let res = (compute.take().unwrap())().await;
-                    guard.complete(res.as_ref().map(Clone::clone).map_err(|e| format!("{e:#}")));
-                    return res.map(|o| (o, FlightHit::Computed));
-                }
-            }
-        }
-        bail!("DNS lookup interrupted for {ck}")
-    }
-    async fn resolve_host_flight(
-        &self, host: &str, hl: &str, key: String, cache_lbl: &'static str, coalesced_lbl: &'static str,
-        is_bootstrap: bool, record_history: bool,
-        pick: impl FnOnce(&DnsMutableConfig, &str) -> (Vec<DnsServerSpec>, &'static str),
-    ) -> Result<Vec<IpAddr>> {
-        let (out, hit) = self.resolve_cached_flight(&key, &key, cache_lbl, false, || async {
-            let (cfg, started) = (self.cfg.read().clone(), Instant::now());
-            let qh = Self::resolve_host_alias_in(&cfg, hl);
-            let (servers, src) = pick(&cfg, &qh);
-            let qres = match self.query_server_group(&cfg, &qh, &servers, is_bootstrap).await {
-                Ok((v, _, t)) if !v.is_empty() => Ok((v, src, Self::format_servers_label(&servers), t)),
-                _ => system_lookup(&qh, cfg.ipv6).await.map(|v| (v, "system", "system".into(), Some(120))),
+            let fl = if failed {
+                e.fails = e.fails.saturating_add(1);
+                e.cd = Some(
+                    now + Duration::from_secs((10u64 << e.fails.min(3).saturating_sub(1)).min(60)),
+                );
+                1500
+            } else {
+                400
             };
-            match qres {
-                Ok((ips, source, up, ttl)) => {
-                    if record_history {
-                        let lat = started.elapsed().as_millis() as u64;
-                        self.record_ips(host, 0, source, &ips, Cow::Owned(up.clone()), lat, false);
-                    }
-                    let rcode = ResponseCode::NoError;
-                    self.put_cached_with_ttl(key.clone(), ips.clone(), rcode, ttl);
-                    Ok(FlightOutcome { ips, source, upstream: up, rcode, ttl: ttl.unwrap_or(60) })
-                }
-                Err(e) => { if record_history { self.record_err(host, 0, &servers, started); } Err(e) }
-            }
-        }).await?;
-        if record_history && !matches!(hit, FlightHit::Computed) {
-            let lbl = if matches!(hit, FlightHit::Coalesced) { coalesced_lbl } else { cache_lbl };
-            self.record_ips(host, 0, "cache", &out.ips, Cow::Borrowed(lbl), 0, true);
+            e.ewma = Some(e.ewma.unwrap_or(fl).max(fl));
         }
-        Ok(out.ips)
     }
-    pub async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>> {
-        if let Some(ips) = self.try_resolve_static(host) { return Ok(ips); }
-        let hl = norm_domain(host);
-        if let Some((ips, _, _, true)) = self.lookup_cache_raw(&format!("proxy:{hl}")) {
-            if !ips.is_empty() {
-                self.record_ips(host, 0, "cache", &ips, Cow::Borrowed("proxy-server-stale"), 0, true);
-                if let (Some(this), Ok(rt)) =
-                    (self.self_weak.read().upgrade(), tokio::runtime::Handle::try_current())
-                {
-                    let (ho, hlo) = (host.to_string(), hl.clone());
-                    rt.spawn(async move { let _ = this.resolve_proxy_uncached(&ho, &hlo, false).await; });
-                }
-                return Ok(ips);
-            }
-        }
-        self.resolve_proxy_uncached(host, &hl, true).await
+    pub fn clear_records(&self) {
+        let mut h = self.history.lock();
+        h.head = 0;
+        h.len = 0;
     }
-    async fn resolve_proxy_uncached(&self, host: &str, hl: &str, rec: bool) -> Result<Vec<IpAddr>> {
-        self.resolve_host_flight(
-            host, hl, format!("proxy:{hl}"), "proxy-server-cache", "proxy-server-coalesced", true, rec,
-            |cfg, qh| {
-                let no_self = |l: &[DnsServerSpec]| -> Vec<_> {
-                    l.iter().filter(|s| !Self::server_host_equals(s, hl, qh)).cloned().collect()
+    pub fn records_snapshot(&self) -> DnsRecordsSnapshot {
+        let (cache_count, fake_ip_count, h) = (
+            self.cache.lock().len(),
+            self.fakeip.len(),
+            self.history.lock(),
+        );
+        let records = (0..h.len)
+            .rev()
+            .map(|k| {
+                let r = &h.ring[(h.head + k) % MAX_REC];
+                let dom = r.dom_heap.as_deref().unwrap_or_else(|| unsafe {
+                    std::str::from_utf8_unchecked(&r.dom_buf[..r.dom_len as usize])
+                });
+                let answers = match &r.answers {
+                    Ans::Empty => vec![],
+                    Ans::One(i) => vec![i.to_string()],
+                    Ans::Strs(s) => s.clone(),
+                    Ans::Ips(v) => v.iter().map(ToString::to_string).collect(),
                 };
-                if let Some(p) = self.match_policy_alias(&cfg.proxy_server_policies, hl, qh, true)
-                    .map(no_self).filter(|v| !v.is_empty()) { (p, "proxy-policy") }
-                else if let Some(p) = self.match_policy_alias(&cfg.policies, hl, qh, false)
-                    .map(no_self).filter(|v| !v.is_empty()) { (p, "policy") }
-                else {
-                    let fb = no_self(&cfg.proxy_server_nameservers);
-                    if fb.is_empty() { (cfg.default_nameservers.clone(), "default") }
-                    else { (fb, "proxy-server") }
+                DnsQueryRecord {
+                    id: r.id,
+                    domain: dom.into(),
+                    source: r.source.into(),
+                    answers,
+                    qtype: match r.qtype {
+                        0 => "HOST".into(),
+                        1 => "A".into(),
+                        28 => "AAAA".into(),
+                        64 => "SVCB".into(),
+                        65 => "HTTPS".into(),
+                        o => RT::from(o).to_string(),
+                    },
+                    time: chrono::DateTime::from_timestamp_millis(r.unix_ms)
+                        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+                        .to_rfc3339(),
+                    upstream: r.up.to_string(),
+                    latency_ms: r.lat_ms as u64,
+                    cached: r.cached,
                 }
-            },
-        ).await
+            })
+            .collect();
+        DnsRecordsSnapshot {
+            fake_ip_enabled: self.fakeip.is_enabled(),
+            cache_count,
+            fake_ip_count,
+            total_queries: h.total,
+            cache_hits: h.cache_hits,
+            fake_ip_hits: h.fake_hits,
+            error_count: h.errors,
+            records,
+        }
     }
-    pub async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>> {
-        if let Some(ips) = self.try_resolve_static(host) { return Ok(ips); }
-        let hl = norm_domain(host);
-        self.resolve_host_flight(
-            host, &hl, format!("direct:{hl}"), "direct-cache", "direct-coalesced", false, true,
-            |cfg, q| {
-                if cfg.direct_nameserver_follow_policy {
-                    if let Some(p) = self.match_policy_alias(&cfg.policies, &hl, q, true) {
-                        return (p.to_vec(), "policy");
+    #[inline]
+    fn rec_q(
+        &self,
+        dom: &str,
+        qt: u16,
+        src: &'static str,
+        ans: Ans,
+        up: impl Into<Cow<'static, str>>,
+        lat: u64,
+        cached: bool,
+    ) {
+        let mut h = self.history.lock();
+        let id = h.next_id.wrapping_add(1);
+        h.next_id = id;
+        h.total += 1;
+        h.cache_hits += cached as u64;
+        h.fake_hits += (src == "fake-ip") as u64;
+        h.errors += (src == "error") as u64;
+        let unix_ms = if (id & 63) == 1 {
+            let m = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            self.cached_unix_ms.store(m, Relaxed);
+            m
+        } else {
+            self.cached_unix_ms.load(Relaxed)
+        };
+        let idx = if h.len < MAX_REC {
+            let i = (h.head + h.len) % MAX_REC;
+            h.len += 1;
+            i
+        } else {
+            let i = h.head;
+            h.head = if i + 1 == MAX_REC { 0 } else { i + 1 };
+            i
+        };
+        let s = &mut h.ring[idx];
+        s.id = id;
+        s.unix_ms = unix_ms;
+        s.qtype = qt;
+        s.source = src;
+        s.answers = ans;
+        s.up = up.into();
+        s.cached = cached;
+        s.lat_ms = lat.min(u32::MAX as u64) as u32;
+        let db = dom.as_bytes();
+        if db.len() <= 64 {
+            s.dom_buf[..db.len()].copy_from_slice(db);
+            s.dom_len = db.len() as u8;
+            if s.dom_heap.is_some() {
+                s.dom_heap = None;
+            }
+        } else {
+            s.dom_len = 0;
+            s.dom_heap = Some(dom.into());
+        }
+    }
+    fn rec_ips(
+        &self,
+        d: &str,
+        q: u16,
+        s: &'static str,
+        i: &[IpAddr],
+        u: impl Into<Cow<'static, str>>,
+        l: u64,
+        c: bool,
+    ) {
+        self.rec_q(d, q, s, Ans::from_ips(i, q), u, l, c);
+    }
+    fn rec_err(&self, d: &str, qt: u16, srvs: &[Spec], t: Instant) {
+        self.rec_q(
+            d,
+            qt,
+            "error",
+            Ans::Empty,
+            srv_lbl(srvs),
+            ms_since(t),
+            false,
+        );
+    }
+    pub fn lookup_hosts(&self, d: &str) -> Option<Vec<IpAddr>> {
+        host_chain(&self.cfg.read(), &norm_dom(d))
+            .1
+            .map(<[IpAddr]>::to_vec)
+    }
+    fn match_pol<'a>(&self, list: &'a [Pol], d: &str, geo: bool) -> Option<&'a [Spec]> {
+        list.iter()
+            .find(|p| {
+                p.ms.iter().any(|m| match m {
+                    Mat::Geo(g) => geo && self.geo.match_geosite(g, d),
+                    Mat::Rule(r) => {
+                        geo && self.rule_sets.read().as_ref().is_some_and(|lk| {
+                            lk.matches_rule_set_pre_dns(
+                                r,
+                                &Metadata::from_target(
+                                    Network::Tcp,
+                                    "DNS",
+                                    None,
+                                    TargetAddr::Domain(d.into(), 0),
+                                ),
+                            ) == Some(true)
+                        })
                     }
-                }
-                (cfg.direct_nameservers.clone(), "direct")
+                    Mat::Dom(x) => {
+                        (geo || !matches!(x.as_str(), "*" | "+.*" | ".*"))
+                            && wildcard_domain_match(x, d)
+                    }
+                })
+            })
+            .map(|p| p.servers.as_slice())
+    }
+    fn pol_alias<'a>(&self, l: &'a [Pol], h: &str, a: &str, geo: bool) -> Option<&'a [Spec]> {
+        self.match_pol(l, h, geo)
+            .or_else(|| (a != h).then(|| self.match_pol(l, a, geo)).flatten())
+    }
+    fn proxy_pol(&self, c: &Cfg, raw: &str, al: &str) -> Option<(&'static str, Vec<Spec>)> {
+        let ns = |l: &[Spec]| {
+            l.iter()
+                .filter(|s| !srv_eq(s, raw, al))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        self.pol_alias(&c.proxy_pol, raw, al, true)
+            .map(ns)
+            .filter(|v| !v.is_empty())
+            .map(|v| ("proxy-policy", v))
+            .or_else(|| {
+                (!c.exp_proxy_ns)
+                    .then(|| self.pol_alias(&c.pol, raw, al, false))
+                    .flatten()
+                    .map(|l| ns(l).into_iter().filter(is_dir).collect::<Vec<_>>())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| ("policy", v))
+            })
+    }
+    fn cache_raw(&self, k: &str) -> Option<(Vec<IpAddr>, RC, u32, bool)> {
+        let (mut c, now) = (self.cache.lock(), Instant::now());
+        let e = c.get(k)?;
+        if e.exp > now {
+            return Some((
+                e.ips.clone(),
+                e.rc,
+                (e.exp - now).as_secs().clamp(1, 3600) as u32,
+                false,
+            ));
+        }
+        if e.stale > now {
+            return Some((e.ips.clone(), e.rc, 0, true));
+        }
+        c.pop(k);
+        None
+    }
+    fn get_cached(&self, k: &str) -> Option<(Vec<IpAddr>, RC, u32)> {
+        self.cache_raw(k)
+            .filter(|x| !x.3)
+            .map(|(i, r, t, _)| (i, r, t))
+    }
+    fn put_cached(&self, k: String, ips: Vec<IpAddr>, rc: RC, ttl_s: Option<u32>) {
+        if ttl_s == Some(0) {
+            return;
+        }
+        let secs = if !ips.is_empty() {
+            ttl_s.map_or(120, |t| (t as u64).clamp(1, 3600))
+        } else if rc == NXDomain {
+            ttl_s.map_or(10, |t| (t as u64).clamp(1, 30))
+        } else {
+            return;
+        };
+        let exp = Instant::now() + Duration::from_secs(secs);
+        let stale = if !ips.is_empty() && rc == NoError && secs >= 30 {
+            exp + Duration::from_secs(300)
+        } else {
+            exp
+        };
+        self.cache.lock().put(
+            k,
+            CacheEnt {
+                ips,
+                rc,
+                exp,
+                stale,
             },
-        ).await
+        );
     }
-    pub async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
-        let h = norm_domain(strip_brackets(host));
-        if let Ok(ip) = h.parse::<IpAddr>() { return Ok(vec![ip]); }
-        let (cfg, started) = (self.cfg.read().clone(), Instant::now());
-        match self.resolve_with_meta(&cfg, &h).await {
-            Ok((ips, src, up, cached, rc, _)) => {
-                let lat = if cached { 0 } else { started.elapsed().as_millis() as u64 };
-                self.record_ips(&h, 0, src, &ips, Cow::Owned(up), lat, cached);
-                if ips.is_empty() { bail!("dns returned no IP answers for {h} ({rc})"); }
-                Ok(ips)
-            }
-            Err(e) => { self.record_err(&h, 0, &cfg.nameservers, started); Err(e) }
+    fn pick_scoped(&self, c: &Cfg, hl: &str, qh: &str, sc: Sc) -> (Vec<Spec>, &'static str) {
+        match sc {
+            Sc::Proxy => self
+                .proxy_pol(c, hl, qh)
+                .map(|(s, v)| (v, s))
+                .unwrap_or_else(|| {
+                    let fb: Vec<_> = c
+                        .proxy_ns
+                        .iter()
+                        .filter(|s| !srv_eq(s, hl, qh))
+                        .cloned()
+                        .collect();
+                    if fb.is_empty() {
+                        (c.def_ns.clone(), "default")
+                    } else {
+                        (fb, "proxy-server")
+                    }
+                }),
+            _ if c.direct_follow => self.pol_alias(&c.pol, hl, qh, true).map_or_else(
+                || (c.direct_ns.clone(), "direct"),
+                |p| (p.to_vec(), "policy"),
+            ),
+            _ => (c.direct_ns.clone(), "direct"),
         }
     }
-    async fn resolve_with_meta(
-        &self, cfg: &DnsMutableConfig, h: &str,
-    ) -> Result<(Vec<IpAddr>, &'static str, String, bool, ResponseCode, u32)> {
-        if let Some(ips) = Self::lookup_hosts_in(cfg, h) {
-            return Ok((ips, "hosts", "hosts".into(), false, ResponseCode::NoError, 60));
-        }
-        let (o, hit) = self
-            .resolve_cached_flight(&format!("std:{h}"), h, "cache", true, || self.resolve_uncached(cfg, h))
-            .await?;
-        let (src, cached) = match hit { FlightHit::Computed => (o.source, false), _ => ("cache", true) };
-        Ok((o.ips, src, o.upstream, cached, o.rcode, o.ttl))
+    pub async fn resolve_proxy_server(&self, h: &str) -> Result<Vec<IpAddr>> {
+        resolve_pub(self, h, &norm_dom(h), Sc::Proxy).await
     }
-    fn finish(
-        &self, h: &str, ips: Vec<IpAddr>, source: &'static str, servers: &[DnsServerSpec],
-        rcode: ResponseCode, ttl: Option<u32>,
-    ) -> FlightOutcome {
-        let def = if ips.is_empty() { 10 } else { 60 };
-        if !ips.is_empty() { self.put_cached_with_ttl(h.into(), ips.clone(), rcode, ttl); }
-        else if rcode == ResponseCode::NXDomain {
-            self.put_cached_with_ttl(h.into(), Vec::new(), rcode, Some(10));
-        }
-        let upstream = Self::format_servers_label(servers);
-        FlightOutcome { ips, source, upstream, rcode, ttl: ttl.unwrap_or(def) }
+    pub async fn resolve_direct(&self, h: &str) -> Result<Vec<IpAddr>> {
+        resolve_pub(self, h, &norm_dom(h), Sc::Dir).await
     }
-    async fn resolve_uncached(&self, cfg: &DnsMutableConfig, h: &str) -> Result<FlightOutcome> {
-        let qh = Self::resolve_host_alias_in(cfg, h);
-        let is_auth = |rc| matches!(rc, ResponseCode::NoError | ResponseCode::NXDomain);
-        if let Some(pol) = self.match_policy_alias(&cfg.policies, h, &qh, true) {
-            if let Ok((ips, rc, ttl)) = self.query_server_group(cfg, &qh, pol, false).await {
-                if !ips.is_empty() || is_auth(rc) { return Ok(self.finish(h, ips, "policy", pol, rc, ttl)); }
-            }
-        }
-        let prim = self.query_server_group(cfg, &qh, &cfg.nameservers, false).await.ok();
-        if let Some((ips, rc, ttl)) = prim.as_ref().filter(|(v, _, _)| !v.is_empty()) {
-            if !cfg.fallbacks.is_empty() && self.should_use_fallback(cfg, &qh, ips) {
-                if let Ok((fb, frc, ft)) = self.query_server_group(cfg, &qh, &cfg.fallbacks, false).await {
-                    if !fb.is_empty() { return Ok(self.finish(h, fb, "fallback", &cfg.fallbacks, frc, ft)); }
-                }
-            }
-            return Ok(self.finish(h, ips.clone(), "nameserver", &cfg.nameservers, *rc, *ttl));
-        }
-        if !cfg.fallbacks.is_empty() {
-            if let Ok((fb, frc, ft)) = self.query_server_group(cfg, &qh, &cfg.fallbacks, false).await {
-                if !fb.is_empty() || is_auth(frc) {
-                    return Ok(self.finish(h, fb, "fallback", &cfg.fallbacks, frc, ft));
-                }
-            }
-        }
-        if let Some((_, rc, ttl)) = prim.filter(|(_, rc, _)| is_auth(*rc)) {
-            let t = if cfg.fallbacks.is_empty() { ttl } else { Some(10) };
-            return Ok(self.finish(h, Vec::new(), "nameserver", &cfg.nameservers, rc, t));
-        }
-        let sys = system_lookup(&qh, cfg.ipv6).await?;
-        let rcode = ResponseCode::NoError;
-        self.put_cached_with_ttl(h.into(), sys.clone(), rcode, Some(60));
-        Ok(FlightOutcome { ips: sys, source: "system", upstream: "system".into(), rcode, ttl: 60 })
+    pub async fn resolve(&self, h: &str) -> Result<Vec<IpAddr>> {
+        let d = norm_dom(strip_b(h));
+        resolve_pub(self, &d, &d, Sc::Std).await
     }
-    fn fakeip_answer(&self, domain: &str, qt: u16, ipv6_on: bool) -> (Option<IpAddr>, &'static str, u32) {
+    fn fakeip_ans(&self, qn: &str, qt: u16, v6: bool) -> (Option<IpAddr>, &'static str) {
         match qt {
-            1 => (Some(IpAddr::V4(self.fakeip.allocate_v4(domain))), "fake-ip", 1),
-            28 => (ipv6_on.then(|| self.fakeip.allocate_v6(domain)).flatten().map(IpAddr::V6), "fake-ip", 1),
-            _ => (None, "suppressed", 0),
+            1 => (Some(V4(self.fakeip.allocate_v4_norm(qn))), "fake-ip"),
+            28 => (
+                v6.then(|| self.fakeip.allocate_v6_norm(qn))
+                    .flatten()
+                    .map(V6),
+                "fake-ip",
+            ),
+            _ => (None, "suppressed"),
         }
     }
     pub fn try_handle_dns_wire_fast(&self, wire_req: &[u8], out: &mut [u8]) -> Option<usize> {
-        let mut nb = [0u8; 256];
-        let (qe, rd, qt, qn) = parse_wire_q1(wire_req, &mut nb)?;
-        let ipv6_on = self.ipv6_on.load(Ordering::Relaxed);
-        if self.has_hosts.load(Ordering::Acquire) {
-            if let Some(hips) = Self::lookup_hosts_in(&self.cfg.read(), qn) {
-                if !matches!(qt, 1 | 28) { return None; }
-                let n = write_fast_resp(wire_req, qe, rd, 0, qt, 60, &hips, out)?;
-                self.record_ips(qn, qt, "hosts", &hips, Cow::Borrowed("hosts"), 0, false); return Some(n);
+        let mut nb = [MaybeUninit::<u8>::uninit(); 256];
+        let (qe, fl, qt, qn, qh, has_colon) = parse_wire_q1(wire_req, &mut nb)?;
+        let (v6, mut aliased, mut skip_fake) = (self.ipv6_on.load(Relaxed), None, false);
+        if qt == 1 {
+            if let Some(hit) = self.fakeip.probe_tls_v4(qn, qh) {
+                if let Some(ip) = hit {
+                    let n = write_fast_single_v4(wire_req, qe, fl, 1, ip, out)?;
+                    self.rec_q(qn, 1, "fake-ip", Ans::One(V4(ip)), "fake-ip", 0, false);
+                    return Some(n);
+                }
+                skip_fake = true;
             }
         }
-        if self.fakeip.should_fake(qn) {
-            let (ip_opt, src, ttl) = self.fakeip_answer(qn, qt, ipv6_on);
-            let slice = ip_opt.as_ref().map_or(&[][..], std::slice::from_ref);
-            let n = write_fast_resp(wire_req, qe, rd, 0, qt, ttl, slice, out)?;
-            let ans = ip_opt.map_or(CompactAnswers::Empty, CompactAnswers::One);
-            self.record_query(qn, qt, src, ans, Cow::Borrowed("fake-ip"), 0, false); return Some(n);
-        }
-        if matches!(qt, 64 | 65) { return None; }
-        let (ips, rcode, ttl) = self.get_cached_entry(qn)?;
-        let rc = fast_rcode_u8(rcode)?;
-        let n = write_fast_resp(wire_req, qe, rd, rc, qt, ttl.clamp(1, 3600), &ips, out)?;
-        self.record_ips(qn, qt, "cache", &ips, Cow::Borrowed("cache"), 0, true); Some(n)
-    }
-    pub async fn handle_dns_packet(&self, wire_req: &[u8]) -> Result<Vec<u8>> {
-        let mut fast = [0u8; 512];
-        if let Some(n) = self.try_handle_dns_wire_fast(wire_req, &mut fast) { return Ok(fast[..n].to_vec()); }
-        let (started, req) = (Instant::now(), Message::from_vec(wire_req)?);
-        if req.message_type() != MessageType::Query { bail!("ignoring incoming DNS response (QR=1)"); }
-        let cfg = self.cfg.read().clone();
-        let Some(q) = req.queries().first().cloned() else {
-            return reply_msg(&req, None, ResponseCode::FormErr, 0, &[]);
+        let ep = if !skip_fake && qt == 1 {
+            self.fakeip.current_epoch()
+        } else {
+            0
         };
-        let (qname, qtype) = (q.name().to_utf8(), q.query_type());
-        let (domain, qt_u16) = (qname.trim_end_matches('.'), u16::from(qtype));
-        let hosts_hit = Self::lookup_hosts_in(&cfg, &norm_domain(domain));
-        if let Some(ref hips) = hosts_hit {
-            if matches!(qtype, RecordType::A | RecordType::AAAA) {
-                self.record_ips(domain, qt_u16, "hosts", hips, Cow::Borrowed("hosts"), 0, false);
-                return reply_msg(&req, Some(&q), ResponseCode::NoError, 60, hips);
+        if !skip_fake && self.has_hosts.load(Acquire) {
+            let cfg = self.cfg.read();
+            let (res, hips) = host_chain(&cfg, qn);
+            if let Some(ips) = hips {
+                if !matches!(qt, 1 | 28) {
+                    return None;
+                }
+                let n = write_fast_resp(wire_req, (qe, fl, 0, qt, 60), ips, out)?;
+                self.rec_ips(qn, qt, "hosts", ips, "hosts", 0, false);
+                return Some(n);
             }
-        } else if self.fakeip.should_fake(domain) && matches!(qt_u16, 1 | 28 | 64 | 65) {
-            let (ip_opt, src, _) = self.fakeip_answer(domain, qt_u16, cfg.ipv6);
-            let ans = ip_opt.map_or(CompactAnswers::Empty, CompactAnswers::One);
-            self.record_query(domain, qt_u16, src, ans, Cow::Borrowed("fake-ip"), 0, false);
-            return reply_msg(&req, Some(&q), ResponseCode::NoError, 1, ip_opt.as_ref().map_or(&[], std::slice::from_ref));
+            if res != qn {
+                aliased = Some(res);
+            }
         }
-        if matches!(qtype, RecordType::A | RecordType::AAAA) {
-            return match self.resolve_with_meta(&cfg, &domain.trim().to_ascii_lowercase()).await {
-                Ok((ips, src, up, cached, rc, ttl)) => {
-                    let lat = if cached { 0 } else { started.elapsed().as_millis() as u64 };
-                    self.record_ips(domain, qt_u16, src, &ips, Cow::Owned(up), lat, cached);
-                    let ttl_c = ttl.clamp(1, 3600);
-                    let mut nb = [0u8; 256];
-                    if let (Some((qe, rd, qt, _)), Some(rc_b)) = (parse_wire_q1(wire_req, &mut nb), fast_rcode_u8(rc)) {
-                        if let Some(n) = write_fast_resp(wire_req, qe, rd, rc_b, qt, ttl_c, &ips, &mut fast) {
-                            return Ok(fast[..n].to_vec());
-                        }
-                    }
-                    reply_msg(&req, Some(&q), rc, ttl_c, &ips)
+        if !skip_fake {
+            let ok = self.fakeip.should_fake_norm(qn, has_colon)
+                && aliased
+                    .as_deref()
+                    .is_none_or(|a| self.fakeip.should_fake(a));
+            if ok {
+                if qt == 1 {
+                    let ip = self.fakeip.allocate_v4_norm(qn);
+                    self.fakeip.store_tls_v4(ep, qn, qh, Some(ip));
+                    let n = write_fast_single_v4(wire_req, qe, fl, 1, ip, out)?;
+                    self.rec_q(qn, 1, "fake-ip", Ans::One(V4(ip)), "fake-ip", 0, false);
+                    return Some(n);
+                }
+                let (ip, src) = self.fakeip_ans(qn, qt, v6);
+                let sl = ip.as_slice();
+                let n = write_fast_resp(wire_req, (qe, fl, 0, qt, 1), sl, out)?;
+                self.rec_ips(qn, qt, src, sl, "fake-ip", 0, false);
+                return Some(n);
+            }
+            if qt == 1 {
+                self.fakeip.store_tls_v4(ep, qn, qh, None);
+            }
+        }
+        if qt == 28 && !v6 {
+            let n = write_fast_resp(wire_req, (qe, fl, 0, qt, 0), &[], out)?;
+            self.rec_q(qn, qt, "suppressed", Ans::Empty, "ipv6-disabled", 0, false);
+            return Some(n);
+        }
+        if matches!(qt, 64 | 65) {
+            return None;
+        }
+        let (ips, rc, ttl) = self.get_cached(qn)?;
+        let rcb = match rc {
+            NoError => 0,
+            NXDomain => 3,
+            _ => return None,
+        };
+        let n = write_fast_resp(wire_req, (qe, fl, rcb, qt, ttl.clamp(1, 3600)), &ips, out)?;
+        self.rec_ips(qn, qt, "cache", &ips, "cache", 0, true);
+        Some(n)
+    }
+    pub async fn handle_dns_packet(&self, req_b: &[u8]) -> Result<Vec<u8>> {
+        let mut fast = [0u8; 512];
+        if let Some(n) = self.try_handle_dns_wire_fast(req_b, &mut fast) {
+            return Ok(fast[..n].into());
+        }
+        let (t0, req) = (Instant::now(), Message::from_vec(req_b)?);
+        if req.message_type() != MessageType::Query {
+            bail!("ignoring incoming DNS response (QR=1)");
+        }
+        let (cfg, Some(q)) = (self.cfg.read().clone(), req.queries().first()) else {
+            return reply_msg(&req, None, FormErr, 0, &[]);
+        };
+        let rep = |rc, ttl, ips: &[IpAddr]| reply_msg(&req, Some(q), rc, ttl, ips);
+        let (qn, qt) = (q.name().to_utf8(), u16::from(q.query_type()));
+        let (dom, nd) = (qn.trim_end_matches('.'), norm_dom(&qn));
+        let (a, hips) = host_chain(&cfg, &nd);
+        if let Some(ips) = hips {
+            if matches!(qt, 1 | 28) {
+                self.rec_ips(dom, qt, "hosts", ips, "hosts", 0, false);
+                return rep(NoError, 60, ips);
+            }
+        } else if matches!(qt, 1 | 28 | 64 | 65)
+            && self.fakeip.should_fake(dom)
+            && (a == nd || self.fakeip.should_fake(&a))
+        {
+            let (ip, src) = self.fakeip_ans(&nd, qt, cfg.ipv6);
+            let sl = ip.as_slice();
+            self.rec_ips(dom, qt, src, sl, "fake-ip", 0, false);
+            return rep(NoError, 1, sl);
+        }
+        if qt == 28 && !cfg.ipv6 {
+            self.rec_q(dom, qt, "suppressed", Ans::Empty, "ipv6-disabled", 0, false);
+            return rep(NoError, 0, &[]);
+        }
+        if matches!(qt, 1 | 28) {
+            return match resolve_scope(self, &cfg, &nd, Sc::Std).await {
+                Ok((o, hit)) => {
+                    let (s, l) = if hit == 0 {
+                        (o.src, ms_since(t0))
+                    } else {
+                        ("cache", 0)
+                    };
+                    self.rec_ips(dom, qt, s, &o.ips, o.up, l, hit != 0);
+                    rep(o.rc, o.ttl.clamp(1, 3600), &o.ips)
                 }
                 Err(e) => {
-                    crate::klog_warn!("[DNS] resolve {domain} ({qtype}) failed: {e:#}");
-                    self.record_err(domain, qt_u16, &cfg.nameservers, started);
-                    reply_msg(&req, Some(&q), ResponseCode::ServFail, 0, &[])
+                    crate::klog_warn!("[DNS] resolve {dom} ({}) failed: {e:#}", q.query_type());
+                    self.rec_err(dom, qt, &cfg.ns, t0);
+                    rep(ServFail, 0, &[])
                 }
             };
         }
-        let mut fwd = wire_req.to_vec();
-        if fwd.len() >= 2 { fwd[0..2].copy_from_slice(&rand::random::<u16>().to_be_bytes()); }
-        let servers = self.match_policy_in(&cfg.policies, &domain.to_ascii_lowercase(), true)
-            .unwrap_or(&cfg.nameservers);
-        if let Some((mut raw, parsed, win)) = self.exchange_wire_group(&cfg, servers, &fwd, false).await {
-            let ans = parsed.answers().iter()
-                .filter_map(Record::data).map(ToString::to_string).take(4).collect();
-            if raw.len() >= 2 { raw[0..2].copy_from_slice(&req.id().to_be_bytes()); }
-            let (ca, lat) = (CompactAnswers::Strs(ans), started.elapsed().as_millis() as u64);
-            self.record_query(domain, qt_u16, "nameserver", ca, Cow::Owned(win), lat, false);
+        let mut fwd = req_b.to_vec();
+        fwd[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+        let srvs = self.match_pol(&cfg.pol, &nd, true).unwrap_or(&cfg.ns);
+        if let Ok(((mut raw, msg), win)) = race_group(
+            self,
+            srvs,
+            |srv| {
+                let (c, f) = (&cfg, &fwd);
+                async move {
+                    let r = wire_one(self, c, &srv, f, Sc::Std).await?;
+                    let m = validate_resp(f, &r)?;
+                    Ok((r, m))
+                }
+            },
+            Some,
+        )
+        .await
+        {
+            let ans = msg
+                .answers()
+                .iter()
+                .filter_map(Record::data)
+                .map(ToString::to_string)
+                .take(4);
+            raw[..2].copy_from_slice(&req.id().to_be_bytes());
+            self.rec_q(
+                dom,
+                qt,
+                "nameserver",
+                Ans::Strs(ans.collect()),
+                win,
+                ms_since(t0),
+                false,
+            );
             return Ok(raw);
         }
-        self.record_err(domain, qt_u16, servers, started);
-        reply_msg(&req, Some(&q), ResponseCode::ServFail, 0, &[])
+        self.rec_err(dom, qt, srvs, t0);
+        rep(ServFail, 0, &[])
     }
-    fn match_policy_in<'a>(
-        &self, list: &'a [PolicyEntry], d: &str, allow_geo: bool,
-    ) -> Option<&'a [DnsServerSpec]> {
-        for p in list {
-            for m in &p.matchers {
-                if let Some(gs) = m.strip_prefix("geosite:") {
-                    if allow_geo && self.geo.match_geosite(gs, d) { return Some(&p.servers); }
-                } else if let Some(rs) = m.strip_prefix("rule-set:") {
-                    if allow_geo && self.rule_sets.read().as_ref().is_some_and(|lk| {
-                        let td = TargetAddr::Domain(d.into(), 0);
-                        let md = Metadata::from_target(Network::Tcp, "DNS", None, td);
-                        lk.matches_rule_set_pre_dns(rs.trim(), &md) == Some(true)
-                    }) { return Some(&p.servers); }
-                } else if !allow_geo && matches!(m.as_str(), "*" | "+.*" | ".*") { continue; }
-                else if wildcard_domain_match(m, d) { return Some(&p.servers); }
+    pub async fn exchange_wire_for_test(&self, url: &str, dom: &str) -> Result<Vec<u8>> {
+        let (c, req) = (self.cfg.read().clone(), build_query(dom, RT::A)?);
+        let srv = Spec::parse(url).ok_or_else(|| anyhow!("invalid test server: {url}"))?;
+        wire_one(self, &c, &srv, &req, Sc::Std).await
+    }
+}
+async fn resolve_scope(r: &DnsResolver, cfg: &Cfg, h: &str, sc: Sc) -> Result<(FOut, u8)> {
+    let (ck, clbl, fk) = match sc {
+        Sc::Std => (h.to_string(), "cache", format!("s:{h}")),
+        Sc::Proxy => {
+            let k = format!("proxy:{h}");
+            (k.clone(), "proxy-server-cache", k)
+        }
+        _ => {
+            let k = format!("direct:{h}");
+            (k.clone(), "direct-cache", k)
+        }
+    };
+    let check = || match r.get_cached(&ck) {
+        Some((ips, rc, ttl)) if sc == Sc::Std || !ips.is_empty() => Ok(Some(FOut {
+            ips,
+            src: "cache",
+            up: clbl.into(),
+            rc,
+            ttl,
+        })),
+        Some((_, NXDomain, _)) => bail!("cached NXDomain for {ck}"),
+        _ => Ok(None),
+    };
+    if let Some(o) = check()? {
+        return Ok((o, 1));
+    }
+    for _ in 0..2 {
+        let mut g = match {
+            let mut m = r.inflight.lock();
+            if let Some(rx) = m.get(&fk) {
+                Err(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                m.insert(fk.clone(), rx);
+                Ok(Fg(&r.inflight, fk.clone(), Some(tx)))
             }
-        }
-        None
-    }
-    fn should_use_fallback(&self, cfg: &DnsMutableConfig, domain: &str, ips: &[IpAddr]) -> bool {
-        cfg.fallback_domains.iter().any(|p| wildcard_domain_match(p, domain)) || ips.iter().any(|&ip| {
-            cfg.fallback_cidrs.iter().any(|c| c.contains(&ip))
-                || (cfg.fallback_geoip && !self.geo.match_geoip(&cfg.fallback_geoip_code, ip))
-        })
-    }
-    fn lookup_cache_raw(&self, key: &str) -> Option<(Vec<IpAddr>, ResponseCode, u32, bool)> {
-        let (mut cache, now) = (self.cache.lock(), Instant::now());
-        let e = cache.get(key)?;
-        if e.expires_at > now {
-            let rem = e.expires_at.saturating_duration_since(now).as_secs().clamp(1, 3600) as u32;
-            return Some((e.ips.clone(), e.rcode, rem, false));
-        }
-        if e.stale_until > now { return Some((e.ips.clone(), e.rcode, 0, true)); }
-        cache.pop(key); None
-    }
-    fn get_cached_entry(&self, key: &str) -> Option<(Vec<IpAddr>, ResponseCode, u32)> {
-        self.lookup_cache_raw(key).filter(|x| !x.3).map(|(i, r, t, _)| (i, r, t))
-    }
-    fn put_cached_with_ttl(&self, key: String, ips: Vec<IpAddr>, rcode: ResponseCode, ttl_secs: Option<u32>) {
-        if ttl_secs == Some(0) { return; }
-        let secs = if ips.is_empty() {
-            if rcode != ResponseCode::NXDomain { return; }
-            ttl_secs.map_or(10, |t| (t as u64).clamp(1, 30))
-        } else { ttl_secs.map_or(120, |t| (t as u64).clamp(1, 3600)) };
-        let expires_at = Instant::now() + Duration::from_secs(secs);
-        let stale_until = if !ips.is_empty() && rcode == ResponseCode::NoError && secs >= 30 {
-            expires_at + Duration::from_secs(300)
-        } else { expires_at };
-        self.cache.lock().put(key, CacheEntry { ips, rcode, expires_at, stale_until });
-    }
-    async fn race_server_group<T, F, Fut, A>(
-        &self, servers: &[DnsServerSpec], make_query: F, mut on_ok: A,
-    ) -> Result<(T, String)>
-    where F: Fn(DnsServerSpec) -> Fut, Fut: Future<Output = Result<T>>, A: FnMut(T) -> RaceAccept<T> {
-        let ord = self.order_servers(servers);
-        if ord.is_empty() { bail!("no dns servers configured"); }
-        let (mut infl, mut pend) = (FuturesUnordered::new(), Vec::with_capacity(DNS_RACE_MAX_IN_FLIGHT));
-        let (mut next_idx, mut last_err) = (0usize, anyhow!("no dns servers succeeded"));
-        let stagger = tokio::time::sleep(DNS_RACE_STAGGER); tokio::pin!(stagger);
-        async fn timed<T, F: Future<Output = Result<T>>>(idx: usize, f: F) -> (usize, Instant, Result<T>) {
-            let t = Instant::now(); (idx, t, f.await)
-        }
-        macro_rules! launch { ($reset:expr) => {{
-            let idx = next_idx; next_idx += 1; pend.push(idx);
-            infl.push(timed(idx, make_query(ord[idx].clone())));
-            if $reset { stagger.as_mut().reset(tokio::time::Instant::now() + DNS_RACE_STAGGER); }
-        }}; }
-        launch!(false);
-        loop {
-            let can_launch = next_idx < ord.len() && infl.len() < DNS_RACE_MAX_IN_FLIGHT;
-            tokio::select! {
-                done = infl.next() => {
-                    let Some((idx, started, res)) = done else { break; };
-                    pend.retain(|&p| p != idx);
-                    match res {
-                        Ok(val) => {
-                            let ms = started.elapsed().as_millis().clamp(1, 10_000) as u32;
-                            self.record_upstream_success(&ord[idx].raw, ms);
-                            if let RaceAccept::Win(w) = on_ok(val) { return Ok((w, ord[idx].raw.clone())); }
-                            if infl.is_empty() && next_idx < ord.len() { launch!(true); }
-                        }
-                        Err(e) => {
-                            self.record_upstream_failure(&ord[idx].raw); last_err = e;
-                            if next_idx < ord.len() { launch!(true); }
-                        }
-                    }
+        } {
+            Ok(g) => g,
+            Err(mut rx) => {
+                if let Some(v) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    return v.map(|o| (o, 2)).map_err(|m| anyhow!(m));
                 }
-                _ = &mut stagger, if can_launch => {
-                    for &s in &pend { self.note_upstream_slow(&ord[s].raw); }
-                    launch!(true);
-                }
+                continue;
             }
-        }
-        Err(last_err)
-    }
-    async fn exchange_wire_group(
-        &self, cfg: &DnsMutableConfig, servers: &[DnsServerSpec], wire_req: &[u8], is_bootstrap: bool,
-    ) -> Option<(Vec<u8>, Message, String)> {
-        let ((raw, parsed), win) = self.race_server_group(servers, |srv| async move {
-            let raw = self.exchange_wire_single(cfg, &srv, wire_req, is_bootstrap).await?;
-            let parsed = validate_dns_response_bytes(wire_req, &raw)?;
-            Ok((raw, parsed))
-        }, RaceAccept::Win).await.ok()?;
-        Some((raw, parsed, win))
-    }
-    async fn query_server_group(
-        &self, cfg: &DnsMutableConfig, host: &str, servers: &[DnsServerSpec], is_bootstrap: bool,
-    ) -> Result<(Vec<IpAddr>, ResponseCode, Option<u32>)> {
-        if servers.is_empty() {
-            return system_lookup(host, cfg.ipv6).await.map(|ips| (ips, ResponseCode::NoError, Some(60)));
-        }
-        let mut empty: Option<(ResponseCode, Option<u32>)> = None;
-        let res = self.race_server_group(
-            servers, |srv| async move { self.query_single_server(cfg, host, &srv, is_bootstrap).await },
-            |(ips, rc, ttl)| if !ips.is_empty() { RaceAccept::Win((ips, rc, ttl)) } else {
-                if empty.is_none() || rc == ResponseCode::NXDomain { empty = Some((rc, ttl)); }
-                RaceAccept::Continue
-            },
-        ).await;
-        res.map(|(w, _)| w).or_else(|e| empty.map_or(Err(e), |(rc, t)| Ok((Vec::new(), rc, t))))
-    }
-    async fn query_type_with_cname(
-        &self, cfg: &DnsMutableConfig, host: &str, rtype: RecordType, srv: &DnsServerSpec, is_bootstrap: bool,
-    ) -> Result<(Vec<IpAddr>, ResponseCode, Option<u32>)> {
-        let mut cur = norm_domain(host);
-        let (mut visited, mut ttl) = (vec![cur.clone()], None);
-        for _ in 0..=4 {
-            let req = build_dns_query(&cur, rtype)?;
-            let raw = self.exchange_wire_single(cfg, srv, &req, is_bootstrap).await?;
-            let msg = validate_dns_response_bytes(&req, &raw)?;
-            let (rc, mut ips) = (msg.response_code(), Vec::new());
-            ttl = merge_min_ttl(ttl, extract_ips_and_min_ttl(&msg, Some(rtype), &mut ips));
-            if !ips.is_empty() { return Ok((ips, ResponseCode::NoError, ttl)); }
-            if rc == ResponseCode::NoError {
-                if let Some((tgt, cttl)) = extract_terminal_cname(&msg, &cur) {
-                    ttl = merge_min_ttl(ttl, cttl);
-                    if !visited.iter().any(|v| v == &tgt) { visited.push(tgt.clone()); cur = tgt; continue; }
-                }
-            }
-            if matches!(rc, ResponseCode::NoError | ResponseCode::NXDomain) { return Ok((vec![], rc, ttl)); }
-            bail!("dns server {} returned response code {rc}", srv.raw);
-        }
-        Ok((Vec::new(), ResponseCode::NoError, ttl))
-    }
-    async fn query_single_server(
-        &self, cfg: &DnsMutableConfig, host: &str, srv: &DnsServerSpec, is_bootstrap: bool,
-    ) -> Result<(Vec<IpAddr>, ResponseCode, Option<u32>)> {
-        if matches!(srv.kind, UpstreamKind::System) {
-            return system_lookup(host, cfg.ipv6).await.map(|ips| (ips, ResponseCode::NoError, Some(60)));
-        }
-        if !cfg.ipv6 { return self.query_type_with_cname(cfg, host, RecordType::A, srv, is_bootstrap).await; }
-        let (ra, r6) = tokio::join!(
-            self.query_type_with_cname(cfg, host, RecordType::A, srv, is_bootstrap),
-            self.query_type_with_cname(cfg, host, RecordType::AAAA, srv, is_bootstrap),
+        };
+        let res = match check() {
+            Ok(Some(o)) => Ok((o, 1)),
+            Err(e) => Err(e),
+            Ok(None) => compute_scope(r, cfg, h, &ck, sc).await.map(|o| (o, 0)),
+        };
+        g.done(
+            res.as_ref()
+                .map(|x| x.0.clone())
+                .map_err(|e| format!("{e:#}")),
         );
-        let (mut out, mut ok, mut rc, mut ttl, mut err) = (vec![], false, ResponseCode::ServFail, None, None);
-        for r in [ra, r6] {
-            match r {
-                Ok((ips, c, t)) => {
-                    ok = true; if rc != ResponseCode::NoError { rc = c; }
-                    if !ips.is_empty() { ttl = merge_min_ttl(ttl, t); }
-                    for ip in ips { if !out.contains(&ip) { out.push(ip); } }
+        return res;
+    }
+    bail!("DNS lookup interrupted for {ck}")
+}
+async fn compute_scope(r: &DnsResolver, c: &Cfg, h: &str, ck: &str, sc: Sc) -> Result<FOut> {
+    let qh = host_chain(c, h).0;
+    let done = |ips: Vec<IpAddr>, rc, ttl, via: CnameVia, ds, ss: &[Spec]| {
+        let (src, up) = via.unwrap_or_else(|| (ds, srv_lbl(ss)));
+        let e = ips.is_empty();
+        if !e {
+            r.put_cached(ck.into(), ips.clone(), rc, ttl);
+        } else if rc == NXDomain {
+            r.put_cached(ck.into(), vec![], rc, Some(10));
+        }
+        Ok(FOut {
+            ips,
+            src,
+            up,
+            rc,
+            ttl: ttl.unwrap_or(if e { 10 } else { 60 }),
+        })
+    };
+    if sc != Sc::Std {
+        let (srvs, src) = r.pick_scoped(c, h, &qh, sc);
+        return match query_group(r, c, &qh, &srvs, sc).await {
+            Ok((v, _, t, via)) if !v.is_empty() => done(v, NoError, t, via, src, &srvs),
+            _ => done(
+                system_lookup(&qh, c.ipv6).await?,
+                NoError,
+                Some(120),
+                None,
+                "system",
+                &[],
+            ),
+        };
+    }
+    if let Some(pol) = r.pol_alias(&c.pol, h, &qh, true) {
+        if let Ok((ips, rc, ttl, via)) = query_group(r, c, &qh, pol, sc).await {
+            if !ips.is_empty() || auth_rc(rc) {
+                return done(ips, rc, ttl, via, "policy", pol);
+            }
+        }
+    }
+    let prim = query_group(r, c, &qh, &c.ns, sc).await.ok();
+    let need_fb = !c.fb.is_empty()
+        && match &prim {
+            Some((ips, _, _, None)) if !ips.is_empty() => {
+                c.fb_doms.iter().any(|p| wildcard_domain_match(p, &qh))
+                    || ips.iter().any(|&ip| {
+                        c.fb_cidrs.iter().any(|x| x.contains(&ip))
+                            || (c.fb_geoip && !r.geo.match_geoip(&c.fb_code, ip))
+                    })
+            }
+            Some((ips, _, _, Some(_))) if !ips.is_empty() => false,
+            _ => true,
+        };
+    if need_fb {
+        if let Ok((fb, frc, ft, fv)) = query_group(r, c, &qh, &c.fb, sc).await {
+            if !fb.is_empty() || (prim.as_ref().is_none_or(|x| x.0.is_empty()) && auth_rc(frc)) {
+                return done(fb, frc, ft, fv, "fallback", &c.fb);
+            }
+        }
+    }
+    if let Some((ips, rc, ttl, via)) = prim.filter(|(i, r, _, _)| !i.is_empty() || auth_rc(*r)) {
+        let t = if !ips.is_empty() || c.fb.is_empty() {
+            ttl
+        } else {
+            Some(10)
+        };
+        return done(ips, rc, t, via, "nameserver", &c.ns);
+    }
+    done(
+        system_lookup(&qh, c.ipv6).await?,
+        NoError,
+        Some(60),
+        None,
+        "system",
+        &[],
+    )
+}
+async fn resolve_pub(r: &DnsResolver, dom: &str, hl: &str, sc: Sc) -> Result<Vec<IpAddr>> {
+    if let Ok(ip) = strip_b(dom).parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    if let Some(ips) = r.lookup_hosts(dom) {
+        r.rec_ips(dom, 0, "hosts", &ips, "hosts", 0, false);
+        return Ok(ips);
+    }
+    if sc == Sc::Proxy {
+        if let Some((ips, _, _, true)) = r
+            .cache_raw(&format!("proxy:{hl}"))
+            .filter(|x| !x.0.is_empty())
+        {
+            r.rec_ips(dom, 0, "cache", &ips, "proxy-server-stale", 0, true);
+            if let (Some(me), Ok(rt)) = (r.self_weak.read().upgrade(), Handle::try_current()) {
+                let (cfg, h) = (r.cfg.read().clone(), hl.to_string());
+                rt.spawn(async move {
+                    let _ = resolve_scope(&me, &cfg, &h, Sc::Proxy).await;
+                });
+            }
+            return Ok(ips);
+        }
+    }
+    let (cfg, t0) = (r.cfg.read().clone(), Instant::now());
+    match resolve_scope(r, &cfg, hl, sc).await {
+        Ok((o, hit)) => {
+            let up: Cow<'static, str> = match (hit, sc) {
+                (2, Sc::Proxy) => "proxy-server-coalesced".into(),
+                (2, Sc::Dir) => "direct-coalesced".into(),
+                _ => o.up.into(),
+            };
+            let (s, l) = if hit == 0 {
+                (o.src, ms_since(t0))
+            } else {
+                ("cache", 0)
+            };
+            r.rec_ips(dom, 0, s, &o.ips, up, l, hit != 0);
+            if sc == Sc::Std && o.ips.is_empty() {
+                bail!("no IP answers for {dom} ({})", o.rc);
+            }
+            Ok(o.ips)
+        }
+        Err(e) => {
+            let srvs = if sc == Sc::Std {
+                cfg.ns.clone()
+            } else {
+                let qh = host_chain(&cfg, hl).0;
+                r.pick_scoped(&cfg, hl, &qh, sc).0
+            };
+            r.rec_err(dom, 0, &srvs, t0);
+            Err(e)
+        }
+    }
+}
+async fn race_group<
+    T,
+    F: Fn(Spec) -> Fut,
+    Fut: Future<Output = Result<T>>,
+    A: FnMut(T) -> Option<T>,
+>(
+    r: &DnsResolver,
+    srvs: &[Spec],
+    mk: F,
+    mut on_ok: A,
+) -> Result<(T, String)> {
+    async fn run_one<T, Fut: Future<Output = Result<T>>>(
+        i: usize,
+        t: Instant,
+        f: Fut,
+    ) -> (usize, Instant, Result<T>) {
+        (i, t, f.await)
+    }
+    let ord = r.order_srvs(srvs);
+    if ord.is_empty() {
+        bail!("no dns servers");
+    }
+    let (mut infl, mut pend, mut next) = (FuturesUnordered::new(), Vec::with_capacity(RACE_MAX), 0);
+    let (mut err, stag) = (
+        anyhow!("all dns servers failed"),
+        tokio::time::sleep(RACE_STAG),
+    );
+    tokio::pin!(stag);
+    macro_rules! go {
+        ($rst:expr) => {{
+            let (i, t, f) = (next, Instant::now(), mk(ord[next].clone()));
+            next += 1;
+            pend.push(i);
+            infl.push(run_one(i, t, f));
+            if $rst {
+                stag.as_mut().reset(tokio::time::Instant::now() + RACE_STAG);
+            }
+        }};
+    }
+    go!(false);
+    loop {
+        tokio::select! { done = infl.next() => {
+        let Some((i, t, res)) = done else { break }; pend.retain(|&p| p != i); match res {
+            Ok(v) => { r.note_health(&ord[i].raw, Some(ms_since(t) as u32), false);
+                if let Some(w) = on_ok(v) { return Ok((w, ord[i].raw.clone())); }
+                if infl.is_empty() && next < ord.len() { go!(true); } }
+            Err(e) => { r.note_health(&ord[i].raw, None, true); err = e;
+                if next < ord.len() { go!(true); } } } }
+        _ = &mut stag, if next < ord.len() && infl.len() < RACE_MAX => {
+            for &s in &pend { r.note_health(&ord[s].raw, None, false); } go!(true); } }
+    }
+    Err(err)
+}
+async fn query_group(r: &DnsResolver, c: &Cfg, h: &str, srvs: &[Spec], sc: Sc) -> Result<QOut> {
+    if srvs.is_empty() {
+        return system_lookup(h, c.ipv6)
+            .await
+            .map(|v| (v, NoError, Some(60), None));
+    }
+    let mut empty: Option<(RC, Option<u32>, CnameVia)> = None;
+    race_group(
+        r,
+        srvs,
+        |srv| async move { query_one(r, c, h, &srv, sc).await },
+        |(ips, rc, ttl, via)| {
+            if !ips.is_empty() {
+                Some((ips, rc, ttl, via))
+            } else {
+                if empty.is_none() || rc == NXDomain {
+                    empty = Some((rc, ttl, via));
                 }
-                Err(e) => if err.is_none() { err = Some(e); },
+                None
+            }
+        },
+    )
+    .await
+    .map(|(w, _)| w)
+    .or_else(|e| empty.map_or(Err(e), |(rc, t, v)| Ok((vec![], rc, t, v))))
+}
+async fn query_cname(
+    r: &DnsResolver,
+    c: &Cfg,
+    h: &str,
+    rt: RT,
+    srv: &Spec,
+    sc: Sc,
+) -> Result<QOut> {
+    let (mut cur, mut ttl, mut grp, mut via) = (norm_dom(h), None, vec![srv.clone()], None);
+    let (mut vis, keep) = (vec![cur.clone()], |ip: &IpAddr| {
+        matches!((rt, ip), (RT::A, V4(_)) | (RT::AAAA, V6(_)))
+    });
+    for _ in 0..=5 {
+        let (req, mut hop, mut err) = (build_query(&cur, rt)?, None, None);
+        for s in &grp {
+            if let UK::System = s.kind {
+                if let Ok(v) = system_lookup(&cur, c.ipv6).await {
+                    return Ok((v.into_iter().filter(keep).collect(), NoError, Some(60), via));
+                }
+                continue;
+            }
+            match wire_one(r, c, s, &req, sc)
+                .await
+                .and_then(|b| validate_resp(&req, &b))
+            {
+                Ok(m) => {
+                    let ok = auth_rc(m.response_code()) || !m.answers().is_empty();
+                    hop = Some((m, s.raw.clone()));
+                    if ok {
+                        break;
+                    }
+                }
+                Err(e) => err = Some(e),
             }
         }
-        if !out.is_empty() { Ok((out, ResponseCode::NoError, ttl)) }
-        else if ok { Ok((Vec::new(), rc, ttl)) }
-        else { Err(err.unwrap_or_else(|| anyhow!("dns server {} returned no valid response", srv.raw))) }
-    }
-    async fn exchange_stream_kind<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Result<S>>>(
-        &self, srv: &DnsServerSpec, req: &[u8], doh_key: String, dial: F,
-    ) -> Result<Vec<u8>> {
-        use UpstreamKind as UK;
-        match &srv.kind {
-            UK::Udp(..) | UK::Tcp(..) => exchange_framed_stream(dial().await?, req, "TCP DNS").await,
-            UK::Tls { sni, .. } => exchange_dot(dial().await?, sni, req, self.tls_config.clone()).await,
-            UK::Doh { host: h, port: p, path, .. } => {
-                self.exchange_doh_pooled(doh_key, h, *p, path, req, dial).await
+        let Some((msg, act)) = hop else {
+            return Err(err.unwrap_or_else(|| anyhow!("dns fail")));
+        };
+        let (rc, mut ips) = (msg.response_code(), Vec::new());
+        ttl = min_ttl(ttl, extract_ips(&msg, Some(rt), &mut ips));
+        if let Some((tgt, ct)) = extract_cname(&msg, &cur).filter(|(t, _)| !vis.contains(t)) {
+            let (al, hips) = host_chain(c, &tgt);
+            if let Some(hi) = hips {
+                return Ok((
+                    hi.iter().copied().filter(keep).collect(),
+                    NoError,
+                    min_ttl(ttl, ct),
+                    Some(("hosts", "hosts".into())),
+                ));
             }
-            UK::System => bail!("system resolver cannot exchange raw wire packet"),
+            let rf = |g| match sc {
+                Sc::Boot(_) => None,
+                Sc::Dir if !c.direct_follow => None,
+                Sc::Proxy => r.proxy_pol(c, &tgt, &al),
+                _ => r
+                    .pol_alias(&c.pol, &tgt, &al, g)
+                    .map(|v| ("policy", v.to_vec())),
+            };
+            let rd = rf(false)
+                .or_else(|| ips.is_empty().then(|| rf(true)).flatten())
+                .filter(|(_, srvs)| !srvs.iter().any(|s| s.raw == act));
+            if rd.is_some() || (ips.is_empty() && (al != tgt || rc == NoError)) {
+                ttl = min_ttl(ttl, ct);
+                vis.push(tgt);
+                if !vis.contains(&al) {
+                    vis.push(al.clone());
+                }
+                if let Some((ps, s)) = rd {
+                    via = Some((ps, srv_lbl(&s)));
+                    grp = r.order_srvs(&s);
+                }
+                cur = al;
+                continue;
+            }
         }
+        if !ips.is_empty() {
+            return Ok((ips, NoError, ttl, via));
+        }
+        if auth_rc(rc) {
+            return Ok((vec![], rc, ttl, via));
+        }
+        bail!("dns {act} rcode {rc}");
     }
-    async fn exchange_wire_direct_ip(&self, srv: &DnsServerSpec, ip: IpAddr, req: &[u8]) -> Result<Vec<u8>> {
-        let Some((_, h, p)) = srv.upstream_endpoint() else { bail!("system resolver has no wire endpoint"); };
-        let sa = SocketAddr::new(ip, p);
-        if matches!(srv.kind, UpstreamKind::Udp(..)) { return exchange_udp(sa, req).await; }
-        self.exchange_stream_kind(srv, req, format!("direct|{sa}|{h}"),
-            || dial_physical_tcp(sa, Duration::from_millis(2500))).await
+    Ok((vec![], NoError, ttl, via))
+}
+async fn query_one(r: &DnsResolver, c: &Cfg, host: &str, srv: &Spec, sc: Sc) -> Result<QOut> {
+    if matches!(srv.kind, UK::System) {
+        return system_lookup(host, c.ipv6)
+            .await
+            .map(|v| (v, NoError, Some(60), None));
     }
-    async fn resolve_bootstrap_host(&self, cfg: &DnsMutableConfig, host: &str) -> Result<IpAddr> {
-        let clean = strip_brackets(host);
-        if let Ok(ip) = clean.parse::<IpAddr>() { return Ok(ip); }
-        if let Some(ip) = self.lookup_hosts(clean).and_then(|v| v.first().copied()) { return Ok(ip); }
-        let key = format!("bootstrap:{}", clean.to_ascii_lowercase());
-        if let Some(ip) = self.get_cached_entry(&key).and_then(|c| c.0.first().copied()) { return Ok(ip); }
-        let req_a = build_dns_query(clean, RecordType::A)?;
-        let req_6 = if cfg.ipv6 { Some(build_dns_query(clean, RecordType::AAAA)?) } else { None };
-        for srv in &cfg.default_nameservers {
-            let Some(sip) = srv.upstream_endpoint().and_then(|(_, h, _)| strip_brackets(h).parse().ok())
-            else { continue; };
-            let (mut ips, mut min_ttl) = (Vec::new(), None);
-            for req in [Some(req_a.as_slice()), req_6.as_deref()].into_iter().flatten() {
-                if let Ok(raw) = self.exchange_wire_direct_ip(srv, sip, req).await {
-                    if let Ok(msg) = validate_dns_response_bytes(req, &raw) {
-                        min_ttl = merge_min_ttl(min_ttl, extract_ips_and_min_ttl(&msg, None, &mut ips));
+    if !c.ipv6 {
+        return query_cname(r, c, host, RT::A, srv, sc).await;
+    }
+    let (ra, r6) = tokio::join!(
+        query_cname(r, c, host, RT::A, srv, sc),
+        query_cname(r, c, host, RT::AAAA, srv, sc)
+    );
+    let (mut vs, mut ok, mut rc, mut ttl, mut v, mut e) =
+        (vec![], false, ServFail, None, None, None);
+    for res in [ra, r6] {
+        match res {
+            Err(er) => {
+                if e.is_none() {
+                    e = Some(er);
+                }
+            }
+            Ok((ips, c, t, vi)) => {
+                ok = true;
+                if rc != NoError {
+                    rc = c;
+                }
+                if !ips.is_empty() {
+                    ttl = min_ttl(ttl, t);
+                    v = vi.or(v);
+                } else {
+                    v = v.or(vi);
+                }
+                for ip in ips {
+                    if !vs.contains(&ip) {
+                        vs.push(ip);
                     }
                 }
             }
+        }
+    }
+    if !vs.is_empty() {
+        Ok((vs, NoError, ttl, v))
+    } else if ok {
+        Ok((vec![], rc, ttl, v))
+    } else {
+        Err(e.unwrap_or_else(|| anyhow!("dns {} failed", srv.raw)))
+    }
+}
+async fn tls_conn<S: DnsStream>(
+    cfg: &Arc<rustls::ClientConfig>,
+    sni: &str,
+    s: S,
+) -> Result<tokio_rustls::client::TlsStream<S>> {
+    let sn = ServerName::try_from(sni.to_string()).map_err(|_| anyhow!("bad TLS host: {sni}"))?;
+    timed(
+        3000,
+        "DNS TLS",
+        TlsConnector::from(cfg.clone()).connect(sn, s),
+    )
+    .await
+}
+async fn stream_one<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Result<S>>>(
+    r: &DnsResolver,
+    srv: &Spec,
+    req: &[u8],
+    key: String,
+    tr: Option<Vec<u8>>,
+    dial: F,
+) -> Result<Vec<u8>> {
+    let res = match &srv.kind {
+        UK::Doh {
+            host, port, path, ..
+        } => doh_pooled(r, key, host, *port, path, req, dial).await,
+        UK::Tls { sni, .. } => {
+            framed(tls_conn(&r.tls_cfg, sni, dial().await?).await?, req, "DoT").await
+        }
+        _ => framed(dial().await?, req, "TCP DNS").await,
+    };
+    match (res, tr) {
+        (Ok(v), _) | (Err(_), Some(v)) => Ok(v),
+        (Err(e), None) => Err(e),
+    }
+}
+async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -> Result<IpAddr> {
+    let clean = strip_b(host);
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    if depth > 2 {
+        bail!("DNS bootstrap depth exceeded for {host}");
+    }
+    let norm = norm_dom(clean);
+    let (qh, hips) = host_chain(c, &norm);
+    if let Some(ip) = hips
+        .and_then(|v| v.first().copied())
+        .or_else(|| strip_b(&qh).parse().ok())
+    {
+        return Ok(ip);
+    }
+    let key = format!("bootstrap:{qh}");
+    if let Some(ip) = r.get_cached(&key).and_then(|x| x.0.first().copied()) {
+        return Ok(ip);
+    }
+    let mut cands = vec![];
+    let mut add = |l: &[Spec], d: bool| {
+        for s in l {
+            if !matches!(s.kind, UK::System)
+                && (!d || is_dir(s))
+                && !srv_eq(s, &norm, &qh)
+                && !cands.iter().any(|x: &Spec| x.raw == s.raw)
+            {
+                cands.push(s.clone());
+            }
+        }
+    };
+    if depth < 2 {
+        if let Some(p) = r.pol_alias(&c.proxy_pol, &norm, &qh, false) {
+            add(p, false);
+        }
+        if let Some(p) = r.pol_alias(&c.pol, &norm, &qh, false) {
+            add(p, true);
+        }
+    }
+    add(&c.def_ns, false);
+    for srv in &cands {
+        if let Ok((ips, _, ttl, _)) = Box::pin(query_one(r, c, &qh, srv, Sc::Boot(depth))).await {
             if let Some(&first) = ips.first() {
-                self.put_cached_with_ttl(key, ips, ResponseCode::NoError, min_ttl.or(Some(300)));
+                r.put_cached(key, ips, NoError, ttl.or(Some(300)));
                 return Ok(first);
             }
         }
-        let ips = system_lookup(clean, cfg.ipv6).await?;
-        let first = *ips.first().ok_or_else(|| anyhow!("failed to bootstrap DNS host {clean}"))?;
-        self.put_cached_with_ttl(key, ips, ResponseCode::NoError, Some(120)); Ok(first)
     }
-    async fn exchange_doh_pooled<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Result<S>>>(
-        &self, pool_key: String, host: &str, port: u16, path: &str, wire_req: &[u8], dial: F,
-    ) -> Result<Vec<u8>> {
-        let host_hdr = format_doh_host_header(host, port);
-        if let Some(mut sender) = self.take_pooled_doh_h2(&pool_key) {
-            match send_doh_h2_request(&mut sender, &host_hdr, path, wire_req).await {
-                Ok(resp) => return Ok(resp), Err(_) => { self.doh_h2_pool.lock().remove(&pool_key); }
+    let ips = system_lookup(&qh, c.ipv6).await?;
+    let f = *ips.first().ok_or_else(|| anyhow!("empty"))?;
+    r.put_cached(key, ips, NoError, Some(120));
+    Ok(f)
+}
+async fn doh_pooled<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Result<S>>>(
+    r: &DnsResolver,
+    key: String,
+    h: &str,
+    p: u16,
+    path: &str,
+    req: &[u8],
+    dial: F,
+) -> Result<Vec<u8>> {
+    let (bare, gen, now) = (strip_b(h), current_egress_generation(), Instant::now());
+    let fresh = |e: &PooledDoh, n| !e.s.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
+    let hh = match (bare.contains(':'), p == 443) {
+        (true, true) => format!("[{bare}]"),
+        (true, false) => format!("[{bare}]:{p}"),
+        (false, true) => bare.into(),
+        (false, false) => format!("{bare}:{p}"),
+    };
+    let pooled = r.doh_pool.lock().get_mut(&key).and_then(|e| {
+        fresh(e, now).then(|| {
+            e.idle = now + DOH_IDLE;
+            e.s.clone()
+        })
+    });
+    if let Some(mut s) = pooled {
+        if let Ok(v) = doh_h2(&mut s, &hh, path, req).await {
+            return Ok(v);
+        }
+        r.doh_pool.lock().remove(&key);
+    }
+    let tls = tls_conn(&r.doh_tls, bare, dial().await?).await?;
+    let (h2, io) = (
+        tls.get_ref().1.alpn_protocol() == Some(b"h2"),
+        TokioIo::new(tls),
+    );
+    if !h2 {
+        let (mut s, c) = timed(3000, "DoH H1", http1::handshake(io)).await?;
+        tokio::spawn(async move {
+            let _ = c.await;
+        });
+        let q = doh_req(path, Some(&hh), req)?;
+        return doh_resp(timed(3000, "DoH H1", s.send_request(q)).await?, req).await;
+    }
+    let (mut s, c) = timed(3000, "DoH H2", http2::handshake(TokioExecutor::new(), io)).await?;
+    tokio::spawn(async move {
+        let _ = c.await;
+    });
+    let resp = doh_h2(&mut s, &hh, path, req).await?;
+    if !s.is_closed() && gen == current_egress_generation() {
+        let (n, mut p) = (Instant::now(), r.doh_pool.lock());
+        p.retain(|_, e| fresh(e, n));
+        if p.len() >= DOH_MAX && !p.contains_key(&key) {
+            if let Some(k) = p.iter().min_by_key(|x| x.1.idle).map(|x| x.0.clone()) {
+                p.remove(&k);
             }
         }
-        let (tls, gen) = (self.doh_tls_config.clone(), current_egress_generation());
-        let (resp, h2) = exchange_doh_stream_pooled(dial().await?, port, host, path, wire_req, tls).await?;
-        if let Some(s) = h2 { self.put_pooled_doh_h2(pool_key, s, gen); }
-        Ok(resp)
-    }
-    pub async fn exchange_wire_for_test(&self, server_url: &str, domain: &str) -> Result<Vec<u8>> {
-        let cfg = self.cfg.read().clone();
-        let srv = DnsServerSpec::parse(server_url).ok_or_else(|| anyhow!("invalid test server: {server_url}"))?;
-        let req = build_dns_query(domain, RecordType::A)?;
-        self.exchange_wire_single(&cfg, &srv, &req, false).await
-    }
-    async fn exchange_wire_single(
-        &self, cfg: &DnsMutableConfig, srv: &DnsServerSpec, wire_req: &[u8], is_bootstrap: bool,
-    ) -> Result<Vec<u8>> {
-        if !(is_bootstrap || in_dns_detour()) {
-            let detour = match srv.detour.as_deref() {
-                Some(d) if d.eq_ignore_ascii_case("DIRECT") => None, Some(d) => Some(d.to_string()),
-                None if cfg.respect_rules => srv.upstream_endpoint().and_then(|(net, h, p)| {
-                    self.detour_dialer().and_then(|d| d.resolve_dns_detour(net, h, p))
-                }),
-                None => None,
-            };
-            if let (Some(name), Some(dialer)) = (detour, self.detour_dialer()) {
-                return self.exchange_wire_via_detour(&*dialer, &name, srv, wire_req).await;
-            }
-        }
-        let Some((_, h, _)) = srv.upstream_endpoint() else { bail!("system resolver has no wire endpoint"); };
-        let ip = self.resolve_bootstrap_host(cfg, h).await?;
-        self.exchange_wire_direct_ip(srv, ip, wire_req).await
-    }
-    async fn exchange_wire_via_detour(
-        &self, dialer: &dyn DnsDetourDialer, detour: &str, srv: &DnsServerSpec, wire_req: &[u8],
-    ) -> Result<Vec<u8>> {
-        IN_DNS_DETOUR.scope(true, async move {
-            let Some((_, h, p)) = srv.upstream_endpoint() else { bail!("system resolver has no detour"); };
-            if matches!(srv.kind, UpstreamKind::Udp(..)) {
-                let uf = dialer.dial_dns_udp(detour, h, p);
-                if let Ok(relay) = timed(3000, "detoured UDP dial", uf).await {
-                    let tgt = strip_brackets(h).parse::<IpAddr>().map_or_else(
-                        |_| TargetAddr::Domain(h.into(), p), |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
-                    );
-                    let mut buf = vec![0u8; 4096];
-                    relay.send_to(wire_req, &tgt).await?;
-                    if recv_dns_until(UdpRecvSrc::Detour(&*relay), wire_req, &mut buf, 3000).await? { return Ok(buf); }
-                    bail!("detoured UDP DNS timeout via '{detour}'");
-                }
-            }
-            self.exchange_stream_kind(srv, wire_req, format!("detour:{detour}|{h}:{p}"),
-                || timed(3000, "detoured DNS dial", dialer.dial_dns_tcp(detour, h, p))).await
-        }).await
-    }
-}
-
-async fn timed<T, E: Into<anyhow::Error>>(
-    ms: u64, lbl: &str, f: impl Future<Output = std::result::Result<T, E>>,
-) -> Result<T> {
-    timeout(Duration::from_millis(ms), f).await.map_err(|_| anyhow!("{lbl} timeout"))?.map_err(Into::into)
-}
-fn format_qtype(qt: u16) -> String {
-    match qt {
-        0 => "HOST".into(), 1 => "A".into(), 28 => "AAAA".into(),
-        64 => "SVCB".into(), 65 => "HTTPS".into(), o => RecordType::from(o).to_string(),
-    }
-}
-#[inline] fn fast_rcode_u8(rc: ResponseCode) -> Option<u8> {
-    match rc { ResponseCode::NoError => Some(0), ResponseCode::NXDomain => Some(3), _ => None }
-}
-fn parse_wire_q1<'b>(wire_req: &[u8], nb: &'b mut [u8; 256]) -> Option<(usize, u16, u16, &'b str)> {
-    if wire_req.len() < 17 { return None; }
-    let be = |o: usize| u16::from_be_bytes([wire_req[o], wire_req[o + 1]]);
-    let flags = be(2);
-    if (flags & 0xF800) != 0 || be(4) != 1 || be(6) != 0 || be(8) != 0 || be(10) > 1 { return None; }
-    let (mut nlen, mut pos) = (0usize, 12usize);
-    loop {
-        let len = *wire_req.get(pos)? as usize; pos += 1;
-        if len == 0 { break; }
-        if (len & 0xC0) != 0 || len > 63 || pos + len > wire_req.len() { return None; }
-        if nlen > 0 { if nlen >= 253 { return None; } nb[nlen] = b'.'; nlen += 1; }
-        if nlen + len > 253 { return None; }
-        for &b in &wire_req[pos..pos + len] {
-            if b == b'.' { return None; } nb[nlen] = b.to_ascii_lowercase(); nlen += 1;
-        }
-        pos += len;
-    }
-    if nlen == 0 || pos + 4 > wire_req.len() { return None; }
-    let (qt, qc) = (be(pos), be(pos + 2));
-    if qc != 1 || !matches!(qt, 1 | 28 | 64 | 65) { return None; }
-    Some((pos + 4, flags & 0x0100, qt, std::str::from_utf8(&nb[..nlen]).ok()?))
-}
-fn reply_msg(req: &Message, q: Option<&Query>, rc: ResponseCode, ttl: u32, ips: &[IpAddr]) -> Result<Vec<u8>> {
-    let mut resp = Message::new();
-    resp.set_id(req.id()).set_message_type(MessageType::Response).set_op_code(OpCode::Query)
-        .set_recursion_desired(req.recursion_desired()).set_recursion_available(true)
-        .set_response_code(rc);
-    if let Some(q) = q {
-        resp.add_query(q.clone());
-        for &ip in ips {
-            let rdata = match (q.query_type(), ip) {
-                (RecordType::A, IpAddr::V4(v4)) => RData::A(A(v4)),
-                (RecordType::AAAA, IpAddr::V6(v6)) => RData::AAAA(AAAA(v6)),
-                _ => continue,
-            };
-            resp.add_answer(Record::from_rdata(q.name().clone(), ttl, rdata));
-        }
-    }
-    Ok(resp.to_vec()?)
-}
-#[allow(clippy::too_many_arguments)]
-fn write_fast_resp(
-    req: &[u8], q_end: usize, rd: u16, rcode: u8, qtype: u16, ttl: u32, ips: &[IpAddr], out: &mut [u8],
-) -> Option<usize> {
-    if out.len() < q_end { return None; }
-    out[0..2].copy_from_slice(&req[0..2]);
-    out[2..4].copy_from_slice(&(0x8080u16 | rd | (rcode as u16 & 0x000F)).to_be_bytes());
-    out[4..6].copy_from_slice(&1u16.to_be_bytes()); out[8..12].fill(0);
-    out[12..q_end].copy_from_slice(&req[12..q_end]);
-    let (mut off, mut ancount, t, qt) = (q_end, 0u16, ttl.to_be_bytes(), qtype.to_be_bytes());
-    for &ip in ips {
-        let (v4b, v6b);
-        let rd: &[u8] = match (qtype, ip) {
-            (1, IpAddr::V4(a)) => { v4b = a.octets(); &v4b }
-            (28, IpAddr::V6(a)) => { v6b = a.octets(); &v6b }
-            _ => continue,
-        };
-        if off + 12 + rd.len() > out.len() { return None; }
-        ancount = ancount.checked_add(1)?;
-        let hdr = [0xC0, 0x0C, qt[0], qt[1], 0, 1, t[0], t[1], t[2], t[3], 0, rd.len() as u8];
-        out[off..off + 12].copy_from_slice(&hdr);
-        out[off + 12..off + 12 + rd.len()].copy_from_slice(rd);
-        off += 12 + rd.len();
-    }
-    out[6..8].copy_from_slice(&ancount.to_be_bytes()); Some(off)
-}
-#[inline] fn merge_min_ttl(a: Option<u32>, b: Option<u32>) -> Option<u32> {
-    match (a, b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) }
-}
-fn build_dns_query(host: &str, rtype: RecordType) -> Result<Vec<u8>> {
-    let mut msg = Message::new();
-    msg.set_id(rand::random::<u16>()).set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query).set_recursion_desired(true);
-    let fqdn = if host.ends_with('.') { host.to_string() } else { format!("{host}.") };
-    msg.add_query(Query::query(Name::from_str(&fqdn)?, rtype)); Ok(msg.to_vec()?)
-}
-fn validate_dns_response_bytes(wire_req: &[u8], wire_resp: &[u8]) -> Result<Message> {
-    let resp = Message::from_vec(wire_resp)?;
-    if resp.message_type() != MessageType::Response { bail!("DNS upstream packet has QR=0"); }
-    if let Ok(req) = Message::from_vec(wire_req) {
-        if resp.id() != req.id() { bail!("DNS response ID mismatch ({} != {})", req.id(), resp.id()); }
-        if let Some(rq) = req.queries().first() {
-            if let Some(aq) = resp.queries().first() {
-                if aq.query_type() != rq.query_type() { bail!("DNS response qtype mismatch"); }
-                let (rn, an) = (rq.name().to_utf8(), aq.name().to_utf8());
-                if !rn.trim_end_matches('.').eq_ignore_ascii_case(an.trim_end_matches('.')) {
-                    bail!("DNS response qname mismatch");
-                }
-            } else if resp.response_code() == ResponseCode::NoError && !resp.answers().is_empty() {
-                bail!("DNS response omitted question section");
-            }
-        }
+        p.insert(
+            key,
+            PooledDoh {
+                s,
+                exp: n + DOH_AGE,
+                idle: n + DOH_IDLE,
+                g: gen,
+            },
+        );
     }
     Ok(resp)
 }
-fn extract_ips_and_min_ttl(msg: &Message, filter: Option<RecordType>, out: &mut Vec<IpAddr>) -> Option<u32> {
-    let mut min_ttl = None;
-    for rec in msg.answers() {
-        let ip = match (filter, rec.data()) {
-            (None | Some(RecordType::A), Some(RData::A(a))) => IpAddr::V4(a.0),
-            (None | Some(RecordType::AAAA), Some(RData::AAAA(aaaa))) => IpAddr::V6(aaaa.0),
+async fn wire_one(r: &DnsResolver, c: &Cfg, srv: &Spec, req: &[u8], sc: Sc) -> Result<Vec<u8>> {
+    let Some((net, h, p)) = srv.upstream_endpoint() else {
+        bail!("no endpoint for system");
+    };
+    let dl = (!matches!(sc, Sc::Proxy | Sc::Boot(_)) && !in_dns_detour())
+        .then(|| r.detour.read().as_ref().and_then(Weak::upgrade))
+        .flatten();
+    let det = dl.as_ref().and_then(|d| match srv.detour.as_deref() {
+        Some(x) if x.eq_ignore_ascii_case("DIRECT") => None,
+        Some(x) => Some(x.to_string()),
+        None if c.respect_rules => d.resolve_dns_detour(net, h, p),
+        None => None,
+    });
+    let is_udp = matches!(srv.kind, UK::Udp(..));
+    if let (Some(nm), Some(dl)) = (det, dl) {
+        return IN_DNS_DETOUR
+            .scope(true, async move {
+                let (key, mut tr) = (format!("detour:{nm}|{h}:{p}"), None);
+                if is_udp {
+                    if let Ok(rel) = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await {
+                        let tgt = strip_b(h).parse().map_or_else(
+                            |_| TargetAddr::Domain(h.into(), p),
+                            |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
+                        );
+                        let v = udp_exch(UdpSrc::Det(&*rel, &tgt), req, &[400, 900, 1500]).await?;
+                        if !is_trunc(&v) {
+                            return Ok(v);
+                        }
+                        tr = Some(v);
+                    }
+                }
+                stream_one(r, srv, req, key, tr, || {
+                    timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p))
+                })
+                .await
+            })
+            .await;
+    }
+    let sa = SocketAddr::new(
+        bootstrap(
+            r,
+            c,
+            h,
+            match sc {
+                Sc::Boot(d) => d + 1,
+                _ => 0,
+            },
+        )
+        .await?,
+        p,
+    );
+    let (key, mut tr) = (format!("direct|{sa}|{h}"), None);
+    if is_udp {
+        let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
+        let v = udp_exch(UdpSrc::Dir(&sock, sa), req, &[250, 750, 1500]).await?;
+        if !is_trunc(&v) {
+            return Ok(v);
+        }
+        tr = Some(v);
+    }
+    stream_one(r, srv, req, key, tr, || {
+        dial_physical_tcp(sa, Duration::from_millis(2500))
+    })
+    .await
+}
+fn is_dir(s: &Spec) -> bool {
+    s.detour
+        .as_deref()
+        .is_none_or(|d| d.eq_ignore_ascii_case("DIRECT"))
+}
+fn srv_eq(s: &Spec, a: &str, b: &str) -> bool {
+    s.upstream_endpoint().is_some_and(|(_, h, _)| {
+        let n = strip_b(h).trim_end_matches('.');
+        n.eq_ignore_ascii_case(a) || n.eq_ignore_ascii_case(b)
+    })
+}
+fn srv_lbl(s: &[Spec]) -> String {
+    match s.first() {
+        None => "system".into(),
+        Some(f) if s.len() > 1 => format!("{} (+{})", f.raw, s.len() - 1),
+        Some(f) => f.raw.clone(),
+    }
+}
+async fn timed<T, E: Into<anyhow::Error>>(
+    ms: u64,
+    lbl: &str,
+    f: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    timeout(Duration::from_millis(ms), f)
+        .await
+        .map_err(|_| anyhow!("{lbl} timeout"))?
+        .map_err(Into::into)
+}
+#[inline]
+fn is_trunc(b: &[u8]) -> bool {
+    b.len() >= 3 && (b[2] & 0x02) != 0
+}
+#[inline]
+fn min_ttl(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    a.into_iter().chain(b).min()
+}
+#[inline(always)]
+fn parse_wire_q1<'b>(
+    req: &[u8],
+    nb: &'b mut [MaybeUninit<u8>; 256],
+) -> Option<(usize, u16, u16, &'b str, u64, bool)> {
+    if req.len() < 17 {
+        return None;
+    }
+    let be = |o: usize| u16::from_be_bytes([req[o], req[o + 1]]);
+    let (fl, ar) = (be(2), be(10));
+    if (fl & 0xFA0F) != 0 || be(4) != 1 || be(6) != 0 || be(8) != 0 || ar > 1 {
+        return None;
+    }
+    let (mut nlen, mut pos, mut ascii_or, mut has_colon, mut h) =
+        (0usize, 12usize, 0u8, false, 0x517C_C1B7_2722_0A95u64);
+    loop {
+        let len = *req.get(pos)? as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || len > 63 || pos + len > req.len() {
+            return None;
+        }
+        let add = (nlen > 0) as usize;
+        if nlen + add + len > 253 {
+            return None;
+        }
+        if add != 0 {
+            nb[nlen].write(b'.');
+            h = (h ^ b'.' as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            nlen += 1;
+        }
+        for (&b, slot) in req[pos..pos + len].iter().zip(&mut nb[nlen..nlen + len]) {
+            if b == b'.' {
+                return None;
+            }
+            let lo = b.to_ascii_lowercase();
+            ascii_or |= lo;
+            has_colon |= b == b':';
+            h = (h ^ lo as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            slot.write(lo);
+        }
+        nlen += len;
+        pos += len;
+    }
+    if nlen == 0 || pos + 4 > req.len() {
+        return None;
+    }
+    let (qt, qc) = (be(pos), be(pos + 2));
+    if qc != 1 || !matches!(qt, 1 | 28 | 64 | 65) {
+        return None;
+    }
+    let q_end = pos + 4;
+    if ar == 0 {
+        if req.len() != q_end {
+            return None;
+        }
+    } else if req.len() < q_end + 11
+        || req[q_end] != 0
+        || be(q_end + 1) != 41
+        || req[q_end + 6] != 0
+        || q_end + 11 + (be(q_end + 9) as usize) != req.len()
+    {
+        return None;
+    }
+    let bs = unsafe { std::slice::from_raw_parts(nb.as_ptr().cast::<u8>(), nlen) };
+    let qn = if ascii_or < 0x80 {
+        unsafe { std::str::from_utf8_unchecked(bs) }
+    } else {
+        std::str::from_utf8(bs).ok()?
+    };
+    Some((q_end, fl & 0x0110, qt, qn, h ^ (h >> 32), has_colon))
+}
+#[inline(always)]
+fn write_fast_single_v4(
+    req: &[u8],
+    q_end: usize,
+    rd: u16,
+    ttl: u32,
+    ip: Ipv4Addr,
+    out: &mut [u8],
+) -> Option<usize> {
+    let total = q_end + 16;
+    if out.len() < total {
+        return None;
+    }
+    out[..q_end].copy_from_slice(&req[..q_end]);
+    let fl = (0x8080u16 | rd).to_be_bytes();
+    out[2..12].copy_from_slice(&[fl[0], fl[1], 0, 1, 0, 1, 0, 0, 0, 0]);
+    let (t, a) = (ttl.to_be_bytes(), ip.octets());
+    out[q_end..total].copy_from_slice(&[
+        0xC0, 0x0C, 0, 1, 0, 1, t[0], t[1], t[2], t[3], 0, 4, a[0], a[1], a[2], a[3],
+    ]);
+    Some(total)
+}
+fn write_fast_resp(
+    req: &[u8],
+    (qe, rd, rc, qt, ttl): (usize, u16, u8, u16, u32),
+    ips: &[IpAddr],
+    out: &mut [u8],
+) -> Option<usize> {
+    if out.len() < qe {
+        return None;
+    }
+    out[..qe].copy_from_slice(&req[..qe]);
+    let fl = (0x8080u16 | rd | (rc as u16 & 0xF)).to_be_bytes();
+    out[2..12].copy_from_slice(&[fl[0], fl[1], 0, 1, 0, 0, 0, 0, 0, 0]);
+    let (mut off, mut an, t, qb) = (qe, 0u16, ttl.to_be_bytes(), qt.to_be_bytes());
+    for &ip in ips {
+        let (v4, v6);
+        let rd: &[u8] = match (qt, ip) {
+            (1, V4(a)) => {
+                v4 = a.octets();
+                &v4
+            }
+            (28, V6(a)) => {
+                v6 = a.octets();
+                &v6
+            }
             _ => continue,
         };
-        min_ttl = merge_min_ttl(min_ttl, Some(rec.ttl()));
-        if !out.contains(&ip) { out.push(ip); }
+        if off + 12 + rd.len() > out.len() {
+            return None;
+        }
+        an = an.checked_add(1)?;
+        let h = [
+            0xC0,
+            0x0C,
+            qb[0],
+            qb[1],
+            0,
+            1,
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            0,
+            rd.len() as u8,
+        ];
+        out[off..off + 12].copy_from_slice(&h);
+        out[off + 12..off + 12 + rd.len()].copy_from_slice(rd);
+        off += 12 + rd.len();
     }
-    min_ttl
+    out[6..8].copy_from_slice(&an.to_be_bytes());
+    Some(off)
 }
-fn extract_terminal_cname(msg: &Message, query_host: &str) -> Option<(String, Option<u32>)> {
-    let mut cur = norm_domain(query_host);
-    let (mut seen, mut min_ttl, mut found) = (vec![cur.clone()], None, false);
-    for _ in 0..8 {
-        let next = msg.answers().iter().find_map(|rec| {
-            let Some(RData::CNAME(cn)) = rec.data() else { return None; };
-            if norm_domain(&rec.name().to_utf8()) != cur { return None; }
-            let tgt = norm_domain(&cn.0.to_utf8());
-            (!tgt.is_empty() && !seen.iter().any(|v| v == &tgt)).then_some((tgt, rec.ttl()))
-        });
-        let Some((tgt, ttl)) = next else { break; };
-        found = true; min_ttl = merge_min_ttl(min_ttl, Some(ttl)); seen.push(tgt.clone()); cur = tgt;
+fn reply_msg(
+    req: &Message,
+    q: Option<&Query>,
+    rc: RC,
+    ttl: u32,
+    ips: &[IpAddr],
+) -> Result<Vec<u8>> {
+    let mut r = Message::new();
+    r.set_id(req.id())
+        .set_message_type(MessageType::Response)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(req.recursion_desired())
+        .set_recursion_available(true)
+        .set_response_code(rc);
+    if let Some(q) = q {
+        r.add_query(q.clone());
+        for &ip in ips {
+            let rd = match (q.query_type(), ip) {
+                (RT::A, V4(a)) => RData::A(A(a)),
+                (RT::AAAA, V6(a)) => RData::AAAA(AAAA(a)),
+                _ => continue,
+            };
+            r.add_answer(Record::from_rdata(q.name().clone(), ttl, rd));
+        }
     }
-    found.then_some((cur, min_ttl))
+    Ok(r.to_vec()?)
+}
+fn build_query(host: &str, rt: RT) -> Result<Vec<u8>> {
+    let mut m = Message::new();
+    m.set_id(rand::random::<u16>())
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true);
+    let fqdn = if host.ends_with('.') {
+        host.to_string()
+    } else {
+        format!("{host}.")
+    };
+    m.add_query(Query::query(Name::from_str(&fqdn)?, rt));
+    Ok(m.to_vec()?)
+}
+fn validate_resp(req_b: &[u8], resp_b: &[u8]) -> Result<Message> {
+    let resp = Message::from_vec(resp_b)?;
+    if resp.message_type() != MessageType::Response {
+        bail!("DNS upstream QR=0");
+    }
+    let Ok(req) = Message::from_vec(req_b) else {
+        return Ok(resp);
+    };
+    if resp.id() != req.id() {
+        bail!("DNS ID mismatch");
+    }
+    let Some(rq) = req.queries().first() else {
+        return Ok(resp);
+    };
+    let Some(aq) = resp.queries().first() else {
+        if resp.response_code() == NoError && !resp.answers().is_empty() {
+            bail!("DNS no question");
+        }
+        return Ok(resp);
+    };
+    if aq.query_type() != rq.query_type() {
+        bail!("DNS qtype mismatch");
+    }
+    let (rn, an) = (rq.name().to_utf8(), aq.name().to_utf8());
+    if !rn
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(an.trim_end_matches('.'))
+    {
+        bail!("DNS qname mismatch");
+    }
+    Ok(resp)
+}
+fn extract_ips(msg: &Message, flt: Option<RT>, out: &mut Vec<IpAddr>) -> Option<u32> {
+    let mut t = None;
+    for rec in msg.answers() {
+        let ip = match (flt, rec.data()) {
+            (None | Some(RT::A), Some(RData::A(a))) => V4(a.0),
+            (None | Some(RT::AAAA), Some(RData::AAAA(a))) => V6(a.0),
+            _ => continue,
+        };
+        t = min_ttl(t, Some(rec.ttl()));
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    t
+}
+fn extract_cname(msg: &Message, host: &str) -> Option<(String, Option<u32>)> {
+    let (mut cur, mut seen, mut t, mut ok) = (norm_dom(host), vec![norm_dom(host)], None, false);
+    for _ in 0..8 {
+        let Some((tgt, ttl)) = msg.answers().iter().find_map(|rec| match rec.data() {
+            Some(RData::CNAME(cn)) if norm_dom(&rec.name().to_utf8()) == cur => {
+                let s = norm_dom(&cn.0.to_utf8());
+                (!s.is_empty() && !seen.contains(&s)).then_some((s, rec.ttl()))
+            }
+            _ => None,
+        }) else {
+            break;
+        };
+        ok = true;
+        t = min_ttl(t, Some(ttl));
+        seen.push(tgt.clone());
+        cur = tgt;
+    }
+    ok.then_some((cur, t))
 }
 async fn system_lookup(host: &str, ipv6: bool) -> Result<Vec<IpAddr>> {
-    if TUN_IPV4_ACTIVE.load(Ordering::Relaxed) || TUN_IPV6_ACTIVE.load(Ordering::Relaxed)
-        || EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed) != 0
-        || EGRESS_IPV6_IF_INDEX.load(Ordering::Relaxed) != 0
-    { bail!("skipping system DNS fallback while TUN is active for {host}"); }
-    let addrs = timed(4000, "system DNS", tokio::net::lookup_host((host, 0u16))).await?;
-    let (mut v4, mut v6) = (Vec::new(), Vec::new());
-    for sa in addrs {
+    if TUN_IPV4_ACTIVE.load(Relaxed)
+        || TUN_IPV6_ACTIVE.load(Relaxed)
+        || EGRESS_IPV4_IF_INDEX.load(Relaxed) != 0
+        || EGRESS_IPV6_IF_INDEX.load(Relaxed) != 0
+    {
+        bail!("skipping system DNS while TUN active for {host}");
+    }
+    let (mut v4, mut v6) = (vec![], vec![]);
+    for sa in timed(4000, "system DNS", tokio::net::lookup_host((host, 0u16))).await? {
         match sa.ip() {
-            ip @ IpAddr::V4(_) if !v4.contains(&ip) => v4.push(ip),
-            ip @ IpAddr::V6(_) if ipv6 && !v6.contains(&ip) => v6.push(ip), _ => {}
+            ip @ V4(_) if !v4.contains(&ip) => v4.push(ip),
+            ip @ V6(_) if ipv6 && !v6.contains(&ip) => v6.push(ip),
+            _ => {}
         }
     }
     v4.extend(v6);
-    if v4.is_empty() { bail!("system lookup returned no addresses for {host}"); }
+    if v4.is_empty() {
+        bail!("system DNS empty for {host}");
+    }
     Ok(v4)
 }
-pub fn bind_egress_socket_options(sock: &socket2::Socket, is_v6: bool) {
+pub fn bind_egress_socket_options(sock: &Socket, is_v6: bool) {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{
-            setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_MULTICAST_IF, IPV6_UNICAST_IF,
-            IP_MULTICAST_IF, IP_UNICAST_IF,
-        };
+        use windows_sys::Win32::Networking::WinSock::*;
         let (idx, lvl, uo, mo, val) = if !is_v6 {
-            let i = EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed);
+            let i = EGRESS_IPV4_IF_INDEX.load(Relaxed);
             (i, IPPROTO_IP, IP_UNICAST_IF, IP_MULTICAST_IF, i.to_be())
         } else {
-            let i = EGRESS_IPV6_IF_INDEX.load(Ordering::Relaxed);
+            let i = EGRESS_IPV6_IF_INDEX.load(Relaxed);
             (i, IPPROTO_IPV6, IPV6_UNICAST_IF, IPV6_MULTICAST_IF, i)
         };
         if idx != 0 {
-            let (raw, ptr) = (sock.as_raw_socket() as usize, (&val as *const u32) as *const u8);
-            unsafe { setsockopt(raw, lvl, uo, ptr, 4); setsockopt(raw, lvl, mo, ptr, 4); }
+            let (raw, p) = (
+                sock.as_raw_socket() as usize,
+                &val as *const u32 as *const u8,
+            );
+            unsafe {
+                setsockopt(raw, lvl, uo, p, 4);
+                setsockopt(raw, lvl, mo, p, 4);
+            }
         }
     }
     #[cfg(not(windows))]
-    { let _ = (sock, is_v6); }
+    let _ = (sock, is_v6);
 }
-fn bind_physical_socket(is_v6: bool, is_lo: bool, is_tcp: bool) -> Result<socket2::Socket> {
-    if !is_lo {
-        let (tun_on, egress) = if is_v6 {
-            (TUN_IPV6_ACTIVE.load(Ordering::Relaxed), EGRESS_IPV6_IF_INDEX.load(Ordering::Relaxed))
+fn bind_physical_socket(v6: bool, lo: bool, tcp: bool) -> Result<Socket> {
+    if !lo {
+        let (tun, eg) = if v6 {
+            (
+                TUN_IPV6_ACTIVE.load(Relaxed),
+                EGRESS_IPV6_IF_INDEX.load(Relaxed),
+            )
         } else {
-            (TUN_IPV4_ACTIVE.load(Ordering::Relaxed), EGRESS_IPV4_IF_INDEX.load(Ordering::Relaxed))
+            (
+                TUN_IPV4_ACTIVE.load(Relaxed),
+                EGRESS_IPV4_IF_INDEX.load(Relaxed),
+            )
         };
-        if tun_on && egress == 0 { bail!("no physical egress interface while TUN is active"); }
+        if tun && eg == 0 {
+            bail!("no physical egress while TUN active");
+        }
     }
-    let dom = if is_v6 { socket2::Domain::IPV6 } else { socket2::Domain::IPV4 };
-    let (ty, pr) = if is_tcp { (socket2::Type::STREAM, socket2::Protocol::TCP) }
-    else { (socket2::Type::DGRAM, socket2::Protocol::UDP) };
-    let sock = socket2::Socket::new(dom, ty, Some(pr))?;
-    sock.set_nonblocking(true)?;
-    if is_tcp { crate::common::stream::tune_tcp_socket(&sock); }
+    let (dom, ty, pr) = (
+        if v6 { Domain::IPV6 } else { Domain::IPV4 },
+        if tcp { Type::STREAM } else { Type::DGRAM },
+        if tcp { Protocol::TCP } else { Protocol::UDP },
+    );
+    let s = Socket::new(dom, ty, Some(pr))?;
+    s.set_nonblocking(true)?;
+    if tcp {
+        cs::tune_tcp_socket(&s);
+        if lo {
+            let _ = s.set_send_buffer_size(1 << 20);
+            let _ = s.set_recv_buffer_size(1 << 20);
+        }
+    }
     #[cfg(windows)]
-    if !is_tcp {
-        use std::os::windows::io::AsRawSocket;
-        crate::dns::disable_udp_connreset_raw(sock.as_raw_socket() as usize);
+    if !tcp {
+        crate::dns::disable_udp_connreset_raw(s.as_raw_socket() as usize);
     }
-    if !is_lo { bind_egress_socket_options(&sock, is_v6); }
-    let ip = match (is_v6, is_lo) {
-        (true, true) => IpAddr::V6(Ipv6Addr::LOCALHOST), (true, false) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST), (false, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    if !lo {
+        bind_egress_socket_options(&s, v6);
+    }
+    let ip = match (v6, lo) {
+        (true, true) => V6(Ipv6Addr::LOCALHOST),
+        (true, false) => V6(Ipv6Addr::UNSPECIFIED),
+        (false, true) => V4(Ipv4Addr::LOCALHOST),
+        (false, false) => V4(Ipv4Addr::UNSPECIFIED),
     };
-    sock.bind(&SocketAddr::new(ip, 0).into())?; Ok(sock)
+    s.bind(&SocketAddr::new(ip, 0).into())?;
+    Ok(s)
 }
-pub async fn dial_physical_tcp(target: SocketAddr, timeout: Duration) -> Result<TcpStream> {
-    let sock = bind_physical_socket(target.is_ipv6(), target.ip().is_loopback(), true)?;
-    let ts = tokio::net::TcpSocket::from_std_stream(sock.into());
-    let s = tokio::time::timeout(timeout, ts.connect(target))
-        .await.map_err(|_| anyhow!("TCP connect timeout to {target}"))??;
-    crate::common::stream::tune_tcp_stream(&s); Ok(s)
+pub async fn dial_physical_tcp(target: SocketAddr, to: Duration) -> Result<TcpStream> {
+    let s = bind_physical_socket(target.is_ipv6(), target.ip().is_loopback(), true)?;
+    let c = timeout(
+        to,
+        tokio::net::TcpSocket::from_std_stream(s.into()).connect(target),
+    )
+    .await
+    .map_err(|_| anyhow!("TCP connect timeout {target}"))??;
+    cs::tune_tcp_stream(&c);
+    Ok(c)
 }
-pub fn create_std_udp_socket_for_ip(is_v6: bool, is_loopback: bool) -> Result<std::net::UdpSocket> {
-    Ok(bind_physical_socket(is_v6, is_loopback, false)?.into())
+pub fn create_std_udp_socket_for_ip(v6: bool, lo: bool) -> Result<std::net::UdpSocket> {
+    Ok(bind_physical_socket(v6, lo, false)?.into())
 }
-pub fn create_udp_socket_for_ip(is_v6: bool, is_loopback: bool) -> Result<UdpSocket> {
-    Ok(UdpSocket::from_std(create_std_udp_socket_for_ip(is_v6, is_loopback)?)?)
+pub fn create_udp_socket_for_ip(v6: bool, lo: bool) -> Result<UdpSocket> {
+    Ok(UdpSocket::from_std(create_std_udp_socket_for_ip(v6, lo)?)?)
 }
-pub fn create_physical_udp_socket(is_v6: bool) -> Result<UdpSocket> { create_udp_socket_for_ip(is_v6, false) }
-enum UdpRecvSrc<'a> { Direct(&'a UdpSocket, SocketAddr), Detour(&'a dyn PacketRelay) }
-async fn recv_dns_until(src: UdpRecvSrc<'_>, wire_req: &[u8], buf: &mut Vec<u8>, wait_ms: u64) -> Result<bool> {
-    let dl = Instant::now() + Duration::from_millis(wait_ms);
-    while let Some(rem) = dl.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) {
-        let res = timeout(rem, async {
-            match src {
-                UdpRecvSrc::Direct(s, srv) => match s.recv_from(buf).await {
-                    Ok((n, f)) => Ok((f == srv).then_some(n)),
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset
-                        || matches!(e.raw_os_error(), Some(10040 | 10054)) => Ok(None),
-                    Err(e) => Err(e.into()),
-                },
-                UdpRecvSrc::Detour(r) => r.recv_from(buf).await.map(|(n, _)| Some(n)),
-            }
-        }).await;
-        match res {
-            Ok(Ok(Some(n))) if validate_dns_response_bytes(wire_req, &buf[..n]).is_ok() => { buf.truncate(n); return Ok(true); }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => break,
-        }
-    }
-    Ok(false)
+pub fn create_physical_udp_socket(v6: bool) -> Result<UdpSocket> {
+    create_udp_socket_for_ip(v6, false)
 }
-async fn exchange_udp(server: SocketAddr, wire_req: &[u8]) -> Result<Vec<u8>> {
-    let sock = create_udp_socket_for_ip(server.is_ipv6(), server.ip().is_loopback())?;
+#[derive(Clone, Copy)]
+enum UdpSrc<'a> {
+    Dir(&'a UdpSocket, SocketAddr),
+    Det(&'a dyn PacketRelay, &'a TargetAddr),
+}
+async fn udp_exch(src: UdpSrc<'_>, q: &[u8], waits: &[u64]) -> Result<Vec<u8>> {
+    use UdpSrc::*;
     let mut buf = vec![0u8; 4096];
-    for wait_ms in [250u64, 750, 1500] {
-        sock.send_to(wire_req, server).await?;
-        if recv_dns_until(UdpRecvSrc::Direct(&sock, server), wire_req, &mut buf, wait_ms).await? { return Ok(buf); }
-    }
-    Err(anyhow!("UDP DNS timeout to {server}"))
-}
-async fn exchange_framed_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S, wire_req: &[u8], label: &str,
-) -> Result<Vec<u8>> {
-    if wire_req.len() > u16::MAX as usize { bail!("{label} query exceeds 65535 bytes"); }
-    let mut framed = Vec::with_capacity(2 + wire_req.len());
-    framed.extend_from_slice(&(wire_req.len() as u16).to_be_bytes());
-    framed.extend_from_slice(wire_req);
-    timed(3000, label, async { stream.write_all(&framed).await?; stream.flush().await }).await?;
-    let len = timed(3000, label, stream.read_u16()).await? as usize;
-    let mut buf = vec![0u8; len];
-    timed(3000, label, stream.read_exact(&mut buf)).await?;
-    validate_dns_response_bytes(wire_req, &buf)?; Ok(buf)
-}
-async fn exchange_dot<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S, sni: &str, wire_req: &[u8], tls_cfg: Arc<rustls::ClientConfig>,
-) -> Result<Vec<u8>> {
-    let sn = ServerName::try_from(sni.to_string()).map_err(|_| anyhow!("invalid DoT SNI: {sni}"))?;
-    let tls = timed(3000, "DoT handshake", TlsConnector::from(tls_cfg).connect(sn, stream)).await?;
-    exchange_framed_stream(tls, wire_req, "DoT").await
-}
-fn format_doh_host_header(host: &str, port: u16) -> String {
-    let bare = strip_brackets(host);
-    let b = if bare.parse::<Ipv6Addr>().is_ok() { format!("[{bare}]") } else { bare.into() };
-    if port == 443 { b } else { format!("{b}:{port}") }
-}
-fn build_doh_req(uri: String, host_hdr: Option<&str>, wire_req: &[u8]) -> Result<Request<Full<Bytes>>> {
-    let mut b = Request::builder().method(Method::POST).uri(uri)
-        .header(CONTENT_TYPE, "application/dns-message").header(ACCEPT, "application/dns-message");
-    if let Some(h) = host_hdr { b = b.header("host", h); }
-    Ok(b.body(Full::new(Bytes::copy_from_slice(wire_req)))?)
-}
-async fn read_doh_resp(resp: hyper::Response<hyper::body::Incoming>, wire_req: &[u8]) -> Result<Vec<u8>> {
-    if !resp.status().is_success() { bail!("DoH server returned status {}", resp.status()); }
-    if let Some(s) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-        let m = s.split(';').next().unwrap_or("").trim();
-        if !m.is_empty() && !m.eq_ignore_ascii_case("application/dns-message") {
-            bail!("DoH server returned unexpected Content-Type '{s}'");
+    for &ms in waits {
+        match src {
+            Dir(s, a) => {
+                s.send_to(q, a).await?;
+            }
+            Det(r, t) => {
+                r.send_to(q, t).await?;
+            }
+        }
+        let dl = Instant::now() + Duration::from_millis(ms);
+        while let Some(rem) = dl
+            .checked_duration_since(Instant::now())
+            .filter(|r| !r.is_zero())
+        {
+            let Ok(r) = timeout(rem, async {
+                match src {
+                    Det(r, _) => r.recv_from(&mut buf).await.map(|(n, _)| Some(n)),
+                    Dir(s, a) => match s.recv_from(&mut buf).await {
+                        Ok((n, f)) => Ok((f == a).then_some(n)),
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ConnectionReset
+                                || matches!(e.raw_os_error(), Some(10040 | 10054)) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                }
+            })
+            .await
+            else {
+                break;
+            };
+            if let Some(n) = r?.filter(|&n| validate_resp(q, &buf[..n]).is_ok()) {
+                buf.truncate(n);
+                return Ok(buf);
+            }
         }
     }
-    let lim = Limited::new(resp.into_body(), 64 * 1024).collect();
-    let body = timeout(Duration::from_secs(3), lim).await
-        .map_err(|_| anyhow!("DoH body timeout"))?.map_err(|e| anyhow!("DoH body read error: {e}"))?
-        .to_bytes();
-    validate_dns_response_bytes(wire_req, &body)?; Ok(body.to_vec())
+    bail!("UDP DNS timeout")
 }
-async fn send_doh_h2_request(
-    sender: &mut DohH2Sender, host_hdr: &str, path: &str, wire_req: &[u8],
-) -> Result<Vec<u8>> {
-    timed(2000, "DoH HTTP/2 ready", sender.ready()).await?;
-    let req = build_doh_req(format!("https://{host_hdr}{path}"), None, wire_req)?;
-    read_doh_resp(timed(3000, "DoH HTTP/2", sender.send_request(req)).await?, wire_req).await
+async fn framed<S: DnsStream>(mut s: S, req: &[u8], lbl: &str) -> Result<Vec<u8>> {
+    let n = u16::try_from(req.len()).map_err(|_| anyhow!("{lbl} >64KiB"))?;
+    let mut f = Vec::with_capacity(2 + req.len());
+    f.extend_from_slice(&n.to_be_bytes());
+    f.extend_from_slice(req);
+    timed(3000, lbl, async {
+        s.write_all(&f).await?;
+        s.flush().await
+    })
+    .await?;
+    let mut buf = vec![0u8; timed(3000, lbl, s.read_u16()).await? as usize];
+    timed(3000, lbl, s.read_exact(&mut buf)).await?;
+    validate_resp(req, &buf)?;
+    Ok(buf)
 }
-async fn exchange_doh_stream_pooled<S: DnsStream>(
-    stream: S, port: u16, host: &str, path: &str, wire_req: &[u8], tls_cfg: Arc<rustls::ClientConfig>,
-) -> Result<(Vec<u8>, Option<DohH2Sender>)> {
-    let bare = strip_brackets(host);
-    let sn = ServerName::try_from(bare.to_string()).map_err(|_| anyhow!("invalid DoH host: {host}"))?;
-    let tls = timed(3000, "DoH TLS", TlsConnector::from(tls_cfg).connect(sn, stream)).await?;
-    let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-    let (host_hdr, io) = (format_doh_host_header(bare, port), TokioIo::new(tls));
-    if is_h2 {
-        let h2 = hyper::client::conn::http2::handshake(TokioExecutor::new(), io);
-        let (mut s, c) = timed(3000, "DoH HTTP/2 handshake", h2).await?;
-        tokio::spawn(async move { let _ = c.await; });
-        let body = send_doh_h2_request(&mut s, &host_hdr, path, wire_req).await?;
-        Ok((body, (!s.is_closed()).then_some(s)))
-    } else {
-        let h1 = hyper::client::conn::http1::handshake(io);
-        let (mut s, c) = timed(3000, "DoH HTTP/1.1 handshake", h1).await?;
-        tokio::spawn(async move { let _ = c.await; });
-        let req = build_doh_req(path.into(), Some(&host_hdr), wire_req)?;
-        Ok((read_doh_resp(timed(3000, "DoH HTTP/1.1", s.send_request(req)).await?, wire_req).await?, None))
+fn doh_req(uri: &str, hh: Option<&str>, req: &[u8]) -> Result<Request<Full<Bytes>>> {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(CONTENT_TYPE, DOH_CT)
+        .header(ACCEPT, DOH_CT);
+    if let Some(h) = hh {
+        b = b.header("host", h);
     }
+    Ok(b.body(Full::new(req.to_vec().into()))?)
+}
+async fn doh_resp(resp: hyper::Response<hyper::body::Incoming>, req: &[u8]) -> Result<Vec<u8>> {
+    if !resp.status().is_success() {
+        bail!("DoH status {}", resp.status());
+    }
+    if resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .is_some_and(|c| !c.is_empty() && !c.eq_ignore_ascii_case(DOH_CT))
+    {
+        bail!("DoH bad CT");
+    }
+    let b = timed(3000, "DoH body", async {
+        Limited::new(resp.into_body(), 65536)
+            .collect()
+            .await
+            .map_err(|e| anyhow!("DoH body: {e}"))
+    })
+    .await?
+    .to_bytes();
+    validate_resp(req, &b)?;
+    Ok(b.to_vec())
+}
+async fn doh_h2(s: &mut DohH2, hh: &str, path: &str, req: &[u8]) -> Result<Vec<u8>> {
+    timed(2000, "DoH H2 ready", s.ready()).await?;
+    let r = doh_req(&format!("https://{hh}{path}"), None, req)?;
+    doh_resp(timed(3000, "DoH H2", s.send_request(r)).await?, req).await
 }

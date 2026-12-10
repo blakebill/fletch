@@ -1,247 +1,484 @@
-pub mod http_fetch;
 pub mod mrs;
 pub mod proxy_provider;
 pub mod rule_provider;
-
-use crate::common::{absolutize_path, normalize_path_lexical, write_bytes_atomic};
+use self::proxy_provider::{ProxyProviderEntry, ProxyProviderRegistry};
+use self::rule_provider::{RuleProviderEntry, RuleProviderRegistry};
+use crate::common::{
+    absolutize_path, normalize_path_lexical, stream::BoxedStream, write_bytes_atomic,
+};
 use crate::config::{ProxyProviderConfig, RawConfig, RuleProviderConfig};
-use crate::dns::DnsResolver;
-use crate::hub::ProviderControllerHook;
-use crate::provider::http_fetch::fetch_url_bytes;
-use crate::provider::proxy_provider::{ProxyProviderEntry, ProxyProviderRegistry};
-use crate::provider::rule_provider::{RuleProviderEntry, RuleProviderRegistry};
-use crate::tunnel::Tunnel;
+use crate::transport::{
+    tcp::dial_direct_tcp,
+    tls::{connect_tls, TlsOptions},
+};
+use crate::{dns::DnsResolver, hub::ProviderControllerHook, tunnel::Tunnel};
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{
+    client::conn::http1::handshake,
+    header::{AUTHORIZATION, HOST, LOCATION, USER_AGENT},
+};
+use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
-use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
-use std::collections::HashMap;
-use std::future::Future;
-use std::ops::Deref;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    future::Future,
+    ops::Deref,
+    path::{Component, Path, PathBuf},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
 use tokio_util::sync::CancellationToken;
-
+type PReg = Arc<ProxyProviderRegistry>;
+type RReg = Arc<RuleProviderRegistry>;
+type PVec = Vec<Arc<ProxyProviderEntry>>;
+type RVec = Vec<Arc<RuleProviderEntry>>;
+pub async fn fetch_url_bytes(
+    u: &str,
+    dns: &Arc<DnsResolver>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let (mut cur, dl) = (
+        url::Url::parse(u.trim()).with_context(|| format!("bad url: {u}"))?,
+        Instant::now() + timeout,
+    );
+    for _ in 0..=5 {
+        let (tls, dp) = match cur.scheme() {
+            "https" => (true, 443),
+            "http" => (false, 80),
+            s => bail!("scheme: {s}"),
+        };
+        let rh = cur.host_str().ok_or_else(|| anyhow!("URL missing host"))?;
+        let (host, port) = (
+            rh.trim_matches(['[', ']']),
+            cur.port_or_known_default().unwrap_or(dp),
+        );
+        let p = if cur.path().is_empty() {
+            "/"
+        } else {
+            cur.path()
+        };
+        let pq = cur.query().map_or_else(|| p.into(), |q| format!("{p}?{q}"));
+        let hh = if port == dp {
+            rh.to_string()
+        } else {
+            format!("{rh}:{port}")
+        };
+        let auth = (!cur.username().is_empty() || cur.password().is_some()).then(|| {
+            let dec = |s| {
+                percent_encoding::percent_decode_str(s)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            };
+            let c = format!(
+                "{}:{}",
+                dec(cur.username()),
+                cur.password().map(dec).unwrap_or_default()
+            );
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(c)
+            )
+        });
+        let mut res = Err(anyhow!("HTTP fetch failed"));
+        for att in 0..2 {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!("HTTP timeout");
+            }
+            let to = if att == 0 {
+                (rem / 2).max(Duration::from_secs(3)).min(rem)
+            } else {
+                rem
+            };
+            res = tokio::time::timeout(to, async {
+                let tcp = dial_direct_tcp(dns, host, None, port, true, to).await?;
+                let strm: BoxedStream = if tls {
+                    let alpn = vec!["http/1.1".into()];
+                    let o = TlsOptions {
+                        sni: host.into(),
+                        alpn,
+                        skip_cert_verify: false,
+                    };
+                    Box::new(connect_tls(tcp, &o, to).await?)
+                } else {
+                    Box::new(tcp)
+                };
+                let (mut snd, conn) = handshake(TokioIo::new(strm)).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let ua = format!("Fletch/{}", crate::cli::FLETCH_VERSION);
+                let mut rq = hyper::Request::builder()
+                    .method(hyper::Method::GET)
+                    .uri(&pq)
+                    .header(HOST, hh.as_str())
+                    .header(USER_AGENT, ua.as_str());
+                if let Some(ref a) = auth {
+                    rq = rq.header(AUTHORIZATION, a.as_str());
+                }
+                let resp = snd
+                    .send_request(rq.body(Empty::<bytes::Bytes>::new())?)
+                    .await?;
+                let st = resp.status();
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let b = Limited::new(resp.into_body(), 64 << 20)
+                    .collect()
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok::<_, anyhow::Error>((st, loc, b.to_bytes().to_vec()))
+            })
+            .await
+            .map_err(|_| anyhow!("HTTP fetch timed out"))
+            .and_then(|r| r);
+            if res.is_ok() || att == 1 || dl <= Instant::now() + Duration::from_millis(100) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let (st, loc, body) = res?;
+        if let (true, Some(l)) = (st.is_redirection(), loc) {
+            let mut nx = cur.join(&l)?;
+            if nx.origin() != cur.origin() {
+                let _ = nx.set_username("");
+                let _ = nx.set_password(None);
+            }
+            cur = nx;
+            continue;
+        }
+        if !st.is_success() {
+            bail!("HTTP status {}", st.as_u16());
+        }
+        return Ok(body);
+    }
+    bail!("HTTP redirect limit")
+}
 pub(crate) fn file_sig(path: &Path) -> Option<(u64, u128)> {
     let md = std::fs::metadata(path).ok()?;
-    let mtime_ns = md.modified().ok()?.duration_since(UNIX_EPOCH).ok().map_or(0, |d| d.as_nanos());
-    Some((md.len(), mtime_ns))
+    Some((
+        md.len(),
+        md.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map_or(0, |d| d.as_nanos()),
+    ))
 }
-
-/// Shared path/cache/refresh metadata embedded by both proxy and rule providers.
 pub struct ProviderMeta {
-    pub name: String, pub vehicle_type: String, pub cache_path: PathBuf,
-    pub updated_at: RwLock<String>, kind: &'static str, url: Option<String>,
-    pub(crate) interval: Option<u64>, path_error: Option<String>,
+    pub name: String,
+    pub vehicle_type: String,
+    pub cache_path: PathBuf,
+    pub updated_at: RwLock<String>,
+    kind: &'static str,
+    url: Option<String>,
+    pub(crate) interval: Option<u64>,
+    path_error: Option<String>,
     source_sig: RwLock<Option<(u64, u128)>>,
     pub(crate) refresh_lock: tokio::sync::Mutex<()>,
 }
-
 impl ProviderMeta {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        kind: &'static str, subdir: &str, name: String, provider_type: &str, url: Option<String>,
-        interval: Option<u64>, configured_path: Option<&str>, ext: &str, workdir: &Path,
+        kind: &'static str,
+        name: String,
+        ptype: &str,
+        url: Option<String>,
+        interval: Option<u64>,
+        cfg: Option<&str>,
+        (ext, w): (&str, &Path),
     ) -> Self {
-        let is_http = provider_type.trim().eq_ignore_ascii_case("http");
-        let (cache_path, path_error) = match resolve_provider_path_checked(
-            workdir, subdir, &name, configured_path, ext, is_http,
-        ) {
-            Ok(p) => (p, None),
-            Err(err) => {
-                crate::klog_warn!("{kind}-provider '{name}' invalid path: {err:#}");
-                (resolve_provider_path(workdir, subdir, &name, None, ext), Some(err.to_string()))
-            }
-        };
+        let (sub, http) = (
+            if kind == "proxy" { "proxies" } else { "rules" },
+            ptype.trim().eq_ignore_ascii_case("http"),
+        );
+        let (cache_path, path_error) = resolve_provider_path_checked(w, sub, &name, cfg, ext, http)
+            .map_or_else(
+                |e| {
+                    crate::klog_warn!("{kind}-provider '{name}' invalid path: {e:#}");
+                    (def_path(w, sub, &name, ext), Some(e.to_string()))
+                },
+                |p| (p, None),
+            );
         Self {
             name,
-            vehicle_type: if is_http { "HTTP" } else { "File" }.into(),
+            vehicle_type: if http { "HTTP" } else { "File" }.into(),
             cache_path,
             updated_at: RwLock::new(chrono::Utc::now().to_rfc3339()),
-            kind, url, interval, path_error,
+            kind,
+            url,
+            interval,
+            path_error,
             source_sig: RwLock::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
-
-    pub(crate) fn is_http(&self) -> bool { self.vehicle_type == "HTTP" }
-    pub(crate) fn record_cache_sig(&self) { *self.source_sig.write() = file_sig(&self.cache_path); }
+    pub(crate) fn is_http(&self) -> bool {
+        self.vehicle_type == "HTTP"
+    }
+    pub(crate) fn record_cache_sig(&self) {
+        *self.source_sig.write() = file_sig(&self.cache_path);
+    }
+    pub(crate) fn touch_updated(&self) {
+        *self.updated_at.write() = chrono::Utc::now().to_rfc3339();
+    }
     pub(crate) fn is_source_unchanged(&self) -> bool {
-        self.is_http() || matches!((file_sig(&self.cache_path), *self.source_sig.read()), (Some(a), Some(b)) if a == b)
+        self.is_http()
+            || matches!((file_sig(&self.cache_path), *self.source_sig.read()), (Some(a), Some(b)) if a == b)
     }
     pub(crate) fn check_path(&self) -> Result<()> {
         if let Some(ref e) = self.path_error {
-            bail!("{}-provider '{}' rejected unsafe path: {e}", self.kind, self.name);
+            bail!("{} '{}' unsafe: {e}", self.kind, self.name);
         }
         Ok(())
     }
     pub(crate) fn read_cached_bytes(&self) -> Result<Vec<u8>> {
-        let bytes = std::fs::read(&self.cache_path).with_context(|| format!("read {}", self.cache_path.display()))?;
+        let b = std::fs::read(&self.cache_path)
+            .with_context(|| format!("read {:?}", self.cache_path))?;
         self.record_cache_sig();
-        Ok(bytes)
+        Ok(b)
     }
-    pub(crate) async fn fetch_source_bytes(&self, dns: &Arc<DnsResolver>) -> Result<(Vec<u8>, bool)> {
-        if self.is_http() {
-            let url = self.url.as_deref().filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| anyhow!("http {}-provider '{}' missing url", self.kind, self.name))?;
-            Ok((fetch_url_bytes(url, dns, Duration::from_secs(20)).await?, true))
-        } else {
-            Ok((self.read_cached_bytes()?, false))
+    pub(crate) async fn fetch_source_bytes(
+        &self,
+        dns: &Arc<DnsResolver>,
+    ) -> Result<(Vec<u8>, bool)> {
+        if !self.is_http() {
+            return Ok((self.read_cached_bytes()?, false));
         }
+        let u = self
+            .url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("http {}-provider '{}' missing url", self.kind, self.name))?;
+        Ok((
+            fetch_url_bytes(u, dns, Duration::from_secs(20)).await?,
+            true,
+        ))
     }
     pub(crate) fn persist_raw(&self, bytes: &[u8]) {
         if let Err(e) = write_bytes_atomic(&self.cache_path, bytes) {
-            crate::klog_warn!(
-                "{}-provider '{}' persist {} failed: {e}", self.kind, self.name, self.cache_path.display()
-            );
+            crate::klog_warn!("{}-provider '{}' persist failed: {e}", self.kind, self.name);
         } else {
             self.record_cache_sig();
         }
     }
-    pub(crate) fn touch_updated(&self) { *self.updated_at.write() = chrono::Utc::now().to_rfc3339(); }
 }
-
 pub(crate) fn sanitize_provider_filename(name: &str) -> String {
-    let mut special = false;
-    let mut safe: String = name.chars().map(|c| {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { special = true; '_' }
-    }).collect();
-    let t = safe.trim_matches(|c| c == '.' || c == ' ').to_string();
-    if t != safe { special = true; safe = t; }
-    if safe.is_empty() { special = true; safe = "provider".into(); }
-    let base = safe.split('.').next().unwrap_or(&safe).to_ascii_uppercase();
-    let win_dev = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((base.starts_with("COM") || base.starts_with("LPT"))
-            && base.len() == 4 && matches!(base.as_bytes()[3], b'1'..=b'9'));
-    if win_dev { special = true; safe = format!("_{safe}"); }
-    if special { format!("{safe}_{}", hex::encode(&Sha256::digest(name.as_bytes())[..4])) } else { safe }
+    let raw: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut s = raw.trim_matches(['.', ' ']).to_string();
+    if s.is_empty() {
+        s = "provider".into();
+    }
+    let b = s.split('.').next().unwrap_or(&s).to_ascii_uppercase();
+    if matches!(b.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (b.len() == 4
+            && matches!(&b[..3], "COM" | "LPT")
+            && matches!(b.as_bytes()[3], b'1'..=b'9'))
+    {
+        s.insert(0, '_');
+    }
+    if s != name {
+        format!("{s}_{}", hex::encode(&Sha256::digest(name.as_bytes())[..4]))
+    } else {
+        s
+    }
 }
-
+fn def_path(w: &Path, sub: &str, name: &str, ext: &str) -> PathBuf {
+    absolutize_path(w)
+        .join(sub)
+        .join(format!("{}.{ext}", sanitize_provider_filename(name)))
+}
 pub(crate) fn path_is_inside(path: &Path, root: &Path) -> bool {
     let (np, nr) = (absolutize_path(path), absolutize_path(root));
     #[cfg(windows)]
     {
-        let (p, r) = (np.to_string_lossy().to_ascii_lowercase(), nr.to_string_lossy().to_ascii_lowercase());
-        let pfx = if r.ends_with('\\') || r.ends_with('/') { r.clone() } else { format!("{r}\\") };
-        p == r || p.starts_with(&pfx)
+        let (p, r) = (
+            np.to_string_lossy().to_ascii_lowercase(),
+            nr.to_string_lossy().to_ascii_lowercase(),
+        );
+        p == r
+            || p.starts_with(&if r.ends_with(['\\', '/']) {
+                r
+            } else {
+                format!("{r}\\")
+            })
     }
     #[cfg(not(windows))]
-    { np.starts_with(&nr) }
+    {
+        np.starts_with(&nr)
+    }
 }
-
 pub fn resolve_provider_path_checked(
-    workdir: &Path, subdir: &str, name: &str, configured: Option<&str>, default_ext: &str, is_http: bool,
+    w: &Path,
+    sub: &str,
+    name: &str,
+    cfg: Option<&str>,
+    ext: &str,
+    is_http: bool,
 ) -> Result<PathBuf> {
-    let abs_w = absolutize_path(workdir);
-    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.components().any(|c| matches!(c, Component::ParentDir)) {
-            bail!("provider path '{p}' contains parent directory traversal ('..')");
-        }
-        let resolved = normalize_path_lexical(&if pb.is_absolute() { pb.clone() } else { abs_w.join(&pb) });
-        if (!pb.is_absolute() || is_http) && !path_is_inside(&resolved, &abs_w) {
-            bail!("provider path '{p}' escapes workdir '{}'", abs_w.display());
-        }
-        return Ok(resolved);
+    let abs_w = absolutize_path(w);
+    let Some(p) = cfg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(def_path(&abs_w, sub, name, ext));
+    };
+    let pb = PathBuf::from(p);
+    if pb.components().any(|c| matches!(c, Component::ParentDir)) {
+        bail!("path '{p}' has '..'");
     }
-    Ok(abs_w.join(subdir).join(format!("{}.{default_ext}", sanitize_provider_filename(name))))
-}
-
-pub fn resolve_provider_path(
-    workdir: &Path, subdir: &str, name: &str, configured: Option<&str>, default_ext: &str,
-) -> PathBuf {
-    resolve_provider_path_checked(workdir, subdir, name, configured, default_ext, false)
-        .unwrap_or_else(|_| {
-            let file = format!("{}.{default_ext}", sanitize_provider_filename(name));
-            absolutize_path(workdir).join(subdir).join(file)
-        })
-}
-
-/// One generation of providers; replaced (and its refresh timers cancelled) on `PUT /configs`.
-struct ProviderEpoch {
-    proxies: Arc<ProxyProviderRegistry>, rules: Arc<RuleProviderRegistry>,
-    proxy_cfgs: HashMap<String, ProxyProviderConfig>, rule_cfgs: HashMap<String, RuleProviderConfig>,
-    tcp_concurrent: bool, cancel: CancellationToken,
-}
-
-pub struct ProviderManager {
-    workdir: PathBuf, tunnel: Arc<Tunnel>, shutdown: RwLock<CancellationToken>, epoch: RwLock<ProviderEpoch>,
-}
-fn spawn_interval<F, Fut>(secs: Option<u64>, min_s: u64, stop: &CancellationToken, mut f: F)
-where F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send {
-    let Some(s) = secs.filter(|&i| i > 0) else { return };
-    let stop = stop.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(s.max(min_s)));
-        tick.tick().await;
-        loop { tokio::select! { _ = stop.cancelled() => break, _ = tick.tick() => f().await } }
+    let res = normalize_path_lexical(&if pb.is_absolute() {
+        pb.clone()
+    } else {
+        abs_w.join(&pb)
     });
-}
-
-fn arm_reused_intervals<E, Fut>(
-    entries: Vec<Arc<E>>, min_s: u64, stop: &CancellationToken,
-    refresh: impl Fn(Arc<E>) -> Fut + Send + Sync + Clone + 'static,
-    on_refresh: impl Fn() + Send + Sync + Clone + 'static,
-) where
-    E: Deref<Target = ProviderMeta> + Send + Sync + 'static,
-    Fut: Future<Output = Result<usize>> + Send + 'static,
-{
-    for ent in entries {
-        let (e, rf, cb) = (ent, refresh.clone(), on_refresh.clone());
-        spawn_interval(e.interval, min_s, stop, move || {
-            let (e, rf, cb) = (e.clone(), rf.clone(), cb.clone());
-            async move { if rf(e).await.is_ok() { cb(); } }
-        });
+    if (!pb.is_absolute() || is_http) && !path_is_inside(&res, &abs_w) {
+        bail!("'{p}' escapes workdir");
     }
+    #[cfg(windows)]
+    let same = res
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&abs_w.to_string_lossy());
+    #[cfg(not(windows))]
+    let same = res == abs_w;
+    if same {
+        bail!("path '{p}' must reference a file, not workdir");
+    }
+    Ok(res)
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn start_provider_group<E, Fut>(
-    entries: Vec<Arc<E>>, kind: &'static str, unit: &'static str, min_s: u64, stop: &CancellationToken,
-    load: impl Fn(&E) -> Result<usize> + Send + Sync,
-    refresh: impl Fn(Arc<E>) -> Fut + Send + Sync + Clone + 'static,
-    on_refresh: impl Fn() + Send + Sync + Clone + 'static,
+pub fn resolve_provider_path(w: &Path, s: &str, n: &str, c: Option<&str>, e: &str) -> PathBuf {
+    resolve_provider_path_checked(w, s, n, c, e, false).unwrap_or_else(|_| def_path(w, s, n, e))
+}
+pub(crate) fn rebuild_registry<C: PartialEq, E: Deref<Target = ProviderMeta>>(
+    cfgs: &HashMap<String, C>,
+    mut reuse: impl FnMut(&str, &C) -> Option<Arc<E>>,
+    mut make: impl FnMut(String, &C) -> Arc<E>,
+) -> (HashMap<String, Arc<E>>, Vec<Arc<E>>, Vec<Arc<E>>) {
+    let (mut map, mut fresh, mut reused) = (HashMap::with_capacity(cfgs.len()), vec![], vec![]);
+    for (n, c) in cfgs {
+        if let Some(old) = reuse(n, c).filter(|e| e.is_source_unchanged()) {
+            reused.push(old.clone());
+            map.insert(n.clone(), old);
+        } else {
+            let ent = make(n.clone(), c);
+            fresh.push(ent.clone());
+            map.insert(n.clone(), ent);
+        }
+    }
+    (map, fresh, reused)
+}
+struct ProviderEpoch {
+    proxies: PReg,
+    rules: RReg,
+    proxy_cfgs: HashMap<String, ProxyProviderConfig>,
+    rule_cfgs: HashMap<String, RuleProviderConfig>,
+    tcp_concurrent: bool,
+    cancel: CancellationToken,
+}
+pub struct ProviderManager {
+    workdir: PathBuf,
+    tunnel: Arc<Tunnel>,
+    shutdown: RwLock<CancellationToken>,
+    epoch: RwLock<ProviderEpoch>,
+}
+fn load_disk<E: Deref<Target = ProviderMeta>>(
+    es: Vec<Arc<E>>,
+    k: &str,
+    f: impl Fn(&E) -> Result<usize>,
+) -> Vec<(Arc<E>, bool)> {
+    es.into_iter()
+        .map(|e| {
+            (
+                e.clone(),
+                f(&e).map_or_else(
+                    |err| {
+                        if !e.is_http() {
+                            crate::klog_warn!("{k}-provider '{}' load failed: {err:#}", e.name);
+                        }
+                        false
+                    },
+                    |n| n > 0,
+                ),
+            )
+        })
+        .collect()
+}
+async fn run_group<E, Fut>(
+    fresh: Vec<(Arc<E>, bool)>,
+    reused: Vec<Arc<E>>,
+    (k, u, min_s): (&'static str, &'static str, u64),
+    stop: &CancellationToken,
+    rf: impl Fn(Arc<E>) -> Fut + Send + Sync + Clone + 'static,
+    cb: impl Fn() + Send + Sync + Clone + 'static,
 ) where
     E: Deref<Target = ProviderMeta> + Send + Sync + 'static,
     Fut: Future<Output = Result<usize>> + Send + 'static,
 {
-    let mut initial = Vec::new();
-    for ent in entries {
-        let cached = load(&ent).map_or_else(|e| {
-            if !ent.is_http() {
-                crate::klog_warn!(
-                    "{kind}-provider '{}' load '{}' failed: {e:#}", ent.name, ent.cache_path.display()
-                );
+    let spawn = |ent: Arc<E>| {
+        let Some(s) = ent.interval.filter(|&i| i > 0) else {
+            return;
+        };
+        let (stop, rf, cb) = (stop.clone(), rf.clone(), cb.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(s.max(min_s)));
+            tick.tick().await;
+            while tokio::select! { _ = stop.cancelled() => false, _ = tick.tick() => true } {
+                if rf(ent.clone()).await.is_ok() {
+                    cb();
+                }
             }
-            false
-        }, |n| n > 0);
+        });
+    };
+    for ent in reused {
+        spawn(ent);
+    }
+    let mut initial = Vec::new();
+    for (ent, cached) in fresh {
         if ent.is_http() {
-            let (e, rf, cb) = (ent.clone(), refresh.clone(), on_refresh.clone());
+            let (e, rf, cb) = (ent.clone(), rf.clone(), cb.clone());
             let fut = async move {
-                let res = rf(e.clone()).await;
-                if res.is_ok() && cached { cb(); }
-                match &res {
-                    Ok(n) => crate::klog_info!(
-                        "{kind}-provider '{}' {} {n} {unit}", e.name, if cached { "refreshed" } else { "loaded" }
-                    ),
-                    Err(err) => crate::klog_warn!(
-                        "{kind}-provider '{}' {} failed: {err:#}", e.name,
-                        if cached { "background refresh" } else { "initial fetch" }
-                    ),
+                let (ow, ew) = if cached {
+                    ("refreshed", "refresh")
+                } else {
+                    ("loaded", "fetch")
+                };
+                match rf(e.clone()).await {
+                    Ok(n) => {
+                        if cached {
+                            cb();
+                        }
+                        crate::klog_info!("{k}-provider '{}' {ow} {n} {u}", e.name);
+                    }
+                    Err(err) => crate::klog_warn!("{k}-provider '{}' {ew} failed: {err:#}", e.name),
                 }
             };
-            if cached { tokio::spawn(fut); } else { initial.push(fut); }
+            if cached {
+                let s = stop.clone();
+                tokio::spawn(async move {
+                    tokio::select! { _ = s.cancelled() => {}, _ = fut => {} }
+                });
+            } else {
+                initial.push(fut);
+            }
         }
-        let (e, rf, cb) = (ent.clone(), refresh.clone(), on_refresh.clone());
-        spawn_interval(ent.interval, min_s, stop, move || {
-            let (e, rf, cb) = (e.clone(), rf.clone(), cb.clone());
-            async move { if rf(e).await.is_ok() { cb(); } }
-        });
+        spawn(ent);
     }
-    if !initial.is_empty() { futures_util::future::join_all(initial).await; }
+    if !initial.is_empty() {
+        tokio::select! { _ = stop.cancelled() => {}, _ = futures_util::future::join_all(initial) => {} }
+    }
 }
-
 impl ProviderManager {
     pub fn new(cfg: &RawConfig, workdir: &Path, tunnel: Arc<Tunnel>) -> Arc<Self> {
         let shutdown = CancellationToken::new();
@@ -249,91 +486,138 @@ impl ProviderManager {
         let rules = RuleProviderRegistry::new(&cfg.rule_providers, workdir, tunnel.geo.clone());
         tunnel.set_providers(proxies.clone(), rules.clone());
         let epoch = ProviderEpoch {
-            proxies, rules, proxy_cfgs: cfg.proxy_providers.clone(), rule_cfgs: cfg.rule_providers.clone(),
-            tcp_concurrent: cfg.tcp_concurrent, cancel: shutdown.child_token(),
+            proxies,
+            rules,
+            proxy_cfgs: cfg.proxy_providers.clone(),
+            rule_cfgs: cfg.rule_providers.clone(),
+            tcp_concurrent: cfg.tcp_concurrent,
+            cancel: shutdown.child_token(),
         };
-        Arc::new(Self { workdir: workdir.into(), tunnel, shutdown: RwLock::new(shutdown), epoch: RwLock::new(epoch) })
+        Arc::new(Self {
+            workdir: workdir.into(),
+            tunnel,
+            shutdown: RwLock::new(shutdown),
+            epoch: RwLock::new(epoch),
+        })
     }
-
-    async fn run_epoch(
-        &self, fresh_p: Vec<Arc<ProxyProviderEntry>>, reused_p: Vec<Arc<ProxyProviderEntry>>,
-        fresh_r: Vec<Arc<RuleProviderEntry>>, reused_r: Vec<Arc<RuleProviderEntry>>,
-        tc: bool, stop: CancellationToken,
+    async fn finish_epoch(
+        &self,
+        (fp, rp): (PVec, PVec),
+        (fr, rr): (RVec, RVec),
+        tc: bool,
+        stop: CancellationToken,
+        swap: Option<(PReg, RReg)>,
     ) {
-        let (t1, t2, t3, t4, t5, t6) = (
-            self.tunnel.clone(), self.tunnel.clone(), self.tunnel.clone(),
-            self.tunnel.clone(), self.tunnel.clone(), self.tunnel.clone(),
+        let fp = load_disk(fp, "proxy", |e| e.load_from_disk(&self.tunnel.dns, tc));
+        let fr = load_disk(fr, "rule", |e| e.load_from_disk(&self.tunnel.geo));
+        match swap {
+            Some((p, r)) => self.tunnel.set_providers(p, r),
+            None => self.tunnel.sync_all_groups(),
+        }
+        let (t1, t2, t3) = (
+            self.tunnel.clone(),
+            self.tunnel.clone(),
+            self.tunnel.clone(),
         );
-        arm_reused_intervals(
-            reused_p, 30, &stop,
-            move |e| { let t = t1.clone(); async move { e.refresh(&t.dns, tc).await } },
-            move || t2.sync_all_groups(),
-        );
-        start_provider_group(
-            fresh_p, "proxy", "proxies", 30, &stop,
-            |e| e.load_from_disk(&self.tunnel.dns, tc),
-            move |e| { let t = t3.clone(); async move { e.refresh(&t.dns, tc).await } },
-            move || t4.sync_all_groups(),
-        ).await;
-        self.tunnel.sync_all_groups();
-        arm_reused_intervals(
-            reused_r, 60, &stop,
-            move |e| { let t = t5.clone(); async move { e.refresh(&t.dns, &t.geo).await } },
+        let p_fut = async {
+            run_group(
+                fp,
+                rp,
+                ("proxy", "proxies", 30),
+                &stop,
+                move |e| {
+                    let t = t1.clone();
+                    async move { e.refresh(&t.dns, tc).await }
+                },
+                move || t2.sync_all_groups(),
+            )
+            .await;
+            self.tunnel.sync_all_groups();
+        };
+        let r_fut = run_group(
+            fr,
+            rr,
+            ("rule", "rules", 60),
+            &stop,
+            move |e| {
+                let t = t3.clone();
+                async move { e.refresh(&t.dns, &t.geo).await }
+            },
             || {},
         );
-        start_provider_group(
-            fresh_r, "rule", "rules", 60, &stop,
-            |e| e.load_from_disk(&self.tunnel.geo),
-            move |e| { let t = t6.clone(); async move { e.refresh(&t.dns, &t.geo).await } },
-            || {},
-        ).await;
+        tokio::join!(p_fut, r_fut);
     }
-
     pub async fn start(self: &Arc<Self>, shutdown: CancellationToken) {
         let (fp, fr, tc, stop) = {
             let mut ep = self.epoch.write();
             ep.cancel.cancel();
             ep.cancel = shutdown.child_token();
-            (ep.proxies.entries(), ep.rules.entries(), ep.tcp_concurrent, ep.cancel.clone())
+            (
+                ep.proxies.entries(),
+                ep.rules.entries(),
+                ep.tcp_concurrent,
+                ep.cancel.clone(),
+            )
         };
         *self.shutdown.write() = shutdown;
-        self.run_epoch(fp, Vec::new(), fr, Vec::new(), tc, stop).await;
+        self.finish_epoch((fp, vec![]), (fr, vec![]), tc, stop, None)
+            .await;
     }
 }
-
 #[async_trait::async_trait]
 impl ProviderControllerHook for ProviderManager {
-    fn proxy_providers_json(&self) -> JsonValue { self.epoch.read().proxies.to_json() }
-    fn rule_providers_json(&self) -> JsonValue { self.epoch.read().rules.to_json() }
+    fn proxy_providers_json(&self) -> serde_json::Value {
+        self.epoch.read().proxies.to_json()
+    }
+    fn rule_providers_json(&self) -> serde_json::Value {
+        self.epoch.read().rules.to_json()
+    }
     async fn refresh_proxy_provider(&self, name: &str) -> Option<Result<usize>> {
-        let (entry, tc) = { let ep = self.epoch.read(); (ep.proxies.get(name)?, ep.tcp_concurrent) };
-        let res = entry.refresh(&self.tunnel.dns, tc).await;
-        if res.is_ok() { self.tunnel.sync_all_groups(); }
+        let (e, tc) = {
+            let ep = self.epoch.read();
+            (ep.proxies.get(name)?, ep.tcp_concurrent)
+        };
+        let res = e.refresh(&self.tunnel.dns, tc).await;
+        if res.is_ok() {
+            self.tunnel.sync_all_groups();
+        }
         Some(res)
     }
     async fn refresh_rule_provider(&self, name: &str) -> Option<Result<usize>> {
-        let entry = self.epoch.read().rules.get(name)?;
-        Some(entry.refresh(&self.tunnel.dns, &self.tunnel.geo).await)
+        let e = {
+            let ep = self.epoch.read();
+            ep.rules.get(name)
+        }?;
+        Some(e.refresh(&self.tunnel.dns, &self.tunnel.geo).await)
     }
     async fn reload_providers(&self, cfg: &RawConfig) {
         let stop = self.shutdown.read().child_token();
-        let (proxies, rules, fp, rp, fr, rr) = {
+        let (ps, rs, fp, rp, fr, rr) = {
             let mut ep = self.epoch.write();
-            let (proxies, fp, rp) = ProxyProviderRegistry::from_previous(
-                &cfg.proxy_providers, &self.workdir, Some((&ep.proxies, &ep.proxy_cfgs, ep.tcp_concurrent)), cfg.tcp_concurrent,
+            let (ps, fp, rp) = ProxyProviderRegistry::from_previous(
+                &cfg.proxy_providers,
+                &self.workdir,
+                Some((&ep.proxies, &ep.proxy_cfgs, ep.tcp_concurrent)),
+                cfg.tcp_concurrent,
             );
-            let (rules, fr, rr) = RuleProviderRegistry::from_previous(
-                &cfg.rule_providers, &self.workdir, self.tunnel.geo.clone(), Some((&ep.rules, &ep.rule_cfgs)),
+            let (rs, fr, rr) = RuleProviderRegistry::from_previous(
+                &cfg.rule_providers,
+                &self.workdir,
+                self.tunnel.geo.clone(),
+                Some((&ep.rules, &ep.rule_cfgs)),
             );
             let next = ProviderEpoch {
-                proxies: proxies.clone(), rules: rules.clone(),
-                proxy_cfgs: cfg.proxy_providers.clone(), rule_cfgs: cfg.rule_providers.clone(),
-                tcp_concurrent: cfg.tcp_concurrent, cancel: stop.clone(),
+                proxies: ps.clone(),
+                rules: rs.clone(),
+                proxy_cfgs: cfg.proxy_providers.clone(),
+                rule_cfgs: cfg.rule_providers.clone(),
+                tcp_concurrent: cfg.tcp_concurrent,
+                cancel: stop.clone(),
             };
             std::mem::replace(&mut *ep, next).cancel.cancel();
-            (proxies, rules, fp, rp, fr, rr)
+            (ps, rs, fp, rp, fr, rr)
         };
-        self.tunnel.set_providers(proxies, rules);
-        self.run_epoch(fp, rp, fr, rr, cfg.tcp_concurrent, stop).await;
+        self.finish_epoch((fp, rp), (fr, rr), cfg.tcp_concurrent, stop, Some((ps, rs)))
+            .await;
     }
 }

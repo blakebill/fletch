@@ -55,8 +55,14 @@ impl<'a> TxToken for MockTxToken<'a> {
 }
 
 impl Device for MockTunDevice {
-    type RxToken<'a> = MockRxToken where Self: 'a;
-    type TxToken<'a> = MockTxToken<'a> where Self: 'a;
+    type RxToken<'a>
+        = MockRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = MockTxToken<'a>
+    where
+        Self: 'a;
 
     fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx.pop_front()?;
@@ -245,11 +251,7 @@ pub fn process_memory_bytes() -> (u64, u64) {
     unsafe {
         let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
         pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        let ok = K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut pmc as *mut _ as *mut _,
-            pmc.cb,
-        );
+        let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut _, pmc.cb);
         if ok != 0 {
             (pmc.WorkingSetSize as u64, pmc.PrivateUsage as u64)
         } else {

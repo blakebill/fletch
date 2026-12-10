@@ -1,324 +1,367 @@
-use anyhow::{bail, Context, Result};
-use md5::{Digest as _, Md5};
-use sha2::Sha256;
-use std::path::Path;
-use uuid::Uuid;
-
+use {
+    anyhow::{bail, Context, Result},
+    md5::{Digest as _, Md5},
+    sha2::Sha256,
+    std::path::{Path, PathBuf},
+    uuid::Uuid,
+};
 pub const EMBEDDED_WINTUN_AMD64_DLL: &[u8] = include_bytes!("../../../assets/wintun_amd64.dll");
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WinGuid { pub data1: u32, pub data2: u16, pub data3: u16, pub data4: [u8; 8] }
-
-impl WinGuid {
-    pub fn from_md5_bytes(h: [u8; 16]) -> Self {
-        Self {
-            data1: u32::from_le_bytes(h[0..4].try_into().unwrap()),
-            data2: u16::from_le_bytes(h[4..6].try_into().unwrap()),
-            data3: u16::from_le_bytes(h[6..8].try_into().unwrap()),
-            data4: h[8..16].try_into().unwrap(),
-        }
-    }
-}
-
-fn md5_wintun_digest(device_name: &str) -> [u8; 16] {
+fn md5_wt(n: &str) -> [u8; 16] {
     let mut h = Md5::new();
     h.update(b"wintun");
-    h.update(device_name.as_bytes());
+    h.update(n);
     h.finalize().into()
 }
-
-pub fn compute_deterministic_wintun_guid(device_name: &str) -> Uuid { Uuid::from_bytes_le(md5_wintun_digest(device_name)) }
-pub fn compute_deterministic_wintun_win_guid(device_name: &str) -> WinGuid { WinGuid::from_md5_bytes(md5_wintun_digest(device_name)) }
-
-pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<std::path::PathBuf> {
+pub fn compute_deterministic_wintun_guid(name: &str) -> Uuid {
+    Uuid::from_bytes_le(md5_wt(name))
+}
+pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<PathBuf> {
     if !cfg!(target_arch = "x86_64") {
-        bail!("embedded wintun_amd64.dll is only supported on x86_64 Windows (current arch: {})", std::env::consts::ARCH);
+        bail!("wintun needs x86_64 ({})", std::env::consts::ARCH);
     }
     let abs = crate::common::absolutize_path(workdir);
-    std::fs::create_dir_all(&abs).with_context(|| format!("failed to create workdir {}", abs.display()))?;
-    let dst = abs.join("wintun.dll");
-    let expected = Sha256::digest(EMBEDDED_WINTUN_AMD64_DLL);
-    let matches_hash = |p: &Path| std::fs::read(p).map(|b| Sha256::digest(&b) == expected).unwrap_or(false);
-    if !matches_hash(&dst) {
-        if let Err(err) = crate::common::write_bytes_atomic(&dst, EMBEDDED_WINTUN_AMD64_DLL) {
-            if !matches_hash(&dst) {
-                return Err(err).context(format!(
-                    "failed to install verified wintun.dll at {} (existing file missing or SHA-256 mismatch)",
-                    dst.display()
-                ));
+    std::fs::create_dir_all(&abs).with_context(|| format!("create {}", abs.display()))?;
+    let (dst, want) = (
+        abs.join("wintun.dll"),
+        Sha256::digest(EMBEDDED_WINTUN_AMD64_DLL),
+    );
+    let ok = || std::fs::read(&dst).is_ok_and(|b| Sha256::digest(&b) == want);
+    if !ok() {
+        if let Err(e) = crate::common::write_bytes_atomic(&dst, EMBEDDED_WINTUN_AMD64_DLL) {
+            if !ok() {
+                return Err(e).with_context(|| format!("install {}", dst.display()));
             }
         }
     }
     Ok(dst)
 }
-
 #[cfg(windows)]
 mod win {
-    use super::*;
-    use anyhow::anyhow;
-    use parking_lot::Mutex;
-    use std::{
-        ffi::c_void, os::windows::ffi::OsStrExt,
-        sync::{atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering}, Arc, OnceLock},
-        time::{Duration, Instant},
+    use {
+        super::*,
+        crate::{inbound::tun::stack::stack_mono_ms, klog_info, klog_warn},
+        anyhow::anyhow,
+        parking_lot::Mutex,
+        std::{
+            ffi::{c_void, OsStr},
+            hint::spin_loop,
+            iter::once,
+            mem::transmute,
+            os::windows::ffi::OsStrExt,
+            ptr::{null, null_mut},
+            slice::{from_raw_parts as rp, from_raw_parts_mut as rpm},
+            sync::{
+                atomic::{AtomicU32, AtomicU64, Ordering::*},
+                Arc,
+            },
+            thread::{sleep, yield_now},
+            time::Duration,
+        },
+        windows_sys::Win32::{
+            Foundation::{FreeLibrary, GetLastError, HANDLE, HMODULE},
+            System::LibraryLoader::{
+                GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+            },
+        },
     };
-    use windows_sys::Win32::{
-        Foundation::{FreeLibrary, GetLastError, HANDLE, HMODULE},
-        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH},
-    };
-
-    static LAST_WINTUN_LOG: Mutex<String> = Mutex::new(String::new());
-    static ACTIVE_WINTUN_LIBS: AtomicUsize = AtomicUsize::new(0);
-    static LAST_TX_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
-
-    type WintunAdapterHandle = *mut c_void;
-    type WintunSessionHandle = *mut c_void;
-    type WintunLoggerCallback = unsafe extern "system" fn(i32, u64, *const u16);
-
-    unsafe extern "system" fn wintun_logger_cb(level: i32, _ts: u64, msg: *const u16) {
-        if msg.is_null() || level < 1 { return; }
-        let mut len = 0usize;
-        while len < 1024 && *msg.add(len) != 0 { len += 1; }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(msg, len));
-        let trimmed = text.trim();
-        if trimmed.is_empty() { return; }
-        if let Some(mut g) = LAST_WINTUN_LOG.try_lock() { g.clear(); g.push_str(trimmed); }
-        if level >= 2 { crate::klog_warn!("[wintun] {trimmed}"); } else { crate::klog_info!("[wintun] {trimmed}"); }
+    type Raw = *mut c_void;
+    type LogCb = unsafe extern "system" fn(i32, u64, *const u16);
+    #[repr(C, align(4))]
+    struct WinGuid([u8; 16]);
+    static LAST_LOG: Mutex<String> = Mutex::new(String::new());
+    static ACTIVE_WINTUN_LIBS: Mutex<usize> = Mutex::new(0);
+    static LAST_TX_ERR_MS: AtomicU64 = AtomicU64::new(0);
+    fn wide<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(once(0)).collect()
     }
-
-    macro_rules! wintun_symbols {
-        (req: [$($f:ident : $sym:literal => $sig:ty),* $(,)?], opt: [$($of:ident : $osym:literal => $osig:ty),* $(,)?]) => {
-            pub struct WintunLibrary { module: HMODULE, $($f: $sig,)* $($of: Option<$osig>,)* }
-            impl WintunLibrary {
-                fn bind_all(module: HMODULE) -> Result<Self> {
-                    $(let $f: $sig = match unsafe { GetProcAddress(module, concat!($sym, "\0").as_ptr()) } {
-                        Some(p) => unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $sig>(p) },
-                        None => { unsafe { FreeLibrary(module) }; bail!("wintun.dll missing symbol {}", $sym); }
-                    };)*
-                    $(let $of: Option<$osig> = unsafe { GetProcAddress(module, concat!($osym, "\0").as_ptr()) }
-                        .map(|p| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $osig>(p) });)*
-                    Ok(Self { module, $($f,)* $($of,)* })
-                }
-            }
-        };
+    fn err_code() -> u32 {
+        unsafe { GetLastError() }
     }
-
+    unsafe extern "system" fn logger_cb(lvl: i32, _: u64, msg: *const u16) {
+        if msg.is_null() || lvl < 1 {
+            return;
+        }
+        let mut n = 0;
+        while n < 1024 && *msg.add(n) != 0 {
+            n += 1;
+        }
+        let t = String::from_utf16_lossy(rp(msg, n));
+        let s = t.trim();
+        if s.is_empty() {
+            return;
+        }
+        if let Some(mut g) = LAST_LOG.try_lock() {
+            g.clear();
+            g.push_str(s);
+        }
+        if lvl >= 2 {
+            klog_warn!("[wintun] {s}");
+        } else {
+            klog_info!("[wintun] {s}");
+        }
+    }
+    macro_rules! wintun_symbols { ($($f:ident : $s:literal ($($a:ty),*) $(-> $r:ty)?),* $(,)?) => {
+        pub struct WintunLibrary { m: HMODULE, log: Option<unsafe extern "system" fn(Option<LogCb>)>,
+            $($f: unsafe extern "system" fn($($a),*) $(-> $r)?,)* }
+        impl WintunLibrary { fn bind(m: HMODULE) -> Result<Self> {
+            $(let $f: unsafe extern "system" fn($($a),*) $(-> $r)? = unsafe {
+                let Some(p) = GetProcAddress(m, concat!("Wintun", $s, "\0").as_ptr()) else {
+                    FreeLibrary(m); bail!("missing Wintun{}", $s); }; transmute(p) };)*
+            let log: Option<unsafe extern "system" fn(Option<LogCb>)> = unsafe {
+                match GetProcAddress(m, b"WintunSetLogger\0".as_ptr()) {
+                    Some(p) => Some(transmute(p)), None => None } };
+            Ok(Self { m, log, $($f,)* }) } } }; }
     wintun_symbols! {
-        req: [
-            create_adapter: "WintunCreateAdapter" => unsafe extern "system" fn(*const u16, *const u16, *const WinGuid) -> WintunAdapterHandle,
-            open_adapter: "WintunOpenAdapter" => unsafe extern "system" fn(*const u16) -> WintunAdapterHandle,
-            close_adapter: "WintunCloseAdapter" => unsafe extern "system" fn(WintunAdapterHandle),
-            get_adapter_luid: "WintunGetAdapterLUID" => unsafe extern "system" fn(WintunAdapterHandle, *mut u64),
-            start_session: "WintunStartSession" => unsafe extern "system" fn(WintunAdapterHandle, u32) -> WintunSessionHandle,
-            end_session: "WintunEndSession" => unsafe extern "system" fn(WintunSessionHandle),
-            get_read_wait_event: "WintunGetReadWaitEvent" => unsafe extern "system" fn(WintunSessionHandle) -> HANDLE,
-            receive_packet: "WintunReceivePacket" => unsafe extern "system" fn(WintunSessionHandle, *mut u32) -> *const u8,
-            release_receive_packet: "WintunReleaseReceivePacket" => unsafe extern "system" fn(WintunSessionHandle, *const u8),
-            allocate_send_packet: "WintunAllocateSendPacket" => unsafe extern "system" fn(WintunSessionHandle, u32) -> *mut u8,
-            send_packet: "WintunSendPacket" => unsafe extern "system" fn(WintunSessionHandle, *const u8),
-        ],
-        opt: [set_logger: "WintunSetLogger" => unsafe extern "system" fn(Option<WintunLoggerCallback>)]
-    }
-
+    create: "CreateAdapter"(*const u16, *const u16, *const WinGuid) -> Raw,
+    open: "OpenAdapter"(*const u16) -> Raw, close: "CloseAdapter"(Raw),
+    luid: "GetAdapterLUID"(Raw, *mut u64), start: "StartSession"(Raw, u32) -> Raw,
+    end: "EndSession"(Raw), ev: "GetReadWaitEvent"(Raw) -> HANDLE,
+    recv: "ReceivePacket"(Raw, *mut u32) -> *const u8, rel: "ReleaseReceivePacket"(Raw, *const u8),
+    alloc: "AllocateSendPacket"(Raw, u32) -> *mut u8, send: "SendPacket"(Raw, *const u8), }
     unsafe impl Send for WintunLibrary {}
     unsafe impl Sync for WintunLibrary {}
-
-    impl WintunLibrary {
-        pub fn load(dll_path: &Path) -> Result<Arc<Self>> {
-            let abs = crate::common::absolutize_path(dll_path);
-            let wide: Vec<u16> = abs.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-            if module.is_null() { bail!("LoadLibraryExW({}) failed with Win32 error 0x{:08X}", abs.display(), unsafe { GetLastError() }); }
-            let lib = Self::bind_all(module)?;
-            ACTIVE_WINTUN_LIBS.fetch_add(1, Ordering::AcqRel);
-            if let Some(f) = lib.set_logger { unsafe { f(Some(wintun_logger_cb)) }; }
-            Ok(Arc::new(lib))
-        }
-
-        pub fn create_or_open_adapter(self: &Arc<Self>, name: &str, tunnel_type: &str) -> Result<WintunAdapter> {
-            let (name_w, type_w) = (to_wide_null(name), to_wide_null(tunnel_type));
-            let guid = compute_deterministic_wintun_win_guid(name);
-            if let Some(mut g) = LAST_WINTUN_LOG.try_lock() { g.clear(); }
-            let (mut e_create, mut e_open, mut e_fb, mut handle) = (0u32, 0u32, 0u32, std::ptr::null_mut());
-            for attempt in 0..3u32 {
-                handle = unsafe { (self.create_adapter)(name_w.as_ptr(), type_w.as_ptr(), &guid) };
-                if !handle.is_null() { break; }
-                e_create = unsafe { GetLastError() };
-                handle = unsafe { (self.open_adapter)(name_w.as_ptr()) };
-                if !handle.is_null() { break; }
-                e_open = unsafe { GetLastError() };
-                if e_create == 5 { break; }
-                handle = unsafe { (self.create_adapter)(name_w.as_ptr(), type_w.as_ptr(), std::ptr::null()) };
-                if !handle.is_null() {
-                    crate::klog_warn!("[TUN] WintunCreateAdapter('{name}') deterministic GUID failed (0x{e_create:08X}); recovered using fresh OS-allocated GUID");
-                    break;
-                }
-                e_fb = unsafe { GetLastError() };
-                if attempt < 2 { std::thread::sleep(Duration::from_millis(350 * (attempt as u64 + 1))); }
-            }
-            if handle.is_null() {
-                let d = LAST_WINTUN_LOG.try_lock().map(|g| g.clone()).unwrap_or_default();
-                let suf = if d.is_empty() { String::new() } else { format!(" [{d}]") };
-                return Err(anyhow!("WintunCreateAdapter('{name}') failed (0x{e_create:08X}), WintunOpenAdapter failed (0x{e_open:08X}), fresh-GUID fallback failed (0x{e_fb:08X}){suf}"));
-            }
-            let mut luid = 0u64;
-            unsafe { (self.get_adapter_luid)(handle, &mut luid) };
-            Ok(WintunAdapter { lib: self.clone(), handle, luid })
-        }
-    }
-
-    impl Drop for WintunLibrary {
-        fn drop(&mut self) {
-            if ACTIVE_WINTUN_LIBS.fetch_sub(1, Ordering::AcqRel) == 1 {
-                if let Some(f) = self.set_logger { unsafe { f(None) }; }
-            }
-            if !self.module.is_null() { unsafe { FreeLibrary(self.module) }; }
-        }
-    }
-
-    pub struct WintunAdapter { lib: Arc<WintunLibrary>, handle: WintunAdapterHandle, luid: u64 }
     unsafe impl Send for WintunAdapter {}
     unsafe impl Sync for WintunAdapter {}
-
+    unsafe impl Send for WintunSession {}
+    unsafe impl Sync for WintunSession {}
+    impl WintunLibrary {
+        pub fn load(dll: &Path) -> Result<Arc<Self>> {
+            let w = wide(crate::common::absolutize_path(dll));
+            let m =
+                unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+            if m.is_null() {
+                bail!("LoadLibraryExW 0x{:08X}", err_code());
+            }
+            let lib = Self::bind(m)?;
+            *ACTIVE_WINTUN_LIBS.lock() += 1;
+            if let Some(f) = lib.log {
+                unsafe { f(Some(logger_cb)) };
+            }
+            Ok(Arc::new(lib))
+        }
+        pub fn create_or_open_adapter(
+            self: &Arc<Self>,
+            name: &str,
+            ty: &str,
+        ) -> Result<WintunAdapter> {
+            let (nw, tw, g) = (wide(name), wide(ty), WinGuid(md5_wt(name)));
+            if let Some(mut l) = LAST_LOG.try_lock() {
+                l.clear();
+            }
+            let (mut ec, mut eo, mut ef, mut h) = (0u32, 0u32, 0u32, null_mut());
+            let ok = |h: Raw, e: &mut u32| {
+                !h.is_null() || {
+                    *e = err_code();
+                    false
+                }
+            };
+            for i in 0..3u64 {
+                h = unsafe { (self.create)(nw.as_ptr(), tw.as_ptr(), &g) };
+                if ok(h, &mut ec) {
+                    break;
+                }
+                h = unsafe { (self.open)(nw.as_ptr()) };
+                if ok(h, &mut eo) || ec == 5 {
+                    break;
+                }
+                h = unsafe { (self.create)(nw.as_ptr(), tw.as_ptr(), null()) };
+                if ok(h, &mut ef) {
+                    klog_warn!("[TUN] '{name}' fresh GUID (0x{ec:08X})");
+                    break;
+                }
+                if i < 2 {
+                    sleep(Duration::from_millis(350 * (i + 1)));
+                }
+            }
+            if h.is_null() {
+                let d = LAST_LOG.try_lock().map(|l| l.clone()).unwrap_or_default();
+                let suf = if d.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{d}]")
+                };
+                bail!("Wintun('{name}') c=0x{ec:08X} o=0x{eo:08X} fb=0x{ef:08X}{suf}");
+            }
+            let mut luid = 0u64;
+            unsafe { (self.luid)(h, &mut luid) };
+            Ok(WintunAdapter {
+                lib: self.clone(),
+                h,
+                luid,
+            })
+        }
+    }
+    impl Drop for WintunLibrary {
+        fn drop(&mut self) {
+            let mut a = ACTIVE_WINTUN_LIBS.lock();
+            *a = a.saturating_sub(1);
+            if *a == 0 {
+                if let Some(f) = self.log {
+                    unsafe { f(None) };
+                }
+            }
+            if !self.m.is_null() {
+                unsafe { FreeLibrary(self.m) };
+            }
+        }
+    }
+    pub struct WintunAdapter {
+        lib: Arc<WintunLibrary>,
+        h: Raw,
+        luid: u64,
+    }
     impl WintunAdapter {
-        pub fn luid(&self) -> u64 { self.luid }
-        pub fn start_session(self: &Arc<Self>, ring_capacity: u32) -> Result<Arc<WintunSession>> {
-            let session = unsafe { (self.lib.start_session)(self.handle, ring_capacity) };
-            if session.is_null() { bail!("WintunStartSession failed with Win32 error 0x{:08X}", unsafe { GetLastError() }); }
-            let read_event = unsafe { (self.lib.get_read_wait_event)(session) };
+        pub fn luid(&self) -> u64 {
+            self.luid
+        }
+        pub fn start_session(self: &Arc<Self>, ring: u32) -> Result<Arc<WintunSession>> {
+            let h = unsafe { (self.lib.start)(self.h, ring) };
+            if h.is_null() {
+                bail!("WintunStartSession 0x{:08X}", err_code());
+            }
+            let ev = unsafe { (self.lib.ev)(h) };
             Ok(Arc::new(WintunSession {
-                adapter: self.clone(), handle: session, read_event, send_lock: Mutex::new(()),
-                udp_waiting: AtomicU32::new(0), last_udp_ms: AtomicU64::new(0),
+                ad: self.clone(),
+                h,
+                ev,
+                recv_lock: Mutex::new(()),
+                sl: Mutex::new(()),
+                uw: AtomicU32::new(0),
+                lu: AtomicU64::new(0),
             }))
         }
     }
-
     impl Drop for WintunAdapter {
-        fn drop(&mut self) { if !self.handle.is_null() { unsafe { (self.lib.close_adapter)(self.handle) }; } }
+        fn drop(&mut self) {
+            if !self.h.is_null() {
+                unsafe { (self.lib.close)(self.h) };
+            }
+        }
     }
-
-    #[inline]
-    fn mono_millis_now() -> u64 {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+    struct UdpGuard<'a>(&'a AtomicU32);
+    impl Drop for UdpGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Release);
+        }
     }
-
-    struct UdpWaitGuard<'a>(&'a AtomicU32);
-    impl Drop for UdpWaitGuard<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); } }
-
     pub struct WintunSession {
-        adapter: Arc<WintunAdapter>, handle: WintunSessionHandle, read_event: HANDLE,
-        send_lock: Mutex<()>, udp_waiting: AtomicU32, last_udp_ms: AtomicU64,
+        ad: Arc<WintunAdapter>,
+        h: Raw,
+        ev: HANDLE,
+        recv_lock: Mutex<()>,
+        sl: Mutex<()>,
+        uw: AtomicU32,
+        lu: AtomicU64,
     }
-    unsafe impl Send for WintunSession {}
-    unsafe impl Sync for WintunSession {}
-
     impl WintunSession {
-        pub fn read_wait_event(&self) -> HANDLE { self.read_event }
+        pub fn read_wait_event(&self) -> HANDLE {
+            self.ev
+        }
         #[inline]
-        pub fn mark_udp_active(&self) { self.last_udp_ms.store(mono_millis_now(), Ordering::Relaxed); }
+        pub fn mark_udp_active(&self) {
+            self.lu.store(stack_mono_ms(), Relaxed);
+        }
         #[inline]
         pub fn is_udp_active(&self) -> bool {
-            let last = self.last_udp_ms.load(Ordering::Relaxed);
-            last != 0 && mono_millis_now().saturating_sub(last) <= 200
+            let l = self.lu.load(Relaxed);
+            l != 0 && stack_mono_ms().saturating_sub(l) <= 200
         }
-        #[inline]
-        pub fn has_udp_waiting(&self) -> bool { self.udp_waiting.load(Ordering::Acquire) > 0 }
-
         pub fn try_receive_into(&self, buf: &mut Vec<u8>) -> Result<bool> {
-            let mut size = 0u32;
-            let ptr = unsafe { (self.adapter.lib.receive_packet)(self.handle, &mut size) };
-            if ptr.is_null() {
-                let err = unsafe { GetLastError() };
-                if err == 259 { return Ok(false); }
-                bail!("WintunReceivePacket failed with Win32 error 0x{err:08X}");
+            let (_g, mut sz, lib) = (self.recv_lock.lock(), 0u32, &self.ad.lib);
+            let p = unsafe { (lib.recv)(self.h, &mut sz) };
+            if p.is_null() {
+                let e = err_code();
+                return if e == 259 {
+                    Ok(false)
+                } else {
+                    bail!("ReceivePacket 0x{e:08X}")
+                };
             }
             buf.clear();
-            buf.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, size as usize) });
-            unsafe { (self.adapter.lib.release_receive_packet)(self.handle, ptr) };
+            buf.extend_from_slice(unsafe { rp(p, sz as usize) });
+            unsafe { (lib.rel)(self.h, p) };
             Ok(true)
         }
-
-        fn send_locked(&self, data: &[u8]) -> Result<()> {
-            let _g = self.send_lock.lock();
-            let ptr = unsafe { (self.adapter.lib.allocate_send_packet)(self.handle, data.len() as u32) };
-            if ptr.is_null() {
-                let err = unsafe { GetLastError() };
-                if err == 111 { return Ok(()); }
-                bail!("WintunAllocateSendPacket failed with Win32 error 0x{err:08X}");
+        fn alloc_send<R>(
+            &self,
+            n: usize,
+            f: impl FnOnce(&mut [u8]) -> R,
+        ) -> Result<Option<R>, u32> {
+            let (_g, lib) = (self.sl.lock(), &self.ad.lib);
+            let p = unsafe { (lib.alloc)(self.h, n as u32) };
+            if p.is_null() {
+                let e = err_code();
+                return if e == 111 { Ok(None) } else { Err(e) };
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-                (self.adapter.lib.send_packet)(self.handle, ptr);
+            let r = f(unsafe { rpm(p, n) });
+            unsafe { (lib.send)(self.h, p) };
+            Ok(Some(r))
+        }
+        fn send_inner(&self, d: &[u8], udp: bool) -> Result<()> {
+            if d.is_empty() || d.len() > u32::MAX as usize {
+                return Ok(());
             }
+            let _wg = udp.then(|| {
+                self.uw.fetch_add(1, AcqRel);
+                UdpGuard(&self.uw)
+            });
+            self.alloc_send(d.len(), |b| b.copy_from_slice(d))
+                .map_err(|e| anyhow!("AllocateSendPacket 0x{e:08X}"))?;
             Ok(())
         }
-
-        pub fn send_packet(&self, data: &[u8]) -> Result<()> {
-            if data.is_empty() || data.len() > u32::MAX as usize { return Ok(()); }
-            self.send_locked(data)
+        pub fn send_packet(&self, d: &[u8]) -> Result<()> {
+            self.send_inner(d, false)
         }
-
-        pub fn send_udp_packet(&self, data: &[u8]) -> Result<()> {
-            if data.is_empty() || data.len() > u32::MAX as usize { return Ok(()); }
-            self.udp_waiting.fetch_add(1, Ordering::AcqRel);
-            let _wg = UdpWaitGuard(&self.udp_waiting);
-            self.send_locked(data)
+        pub fn send_udp_packet(&self, d: &[u8]) -> Result<()> {
+            self.send_inner(d, true)
         }
-
-        pub fn transmit_in_place<R, F: FnOnce(&mut [u8]) -> R>(&self, len: usize, scratch: &mut Vec<u8>, f: F) -> R {
-            if len > 0 && len <= u32::MAX as usize {
-                if self.udp_waiting.load(Ordering::Acquire) > 0 {
+        pub fn transmit_in_place<R, F: FnOnce(&mut [u8]) -> R>(
+            &self,
+            n: usize,
+            sc: &mut Vec<u8>,
+            f: F,
+        ) -> R {
+            let mut f = Some(f);
+            if n > 0 && n <= u32::MAX as usize {
+                if self.uw.load(Acquire) > 0 {
                     for _ in 0..16 {
-                        std::hint::spin_loop();
-                        if self.udp_waiting.load(Ordering::Relaxed) == 0 { break; }
+                        spin_loop();
+                        if self.uw.load(Relaxed) == 0 {
+                            break;
+                        }
                     }
-                    if self.udp_waiting.load(Ordering::Acquire) > 0 { std::thread::yield_now(); }
+                    if self.uw.load(Acquire) > 0 {
+                        yield_now();
+                    }
                 }
-                let _g = self.send_lock.lock();
-                let ptr = unsafe { (self.adapter.lib.allocate_send_packet)(self.handle, len as u32) };
-                if !ptr.is_null() {
-                    let r = f(unsafe { std::slice::from_raw_parts_mut(ptr, len) });
-                    unsafe { (self.adapter.lib.send_packet)(self.handle, ptr) };
-                    return r;
-                }
-                let err = unsafe { GetLastError() };
-                if err != 111 {
-                    let (now, prev) = (mono_millis_now(), LAST_TX_ERR_LOG_MS.load(Ordering::Relaxed));
-                    if now.saturating_sub(prev) >= 5_000
-                        && LAST_TX_ERR_LOG_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                    {
-                        crate::klog_warn!("[TUN] WintunAllocateSendPacket(len={len}) failed with Win32 error 0x{err:08X}");
+                match self.alloc_send(n, |d| (f.take().unwrap())(d)) {
+                    Ok(Some(r)) => return r,
+                    Ok(None) => {}
+                    Err(e) => {
+                        let (now, prev) = (stack_mono_ms(), LAST_TX_ERR_MS.load(Relaxed));
+                        if now.saturating_sub(prev) >= 5_000
+                            && LAST_TX_ERR_MS
+                                .compare_exchange(prev, now, Relaxed, Relaxed)
+                                .is_ok()
+                        {
+                            klog_warn!("[TUN] AllocateSend({n}) 0x{e:08X}");
+                        }
                     }
                 }
             }
-            if scratch.len() < len { scratch.resize(len, 0); }
-            f(&mut scratch[..len])
-        }
-
-        pub fn send_packets_batch(
-            &self, pkts: &mut std::collections::VecDeque<Vec<u8>>, recycle: &mut Vec<Vec<u8>>, max_recycle: usize,
-        ) {
-            if pkts.is_empty() { return; }
-            let _g = self.send_lock.lock();
-            let mut full = false;
-            while let Some(mut data) = pkts.pop_front() {
-                if !full && !data.is_empty() && data.len() <= u32::MAX as usize {
-                    let ptr = unsafe { (self.adapter.lib.allocate_send_packet)(self.handle, data.len() as u32) };
-                    if ptr.is_null() { if unsafe { GetLastError() } == 111 { full = true; } } else {
-                        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()); (self.adapter.lib.send_packet)(self.handle, ptr); }
-                    }
-                }
-                if recycle.len() < max_recycle && data.capacity() <= 16_384 { data.clear(); recycle.push(data); }
+            if sc.len() < n {
+                sc.resize(n, 0);
             }
+            (f.unwrap())(&mut sc[..n])
         }
     }
-
     impl Drop for WintunSession {
-        fn drop(&mut self) { if !self.handle.is_null() { unsafe { (self.adapter.lib.end_session)(self.handle) }; } }
+        fn drop(&mut self) {
+            if !self.h.is_null() {
+                unsafe { (self.ad.lib.end)(self.h) };
+            }
+        }
     }
-    fn to_wide_null(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 }
-
-#[cfg(windows)] pub use win::{WintunAdapter, WintunLibrary, WintunSession};
+#[cfg(windows)]
+pub use win::{WintunAdapter, WintunLibrary, WintunSession};

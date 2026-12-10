@@ -1,70 +1,96 @@
 use crate::common::{
-    stream::{BoxedStream, FirstByteObserveStream, StreamObserveHooks},
+    stream::{BoxedStream, FirstByteObserveStream, StreamCb, StreamObserveHooks},
     Metadata,
 };
 use crate::feedback::{classify_error, classify_io_error, DialFeedbackStore};
 use crate::proxy::group::{
     enter_sync_group_depth, run_with_group_depth,
-    smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions},
-    MemberSource, ResolvedMembers,
+    smart_engine::{
+        Outcome::{self, Failure, SoftFail, Success},
+        SmartEngine,
+        SmartNetwork::{self, Tcp, Udp},
+        SmartOptions,
+    },
+    GroupBase, Handler, MemberSource, ResolvedMembers,
 };
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
-use anyhow::{anyhow, bail, Result};
-use async_trait::async_trait;
-use parking_lot::RwLock;
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, OnceLock};
-use std::time::{Duration, Instant};
-
+use std::{
+    sync::{
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+use {
+    anyhow::{anyhow, bail, Result},
+    async_trait::async_trait,
+    parking_lot::RwLock,
+};
 #[inline]
-fn smart_mono_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
 }
-
+type DeferCtx = (Arc<SmartEngine>, String, String, String, AtomicBool);
 pub struct SmartGroup {
-    name: String, mode: String, test_url: String, disable_udp: bool, hidden: bool,
-    icon: Option<String>, source: Arc<MemberSource>, fallback: Arc<dyn OutboundHandler>,
-    engine: Arc<SmartEngine>, selected: RwLock<String>, feedback: &'static DialFeedbackStore,
-    history: DelayHistory, synced_epoch: AtomicU64, synced_provider_gen: AtomicU64,
-    last_prior_sync_ms: AtomicU64,
+    base: GroupBase,
+    mode: String,
+    test_url: String,
+    engine: Arc<SmartEngine>,
+    sel: RwLock<String>,
+    ep: AtomicU64,
+    pg: AtomicU64,
+    prior_ms: AtomicU64,
 }
-
 impl SmartGroup {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        name: String, mode: String, test_url: String, disable_udp: bool, hidden: bool,
-        icon: Option<String>, source: Arc<MemberSource>, fallback: Arc<dyn OutboundHandler>,
+        name: String,
+        mode: String,
+        test_url: String,
+        disable_udp: bool,
+        hidden: bool,
+        icon: Option<String>,
+        source: Arc<MemberSource>,
+        fallback: Handler,
     ) -> Arc<Self> {
-        let resolved = source.resolve_cached();
-        let engine = Arc::new(SmartEngine::new(&resolved.tags, SmartOptions::for_mode(&mode)));
+        let res = source.resolve_cached();
+        let engine = Arc::new(SmartEngine::new(&res.tags, SmartOptions::for_mode(&mode)));
         Arc::new(Self {
-            name, mode, test_url, disable_udp, hidden, icon, source, fallback, engine,
-            selected: RwLock::new(String::new()), feedback: DialFeedbackStore::global(),
-            history: DelayHistory::default(),
-            synced_epoch: AtomicU64::new(resolved.epoch),
-            synced_provider_gen: AtomicU64::new(resolved.provider_gen),
-            last_prior_sync_ms: AtomicU64::new(0),
+            base: GroupBase::new(name, disable_udp, hidden, icon, source, fallback),
+            mode,
+            test_url,
+            engine,
+            sel: RwLock::new(String::new()),
+            ep: AtomicU64::new(res.epoch),
+            pg: AtomicU64::new(res.provider_gen),
+            prior_ms: AtomicU64::new(0),
         })
     }
-
-    pub fn mode(&self) -> &str { &self.mode }
-    pub fn engine(&self) -> &Arc<SmartEngine> { &self.engine }
-
-    fn ensure_synced(&self, force_priors: bool) -> Arc<ResolvedMembers> {
-        let res = self.source.resolve_cached();
-        let changed = self.synced_epoch.load(Ordering::Acquire) != res.epoch
-            || self.synced_provider_gen.load(Ordering::Acquire) != res.provider_gen;
-        if changed {
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+    pub fn engine(&self) -> &Arc<SmartEngine> {
+        &self.engine
+    }
+    fn ensure_synced(&self, force: bool) -> Arc<ResolvedMembers> {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        let res = self.base.source.resolve_cached();
+        let chg = self.ep.load(Acquire) != res.epoch || self.pg.load(Acquire) != res.provider_gen;
+        if chg {
             self.engine.sync_members(&res.tags);
-            self.synced_epoch.store(res.epoch, Ordering::Release);
-            self.synced_provider_gen.store(res.provider_gen, Ordering::Release);
+            self.ep.store(res.epoch, Release);
+            self.pg.store(res.provider_gen, Release);
         }
         if !self.test_url.is_empty() {
-            let (now, last) = (smart_mono_ms(), self.last_prior_sync_ms.load(Ordering::Relaxed));
-            if force_priors || changed || last == 0 || now.saturating_sub(last) >= 500 {
-                self.last_prior_sync_ms.store(now, Ordering::Relaxed);
-                for p in &res.members {
-                    if let Some(d) = p.last_delay(&self.test_url).filter(|&v| v > 0) {
+            let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+            let last = self.prior_ms.load(Relaxed);
+            if force || chg || last == 0 || now.saturating_sub(last) >= 500 {
+                self.prior_ms.store(now, Relaxed);
+                for p in res.members.iter() {
+                    if let Some(d) = p.last_delay(&self.test_url) {
                         self.engine.set_url_test_prior(p.name(), d);
                     }
                 }
@@ -72,218 +98,300 @@ impl SmartGroup {
         }
         res
     }
-
-    fn update_selected(&self, tag: &str, host: &str, rtt_ms: f64) {
-        let mut sel = self.selected.write();
-        if !sel.is_empty() && *sel != tag {
-            crate::klog_info!("[Smart] '{}' switched '{}' -> '{}' for {} ({:.0}ms)", self.name, *sel, tag, host, rtt_ms);
+    fn current_member(&self) -> Option<Handler> {
+        let (res, cur) = (self.base.source.resolve_cached(), self.sel.read());
+        res.tag_index
+            .get(cur.as_str())
+            .map(|&i| &res.members[i])
+            .or_else(|| res.members.first())
+            .cloned()
+    }
+    fn pick_top(&self, m: &Metadata) -> Handler {
+        let res = self.ensure_synced(false);
+        self.engine
+            .select_top_idx(&m.host_key(), Tcp)
+            .and_then(|i| res.members.get(i))
+            .or_else(|| res.members.first())
+            .unwrap_or(&self.base.fallback)
+            .clone()
+    }
+    fn prepare(
+        &self,
+        m: &Metadata,
+        net: SmartNetwork,
+    ) -> Option<(Arc<ResolvedMembers>, String, Vec<usize>)> {
+        let res = self.ensure_synced(false);
+        if res.members.is_empty() {
+            return None;
         }
-        *sel = tag.to_string();
+        let (host, mut order) = (m.host_key(), Vec::with_capacity(res.members.len()));
+        self.engine.order_indices(&host, net, &mut order);
+        Some((res, host, order))
     }
-
-    fn record_dial(&self, net: SmartNetwork, host: &str, tag: &str, outcome: Outcome, elapsed: Duration, cls: &str) {
+    fn record(&self, net: SmartNetwork, h: &str, tag: &str, o: Outcome, el: Duration, c: &str) {
         let ns = net.as_str();
-        self.engine.record_for(host, net, tag, outcome, elapsed.as_secs_f64() * 1000.0);
-        if outcome == Outcome::Success { self.engine.remember_host_for(host, net, tag); }
-        self.feedback.add_legacy_signal(&self.name, tag, ns, ns, outcome == Outcome::Success, elapsed, cls);
-    }
-
-    fn observe_first_byte(&self, stream: BoxedStream, host: String, tag: String) -> BoxedStream {
-        let (eng, grp, fb) = (self.engine.clone(), self.name.clone(), self.feedback);
-        Box::new(FirstByteObserveStream::new(stream, move |err, lat| {
-            eng.record_first_byte_for(&host, SmartNetwork::Tcp, &tag, err.is_none(), lat.as_secs_f64() * 1000.0);
-            fb.add_supplemental_signal(&grp, &tag, "tcp", "first-byte", err.is_none(), lat, err.map(classify_io_error).unwrap_or(""));
-        }))
-    }
-
-    fn wrap_deferred_tcp(&self, stream: BoxedStream, host: String, tag: String, dial_el: Duration) -> BoxedStream {
-        self.feedback.add_supplemental_signal(&self.name, &tag, "tcp", "tcp", true, dial_el, "");
-        let done = Arc::new(AtomicBool::new(false));
-        let (ew, gw, hw, tw, dw, fb) = (
-            self.engine.clone(), self.name.clone(), host.clone(), tag.clone(), done.clone(), self.feedback,
+        self.engine.record_for(h, net, tag, o, ms(el));
+        if o == Success {
+            self.engine.remember_host_for(h, net, tag);
+        } else {
+            self.engine.forget_host_for(h, net, tag);
+        }
+        DialFeedbackStore::global().add_legacy_signal(
+            &self.base.name,
+            tag,
+            ns,
+            ns,
+            o == Success,
+            el,
+            c,
         );
-        let on_first_write = Box::new(move |err: Option<&std::io::Error>, wel: Duration| {
-            if let Some(io_e) = err {
-                if !dw.swap(true, Ordering::AcqRel) {
-                    let tot = dial_el + wel;
-                    ew.record_for(&hw, SmartNetwork::Tcp, &tw, Outcome::Failure, tot.as_secs_f64() * 1000.0);
-                    ew.forget_host_for(&hw, SmartNetwork::Tcp, &tw);
-                    fb.add_legacy_signal_durations(&gw, &tw, "tcp", "handshake", false, wel, tot, classify_io_error(io_e));
+    }
+    fn on_fail(&self, net: SmartNetwork, h: &str, tag: &str, t0: Instant, e: &anyhow::Error) {
+        let (el, n) = (t0.elapsed(), net.as_str());
+        crate::klog_warn!(
+            "[Smart] '{}' {n} '{tag}' failed {h} ({:.0}ms): {e:#}",
+            self.base.name,
+            ms(el)
+        );
+        self.record(net, h, tag, Failure, el, classify_error(e));
+    }
+    fn commit_defer(c: &DeferCtx, dial: Duration, step: Duration, err: Option<&std::io::Error>) {
+        if c.4.swap(true, AcqRel) {
+            return;
+        }
+        let (tot, (out, ok, cls)) = (
+            dial + step,
+            match err {
+                Some(e) => {
+                    c.0.forget_host_for(&c.2, Tcp, &c.3);
+                    (Failure, false, classify_io_error(e))
                 }
+                None => {
+                    c.0.remember_host_for(&c.2, Tcp, &c.3);
+                    (Success, true, "")
+                }
+            },
+        );
+        c.0.record_for(&c.2, Tcp, &c.3, out, ms(tot));
+        DialFeedbackStore::global().add_legacy_signal_durations(
+            &c.1,
+            &c.3,
+            "tcp",
+            "handshake",
+            ok,
+            step,
+            tot,
+            cls,
+        );
+    }
+    fn finish_tcp(
+        &self,
+        mut d: DialedTcp,
+        h: String,
+        tag: String,
+        el: Duration,
+        soft: bool,
+    ) -> DialedTcp {
+        d.chain.push(self.base.name.clone());
+        let (fb, defer) = (
+            DialFeedbackStore::global(),
+            d.needs_handshake_on_first_write,
+        );
+        let ctx = Arc::new((
+            self.engine.clone(),
+            self.base.name.clone(),
+            h,
+            tag,
+            AtomicBool::new(false),
+        ));
+        if defer && !soft {
+            fb.add_supplemental_signal(&ctx.1, &ctx.3, "tcp", "tcp", true, el, "");
+        } else if !defer && !soft {
+            self.record(Tcp, &ctx.2, &ctx.3, Success, el, "");
+        }
+        let cw = ctx.clone();
+        let on_write = defer.then(|| {
+            Box::new(move |err: Option<&std::io::Error>, wel: Duration| {
+                if err.is_some() {
+                    Self::commit_defer(&cw, el, wel, err);
+                }
+            }) as StreamCb
+        });
+        let on_byte: StreamCb = Box::new(move |err, fbel| {
+            let cls = err.map(classify_io_error).unwrap_or("");
+            ctx.0
+                .record_first_byte_for(&ctx.2, Tcp, &ctx.3, err.is_none(), ms(fbel));
+            fb.add_supplemental_signal(
+                &ctx.1,
+                &ctx.3,
+                "tcp",
+                "first-byte",
+                err.is_none(),
+                fbel,
+                cls,
+            );
+            if defer && (err.is_some() || !soft) {
+                Self::commit_defer(&ctx, el, fbel, err);
             }
         });
-        let (eng, grp) = (self.engine.clone(), self.name.clone());
-        let on_first_byte = Box::new(move |err: Option<&std::io::Error>, fbel: Duration| {
-            let cls = err.map(classify_io_error).unwrap_or("");
-            eng.record_first_byte_for(&host, SmartNetwork::Tcp, &tag, err.is_none(), fbel.as_secs_f64() * 1000.0);
-            fb.add_supplemental_signal(&grp, &tag, "tcp", "first-byte", err.is_none(), fbel, cls);
-            if done.swap(true, Ordering::AcqRel) { return; }
-            let (tot, tot_ms) = (dial_el + fbel, (dial_el + fbel).as_secs_f64() * 1000.0);
-            let (out, ok, rcls) = if err.is_some() {
-                eng.forget_host_for(&host, SmartNetwork::Tcp, &tag);
-                (Outcome::Failure, false, cls)
-            } else {
-                let th = eng.soft_fail_threshold_ms(&tag);
-                if th > 0.0 && tot_ms > th { (Outcome::SoftFail, false, "soft-fail") }
-                else { eng.remember_host_for(&host, SmartNetwork::Tcp, &tag); (Outcome::Success, true, "") }
-            };
-            eng.record_for(&host, SmartNetwork::Tcp, &tag, out, tot_ms);
-            fb.add_legacy_signal_durations(&grp, &tag, "tcp", "handshake", ok, fbel, tot, rcls);
-        });
-        Box::new(FirstByteObserveStream::from_hooks(stream, StreamObserveHooks {
-            on_first_write: Some(on_first_write),
-            on_first_byte: Some(on_first_byte),
-        }))
+        d.stream = Box::new(FirstByteObserveStream::from_hooks(
+            d.stream,
+            StreamObserveHooks {
+                on_first_write: on_write,
+                on_first_byte: Some(on_byte),
+            },
+        ));
+        d.needs_handshake_on_first_write = false;
+        d
     }
 }
 
 #[async_trait]
 impl OutboundHandler for SmartGroup {
-    fn name(&self) -> &str { &self.name }
-    fn proto_type(&self) -> &str { "Smart" }
-    fn delay_history(&self) -> Option<&DelayHistory> { Some(&self.history) }
-    fn members(&self) -> Option<Vec<String>> { Some(self.source.resolve_cached().tags.as_ref().clone()) }
-    fn sync_dynamic_members(&self) { self.source.invalidate(); let _ = self.ensure_synced(true); }
-
-    fn support_udp(&self) -> bool {
-        if self.disable_udp { return false; }
-        let Some(_g) = enter_sync_group_depth() else { return false };
-        let res = self.ensure_synced(false);
-        if res.members.is_empty() { self.fallback.support_udp() } else { res.members.iter().any(|p| p.support_udp()) }
+    fn name(&self) -> &str {
+        &self.base.name
     }
-
+    fn proto_type(&self) -> &str {
+        "Smart"
+    }
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        Some(&self.base.history)
+    }
+    fn members(&self) -> Option<Vec<String>> {
+        self.base.members()
+    }
+    fn sync_dynamic_members(&self) {
+        self.base.source.invalidate();
+        let _ = self.ensure_synced(true);
+    }
+    fn support_udp(&self) -> bool {
+        !self.base.disable_udp && self.base.support_udp_in(&self.ensure_synced(false).members)
+    }
+    fn info_json(&self) -> ProxyInfoJson {
+        self.base
+            .info_json("Smart", self.support_udp(), self.current_selected())
+    }
+    fn last_delay(&self, u: &str) -> Option<u16> {
+        self.base.last_delay_of(u, "", || self.current_member())
+    }
+    fn select_relay_member(&self, m: &Metadata) -> Option<Handler> {
+        Some(self.pick_top(m))
+    }
+    fn relay_endpoint(&self, m: &Metadata) -> Option<(String, u16)> {
+        let _g = enter_sync_group_depth()?;
+        self.current_member()
+            .unwrap_or_else(|| self.base.fallback.clone())
+            .relay_endpoint(m)
+    }
     fn select_member(&self, name: &str) -> Result<()> {
         if !self.ensure_synced(false).tag_index.contains_key(name) {
-            bail!("proxy '{}' not exist in smart group '{}'", name, self.name);
+            bail!("proxy '{}' not exist in '{}'", name, self.base.name);
         }
-        *self.selected.write() = name.to_string();
+        *self.sel.write() = name.into();
         self.engine.set_preferred(name);
         Ok(())
     }
-
     fn current_selected(&self) -> Option<String> {
-        let res = self.source.resolve_cached();
-        let cur = self.selected.read().clone();
-        if !cur.is_empty() && res.tag_index.contains_key(&cur) { return Some(cur); }
-        Some(res.tags.first().cloned().unwrap_or_else(|| self.fallback.name().to_string()))
+        Some(
+            self.current_member()
+                .unwrap_or_else(|| self.base.fallback.clone())
+                .name()
+                .into(),
+        )
     }
-
-    fn last_delay(&self, test_url: &str) -> Option<u16> {
-        enter_sync_group_depth().and_then(|_| {
-            let res = self.source.resolve_cached();
-            let cur = self.selected.read().clone();
-            res.tag_index.get(&cur).map(|&i| &res.members[i]).or_else(|| res.members.first())
-                .and_then(|p| p.last_delay(test_url))
-        }).or_else(|| self.history.last_delay(test_url))
+    async fn dial_tcp_over(&self, s: BoxedStream, m: &Metadata) -> Result<DialedTcp> {
+        self.base.dial_tcp_over_via(self.pick_top(m), s, m).await
     }
-
-    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
-        let _g = enter_sync_group_depth()?;
-        let res = self.source.resolve_cached();
-        let cur = self.selected.read().clone();
-        res.tag_index.get(&cur).map(|&i| &res.members[i]).or_else(|| res.members.first())
-            .cloned().unwrap_or_else(|| self.fallback.clone()).relay_endpoint(meta)
-    }
-
-    fn info_json(&self) -> ProxyInfoJson {
-        ProxyInfoJson {
-            name: self.name.clone(), proto_type: "Smart".into(), udp: self.support_udp(), alive: true,
-            history: Vec::new(), now: self.current_selected(), all: self.members(),
-            hidden: self.hidden.then_some(true), icon: self.icon.clone(),
-        }
-    }
-
-    async fn dial_tcp_over(&self, stream: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
-        run_with_group_depth(&self.name, async {
-            let res = self.ensure_synced(false);
-            if res.members.is_empty() { return self.fallback.dial_tcp_over(stream, meta).await; }
-            let chosen = self.engine.select_for(&meta.host_key(), SmartNetwork::Tcp).into_iter()
-                .find_map(|c| res.tag_index.get(&c.tag).map(|&i| res.members[i].clone()))
-                .unwrap_or_else(|| res.members[0].clone());
-            let mut d = chosen.dial_tcp_over(stream, meta).await?;
-            d.chain.push(self.name.clone());
-            Ok(d)
-        }).await
-    }
-
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        run_with_group_depth(&self.name, async {
-            let res = self.ensure_synced(false);
-            if res.members.is_empty() { return self.fallback.dial_tcp(meta).await; }
-            let host = meta.host_key();
-            let (mut last_err, mut soft_fb): (_, Option<(DialedTcp, String, f64)>) = (None, None);
-            for cand in self.engine.select_for(&host, SmartNetwork::Tcp) {
-                let Some(&idx) = res.tag_index.get(&cand.tag) else { continue };
-                let start = Instant::now();
-                match res.members[idx].dial_tcp(meta).await {
-                    Err(err) => {
-                        let el = start.elapsed();
-                        crate::klog_warn!("[Smart] '{}' TCP candidate '{}' failed for {} ({:.0}ms): {err:#}", self.name, cand.tag, host, el.as_secs_f64() * 1000.0);
-                        self.record_dial(SmartNetwork::Tcp, &host, &cand.tag, Outcome::Failure, el, classify_error(&err));
-                        last_err = Some(err);
+        run_with_group_depth(&self.base.name, async {
+            let Some((res, host, order)) = self.prepare(meta, Tcp) else {
+                return self.base.fallback.dial_tcp(meta).await;
+            };
+            let (mut err, mut soft): (_, Option<(DialedTcp, String, Duration, f64)>) = (None, None);
+            for p in order.into_iter().filter_map(|i| res.members.get(i)) {
+                let (tag, t0) = (p.name(), Instant::now());
+                match p.dial_tcp(meta).await {
+                    Err(e) => {
+                        self.on_fail(Tcp, &host, tag, t0, &e);
+                        err = Some(e);
                     }
-                    Ok(mut d) => {
-                        let el = start.elapsed();
-                        let rtt_ms = el.as_secs_f64() * 1000.0;
-                        let th = self.engine.soft_fail_threshold_ms(&cand.tag);
-                        if th > 0.0 && rtt_ms > th {
-                            crate::klog_warn!("[Smart] '{}' TCP candidate '{}' soft-fail for {} ({:.0}ms > {:.0}ms)", self.name, cand.tag, host, rtt_ms, th);
-                            self.record_dial(SmartNetwork::Tcp, &host, &cand.tag, Outcome::SoftFail, el, "soft-fail");
-                            if soft_fb.as_ref().is_none_or(|(_, _, b)| rtt_ms < *b) { soft_fb = Some((d, cand.tag.clone(), rtt_ms)); }
-                            last_err = Some(anyhow!("smart soft-fail: {}", cand.tag));
+                    Ok(d) => {
+                        let (el, th) = (t0.elapsed(), self.engine.soft_fail_threshold_ms(tag));
+                        let rtt = ms(el);
+                        if th > 0.0 && rtt > th {
+                            crate::klog_warn!(
+                                "[Smart] '{}' TCP '{tag}' soft-fail {host} ({rtt:.0}>{th:.0}ms)",
+                                self.base.name
+                            );
+                            self.record(Tcp, &host, tag, SoftFail, el, "soft-fail");
+                            if soft.as_ref().is_none_or(|(_, _, _, b)| rtt < *b) {
+                                soft = Some((d, tag.into(), el, rtt));
+                            }
+                            err = Some(anyhow!("smart soft-fail: {tag}"));
                             continue;
                         }
-                        d.chain.push(self.name.clone());
-                        self.update_selected(&cand.tag, &host, rtt_ms);
-                        if d.needs_handshake_on_first_write {
-                            d.stream = self.wrap_deferred_tcp(d.stream, host, cand.tag, el);
-                            d.needs_handshake_on_first_write = false;
-                        } else {
-                            self.record_dial(SmartNetwork::Tcp, &host, &cand.tag, Outcome::Success, el, "");
-                            d.stream = self.observe_first_byte(d.stream, host, cand.tag);
+                        let mut s = self.sel.write();
+                        if !s.is_empty() && *s != tag {
+                            crate::klog_info!(
+                                "[Smart] '{}' '{}'->'{tag}' {host} ({rtt:.0}ms)",
+                                self.base.name,
+                                *s
+                            );
                         }
-                        return Ok(d);
+                        *s = tag.into();
+                        drop(s);
+                        return Ok(self.finish_tcp(d, host, tag.into(), el, false));
                     }
                 }
             }
-            if let Some((mut d, tag, rtt_ms)) = soft_fb {
-                crate::klog_info!("[Smart] '{}' falling back to soft-failed candidate '{}' for {} ({:.0}ms)", self.name, tag, host, rtt_ms);
-                d.chain.push(self.name.clone());
-                *self.selected.write() = tag.clone();
-                d.stream = self.observe_first_byte(d.stream, host, tag);
-                d.needs_handshake_on_first_write = false;
-                return Ok(d);
+            if let Some((d, tag, el, rtt)) = soft {
+                crate::klog_info!(
+                    "[Smart] '{}' fallback soft-failed '{tag}' {host} ({rtt:.0}ms)",
+                    self.base.name
+                );
+                *self.sel.write() = tag.clone();
+                return Ok(self.finish_tcp(d, host, tag, el, true));
             }
-            match last_err { Some(e) => Err(e), None => self.fallback.dial_tcp(meta).await }
-        }).await
+            match err {
+                Some(e) => Err(e),
+                None => self.base.fallback.dial_tcp(meta).await,
+            }
+        })
+        .await
     }
-
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
-        if self.disable_udp { bail!("UDP disabled on smart group '{}'", self.name); }
-        run_with_group_depth(&self.name, async {
-            let res = self.ensure_synced(false);
-            if res.members.is_empty() { return self.fallback.dial_udp(meta).await; }
-            let (host, mut last_err) = (meta.host_key(), None);
-            for cand in self.engine.select_for(&host, SmartNetwork::Udp) {
-                let Some(&idx) = res.tag_index.get(&cand.tag) else { continue };
-                if !res.members[idx].support_udp() { continue; }
-                let start = Instant::now();
-                match res.members[idx].dial_udp(meta).await {
-                    Err(err) => {
-                        let el = start.elapsed();
-                        crate::klog_warn!("[Smart] '{}' UDP candidate '{}' failed for {} ({:.0}ms): {err:#}", self.name, cand.tag, host, el.as_secs_f64() * 1000.0);
-                        self.record_dial(SmartNetwork::Udp, &host, &cand.tag, Outcome::Failure, el, classify_error(&err));
-                        last_err = Some(err);
+        if self.base.disable_udp {
+            bail!("UDP disabled on smart group '{}'", self.base.name);
+        }
+        run_with_group_depth(&self.base.name, async {
+            let Some((res, host, order)) = self.prepare(meta, Udp) else {
+                return self.base.fallback.dial_udp(meta).await;
+            };
+            let mut err = None;
+            for p in order
+                .into_iter()
+                .filter_map(|i| res.members.get(i))
+                .filter(|p| p.support_udp())
+            {
+                let (tag, t0) = (p.name(), Instant::now());
+                match p.dial_udp(meta).await {
+                    Err(e) => {
+                        self.on_fail(Udp, &host, tag, t0, &e);
+                        err = Some(e);
                     }
                     Ok(mut d) => {
-                        d.chain.push(self.name.clone());
-                        self.record_dial(SmartNetwork::Udp, &host, &cand.tag, Outcome::Success, start.elapsed(), "");
-                        *self.selected.write() = cand.tag;
+                        d.chain.push(self.base.name.clone());
+                        *self.sel.write() = tag.into();
+                        self.record(Udp, &host, tag, Success, t0.elapsed(), "");
                         return Ok(d);
                     }
                 }
             }
-            match last_err { Some(e) => Err(e), None => self.fallback.dial_udp(meta).await }
-        }).await
+            match err {
+                Some(e) => Err(e),
+                None => self.base.fallback.dial_udp(meta).await,
+            }
+        })
+        .await
     }
 }

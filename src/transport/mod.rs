@@ -1,297 +1,681 @@
 pub mod h2;
 pub mod reality;
-pub mod tcp;
 pub mod tls;
 pub mod vision;
 pub mod ws;
-
-use crate::{common::stream::BoxedStream, config::ProxyConfig, dns::DnsResolver};
-use anyhow::{bail, Result};
-use bytes::{Buf, BytesMut};
-use std::{io, pin::Pin, task::{ready, Context, Poll}, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-
-macro_rules! delegate_async_io {
-    ($ty:ty, $f:tt) => {
-        impl tokio::io::AsyncRead for $ty {
-            fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.$f).poll_read(cx, b)
-            }
-        }
-        impl tokio::io::AsyncWrite for $ty {
-            fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
-                std::pin::Pin::new(&mut self.$f).poll_write(cx, b)
-            }
-            fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.$f).poll_flush(cx)
-            }
-            fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.$f).poll_shutdown(cx)
-            }
-        }
+pub mod tcp {
+    pub use super::{dial_direct_tcp, dial_ips_tcp, dial_proxy_tcp};
+}
+use crate::{
+    common::stream::BoxedStream as BoxS,
+    config::ProxyConfig,
+    dns::{dial_physical_tcp, DnsResolver},
+};
+use std::{
+    future::Future,
+    io::{self, ErrorKind as K, Result as IoRes},
+    net::{IpAddr, Ipv6Addr},
+    pin::Pin as Pn,
+};
+use std::{
+    task::{
+        ready, Context as Ctx,
+        Poll::{self, Ready},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    net::TcpStream,
+};
+use tokio_util::io::poll_read_buf;
+use {
+    anyhow::{anyhow, bail, Result},
+    bytes::{Buf, BytesMut},
+    futures_util::future::select_ok,
+    rand::RngCore,
+};
+type P<T> = Poll<IoRes<T>>;
+pub(crate) fn parse_ip_literal(h: &str) -> Option<IpAddr> {
+    h.trim().trim_matches(|c| c == '[' || c == ']').parse().ok()
+}
+pub async fn dial_proxy_tcp(
+    d: &DnsResolver,
+    h: &str,
+    p: u16,
+    c: bool,
+    to: Duration,
+) -> Result<TcpStream> {
+    dial_ips_tcp(
+        &match parse_ip_literal(h) {
+            Some(i) => vec![i],
+            None => d.resolve_proxy_server(h).await?,
+        },
+        p,
+        c,
+        to,
+    )
+    .await
+}
+pub async fn dial_direct_tcp(
+    d: &DnsResolver,
+    h: &str,
+    dst: Option<IpAddr>,
+    p: u16,
+    c: bool,
+    to: Duration,
+) -> Result<TcpStream> {
+    let ips = match dst.or_else(|| parse_ip_literal(h)) {
+        Some(i) => vec![i],
+        None => d.resolve_direct(h).await?,
     };
+    dial_ips_tcp(&ips, p, c, to).await
 }
-pub(crate) use delegate_async_io;
-
-#[inline]
-pub(crate) fn io_err(kind: io::ErrorKind, msg: impl ToString) -> io::Error {
-    io::Error::new(kind, msg.to_string())
+pub async fn dial_ips_tcp(
+    ips: &[IpAddr],
+    port: u16,
+    conc: bool,
+    to: Duration,
+) -> Result<TcpStream> {
+    let mut err = anyhow!("no destination IP addresses to dial");
+    for ch in ips.chunks(if conc { 4 } else { 1 }) {
+        let r = if ch.len() == 1 {
+            dial_physical_tcp((ch[0], port).into(), to).await
+        } else {
+            select_ok(
+                ch.iter()
+                    .map(|&ip| Box::pin(dial_physical_tcp((ip, port).into(), to))),
+            )
+            .await
+            .map(|(s, _)| s)
+        };
+        match r {
+            Ok(s) => return Ok(s),
+            Err(e) => err = e,
+        }
+    }
+    Err(err)
 }
 #[inline]
-pub(crate) fn copy_bytes_to_read_buf(src: &mut BytesMut, dst: &mut ReadBuf<'_>) -> bool {
-    if src.is_empty() { return false; }
-    let n = src.len().min(dst.remaining());
-    dst.put_slice(&src[..n]);
-    src.advance(n);
+pub(crate) fn rand_bytes(b: &mut [u8]) {
+    rand::thread_rng().fill_bytes(b);
+}
+#[inline]
+pub(crate) fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+#[inline]
+pub(crate) fn io_err(k: K, m: impl ToString) -> io::Error {
+    io::Error::new(k, m.to_string())
+}
+#[inline]
+pub(crate) fn inv_err(m: impl ToString) -> io::Error {
+    io_err(K::InvalidData, m)
+}
+#[inline]
+pub(crate) fn oth_err(m: impl ToString) -> io::Error {
+    io_err(K::Other, m)
+}
+#[inline]
+pub(crate) fn eof_err(m: impl ToString) -> io::Error {
+    io_err(K::UnexpectedEof, m)
+}
+#[inline]
+pub(crate) fn be16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+#[inline]
+pub(crate) fn arr<const N: usize>(b: &[u8]) -> [u8; N] {
+    b[..N].try_into().unwrap()
+}
+pub(crate) async fn timed<T, E: Into<anyhow::Error>>(
+    to: Duration,
+    f: impl Future<Output = Result<T, E>>,
+    msg: &str,
+) -> Result<T> {
+    tokio::time::timeout(to, f)
+        .await
+        .map_err(|_| anyhow!("{msg}"))?
+        .map_err(Into::into)
+}
+#[inline]
+pub(crate) fn copy_buf(s: &mut BytesMut, d: &mut ReadBuf<'_>) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let n = s.len().min(d.remaining());
+    d.put_slice(&s[..n]);
+    s.advance(n);
+    if s.is_empty() {
+        s.clear();
+    }
     true
 }
 #[inline]
-pub(crate) fn clean_path(path: &str) -> String {
-    if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
+pub(crate) fn put_or_spill(s: &[u8], sp: &mut BytesMut, d: &mut ReadBuf<'_>) {
+    let n = s.len().min(d.remaining());
+    d.put_slice(&s[..n]);
+    if n < s.len() {
+        sp.extend_from_slice(&s[n..]);
+    }
+}
+#[inline]
+pub(crate) fn clean_path(p: &str) -> String {
+    if p.starts_with('/') {
+        p.into()
+    } else {
+        format!("/{p}")
+    }
 }
 #[inline]
 pub(crate) fn format_uri_host(host: &str) -> String {
     let h = host.trim();
-    if h.contains(':') && !h.starts_with('[') && h.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{h}]") } else { h.into() }
+    if h.contains(':') && !h.starts_with('[') && h.parse::<Ipv6Addr>().is_ok() {
+        format!("[{h}]")
+    } else {
+        h.into()
+    }
 }
-
+fn http_status(h: &[u8]) -> (Option<u16>, &str) {
+    let l = std::str::from_utf8(&h[..h.windows(2).position(|w| w == b"\r\n").unwrap_or(h.len())])
+        .unwrap_or("")
+        .trim();
+    (
+        l.strip_prefix("HTTP/")
+            .and_then(|_| l.split_whitespace().nth(1)?.parse().ok()),
+        l,
+    )
+}
 pub(crate) async fn read_http_headers<S: AsyncRead + Unpin>(
-    stream: &mut S, max_bytes: usize, eof_msg: &str,
-) -> Result<(String, Vec<u8>)> {
-    let (mut hdr, mut tmp) = (Vec::with_capacity(512), [0u8; 512]);
-    while hdr.len() < max_bytes {
-        let prev = hdr.len();
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 { bail!("{eof_msg}"); }
-        hdr.extend_from_slice(&tmp[..n]);
-        let scan = prev.saturating_sub(3);
-        if let Some(pos) = hdr[scan..].windows(4).position(|w| w == b"\r\n\r\n") {
-            let end = scan + pos + 4;
-            let line = std::str::from_utf8(&hdr[..end]).unwrap_or("").lines().next().unwrap_or("").trim();
-            return Ok((line.into(), hdr[end..].to_vec()));
+    s: &mut S,
+    mx: usize,
+    ef: &str,
+) -> Result<(Option<u16>, String, Vec<u8>)> {
+    let (mut h, mut tmp) = (Vec::with_capacity(512), [0u8; 512]);
+    while h.len() < mx {
+        let (prev, n) = (h.len(), s.read(&mut tmp).await?);
+        if n == 0 {
+            bail!("{ef}");
+        }
+        h.extend_from_slice(&tmp[..n]);
+        let sc = prev.saturating_sub(3);
+        if let Some(p) = h[sc..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let e = sc + p + 4;
+            let (c, l) = http_status(&h[..e]);
+            return Ok((c, l.into(), h[e..].to_vec()));
         }
     }
-    bail!("HTTP response header exceeded {max_bytes} bytes")
+    bail!("HTTP header > {mx}B")
 }
-
-pub(crate) enum RespHeaderMode { None, HttpObfs, Vless { skip_addons: Option<usize> } }
-
-pub(crate) struct LazyHeaderStream<S> {
-    inner: S,
-    pending_req: BytesMut,
-    write_buf: BytesMut,
-    header_flush_by_read: bool,
-    resp_mode: RespHeaderMode,
-    resp_buf: BytesMut,
-}
-
-impl<S> LazyHeaderStream<S> {
-    pub(crate) fn new(inner: S, req_header: BytesMut, resp_mode: RespHeaderMode) -> Self {
-        let cap = match resp_mode { RespHeaderMode::None => 0, RespHeaderMode::HttpObfs => 512, _ => 64 };
-        Self {
-            inner, pending_req: req_header, write_buf: BytesMut::new(),
-            header_flush_by_read: false, resp_mode, resp_buf: BytesMut::with_capacity(cap),
-        }
+pub(crate) struct ReadFlushTimer(Option<Pn<Box<tokio::time::Sleep>>>);
+impl ReadFlushTimer {
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+    pub(crate) fn poll_ready(&mut self, cx: &mut Ctx<'_>) -> bool {
+        self.0
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(5))))
+            .as_mut()
+            .poll(cx)
+            .is_ready()
     }
 }
-
-impl<S: AsyncWrite + Unpin> LazyHeaderStream<S> {
-    fn drain_write_buf(&mut self, cx: &mut Context<'_>, msg: &str) -> Poll<io::Result<()>> {
-        while !self.write_buf.is_empty() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io_err(io::ErrorKind::WriteZero, msg))),
-                Poll::Ready(Ok(n)) => self.write_buf.advance(n),
+pub(crate) const RECORD_SLAB_CAP: usize = 18 * 1024;
+#[derive(Default)]
+pub(crate) struct RecordBufs {
+    pub raw: BytesMut,
+    pub plain: BytesMut,
+    pub wb: BytesMut,
+    pub rx_raw: bool,
+    pub tx_raw: bool,
+    pub eof: bool,
+    pub closed: bool,
+}
+pub(crate) fn poll_drain_tx<S: AsyncWrite + Unpin>(
+    s: &mut S,
+    b: &mut BytesMut,
+    cx: &mut Ctx<'_>,
+) -> P<()> {
+    while !b.is_empty() {
+        match ready!(Pn::new(&mut *s).poll_write(cx, b))? {
+            0 => return Ready(Err(io_err(K::WriteZero, "write zero"))),
+            n => b.advance(n),
+        }
+    }
+    b.clear();
+    Ready(Ok(()))
+}
+pub(crate) fn poll_tls_rec<S: AsyncRead + Unpin>(
+    s: &mut S,
+    raw: &mut BytesMut,
+    eof: &mut bool,
+    cx: &mut Ctx<'_>,
+) -> P<Option<usize>> {
+    loop {
+        let rl = (raw.len() >= 5).then(|| be16(&raw[3..]) as usize);
+        if let Some(l) = rl {
+            if l > 16_640 {
+                return Ready(Err(inv_err("TLS record oversized")));
+            }
+            if raw.len() >= 5 + l {
+                return Ready(Ok(Some(l)));
             }
         }
-        Poll::Ready(Ok(()))
+        if raw.is_empty() {
+            raw.clear();
+        }
+        let need = rl.map_or(5, |l| 5 + l);
+        if raw.capacity() - raw.len() < need.saturating_sub(raw.len()).max(4096) {
+            raw.reserve(need.max(RECORD_SLAB_CAP));
+        }
+        if ready!(poll_read_buf(Pn::new(&mut *s), cx, raw))? == 0 {
+            return if raw.is_empty() {
+                *eof = true;
+                Ready(Ok(None))
+            } else {
+                Ready(Err(eof_err("truncated TLS record")))
+            };
+        }
     }
 }
-
+pub(crate) async fn read_hs_record<S: AsyncRead + Unpin>(
+    s: &mut S,
+    raw: &mut BytesMut,
+) -> Result<usize> {
+    let mut eof = false;
+    std::future::poll_fn(|cx| poll_tls_rec(s, raw, &mut eof, cx))
+        .await?
+        .ok_or_else(|| anyhow!("EOF in TLS hs"))
+}
+pub(crate) trait TlsRecordEngine: Unpin {
+    fn drain_pending(&mut self, _: &mut RecordBufs, _: &mut ReadBuf<'_>) -> IoRes<bool> {
+        Ok(false)
+    }
+    fn on_record(&mut self, rl: usize, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool>;
+    fn write_app(&mut self, buf: &[u8], out: &mut BytesMut) -> IoRes<usize>;
+    fn close_notify(&mut self, out: &mut BytesMut) -> IoRes<()>;
+}
+pub struct TlsRecordStream<E, S> {
+    s: S,
+    e: E,
+    b: RecordBufs,
+}
+impl<E, S> TlsRecordStream<E, S> {
+    pub(crate) fn new(s: S, e: E, raw: BytesMut) -> Self {
+        Self {
+            s,
+            e,
+            b: RecordBufs {
+                raw,
+                wb: BytesMut::with_capacity(RECORD_SLAB_CAP),
+                ..Default::default()
+            },
+        }
+    }
+    pub fn switch_rx_to_raw(&mut self) {
+        self.b.rx_raw = true;
+    }
+    pub fn switch_tx_to_raw(&mut self) {
+        self.b.tx_raw = true;
+    }
+}
+impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsRecordStream<E, S> {
+    fn poll_read(self: Pn<&mut Self>, cx: &mut Ctx<'_>, dst: &mut ReadBuf<'_>) -> P<()> {
+        let t = self.get_mut();
+        let (b, s) = (&mut t.b, &mut t.s);
+        if !b.tx_raw && !b.wb.is_empty() {
+            let _ = poll_drain_tx(s, &mut b.wb, cx)?;
+        }
+        if dst.remaining() == 0 || copy_buf(&mut b.plain, dst) {
+            return Ready(Ok(()));
+        }
+        if b.rx_raw {
+            return if copy_buf(&mut b.raw, dst) {
+                Ready(Ok(()))
+            } else {
+                Pn::new(s).poll_read(cx, dst)
+            };
+        }
+        if b.eof || t.e.drain_pending(b, dst)? || b.eof {
+            return Ready(Ok(()));
+        }
+        loop {
+            let Some(rl) = ready!(poll_tls_rec(s, &mut b.raw, &mut b.eof, cx))? else {
+                return Ready(Ok(()));
+            };
+            let done = t.e.on_record(rl, b, dst)?;
+            if !b.tx_raw && !b.wb.is_empty() {
+                let _ = poll_drain_tx(s, &mut b.wb, cx)?;
+            }
+            if done || b.eof {
+                return Ready(Ok(()));
+            }
+        }
+    }
+}
+impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsRecordStream<E, S> {
+    fn poll_write(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
+        let t = self.get_mut();
+        ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
+        if buf.is_empty() {
+            return Ready(Ok(0));
+        }
+        if t.b.tx_raw {
+            return Pn::new(&mut t.s).poll_write(cx, buf);
+        }
+        let n = t.e.write_app(buf, &mut t.b.wb)?;
+        let _ = poll_drain_tx(&mut t.s, &mut t.b.wb, cx)?;
+        Ready(Ok(n))
+    }
+    fn poll_flush(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        let t = self.get_mut();
+        ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
+        Pn::new(&mut t.s).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        let t = self.as_mut().get_mut();
+        if !t.b.tx_raw && !t.b.closed {
+            t.e.close_notify(&mut t.b.wb)?;
+            t.b.closed = true;
+        }
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pn::new(&mut self.get_mut().s).poll_shutdown(cx)
+    }
+}
+pub(crate) enum RespHeaderMode {
+    None,
+    HttpObfs,
+    Vless(Option<usize>),
+}
+pub struct LazyHeaderStream<S> {
+    s: S,
+    wb: BytesMut,
+    armed: bool,
+    fl: bool,
+    tm: ReadFlushTimer,
+    m: RespHeaderMode,
+    rb: BytesMut,
+}
+impl<S> LazyHeaderStream<S> {
+    pub(crate) fn new(s: S, req: BytesMut, m: RespHeaderMode) -> Self {
+        let rb = BytesMut::with_capacity(if matches!(m, RespHeaderMode::None) {
+            0
+        } else {
+            256
+        });
+        Self {
+            s,
+            armed: !req.is_empty(),
+            wb: req,
+            fl: false,
+            tm: ReadFlushTimer::new(),
+            m,
+            rb,
+        }
+    }
+}
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for LazyHeaderStream<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.pending_req.is_empty() { this.header_flush_by_read = true; }
-        if this.header_flush_by_read {
-            if !this.pending_req.is_empty() { this.write_buf.extend_from_slice(&this.pending_req.split()); }
-            if let Poll::Ready(res) = this.drain_write_buf(cx, "lazy header write zero") {
-                res?;
-                if let Poll::Ready(fr) = Pin::new(&mut this.inner).poll_flush(cx) {
-                    fr?;
-                    this.header_flush_by_read = false;
+    fn poll_read(self: Pn<&mut Self>, cx: &mut Ctx<'_>, dst: &mut ReadBuf<'_>) -> P<()> {
+        use RespHeaderMode::*;
+        let t = self.get_mut();
+        if t.armed && t.tm.poll_ready(cx) {
+            t.armed = false;
+            t.fl = true;
+            t.tm.disarm();
+        }
+        if t.fl
+            && poll_drain_tx(&mut t.s, &mut t.wb, cx)?.is_ready()
+            && Pn::new(&mut t.s).poll_flush(cx)?.is_ready()
+        {
+            t.fl = false;
+        }
+        while !matches!(t.m, None) {
+            t.rb.reserve(256);
+            if ready!(poll_read_buf(Pn::new(&mut t.s), cx, &mut t.rb))? == 0 {
+                return if matches!(t.m, HttpObfs) && t.rb.is_empty() {
+                    Ready(Ok(()))
+                } else {
+                    Ready(Err(eof_err("EOF before resp")))
+                };
+            }
+            match &mut t.m {
+                HttpObfs => {
+                    if let Some(p) = t.rb.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = t.rb.split_to(p + 4);
+                        let (c, l) = http_status(&hdr);
+                        if !matches!(c, Some(100..=299)) {
+                            return Ready(Err(io_err(
+                                K::ConnectionRefused,
+                                format!("HTTP obfs: '{l}'"),
+                            )));
+                        }
+                        t.m = None;
+                    } else if t.rb.len() >= 8192 {
+                        return Ready(Err(inv_err("HTTP obfs > 8192B")));
+                    }
+                }
+                Vless(sa) => {
+                    if sa.is_none() && t.rb.len() >= 2 {
+                        if t.rb[0] != 0 {
+                            return Ready(Err(inv_err(format!("VLESS v{}", t.rb[0]))));
+                        }
+                        *sa = Some(t.rb[1] as usize);
+                        t.rb.advance(2);
+                    }
+                    if sa.is_some_and(|n| t.rb.len() >= n) {
+                        t.rb.advance(sa.unwrap());
+                        t.m = None;
+                    }
+                }
+                None => {}
+            }
+        }
+        if copy_buf(&mut t.rb, dst) {
+            Ready(Ok(()))
+        } else {
+            Pn::new(&mut t.s).poll_read(cx, dst)
+        }
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for LazyHeaderStream<S> {
+    fn poll_write(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
+        let t = self.get_mut();
+        t.fl = false;
+        t.tm.disarm();
+        if t.armed {
+            t.armed = false;
+            let n = buf.len().min(16 * 1024);
+            t.wb.extend_from_slice(&buf[..n]);
+            let _ = poll_drain_tx(&mut t.s, &mut t.wb, cx)?;
+            return Ready(Ok(n));
+        }
+        ready!(poll_drain_tx(&mut t.s, &mut t.wb, cx))?;
+        Pn::new(&mut t.s).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        let t = self.get_mut();
+        t.armed = false;
+        t.fl = false;
+        t.tm.disarm();
+        ready!(poll_drain_tx(&mut t.s, &mut t.wb, cx))?;
+        Pn::new(&mut t.s).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pn::new(&mut self.get_mut().s).poll_shutdown(cx)
+    }
+}
+#[derive(Debug, Clone)]
+pub struct StreamTransportOptions {
+    pub network: String,
+    pub tls: bool,
+    pub sni: String,
+    pub alpn: Vec<String>,
+    pub skip_cert_verify: bool,
+    pub tcp_concurrent: bool,
+    m: String,
+    h: String,
+    p: String,
+    hs: Vec<(String, String)>,
+}
+fn find_host_hdr(h: &[(String, String)]) -> Option<String> {
+    h.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.clone())
+}
+impl StreamTransportOptions {
+    pub fn from_proxy_with_concurrency(
+        cfg: &ProxyConfig,
+        force_tls: bool,
+        tcp_concurrent: bool,
+    ) -> Self {
+        let (net, tls, sni) = (
+            cfg.effective_network().trim().to_ascii_lowercase(),
+            force_tls || cfg.tls.unwrap_or(false),
+            cfg.effective_sni(),
+        );
+        let mut alpn = cfg.alpn.clone().unwrap_or_default();
+        if alpn.is_empty() {
+            match (net.as_str(), tls) {
+                ("h2" | "grpc", _) => alpn.push("h2".into()),
+                ("ws" | "httpupgrade", true) => alpn.push("http/1.1".into()),
+                _ => {}
+            }
+        }
+        let (mut m, mut h, mut p, mut hs) = ("GET".into(), sni.clone(), "/".into(), Vec::new());
+        let ne = |s: &str, d: &str| if s.is_empty() { d.into() } else { s.into() };
+        if matches!(net.as_str(), "http" | "httpupgrade") {
+            if let Some(o) = &cfg.http_opts {
+                m = ne(&o.method, "GET");
+                p = o.path.first().cloned().unwrap_or_else(|| "/".into());
+                for (k, v) in &o.headers {
+                    if let Some(x) = v.as_vec().into_iter().next() {
+                        if k.eq_ignore_ascii_case("host") {
+                            h = x;
+                        } else {
+                            hs.push((k.clone(), x));
+                        }
+                    }
                 }
             }
         }
-        if matches!(this.resp_mode, RespHeaderMode::None) {
-            return if copy_bytes_to_read_buf(&mut this.resp_buf, buf) { Poll::Ready(Ok(())) }
-            else { Pin::new(&mut this.inner).poll_read(cx, buf) };
-        }
-        loop {
-            this.resp_buf.reserve(if matches!(this.resp_mode, RespHeaderMode::HttpObfs) { 512 } else { 256 });
-            match ready!(tokio_util::io::poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.resp_buf))? {
-                0 => return match this.resp_mode {
-                    RespHeaderMode::HttpObfs if this.resp_buf.is_empty() => Poll::Ready(Ok(())),
-                    RespHeaderMode::HttpObfs => Poll::Ready(Err(io_err(io::ErrorKind::UnexpectedEof, "EOF before HTTP obfs header"))),
-                    _ => Poll::Ready(Err(io_err(io::ErrorKind::UnexpectedEof, "EOF before VLESS response header"))),
-                },
-                _ => match &mut this.resp_mode {
-                    RespHeaderMode::HttpObfs => {
-                        if let Some(pos) = this.resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let hdr = this.resp_buf.split_to(pos + 4);
-                            let line = std::str::from_utf8(&hdr).unwrap_or("").lines().next().unwrap_or("").trim();
-                            let code = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
-                            if !line.starts_with("HTTP/") || !matches!(code, Some(100..=299)) {
-                                return Poll::Ready(Err(io_err(io::ErrorKind::ConnectionRefused, format!("HTTP obfs status: '{line}'"))));
-                            }
-                            this.resp_mode = RespHeaderMode::None;
-                        } else if this.resp_buf.len() >= 8192 {
-                            return Poll::Ready(Err(io_err(io::ErrorKind::InvalidData, "HTTP obfs header > 8192B")));
-                        } else { continue; }
-                    }
-                    RespHeaderMode::Vless { skip_addons } => {
-                        if skip_addons.is_none() {
-                            if this.resp_buf.len() < 2 { continue; }
-                            if this.resp_buf[0] != 0x00 {
-                                return Poll::Ready(Err(io_err(io::ErrorKind::InvalidData, format!("VLESS resp ver 0x{:02x}", this.resp_buf[0]))));
-                            }
-                            *skip_addons = Some(this.resp_buf[1] as usize);
-                            this.resp_buf.advance(2);
-                        }
-                        let need = skip_addons.unwrap();
-                        if this.resp_buf.len() < need { continue; }
-                        this.resp_buf.advance(need);
-                        this.resp_mode = RespHeaderMode::None;
-                    }
-                    RespHeaderMode::None => {}
-                },
+        match net.as_str() {
+            "ws" | "httpupgrade" => {
+                if let Some(w) = &cfg.ws_opts {
+                    p = ne(&w.path, "/");
+                    hs = w
+                        .headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    h = find_host_hdr(&hs).unwrap_or_else(|| sni.clone());
+                }
             }
-            return if copy_bytes_to_read_buf(&mut this.resp_buf, buf) { Poll::Ready(Ok(())) }
-            else { Pin::new(&mut this.inner).poll_read(cx, buf) };
+            "h2" => {
+                if let Some(o) = &cfg.h2_opts {
+                    if let Some(v) = o.host.first() {
+                        h = v.clone();
+                    }
+                    p = ne(&o.path, "/");
+                }
+            }
+            "grpc" => {
+                p = cfg.grpc_opts.as_ref().map_or_else(
+                    || "GunService".into(),
+                    |g| ne(&g.grpc_service_name, "GunService"),
+                )
+            }
+            _ => {}
         }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for LazyHeaderStream<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.header_flush_by_read = false;
-        ready!(this.drain_write_buf(cx, "lazy header write zero"))?;
-        if !this.pending_req.is_empty() {
-            let take = buf.len().min(16 * 1024);
-            this.write_buf.reserve(this.pending_req.len() + take);
-            this.write_buf.extend_from_slice(&this.pending_req.split());
-            this.write_buf.extend_from_slice(&buf[..take]);
-            if let Poll::Ready(Err(e)) = this.drain_write_buf(cx, "lazy header write zero") { return Poll::Ready(Err(e)); }
-            return Poll::Ready(Ok(take));
-        }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.pending_req.is_empty() { this.write_buf.extend_from_slice(&this.pending_req.split()); }
-        ready!(this.drain_write_buf(cx, "lazy header flush zero"))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.as_mut().poll_flush(cx))?;
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct StreamTransportOptions {
-    pub network: String, pub tls: bool, pub sni: String, pub alpn: Vec<String>, pub skip_cert_verify: bool,
-    pub ws_path: String, pub ws_headers: Vec<(String, String)>, pub ws_max_early_data: usize, pub has_ws_opts: bool,
-    pub h2_path: String, pub h2_hosts: Vec<String>, pub http_method: String, pub http_path: String,
-    pub http_hosts: Vec<String>, pub http_headers: Vec<(String, String)>, pub grpc_service_name: String, pub tcp_concurrent: bool,
-}
-
-impl StreamTransportOptions {
-    pub fn from_proxy(cfg: &ProxyConfig, force_tls: bool) -> Self { Self::from_proxy_with_concurrency(cfg, force_tls, true) }
-    pub fn from_proxy_with_concurrency(cfg: &ProxyConfig, force_tls: bool, tcp_concurrent: bool) -> Self {
-        let (network, tls, sni) = (cfg.effective_network().trim().to_ascii_lowercase(), force_tls || cfg.tls.unwrap_or(false), cfg.effective_sni());
-        let mut alpn = cfg.alpn.clone().unwrap_or_default();
-        if alpn.is_empty() {
-            if matches!(network.as_str(), "h2" | "grpc") { alpn.push("h2".into()); }
-            else if matches!(network.as_str(), "ws" | "httpupgrade") && tls { alpn.push("http/1.1".into()); }
-        }
-        let ne = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
-        let (ws_path, ws_headers, ws_max_early_data) = cfg.ws_opts.as_ref().map_or_else(
-            || ("/".into(), Vec::new(), 0),
-            |w| (ne(&w.path, "/"), w.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), w.max_early_data),
-        );
-        let (h2_path, h2_hosts) = cfg.h2_opts.as_ref().map_or_else(|| ("/".into(), vec![sni.clone()]), |h| (ne(&h.path, "/"), h.host.clone()));
-        let (http_method, http_path, http_hosts, http_headers) = cfg.http_opts.as_ref().map_or_else(
-            || ("GET".into(), "/".into(), vec![sni.clone()], Vec::new()),
-            |h| {
-                let hosts = h.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_vec()).unwrap_or_else(|| vec![sni.clone()]);
-                let extra = h.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
-                    .filter_map(|(k, v)| v.as_vec().into_iter().next().map(|val| (k.clone(), val))).collect();
-                (ne(&h.method, "GET"), h.path.first().cloned().unwrap_or_else(|| "/".into()), hosts, extra)
-            },
-        );
         Self {
-            network, tls, sni, alpn, skip_cert_verify: cfg.skip_cert_verify.unwrap_or(false),
-            ws_path, ws_headers, ws_max_early_data, has_ws_opts: cfg.ws_opts.is_some(), h2_path, h2_hosts,
-            http_method, http_path, http_hosts, http_headers,
-            grpc_service_name: cfg.grpc_opts.as_ref().map(|g| g.grpc_service_name.clone()).unwrap_or_default(), tcp_concurrent,
+            network: net,
+            tls,
+            sni,
+            alpn,
+            skip_cert_verify: cfg.skip_cert_verify.unwrap_or(false),
+            tcp_concurrent,
+            m,
+            h,
+            p,
+            hs,
         }
     }
     pub fn validate_network(&self) -> Result<()> {
-        match self.network.as_str() {
-            "" | "tcp" | "ws" | "h2" | "grpc" | "http" | "httpupgrade" => Ok(()),
-            other => bail!("unsupported stream transport network '{other}'"),
+        if matches!(
+            self.network.as_str(),
+            "" | "tcp" | "ws" | "h2" | "grpc" | "http" | "httpupgrade"
+        ) {
+            Ok(())
+        } else {
+            bail!("unsupported network '{}'", self.network)
         }
     }
 }
-
-fn host_with_nondefault_port(base: &str, port: u16, is_tls: bool) -> String {
-    let t = base.trim();
-    if (is_tls && port == 443) || (!is_tls && port == 80) { return t.into(); }
-    if let Some(end) = t.starts_with('[').then(|| t.find(']')).flatten() {
-        return if t[end + 1..].starts_with(':') { t.into() } else { format!("{t}:{port}") };
+fn host_with_port(base: &str, port: u16, tls: bool) -> String {
+    let h = format_uri_host(base);
+    if (tls && port == 443) || (!tls && port == 80) || (!h.ends_with(']') && h.contains(':')) {
+        h
+    } else {
+        format!("{h}:{port}")
     }
-    if t.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{t}]:{port}") }
-    else if t.contains(':') { t.into() } else { format!("{t}:{port}") }
 }
-
-pub async fn wrap_stream_transport(
-    mut stream: BoxedStream, server: &str, port: u16, opts: &StreamTransportOptions, timeout: Duration,
-) -> Result<BoxedStream> {
-    opts.validate_network()?;
-    if opts.tls {
-        let t = tls::TlsOptions { sni: opts.sni.clone(), alpn: opts.alpn.clone(), skip_cert_verify: opts.skip_cert_verify };
-        stream = Box::new(tls::connect_tls(stream, &t, timeout).await?);
-    }
-    let find_host = |h: &[(String, String)]| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.clone());
-    match opts.network.as_str() {
+pub(crate) async fn wrap_stream_network(
+    s: BoxS,
+    srv: &str,
+    p: u16,
+    o: &StreamTransportOptions,
+    tls: bool,
+    to: Duration,
+) -> Result<BoxS> {
+    match o.network.as_str() {
+        "" | "tcp" => Ok(s),
         "ws" => {
-            let host = find_host(&opts.ws_headers).unwrap_or_else(|| {
-                host_with_nondefault_port(if opts.sni.is_empty() { server } else { &opts.sni }, port, opts.tls)
+            let h = find_host_hdr(&o.hs).unwrap_or_else(|| {
+                host_with_port(if o.sni.is_empty() { srv } else { &o.sni }, p, tls)
             });
-            Ok(Box::new(ws::connect_ws(stream, &host, &opts.ws_path, &opts.ws_headers, opts.tls, timeout).await?))
+            Ok(Box::new(ws::connect_ws(s, &h, &o.p, &o.hs, tls, to).await?))
         }
-        "h2" => Ok(Box::new(h2::connect_h2(stream, opts.h2_hosts.first().map(String::as_str).unwrap_or(&opts.sni), &opts.h2_path, timeout).await?)),
-        "grpc" => Ok(Box::new(h2::connect_grpc(stream, &opts.sni, if opts.grpc_service_name.is_empty() { "GunService" } else { &opts.grpc_service_name }, timeout).await?)),
-        "http" => Ok(Box::new(h2::connect_http_obfs(stream, &opts.http_method, opts.http_hosts.first().map(String::as_str).unwrap_or(&opts.sni), &opts.http_path, &opts.http_headers))),
+        "h2" => Ok(Box::new(h2::connect_h2(s, &o.h, &o.p, to).await?)),
+        "grpc" => Ok(Box::new(h2::connect_grpc(s, &o.sni, &o.p, to).await?)),
+        "http" => Ok(Box::new(h2::connect_http_obfs(s, &o.m, &o.h, &o.p, &o.hs))),
         "httpupgrade" => {
-            let (host, path, extra) = if opts.has_ws_opts {
-                (find_host(&opts.ws_headers).unwrap_or_else(|| opts.sni.clone()), &opts.ws_path, &opts.ws_headers)
-            } else {
-                (opts.http_hosts.first().cloned().unwrap_or_else(|| opts.sni.clone()), &opts.http_path, &opts.http_headers)
-            };
-            h2::connect_http_upgrade_with_headers(stream, &opts.http_method, &host, path, extra, timeout).await
+            h2::connect_http_upgrade_with_headers(s, &o.m, &o.h, &o.p, &o.hs, to).await
         }
-        "" | "tcp" => Ok(stream),
-        other => bail!("unsupported stream transport network '{other}'"),
+        other => bail!("unsupported network '{other}'"),
     }
 }
-
+pub async fn wrap_stream_transport(
+    mut s: BoxS,
+    srv: &str,
+    p: u16,
+    o: &StreamTransportOptions,
+    to: Duration,
+) -> Result<BoxS> {
+    o.validate_network()?;
+    if o.tls {
+        let opts = tls::TlsOptions {
+            sni: o.sni.clone(),
+            alpn: o.alpn.clone(),
+            skip_cert_verify: o.skip_cert_verify,
+        };
+        s = Box::new(tls::connect_tls(s, &opts, to).await?);
+    }
+    wrap_stream_network(s, srv, p, o, o.tls, to).await
+}
 pub async fn dial_stream_transport(
-    dns: &DnsResolver, server: &str, port: u16, opts: &StreamTransportOptions, timeout: Duration,
-) -> Result<BoxedStream> {
-    opts.validate_network()?;
-    let tcp = tcp::dial_proxy_tcp(dns, server, port, opts.tcp_concurrent, timeout).await?;
-    wrap_stream_transport(Box::new(tcp), server, port, opts, timeout).await
+    dns: &DnsResolver,
+    srv: &str,
+    p: u16,
+    o: &StreamTransportOptions,
+    to: Duration,
+) -> Result<BoxS> {
+    o.validate_network()?;
+    let tcp = dial_proxy_tcp(dns, srv, p, o.tcp_concurrent, to).await?;
+    wrap_stream_transport(Box::new(tcp), srv, p, o, to).await
 }

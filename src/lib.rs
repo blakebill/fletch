@@ -13,12 +13,9 @@ pub mod rules;
 pub mod sniffer;
 pub mod transport;
 pub mod tunnel;
-
-use std::sync::Once;
-
 #[allow(deprecated)] // Intentionally pinned to ring backend (never aws-lc-rs).
 pub fn init_crypto_provider() {
-    static INIT: Once = Once::new();
+    static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });

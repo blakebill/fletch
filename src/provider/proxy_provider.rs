@@ -1,23 +1,23 @@
-use super::ProviderMeta;
+use super::{rebuild_registry, ProviderMeta};
 pub use super::{resolve_provider_path, resolve_provider_path_checked};
-use crate::config::{GrpcOpts, ProxyConfig, ProxyProviderConfig, WsOpts};
+use crate::config::{
+    GrpcOpts, H2Opts, HttpOpts, ProxyConfig, ProxyProviderConfig, StringOrVec, WsOpts,
+};
 use crate::dns::DnsResolver;
-use crate::proxy::group::DynamicProviderLookup;
-use crate::proxy::outbound::build_outbound;
-use crate::proxy::OutboundHandler;
+use crate::proxy::{group::DynamicProviderLookup, outbound::build_outbound, OutboundHandler};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use parking_lot::RwLock;
 use regex::Regex;
-use serde::Deserialize;
-use serde_json::{json, Value as JsonValue};
-use std::collections::HashMap;
-use std::ops::Deref;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use serde_json::{json, Value as Jv};
+use std::{
+    collections::HashMap,
+    ops::Deref,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
+};
 use url::Url;
-
 pub struct ProxyProviderEntry {
     meta: ProviderMeta,
     pub filter: Option<Regex>,
@@ -26,387 +26,629 @@ pub struct ProxyProviderEntry {
     pub proxies: RwLock<Vec<Arc<dyn OutboundHandler>>>,
     generation: Option<Arc<AtomicU64>>,
 }
-
 impl Deref for ProxyProviderEntry {
     type Target = ProviderMeta;
-    fn deref(&self) -> &Self::Target { &self.meta }
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
 }
-
-fn opt_regex(opt: Option<&str>, name: &str, label: &str) -> Option<Regex> {
-    let pat = opt.filter(|s| !s.is_empty())?;
-    Regex::new(pat)
-        .map_err(|e| crate::klog_warn!("proxy-provider '{name}' invalid {label} regex '{pat}': {e}"))
+fn opt_regex(opt: Option<&str>, name: &str, lbl: &str) -> Option<Regex> {
+    let p = opt.filter(|s| !s.is_empty())?;
+    Regex::new(p)
+        .map_err(|e| crate::klog_warn!("proxy-provider '{name}' bad {lbl} '{p}': {e}"))
         .ok()
 }
-
 impl ProxyProviderEntry {
-    pub fn new(name: String, config: ProxyProviderConfig, workdir: &Path) -> Self {
+    pub fn new(name: String, cfg: ProxyProviderConfig, workdir: &Path) -> Self {
         let meta = ProviderMeta::new(
-            "proxy", "proxies", name, &config.provider_type, config.url, config.interval,
-            config.path.as_deref(), "yaml", workdir,
+            "proxy",
+            name,
+            &cfg.provider_type,
+            cfg.url,
+            cfg.interval,
+            cfg.path.as_deref(),
+            ("yaml", workdir),
         );
-        let filter = opt_regex(config.filter.as_deref(), &meta.name, "filter");
-        let exclude_filter = opt_regex(config.exclude_filter.as_deref(), &meta.name, "exclude-filter");
-        let exclude_types = config.exclude_type.as_deref().unwrap_or("")
-            .split('|').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        let (filter, exclude_filter) = (
+            opt_regex(cfg.filter.as_deref(), &meta.name, "filter"),
+            opt_regex(cfg.exclude_filter.as_deref(), &meta.name, "exclude-filter"),
+        );
+        let exclude_types = cfg
+            .exclude_type
+            .as_deref()
+            .unwrap_or("")
+            .split('|')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         Self {
-            meta, filter, exclude_filter, exclude_types,
-            proxies: RwLock::new(Vec::new()), generation: None,
+            meta,
+            filter,
+            exclude_filter,
+            exclude_types,
+            proxies: RwLock::default(),
+            generation: None,
         }
     }
-
-    fn with_generation(mut self, gen: Arc<AtomicU64>) -> Self { self.generation = Some(gen); self }
-
-    pub fn load_from_disk(&self, dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
+    pub fn load_from_disk(&self, dns: &Arc<DnsResolver>, tc: bool) -> Result<usize> {
         self.meta.check_path()?;
-        self.apply_bytes(&self.meta.read_cached_bytes()?, dns, tcp_concurrent, false)
+        self.apply_bytes(&self.meta.read_cached_bytes()?, dns, tc, false)
     }
-
-    pub async fn refresh(&self, dns: &Arc<DnsResolver>, tcp_concurrent: bool) -> Result<usize> {
+    pub async fn refresh(&self, dns: &Arc<DnsResolver>, tc: bool) -> Result<usize> {
         self.meta.check_path()?;
-        let _guard = self.refresh_lock.lock().await;
-        let (bytes, is_http) = self.meta.fetch_source_bytes(dns).await?;
-        let count = self.apply_bytes(&bytes, dns, tcp_concurrent, is_http)?;
-        if is_http { self.meta.persist_raw(&bytes); }
-        Ok(count)
+        let _g = self.refresh_lock.lock().await;
+        let (bytes, http) = self.meta.fetch_source_bytes(dns).await?;
+        let n = self.apply_bytes(&bytes, dns, tc, http)?;
+        if http {
+            self.meta.persist_raw(&bytes);
+        }
+        Ok(n)
     }
-
     fn apply_bytes(
-        &self, raw: &[u8], dns: &Arc<DnsResolver>, tcp_concurrent: bool, require_non_empty: bool,
+        &self,
+        raw: &[u8],
+        dns: &Arc<DnsResolver>,
+        tc: bool,
+        req_ne: bool,
     ) -> Result<usize> {
         let text = std::str::from_utf8(raw)
-            .context("proxy-provider payload is not valid UTF-8")?.trim_start_matches('\u{FEFF}');
+            .context("not UTF-8")?
+            .trim_start_matches('\u{FEFF}');
         let configs = parse_proxy_provider_payload(text)?;
-        if require_non_empty && configs.is_empty() {
-            bail!("proxy-provider '{}' parsed 0 valid proxies (keeping existing nodes)", self.name);
+        if req_ne && configs.is_empty() {
+            bail!("proxy-provider '{}' parsed 0 valid proxies", self.name);
         }
         let mut built = Vec::new();
         for cfg in configs {
-            if !self.matches_filters(&cfg) { continue; }
-            match build_outbound(&cfg, dns.clone(), tcp_concurrent) {
+            if self
+                .filter
+                .as_ref()
+                .is_some_and(|re| !re.is_match(&cfg.name))
+                || self
+                    .exclude_filter
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(&cfg.name))
+                || self
+                    .exclude_types
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&cfg.proto))
+            {
+                continue;
+            }
+            match build_outbound(&cfg, dns.clone(), tc) {
                 Ok(h) => built.push(h),
-                Err(e) => crate::klog_warn!(
-                    "proxy-provider '{}' skipping node '{}': {e:#}", self.name, cfg.name
-                ),
+                Err(e) => {
+                    crate::klog_warn!("proxy-provider '{}' skip '{}': {e:#}", self.name, cfg.name)
+                }
             }
         }
-        if require_non_empty && built.is_empty() && !self.proxies.read().is_empty() {
-            bail!("proxy-provider '{}' yielded 0 usable proxies after filtering", self.name);
+        if req_ne && built.is_empty() && !self.proxies.read().is_empty() {
+            bail!("proxy-provider '{}' yielded 0 usable proxies", self.name);
         }
         let count = built.len();
         *self.proxies.write() = built;
-        if let Some(ref g) = self.generation { g.fetch_add(1, Ordering::AcqRel); }
+        if let Some(ref g) = self.generation {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
         self.meta.touch_updated();
         Ok(count)
     }
-
-    fn matches_filters(&self, cfg: &ProxyConfig) -> bool {
-        if self.filter.as_ref().is_some_and(|re| !re.is_match(&cfg.name)) { return false; }
-        if self.exclude_filter.as_ref().is_some_and(|re| re.is_match(&cfg.name)) { return false; }
-        if !self.exclude_types.is_empty() {
-            let t = cfg.proto.to_ascii_lowercase();
-            if self.exclude_types.iter().any(|x| x == &t) { return false; }
-        }
-        true
-    }
-
-    pub fn to_json(&self) -> JsonValue {
-        let proxies: Vec<JsonValue> = self.proxies.read().iter()
-            .map(|p| serde_json::to_value(p.info_json()).unwrap_or_else(|_| json!({}))).collect();
-        json!({
-            "name": self.name, "type": "Proxy", "vehicleType": self.vehicle_type,
-            "proxies": proxies, "updatedAt": self.updated_at.read().clone(),
-        })
+    pub fn to_json(&self) -> Jv {
+        let ps: Vec<Jv> = self
+            .proxies
+            .read()
+            .iter()
+            .map(|p| serde_json::to_value(p.info_json()).unwrap_or_else(|_| json!({})))
+            .collect();
+        json!({ "name": self.name, "type": "Proxy", "vehicleType": self.vehicle_type,
+      "proxies": ps, "updatedAt": self.updated_at.read().clone() })
     }
 }
-
 pub struct ProxyProviderRegistry {
     providers: RwLock<HashMap<String, Arc<ProxyProviderEntry>>>,
     generation: Arc<AtomicU64>,
 }
-
 impl ProxyProviderRegistry {
     pub fn new(configs: &HashMap<String, ProxyProviderConfig>, workdir: &Path) -> Arc<Self> {
         Self::from_previous(configs, workdir, None, true).0
     }
     pub(crate) fn from_previous(
-        configs: &HashMap<String, ProxyProviderConfig>, workdir: &Path,
-        prev: Option<(&Self, &HashMap<String, ProxyProviderConfig>, bool)>, tcp_concurrent: bool,
-    ) -> (Arc<Self>, Vec<Arc<ProxyProviderEntry>>, Vec<Arc<ProxyProviderEntry>>) {
-        let generation = match prev {
-            Some((p, _, _)) => { p.generation.fetch_add(1, Ordering::AcqRel); p.generation.clone() }
-            None => Arc::new(AtomicU64::new(0)),
-        };
-        let (mut map, mut fresh, mut reused) = (HashMap::with_capacity(configs.len()), Vec::new(), Vec::new());
-        for (n, c) in configs {
-            let kept = prev.filter(|(_, cfgs, tc)| *tc == tcp_concurrent && cfgs.get(n) == Some(c))
-                .and_then(|(p, _, _)| p.get(n))
-                .filter(|e| !e.proxies.read().is_empty() && e.is_source_unchanged());
-            if let Some(old) = kept {
-                reused.push(old.clone());
-                map.insert(n.clone(), old);
-            } else {
-                let ent = Arc::new(ProxyProviderEntry::new(n.clone(), c.clone(), workdir).with_generation(generation.clone()));
-                fresh.push(ent.clone());
-                map.insert(n.clone(), ent);
-            }
-        }
-        (Arc::new(Self { providers: RwLock::new(map), generation }), fresh, reused)
+        configs: &HashMap<String, ProxyProviderConfig>,
+        workdir: &Path,
+        prev: Option<(&Self, &HashMap<String, ProxyProviderConfig>, bool)>,
+        tc: bool,
+    ) -> (
+        Arc<Self>,
+        Vec<Arc<ProxyProviderEntry>>,
+        Vec<Arc<ProxyProviderEntry>>,
+    ) {
+        let generation = prev.map_or_else(
+            || Arc::new(AtomicU64::new(0)),
+            |(p, _, _)| {
+                p.generation.fetch_add(1, Ordering::AcqRel);
+                p.generation.clone()
+            },
+        );
+        let (map, fresh, reused) = rebuild_registry(
+            configs,
+            |n, c| {
+                prev.filter(|(_, cfgs, old_tc)| *old_tc == tc && cfgs.get(n) == Some(c))
+                    .and_then(|(p, _, _)| p.get(n))
+                    .filter(|e| !e.proxies.read().is_empty())
+            },
+            |n, c| {
+                let mut e = ProxyProviderEntry::new(n, c.clone(), workdir);
+                e.generation = Some(generation.clone());
+                Arc::new(e)
+            },
+        );
+        (
+            Arc::new(Self {
+                providers: RwLock::new(map),
+                generation,
+            }),
+            fresh,
+            reused,
+        )
     }
-    pub fn entries(&self) -> Vec<Arc<ProxyProviderEntry>> { self.providers.read().values().cloned().collect() }
-    pub fn get(&self, name: &str) -> Option<Arc<ProxyProviderEntry>> { self.providers.read().get(name).cloned() }
-    pub fn to_json(&self) -> JsonValue {
-        let map: serde_json::Map<_, _> = self.providers.read().iter()
-            .map(|(n, e)| (n.clone(), e.to_json())).collect();
-        json!({ "providers": map })
+    pub fn entries(&self) -> Vec<Arc<ProxyProviderEntry>> {
+        self.providers.read().values().cloned().collect()
+    }
+    pub fn get(&self, n: &str) -> Option<Arc<ProxyProviderEntry>> {
+        self.providers.read().get(n).cloned()
+    }
+    pub fn to_json(&self) -> Jv {
+        json!({ "providers": self.providers.read().iter()
+    .map(|(n, e)| (n.clone(), e.to_json())).collect::<serde_json::Map<_, _>>() })
     }
 }
-
 impl DynamicProviderLookup for ProxyProviderRegistry {
     fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
-        self.providers.read().get(name).map(|e| e.proxies.read().clone()).unwrap_or_default()
+        self.providers
+            .read()
+            .get(name)
+            .map(|e| e.proxies.read().clone())
+            .unwrap_or_default()
     }
     fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
-        self.providers.read().values().flat_map(|e| e.proxies.read().clone()).collect()
+        self.providers
+            .read()
+            .values()
+            .flat_map(|e| e.proxies.read().clone())
+            .collect()
     }
-    fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
 }
-
-#[derive(Deserialize)]
-struct ClashProviderYaml { #[serde(default)] proxies: Vec<ProxyConfig> }
-
-fn try_parse_payload_text(t: &str, allow_bare_list: bool) -> Option<Vec<ProxyConfig>> {
-    if let Ok(doc) = serde_yaml::from_str::<ClashProviderYaml>(t) {
-        if !doc.proxies.is_empty() { return Some(doc.proxies); }
-    }
-    if allow_bare_list {
-        if let Ok(list) = serde_yaml::from_str::<Vec<ProxyConfig>>(t) {
-            if !list.is_empty() && list.iter().any(|p| !p.name.is_empty() && !p.proto.is_empty()) {
-                return Some(list);
+fn try_parse_text(t: &str, allow_bare: bool) -> Option<Vec<ProxyConfig>> {
+    use serde_yaml::Value as Yv;
+    if let Ok(mut val) = serde_yaml::from_str::<Yv>(&crate::config::quote_sensitive_yaml_scalars(t))
+    {
+        let _ = val.apply_merge();
+        crate::config::strip_nulls(&mut val);
+        let seq_opt = val
+            .get("proxies")
+            .and_then(Yv::as_sequence)
+            .map(|s| (s, false))
+            .or_else(|| {
+                allow_bare
+                    .then(|| val.as_sequence().map(|s| (s, true)))
+                    .flatten()
+            });
+        if let Some((seq, bare)) = seq_opt {
+            let mut out = Vec::with_capacity(seq.len());
+            for (i, item) in seq.iter().enumerate() {
+                if !item.is_mapping() {
+                    continue;
+                }
+                match serde_yaml::from_value::<ProxyConfig>(item.clone()) {
+                    Ok(c) if !bare || (!c.name.is_empty() && !c.proto.is_empty()) => out.push(c),
+                    Ok(_) => {}
+                    Err(e) => crate::klog_warn!("proxy-provider skip YAML node #{i}: {e}"),
+                }
+            }
+            if !out.is_empty() {
+                return Some(out);
             }
         }
     }
-    let links = parse_share_link_lines(t);
-    (!links.is_empty()).then_some(links)
-}
-
-pub fn parse_proxy_provider_payload(raw: &str) -> Result<Vec<ProxyConfig>> {
-    let t = raw.trim().trim_start_matches('\u{FEFF}');
-    if t.is_empty() { return Ok(Vec::new()); }
-    if let Some(xs) = try_parse_payload_text(t, true) { return Ok(xs); }
-    if let Some(dec) = try_decode_base64_text(t) {
-        if let Some(xs) = try_parse_payload_text(dec.trim().trim_start_matches('\u{FEFF}'), false) {
-            return Ok(xs);
-        }
-    }
-    Ok(Vec::new())
-}
-
-fn try_decode_base64_text(s: &str) -> Option<String> {
-    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() { return None; }
-    for eng in [
-        &base64::engine::general_purpose::STANDARD,
-        &base64::engine::general_purpose::STANDARD_NO_PAD,
-        &base64::engine::general_purpose::URL_SAFE,
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-    ] {
-        if let Some(text) = eng.decode(compact.as_bytes()).ok().and_then(|b| String::from_utf8(b).ok()) {
-            return Some(text);
-        }
-    }
-    None
-}
-
-fn parse_share_link_lines(text: &str) -> Vec<ProxyConfig> {
     let (mut out, mut seen) = (Vec::new(), HashMap::<String, usize>::new());
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for l in t
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         if let Ok(mut cfg) = parse_single_share_link(l) {
-            if cfg.name.trim().is_empty() { cfg.name = format!("{}-{}:{}", cfg.proto, cfg.server, cfg.port); }
+            if cfg.name.trim().is_empty() {
+                cfg.name = format!("{}-{}:{}", cfg.proto, cfg.server, cfg.port);
+            }
             let cnt = seen.entry(cfg.name.clone()).or_insert(0);
             *cnt += 1;
-            if *cnt > 1 { cfg.name = format!("{} ({})", cfg.name, *cnt); }
+            if *cnt > 1 {
+                cfg.name = format!("{} ({})", cfg.name, *cnt);
+            }
             out.push(cfg);
         }
     }
-    out
+    (!out.is_empty()).then_some(out)
 }
-
-fn pct_decode(s: &str) -> String { percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned() }
-
-fn parse_alpn_csv(s: &str) -> Option<Vec<String>> {
-    let xs: Vec<_> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+pub fn parse_proxy_provider_payload(raw: &str) -> Result<Vec<ProxyConfig>> {
+    let t = raw.trim().trim_start_matches('\u{FEFF}');
+    if t.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(xs) = try_parse_text(t, true) {
+        return Ok(xs);
+    }
+    Ok(decode_b64(t)
+        .and_then(|d| try_parse_text(d.trim().trim_start_matches('\u{FEFF}'), false))
+        .unwrap_or_default())
+}
+fn decode_b64(s: &str) -> Option<String> {
+    let c: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if c.is_empty() {
+        return None;
+    }
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD]
+        .into_iter()
+        .find_map(|e| {
+            e.decode(c.as_bytes())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        })
+}
+fn pct(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+fn csv(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+fn ne_csv(s: &str) -> Option<Vec<String>> {
+    let xs = csv(s);
     (!xs.is_empty()).then_some(xs)
 }
-
-fn set_ws_or_grpc(cfg: &mut ProxyConfig, net: &str, host: Option<&str>, path: Option<&str>, grpc_svc: Option<&str>) {
-    if !net.is_empty() && net != "tcp" && net != "none" { cfg.network = Some(net.into()); }
-    if net == "ws" {
-        let mut headers = HashMap::new();
-        if let Some(h) = host.filter(|s| !s.is_empty()) { headers.insert("Host".into(), h.into()); }
-        let p = path.filter(|s| !s.is_empty()).unwrap_or("/").into();
-        cfg.ws_opts = Some(WsOpts { path: p, headers, ..Default::default() });
+fn trim_h(s: &str) -> String {
+    s.trim().trim_matches(['[', ']']).into()
+}
+fn userinfo(u: &Url) -> String {
+    u.password().map_or_else(
+        || pct(u.username()),
+        |pw| format!("{}:{}", pct(u.username()), pct(pw)),
+    )
+}
+fn user_pass(url: &Url, allow_b64: bool) -> (String, Option<String>) {
+    if let Some(pw) = url.password() {
+        return (pct(url.username()), Some(pct(pw)));
+    }
+    let u = pct(url.username());
+    if let Some((a, b)) = u.split_once(':') {
+        return (a.into(), Some(b.into()));
+    }
+    if allow_b64 {
+        if let Some((a, b)) = decode_b64(&u).as_deref().and_then(|d| d.split_once(':')) {
+            return (a.into(), Some(b.into()));
+        }
+    }
+    (u, None)
+}
+type Opt<'a> = Option<&'a str>;
+fn set_transport(cfg: &mut ProxyConfig, net: &str, host: Opt, path: Opt, grpc: Opt, ht: Opt) {
+    let (ht, hosts) = (
+        ht.unwrap_or("").trim().to_ascii_lowercase(),
+        host.map(csv).unwrap_or_default(),
+    );
+    let cp = path.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("/");
+    if net == "ws" || net == "httpupgrade" {
+        cfg.network = Some(net.into());
+        let headers = hosts
+            .first()
+            .map(|h| HashMap::from([("Host".into(), h.clone())]))
+            .unwrap_or_default();
+        cfg.ws_opts = Some(WsOpts {
+            path: cp.into(),
+            headers,
+            ..Default::default()
+        });
     } else if net == "grpc" {
-        cfg.grpc_opts = Some(GrpcOpts { grpc_service_name: grpc_svc.unwrap_or("").into() });
+        cfg.network = Some("grpc".into());
+        cfg.grpc_opts = Some(GrpcOpts {
+            grpc_service_name: grpc.unwrap_or("").into(),
+        });
+    } else if net == "h2" || (net == "http" && ht != "http") {
+        cfg.network = Some("h2".into());
+        cfg.h2_opts = Some(H2Opts {
+            path: cp.into(),
+            host: hosts,
+        });
+    } else if matches!(net, "tcp" | "" | "http") && ht == "http" {
+        cfg.network = Some("http".into());
+        let headers = (!hosts.is_empty())
+            .then(|| HashMap::from([("Host".into(), StringOrVec::Many(hosts))]))
+            .unwrap_or_default();
+        let path = path.and_then(ne_csv).unwrap_or_else(|| vec!["/".into()]);
+        cfg.http_opts = Some(HttpOpts {
+            method: "GET".into(),
+            path,
+            headers,
+        });
+    } else if !net.is_empty() && net != "tcp" && net != "none" {
+        cfg.network = Some(net.into());
     }
 }
-
-fn base_proxy_from_url(url: &Url, scheme: &str, proto: &str, def_port: u16) -> Result<ProxyConfig> {
-    let server = url.host_str().ok_or_else(|| anyhow!("{scheme}:// missing host"))?
-        .trim_start_matches('[').trim_end_matches(']').to_string();
-    let port = url.port().unwrap_or(def_port);
-    let name = url.fragment().map(pct_decode).filter(|s| !s.is_empty())
+fn base_proxy(url: &Url, scheme: &str, proto: &str, def_p: u16) -> Result<ProxyConfig> {
+    let (server, port) = (
+        trim_h(
+            url.host_str()
+                .ok_or_else(|| anyhow!("{scheme}:// missing host"))?,
+        ),
+        url.port().unwrap_or(def_p),
+    );
+    let name = url
+        .fragment()
+        .map(pct)
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{scheme}-{server}:{port}"));
-    Ok(ProxyConfig { name, proto: proto.into(), server, port, udp: Some(true), ..Default::default() })
+    Ok(ProxyConfig {
+        name,
+        proto: proto.into(),
+        server,
+        port,
+        udp: Some(true),
+        ..Default::default()
+    })
 }
-
-fn apply_common_transport(cfg: &mut ProxyConfig, q: &HashMap<String, String>) {
-    let net = q.get("type").or_else(|| q.get("net"))
-        .map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "tcp".into());
-    let grpc_svc = q.get("servicename").or_else(|| q.get("service-name")).or_else(|| q.get("path")).map(String::as_str);
-    set_ws_or_grpc(cfg, &net, q.get("host").map(String::as_str), q.get("path").map(String::as_str), grpc_svc);
-    if let Some(sni) = q.get("sni").or_else(|| q.get("peer")).filter(|s| !s.is_empty()) {
-        cfg.sni = Some(sni.clone());
-    }
-    if let Some(fp) = q.get("fp").or_else(|| q.get("client-fingerprint")).filter(|s| !s.is_empty()) {
-        cfg.client_fingerprint = Some(fp.clone());
-    }
-    if let Some(alpn) = q.get("alpn").and_then(|s| parse_alpn_csv(s)) { cfg.alpn = Some(alpn); }
-    let insec = q.get("allowinsecure").or_else(|| q.get("insecure"));
-    if insec.is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes")) { cfg.skip_cert_verify = Some(true); }
-}
-
 pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
     let t = link.trim();
-    if let Some(r) = t.strip_prefix("vmess://") { return parse_vmess_link(r); }
-    if let Some(r) = t.strip_prefix("ss://") { return parse_ss_link(r); }
+    if let Some(r) = t.strip_prefix("vmess://") {
+        return parse_vmess_link(r);
+    }
+    if let Some(r) = t.strip_prefix("ss://") {
+        return parse_ss_link(r);
+    }
     let url = Url::parse(t).context("invalid share link URL")?;
-    let q: HashMap<String, String> = url.query_pairs()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned())).collect();
+    let q: HashMap<_, _> = url
+        .query_pairs()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect();
     let ne = |k: &str| q.get(k).cloned().filter(|s| !s.is_empty());
-    let mut cfg = match url.scheme().to_ascii_lowercase().as_str() {
+    let q2 = |a, b| q.get(a).or_else(|| q.get(b)).filter(|s| !s.is_empty());
+    let mut cfg = match url.scheme() {
         "vless" => {
-            let sec = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            let is_reality = sec == "reality" || q.get("pbk").is_some_and(|s| !s.is_empty());
-            let mut c = base_proxy_from_url(&url, "vless", "vless", 443)?;
-            c.uuid = Some(pct_decode(url.username()));
-            c.tls = Some(sec == "tls" || is_reality);
+            let sec = q
+                .get("security")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let real = sec == "reality" || ne("pbk").is_some();
+            let mut c = base_proxy(&url, "vless", "vless", 443)?;
+            c.uuid = Some(pct(url.username()));
+            c.tls = Some(sec == "tls" || real);
             c.flow = ne("flow");
             c.packet_encoding = ne("packetencoding").or_else(|| ne("packet-encoding"));
-            if is_reality {
-                let pbk = ne("pbk").ok_or_else(|| anyhow!("vless:// reality link missing pbk"))?;
+            if real {
+                let pbk = ne("pbk")
+                    .ok_or_else(|| anyhow!("vless:// reality missing pbk"))?
+                    .replace(' ', "+");
                 let sid = ne("sid").unwrap_or_default();
-                let _ = crate::transport::reality::parse_reality_public_key(&pbk)?;
-                let _ = crate::transport::reality::parse_reality_short_id(&sid)?;
-                c.reality_opts = Some(crate::config::RealityOpts { public_key: pbk, short_id: sid });
+                crate::transport::reality::parse_reality_public_key(&pbk)?;
+                crate::transport::reality::parse_reality_short_id(&sid)?;
+                c.reality_opts = Some(crate::config::RealityOpts {
+                    public_key: pbk,
+                    short_id: sid,
+                });
             }
             c
         }
-        "trojan" => {
-            let mut c = base_proxy_from_url(&url, "trojan", "trojan", 443)?;
-            c.password = Some(pct_decode(url.username())); c.tls = Some(true); c
+        s @ ("trojan" | "anytls") => {
+            let mut c = base_proxy(&url, s, s, 443)?;
+            c.password = Some(userinfo(&url));
+            c.tls = Some(true);
+            c
         }
         "hysteria2" | "hy2" => {
-            let mut c = base_proxy_from_url(&url, "hy2", "hysteria2", 443)?;
-            c.password = Some(pct_decode(url.username()));
-            c.obfs = ne("obfs"); c.obfs_password = ne("obfs-password"); c
+            let mut c = base_proxy(&url, "hy2", "hysteria2", 443)?;
+            c.password = Some(userinfo(&url));
+            c.obfs = ne("obfs");
+            c.obfs_password = ne("obfs-password");
+            c
         }
         "tuic" => {
-            let mut c = base_proxy_from_url(&url, "tuic", "tuic", 443)?;
-            c.uuid = Some(pct_decode(url.username()));
-            c.password = Some(url.password().map(pct_decode).unwrap_or_default());
+            let mut c = base_proxy(&url, "tuic", "tuic", 443)?;
+            let (u, pw) = user_pass(&url, false);
+            c.uuid = Some(u);
+            c.password = Some(pw.unwrap_or_default());
             c.congestion_controller = q.get("congestion_control").cloned();
-            c.udp_relay_mode = q.get("udp_relay_mode").cloned(); c
-        }
-        "anytls" => {
-            let mut c = base_proxy_from_url(&url, "anytls", "anytls", 443)?;
-            c.password = Some(pct_decode(url.username())); c.tls = Some(true); c
+            c.udp_relay_mode = q.get("udp_relay_mode").cloned();
+            c
         }
         "socks" | "socks5" => {
-            let mut c = base_proxy_from_url(&url, "socks5", "socks5", 1080)?;
-            c.username = (!url.username().is_empty()).then(|| pct_decode(url.username()));
-            c.password = url.password().map(pct_decode);
+            let mut c = base_proxy(&url, "socks5", "socks5", 1080)?;
+            let (u, p) = user_pass(&url, true);
+            c.username = (!u.is_empty()).then_some(u);
+            c.password = p;
             return Ok(c);
         }
         other => bail!("unsupported share link scheme: {other}"),
     };
-    apply_common_transport(&mut cfg, &q);
+    let net = q2("type", "net")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".into());
+    let grpc = q2("servicename", "service-name")
+        .or_else(|| q.get("path"))
+        .map(String::as_str);
+    set_transport(
+        &mut cfg,
+        &net,
+        q.get("host").map(String::as_str),
+        q.get("path").map(String::as_str),
+        grpc,
+        q2("headertype", "header-type").map(String::as_str),
+    );
+    if let Some(s) = q2("sni", "peer") {
+        cfg.sni = Some(s.clone());
+    }
+    if let Some(s) = q2("fp", "client-fingerprint") {
+        cfg.client_fingerprint = Some(s.clone());
+    }
+    if let Some(a) = q.get("alpn").and_then(|s| ne_csv(s)) {
+        cfg.alpn = Some(a);
+    }
+    if q2("allowinsecure", "insecure").is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes")) {
+        cfg.skip_cert_verify = Some(true);
+    }
     Ok(cfg)
 }
-
 fn parse_ss_link(rest: &str) -> Result<ProxyConfig> {
-    let (main_q, frag) = rest.split_once('#').map_or((rest, String::new()), |(m, f)| (m, pct_decode(f)));
-    let (main, q_opt) = main_q.split_once('?').map_or((main_q, None), |(a, q)| (a, Some(q)));
+    let (mq, frag) = rest
+        .split_once('#')
+        .map_or((rest, String::new()), |(m, f)| (m, pct(f)));
+    let (main, q_opt) = mq.split_once('?').map_or((mq, None), |(a, q)| (a, Some(q)));
     if let Some(q) = q_opt {
         for (k, v) in q.split('&').filter_map(|p| p.split_once('=')) {
             if k.trim().eq_ignore_ascii_case("plugin") && !v.trim().is_empty() {
-                bail!("unsupported ss:// SIP003 plugin parameter: {}", pct_decode(v.trim()));
+                bail!("unsupported ss:// SIP003 plugin: {}", pct(v.trim()));
             }
         }
     }
-    let (userinfo, hp) = if let Some((u, hp)) = main.rsplit_once('@') {
-        let up = pct_decode(u);
-        (try_decode_base64_text(&up).unwrap_or(up), hp.to_string())
+    let (ui, hp) = if let Some((u, hp)) = main.rsplit_once('@') {
+        let up = pct(u);
+        (decode_b64(&up).unwrap_or(up), hp.to_string())
     } else {
-        let dec = try_decode_base64_text(&pct_decode(main)).ok_or_else(|| anyhow!("invalid ss:// base64"))?;
-        let (u, hp) = dec.rsplit_once('@').ok_or_else(|| anyhow!("ss:// missing @"))?;
+        let dec = decode_b64(&pct(main)).ok_or_else(|| anyhow!("invalid ss:// base64"))?;
+        let (u, hp) = dec
+            .rsplit_once('@')
+            .ok_or_else(|| anyhow!("ss:// missing @"))?;
         (u.into(), hp.into())
     };
-    let (cipher, password) = userinfo.split_once(':').ok_or_else(|| anyhow!("ss:// missing cipher:password"))?;
+    let (cipher, pass) = ui
+        .split_once(':')
+        .ok_or_else(|| anyhow!("ss:// missing cipher:password"))?;
     let clean = hp.trim().split('/').next().unwrap_or("").trim();
     let (host, pstr) = if let Some(r) = clean.strip_prefix('[') {
-        let c = r.find(']').ok_or_else(|| anyhow!("ss:// unclosed IPv6 bracket in '{hp}'"))?;
-        (&r[..c], r[c + 1..].strip_prefix(':').ok_or_else(|| anyhow!("ss:// missing port"))?)
-    } else { clean.rsplit_once(':').ok_or_else(|| anyhow!("ss:// missing port"))? };
-    let port: u16 = pstr.parse().map_err(|_| anyhow!("ss:// invalid port '{pstr}'"))?;
-    if host.is_empty() || port == 0 { bail!("ss:// empty host or zero port"); }
+        let c = r
+            .find(']')
+            .ok_or_else(|| anyhow!("ss:// unclosed IPv6 bracket"))?;
+        (
+            &r[..c],
+            r[c + 1..]
+                .strip_prefix(':')
+                .ok_or_else(|| anyhow!("ss:// missing port"))?,
+        )
+    } else {
+        clean
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow!("ss:// missing port"))?
+    };
+    let port: u16 = pstr
+        .parse()
+        .map_err(|_| anyhow!("ss:// invalid port '{pstr}'"))?;
+    if host.is_empty() || port == 0 {
+        bail!("ss:// empty host or zero port");
+    }
     Ok(ProxyConfig {
-        name: if frag.is_empty() { format!("ss-{host}:{port}") } else { frag },
-        proto: "ss".into(), server: host.into(), port, cipher: Some(cipher.into()),
-        password: Some(password.into()), udp: Some(true), ..Default::default()
+        name: if frag.is_empty() {
+            format!("ss-{host}:{port}")
+        } else {
+            frag
+        },
+        proto: "ss".into(),
+        server: host.into(),
+        port,
+        cipher: Some(cipher.into()),
+        password: Some(pass.into()),
+        udp: Some(true),
+        ..Default::default()
     })
 }
-
 fn parse_vmess_link(rest: &str) -> Result<ProxyConfig> {
-    let raw = try_decode_base64_text(rest).ok_or_else(|| anyhow!("invalid vmess:// base64"))?;
-    let v: JsonValue = serde_json::from_str(&raw)?;
-    let s = |k: &str| v.get(k).and_then(JsonValue::as_str).unwrap_or("").to_string();
+    let v: Jv = serde_json::from_str(&decode_b64(rest).ok_or_else(|| anyhow!("bad vmess b64"))?)?;
+    let s = |k: &str| v.get(k).and_then(Jv::as_str).unwrap_or("").to_string();
     let u16_of = |k: &str| match v.get(k) {
-        Some(JsonValue::Number(n)) => n.as_u64().unwrap_or(0) as u16,
-        Some(JsonValue::String(st)) => st.trim().parse().unwrap_or(0),
+        Some(Jv::Number(n)) => n.as_u64().and_then(|x| u16::try_from(x).ok()).unwrap_or(0),
+        Some(Jv::String(st)) => st.trim().parse().unwrap_or(0),
         _ => 0,
     };
-    let truthy = |val: Option<&JsonValue>| match val {
-        Some(JsonValue::Bool(b)) => *b,
-        Some(JsonValue::Number(n)) => n.as_u64() == Some(1),
-        Some(JsonValue::String(st)) => {
-            matches!(st.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "tls")
-        }
+    let truthy = |val: Option<&Jv>| match val {
+        Some(Jv::Bool(b)) => *b,
+        Some(Jv::Number(n)) => n.as_u64() == Some(1),
+        Some(Jv::String(t)) => matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "tls"
+        ),
         _ => false,
     };
-    let (server, uuid, port, aid) = (s("add"), s("id"), u16_of("port"), u16_of("aid"));
-    if server.is_empty() || port == 0 || uuid.is_empty() { bail!("incomplete vmess:// payload"); }
-    let skip_cert = ["allowInsecure", "allowinsecure", "skip-cert-verify", "insecure"]
-        .iter().any(|k| truthy(v.get(*k)));
+    let (server, uuid, port, aid) = (trim_h(&s("add")), s("id"), u16_of("port"), u16_of("aid"));
+    if server.is_empty() || port == 0 || uuid.is_empty() {
+        bail!("incomplete vmess:// payload");
+    }
+    let skip = [
+        "allowInsecure",
+        "allowinsecure",
+        "skip-cert-verify",
+        "insecure",
+    ]
+    .iter()
+    .any(|k| truthy(v.get(*k)));
     let alpn = match v.get("alpn") {
-        Some(JsonValue::String(st)) => parse_alpn_csv(st),
-        Some(JsonValue::Array(arr)) => {
-            let xs: Vec<_> = arr.iter().filter_map(|x| x.as_str().map(|a| a.trim().to_string()))
-                .filter(|x| !x.is_empty()).collect();
+        Some(Jv::String(st)) => ne_csv(st),
+        Some(Jv::Array(a)) => {
+            let xs: Vec<String> = a
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().into()))
+                .filter(|x: &String| !x.is_empty())
+                .collect();
             (!xs.is_empty()).then_some(xs)
         }
         _ => None,
     };
-    let (ps, scy) = (s("ps"), s("scy"));
+    let (ps, scy, fp, sni) = (s("ps"), s("scy"), s("fp"), s("sni"));
+    let (net, host, path, ht) = (
+        s("net").to_ascii_lowercase(),
+        s("host"),
+        s("path"),
+        s("type"),
+    );
     let mut cfg = ProxyConfig {
-        name: if ps.is_empty() { format!("vmess-{server}:{port}") } else { ps },
-        proto: "vmess".into(), server, port, uuid: Some(uuid), alter_id: Some(aid),
+        name: if ps.is_empty() {
+            format!("vmess-{server}:{port}")
+        } else {
+            ps
+        },
+        proto: "vmess".into(),
+        server,
+        port,
+        uuid: Some(uuid),
+        alter_id: Some(aid),
         cipher: Some(if scy.is_empty() { "auto".into() } else { scy }),
-        tls: Some(truthy(v.get("tls"))), alpn, skip_cert_verify: skip_cert.then_some(true),
-        udp: Some(true), ..Default::default()
+        client_fingerprint: (!fp.trim().is_empty()).then(|| fp.trim().into()),
+        tls: Some(truthy(v.get("tls"))),
+        alpn,
+        skip_cert_verify: skip.then_some(true),
+        sni: (!sni.trim().is_empty())
+            .then(|| sni.trim().into())
+            .or_else(|| {
+                host.split(',')
+                    .next()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(Into::into)
+            }),
+        udp: Some(true),
+        ..Default::default()
     };
-    let (net, host, path, sni) = (s("net").to_ascii_lowercase(), s("host"), s("path"), s("sni"));
-    if !sni.is_empty() { cfg.sni = Some(sni); } else if !host.is_empty() { cfg.sni = Some(host.clone()); }
-    set_ws_or_grpc(&mut cfg, &net, Some(&host), Some(&path), Some(&path));
+    set_transport(
+        &mut cfg,
+        &net,
+        Some(&host),
+        Some(&path),
+        Some(&path),
+        Some(&ht),
+    );
     Ok(cfg)
 }

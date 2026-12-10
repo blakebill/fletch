@@ -1,193 +1,295 @@
 pub mod mixed;
 pub mod tun;
-
-use crate::config::{RawConfig, TunConfig};
-use crate::dns::start_dns_listener;
-use crate::inbound::mixed::{resolve_inbound_bind_ips, start_mixed_listener};
-use crate::inbound::tun::{start_tun, TunHandle};
-use crate::log_store::LogLevel;
-use crate::tunnel::{InboundRebinder, Tunnel};
-use anyhow::Result;
-use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Weak}, time::Duration};
-use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
-
-/// Binds every mixed port; a required bind failure cancels `cancel` so nothing stays half-bound.
+use {
+    crate::{
+        config::{RawConfig, TunConfig},
+        dns::start_dns_listener,
+        log_store::LogLevel::Warning,
+        tunnel::{InboundRebinder, Tunnel},
+    },
+    anyhow::{anyhow, Result},
+    mixed::{resolve_inbound_bind_ips, start_mixed_listener},
+    std::{
+        net::SocketAddr,
+        path::PathBuf,
+        sync::{Arc, Weak},
+        time::Duration,
+    },
+    tokio::{sync::Mutex, time::sleep},
+    tokio_util::sync::CancellationToken,
+};
+type Slot<T> = (CancellationToken, Option<T>);
+type TunSlot = (TunConfig, bool, CancellationToken, tun::TunHandle);
+async fn pause(ms: u64) {
+    sleep(Duration::from_millis(ms)).await;
+}
 pub async fn bind_mixed_listeners(
-    tunnel: &Arc<Tunnel>, allow_lan: bool, bind_address: &str, ipv6: bool,
-    ports: &[u16], cancel: &CancellationToken, phase: &str,
+    t: &Arc<Tunnel>,
+    lan: bool,
+    addr: &str,
+    v6: bool,
+    ports: &[u16],
+    c: &CancellationToken,
+    ph: &str,
 ) -> Result<()> {
-    let bind_ips = resolve_inbound_bind_ips(allow_lan, bind_address, ipv6);
-    for &port in ports {
-        for &(ip, required) in &bind_ips {
-            if let Err(err) = start_mixed_listener(SocketAddr::new(ip, port), tunnel.clone(), cancel.clone()).await {
-                if required { cancel.cancel(); return Err(err); }
-                crate::flog_event!(
-                    LogLevel::Warning, "inbound", "ipv6_bind_skipped",
-                    "Optional dual-stack listener {phase} failed ({ip}:{port}): {err:#}"
-                );
+    let ips = resolve_inbound_bind_ips(lan, addr, v6);
+    for &p in ports {
+        for &(ip, req) in &ips {
+            let Err(e) = start_mixed_listener((ip, p).into(), t.clone(), c.clone()).await else {
+                continue;
+            };
+            if req {
+                c.cancel();
+                return Err(e);
             }
+            crate::flog_event!(
+                Warning,
+                "inbound",
+                "ipv6_bind_skipped",
+                "Optional {ph} ({ip}:{p}): {e:#}"
+            );
         }
     }
     Ok(())
 }
-
-#[derive(Clone, PartialEq, Eq)]
-struct MixedSpec { allow_lan: bool, bind_address: String, ipv6: bool, ports: Vec<u16> }
-struct MixedSlot { cancel: CancellationToken, spec: Option<MixedSpec> }
-struct DnsSlot { cancel: CancellationToken, listen: Option<String> }
-struct TunSlot { cfg: TunConfig, ipv6: bool, cancel: CancellationToken, handle: TunHandle }
-
-/// MTU is hot-applied in place, so it is ignored when deciding whether TUN needs restart.
-fn tun_same_restart_cfg(a: &TunConfig, a_v6: bool, b: &TunConfig, b_v6: bool) -> bool {
-    if a_v6 != b_v6 { return false; }
+fn tun_same_cfg(a: &TunConfig, a6: bool, b: &TunConfig, b6: bool) -> bool {
     let (mut x, mut y) = (a.clone(), b.clone());
-    (x.mtu, y.mtu) = (0, 0);
-    x == y
+    (x.mtu, y.mtu, x.stack, y.stack) = (0, 0, String::new(), String::new());
+    a6 == b6
+        && tun::should_use_system_tcp(&a.stack) == tun::should_use_system_tcp(&b.stack)
+        && x == y
+}
+macro_rules! swap_slot {
+    ($st:expr, $r:expr, $w:expr, $rel:expr, $rb:expr, |$v:ident, $tok:ident, $ph:ident| $go:expr) => {{
+        let (prev, rel, want): (Option<_>, Option<u64>, Option<_>) = ($st.1.clone(), $rel, $w);
+        if let Some(ms) = rel {
+            $st.0.cancel();
+            if ms > 0 {
+                pause(ms).await;
+            }
+        }
+        let (next, $ph) = (
+            $r.child_token(),
+            if prev.is_some() { "rebind" } else { "bind" },
+        );
+        let res = match &want {
+            Some($v) => {
+                let $tok = next.clone();
+                $go.await.map(|_| ())
+            }
+            None => Ok(()),
+        };
+        let Err(e) = res else {
+            $st.0.cancel();
+            *$st = (next, want);
+            return Ok(());
+        };
+        next.cancel();
+        if let Some($v) = prev.as_ref().filter(|_| rel.is_some()) {
+            if $rb > 0 {
+                pause($rb).await;
+            }
+            let (rb, $ph) = ($r.child_token(), "rollback");
+            let $tok = rb.clone();
+            if $go.await.is_ok() {
+                $st.0 = rb;
+            } else {
+                rb.cancel();
+                *$st = (rb, None);
+            }
+        }
+        Err(e)
+    }};
 }
 
-/// Owns Mixed / DNS / TUN listener lifetimes so `PUT /configs` can swap them atomically, rolling back on failure.
 pub struct LiveInboundRebinder {
-    tunnel: Weak<Tunnel>, workdir: PathBuf, root: CancellationToken, manage_tun: bool,
-    mixed: Mutex<MixedSlot>,
-    dns: Mutex<DnsSlot>,
+    tunnel: Weak<Tunnel>,
+    workdir: PathBuf,
+    root: CancellationToken,
+    manage_tun: bool,
+    op_lock: Mutex<()>,
+    mixed: Mutex<Slot<(bool, String, bool, Vec<u16>)>>,
+    dns: Mutex<Slot<String>>,
     tun: Mutex<Option<TunSlot>>,
 }
-
 impl LiveInboundRebinder {
-    pub fn new(tunnel: &Arc<Tunnel>, workdir: PathBuf, root: CancellationToken, manage_tun: bool) -> Arc<Self> {
+    pub fn new(
+        t: &Arc<Tunnel>,
+        wd: PathBuf,
+        root: CancellationToken,
+        manage_tun: bool,
+    ) -> Arc<Self> {
+        let (m, d) = (
+            Mutex::new((root.child_token(), None)),
+            Mutex::new((root.child_token(), None)),
+        );
         Arc::new(Self {
-            tunnel: Arc::downgrade(tunnel), workdir, manage_tun, tun: Mutex::new(None),
-            mixed: Mutex::new(MixedSlot { cancel: root.child_token(), spec: None }),
-            dns: Mutex::new(DnsSlot { cancel: root.child_token(), listen: None }),
+            tunnel: Arc::downgrade(t),
+            workdir: wd,
             root,
+            manage_tun,
+            op_lock: Mutex::new(()),
+            mixed: m,
+            dns: d,
+            tun: Mutex::new(None),
         })
     }
-
-    pub async fn bind_initial_mixed(&self, cfg: &RawConfig) -> Result<()> {
-        self.rebind(cfg.allow_lan, cfg.bind_address.clone(), cfg.ipv6, Tunnel::listen_ports_from_config(cfg)).await
+    pub async fn bind_initial_mixed(&self, c: &RawConfig) -> Result<()> {
+        let ps = Tunnel::listen_ports_from_config(c);
+        self.rebind(c.allow_lan, c.bind_address.clone(), c.ipv6, ps)
+            .await
     }
-
-    async fn rollback_mixed(&self, prev: Option<MixedSpec>) {
-        if let Some(pm) = prev {
-            for delay in [25u64, 50] {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                if self.rebind(pm.allow_lan, pm.bind_address.clone(), pm.ipv6, pm.ports.clone()).await.is_ok() {
-                    return;
-                }
-            }
-        } else {
-            let mut st = self.mixed.lock().await;
-            st.cancel.cancel();
-            *st = MixedSlot { cancel: self.root.child_token(), spec: None };
-        }
+    async fn open_tun(&self, t: &Arc<Tunnel>, c: TunConfig, v6: bool) -> Result<TunSlot> {
+        let tok = self.root.child_token();
+        let h = tun::start_tun(c.clone(), v6, &self.workdir, t.clone(), tok.clone())
+            .await
+            .inspect_err(|_| tok.cancel())?;
+        Ok((c, v6, tok, h))
     }
-
     pub async fn sync_dns(&self, enable: bool, listen: &str) -> Result<()> {
-        let Some(tunnel) = self.tunnel.upgrade() else { return Ok(()) };
-        let want = enable.then(|| listen.trim()).filter(|s| !s.is_empty()).map(str::to_string);
-        let mut st = self.dns.lock().await;
-        if st.listen == want { return Ok(()); }
-        st.cancel.cancel();
-        if st.listen.is_some() { tokio::time::sleep(Duration::from_millis(20)).await; }
-        let next = self.root.child_token();
-        if let Some(addr) = &want {
-            if let Err(err) = start_dns_listener(addr, tunnel.dns.clone(), next.clone()).await {
-                if let Some(old) = &st.listen {
-                    let rb = self.root.child_token();
-                    if start_dns_listener(old, tunnel.dns.clone(), rb.clone()).await.is_ok() { st.cancel = rb; }
-                }
-                return Err(err);
-            }
+        let Some(t) = self.tunnel.upgrade() else {
+            return Ok(());
+        };
+        let want = enable
+            .then(|| listen.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(a) = &want {
+            let n = if a.starts_with(':') {
+                format!("0.0.0.0{a}")
+            } else {
+                a.clone()
+            };
+            n.parse::<SocketAddr>()
+                .map_err(|e| anyhow!("Invalid dns.listen '{a}': {e}"))?;
         }
-        *st = DnsSlot { cancel: next, listen: want };
-        Ok(())
-    }
-
-    pub async fn sync_tun(&self, cfg: &TunConfig, ipv6: bool) -> Result<()> {
-        let Some(tunnel) = self.tunnel.upgrade().filter(|_| self.manage_tun) else { return Ok(()) };
-        let mut st = self.tun.lock().await;
-        if let Some(cur) = st.as_ref() {
-            if cfg.enable && tun_same_restart_cfg(&cur.cfg, cur.ipv6, cfg, ipv6) { return Ok(()); }
-        } else if !cfg.enable {
+        let mut st = self.dns.lock().await;
+        if st.1 == want {
             return Ok(());
         }
-        let prev_cfg = if let Some(old) = st.take() {
-            old.cancel.cancel();
-            old.handle.close().await;
-            Some((old.cfg, old.ipv6))
+        let rel = Some(if st.1.is_some() && want.is_some() {
+            20
         } else {
-            None
+            0
+        });
+        swap_slot!(
+            st,
+            self.root,
+            want,
+            rel,
+            0,
+            |a, tok, _p| start_dns_listener(a, t.dns.clone(), tok)
+        )
+    }
+    pub async fn sync_tun(&self, c: &TunConfig, v6: bool) -> Result<()> {
+        let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
+            return Ok(());
         };
-        if !cfg.enable { return Ok(()); }
-        let next = self.root.child_token();
-        match start_tun(cfg.clone(), ipv6, &self.workdir, tunnel.clone(), next.clone()).await {
-            Ok(handle) => { *st = Some(TunSlot { cfg: cfg.clone(), ipv6, cancel: next, handle }); Ok(()) }
-            Err(err) => {
-                if let Some((old_cfg, old_v6)) = prev_cfg {
-                    let rb = self.root.child_token();
-                    if let Ok(handle) = start_tun(old_cfg.clone(), old_v6, &self.workdir, tunnel, rb.clone()).await {
-                        *st = Some(TunSlot { cfg: old_cfg, ipv6: old_v6, cancel: rb, handle });
-                    }
+        let mut st = self.tun.lock().await;
+        if st
+            .as_ref()
+            .map_or(!c.enable, |s| c.enable && tun_same_cfg(&s.0, s.1, c, v6))
+        {
+            return Ok(());
+        }
+        let prev = match st.take() {
+            Some((oc, o6, tok, h)) => {
+                tok.cancel();
+                h.close().await;
+                Some((oc, o6))
+            }
+            None => None,
+        };
+        if !c.enable {
+            return Ok(());
+        }
+        match self.open_tun(&t, c.clone(), v6).await {
+            Ok(s) => {
+                *st = Some(s);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some((o, o6)) = prev {
+                    *st = self.open_tun(&t, o, o6).await.ok();
                 }
-                Err(err)
+                Err(e)
             }
         }
     }
-
     pub async fn shutdown_all(&self) {
-        self.mixed.lock().await.cancel.cancel();
-        self.dns.lock().await.cancel.cancel();
-        if let Some(old) = self.tun.lock().await.take() { old.cancel.cancel(); old.handle.close().await; }
+        let _op = self.op_lock.lock().await;
+        {
+            let mut s = self.mixed.lock().await;
+            s.0.cancel();
+            s.1 = None;
+        }
+        {
+            let mut s = self.dns.lock().await;
+            s.0.cancel();
+            s.1 = None;
+        }
+        if let Some((_, _, tok, h)) = self.tun.lock().await.take() {
+            tok.cancel();
+            h.close().await;
+        }
     }
 }
-
 #[async_trait::async_trait]
 impl InboundRebinder for LiveInboundRebinder {
-    /// Disjoint ports bind first (old keeps serving); overlapping ports release old first and restore it on failure.
-    async fn rebind(&self, allow_lan: bool, bind_address: String, ipv6: bool, ports: Vec<u16>) -> Result<()> {
-        let Some(tunnel) = self.tunnel.upgrade() else { return Ok(()) };
+    async fn rebind(&self, lan: bool, addr: String, v6: bool, ports: Vec<u16>) -> Result<()> {
+        let Some(t) = self.tunnel.upgrade() else {
+            return Ok(());
+        };
         let mut st = self.mixed.lock().await;
-        let prev = st.spec.clone();
-        let overlap = prev.as_ref().is_some_and(|p| p.ports.iter().any(|x| ports.contains(x)));
-        if overlap { st.cancel.cancel(); tokio::time::sleep(Duration::from_millis(25)).await; }
-        let next = self.root.child_token();
-        let phase = if prev.is_some() { "rebind" } else { "bind" };
-        if let Err(err) = bind_mixed_listeners(&tunnel, allow_lan, &bind_address, ipv6, &ports, &next, phase).await {
-            if let Some(p) = prev.filter(|_| overlap) {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                let rb = self.root.child_token();
-                if bind_mixed_listeners(&tunnel, p.allow_lan, &p.bind_address, p.ipv6, &p.ports, &rb, "rollback").await.is_ok() {
-                    st.cancel = rb;
+        let ov =
+            st.1.as_ref()
+                .is_some_and(|p| p.3.iter().any(|x| ports.contains(x)));
+        swap_slot!(
+            st,
+            self.root,
+            Some((lan, addr, v6, ports)),
+            ov.then_some(25),
+            15,
+            |s, tok, ph| { bind_mixed_listeners(&t, s.0, &s.1, s.2, &s.3, &tok, ph) }
+        )
+    }
+    async fn sync_runtime_services(&self, c: &RawConfig) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        let (pm, pd) = (
+            self.mixed.lock().await.1.clone(),
+            self.dns.lock().await.1.clone(),
+        );
+        let w = (
+            c.allow_lan,
+            c.bind_address.clone(),
+            c.ipv6,
+            Tunnel::listen_ports_from_config(c),
+        );
+        let chg = pm.as_ref() != Some(&w);
+        if chg {
+            self.rebind(w.0, w.1, w.2, w.3).await?;
+        }
+        let mut res = self.sync_dns(c.dns.enable, &c.dns.listen).await;
+        if res.is_ok() {
+            res = self.sync_tun(&c.tun, c.ipv6).await;
+            if res.is_err() {
+                let _ = self
+                    .sync_dns(pd.is_some(), pd.as_deref().unwrap_or(""))
+                    .await;
+            }
+        }
+        if res.is_err() && chg {
+            for ms in [25, 50].into_iter().filter(|_| pm.is_some()) {
+                pause(ms).await;
+                let (l, a, v6, ps) = pm.as_ref().unwrap();
+                if self.rebind(*l, a.clone(), *v6, ps.clone()).await.is_ok() {
+                    return res;
                 }
             }
-            return Err(err);
+            let mut s = self.mixed.lock().await;
+            s.0.cancel();
+            *s = (self.root.child_token(), None);
         }
-        st.cancel.cancel();
-        *st = MixedSlot { cancel: next, spec: Some(MixedSpec { allow_lan, bind_address, ipv6, ports }) };
-        Ok(())
-    }
-
-    async fn sync_runtime_services(&self, cfg: &RawConfig) -> Result<()> {
-        let prev_mixed = self.mixed.lock().await.spec.clone();
-        let prev_dns = self.dns.lock().await.listen.clone();
-        let want_mixed = MixedSpec {
-            allow_lan: cfg.allow_lan, bind_address: cfg.bind_address.clone(),
-            ipv6: cfg.ipv6, ports: Tunnel::listen_ports_from_config(cfg),
-        };
-        let mixed_changed = prev_mixed.as_ref() != Some(&want_mixed);
-        if mixed_changed {
-            self.rebind(want_mixed.allow_lan, want_mixed.bind_address, want_mixed.ipv6, want_mixed.ports).await?;
-        }
-        if let Err(err) = self.sync_dns(cfg.dns.enable, &cfg.dns.listen).await {
-            if mixed_changed { self.rollback_mixed(prev_mixed).await; }
-            return Err(err);
-        }
-        if let Err(err) = self.sync_tun(&cfg.tun, cfg.ipv6).await {
-            let _ = self.sync_dns(prev_dns.is_some(), prev_dns.as_deref().unwrap_or("")).await;
-            if mixed_changed { self.rollback_mixed(prev_mixed).await; }
-            return Err(err);
-        }
-        Ok(())
+        res
     }
 }

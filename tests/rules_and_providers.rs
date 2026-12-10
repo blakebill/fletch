@@ -114,7 +114,11 @@ async fn proxy_and_rule_providers_http_file_mrs_and_rest_api() {
                 let mut req = [0u8; 2048];
                 let n = s.read(&mut req).await.unwrap_or(0);
                 let text = String::from_utf8_lossy(&req[..n]);
-                let payload = if text.contains("GET /proxies") { &pb } else { &mb };
+                let payload = if text.contains("GET /proxies") {
+                    &pb
+                } else {
+                    &mb
+                };
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload.len()
@@ -220,7 +224,10 @@ rules:
         Network::Tcp,
         "test",
         None,
-        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), 443)),
+        TargetAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+            443,
+        )),
     );
     let (ob2, _, rp2) = tunnel.resolve_route(&mut m2).await;
     assert_eq!(ob2.name(), "REJECT");
@@ -249,8 +256,20 @@ rules:
     .unwrap();
 
     let pp_json = http_get_json(api_addr, "/providers/proxies").await;
-    assert_eq!(pp_json["providers"]["http-prov"]["proxies"].as_array().unwrap().len(), 2);
-    assert_eq!(pp_json["providers"]["file-prov"]["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        pp_json["providers"]["http-prov"]["proxies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        pp_json["providers"]["file-prov"]["proxies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let rp_json = http_get_json(api_addr, "/providers/rules").await;
     assert_eq!(rp_json["providers"]["mrs-remote"]["format"], "MrsRule");
@@ -276,10 +295,7 @@ fn fgd_compile_mmap_roundtrip_and_corruption_guard() {
                 (1, r"^play-\d+\.gstatic\.com$", &[]),
             ],
         ),
-        (
-            "cn",
-            &[(2, "baidu.com", &[]), (3, "only.cn.local", &[])],
-        ),
+        ("cn", &[(2, "baidu.com", &[]), (3, "only.cn.local", &[])]),
     ]);
     let geoip_dat = build_geoip_dat(&[
         (
@@ -447,15 +463,33 @@ fn indexed_rule_engine_priority_equivalence() {
         Some("SPECIAL.EXE"),
     ));
     // Exact domain wins over later suffix
-    cases.push(mk("EXACT-FIRST.EXAMPLE.COM.", None, 443, Network::Tcp, None));
+    cases.push(mk(
+        "EXACT-FIRST.EXAMPLE.COM.",
+        None,
+        443,
+        Network::Tcp,
+        None,
+    ));
     // Earlier suffix wins over shadowed later exact domain
     cases.push(mk("shadowed.example.com", None, 443, Network::Tcp, None));
     // Non-matching suffix prefix (`notexample.com` must NOT match `example.com`)
     cases.push(mk("notexample.com", None, 443, Network::Tcp, None));
     // Earlier indexed suffix beats later keyword
-    cases.push(mk("secret-kw.svc-500.cloud.net", None, 443, Network::Tcp, None));
+    cases.push(mk(
+        "secret-kw.svc-500.cloud.net",
+        None,
+        443,
+        Network::Tcp,
+        None,
+    ));
     // Earlier keyword beats later suffix
-    cases.push(mk("secret-kw.late-override.test", None, 443, Network::Tcp, None));
+    cases.push(mk(
+        "secret-kw.late-override.test",
+        None,
+        443,
+        Network::Tcp,
+        None,
+    ));
     // Later suffix beats even later port/CIDR rules
     cases.push(mk(
         "api.late-override.test",
@@ -465,7 +499,13 @@ fn indexed_rule_engine_priority_equivalence() {
         None,
     ));
     // Pure IP hits CIDR
-    cases.push(mk("", Some(Ipv4Addr::new(10, 99, 5, 6)), 80, Network::Tcp, None));
+    cases.push(mk(
+        "",
+        Some(Ipv4Addr::new(10, 99, 5, 6)),
+        80,
+        Network::Tcp,
+        None,
+    ));
     // Logical AND(UDP, 443)
     cases.push(mk("unmatched.org", None, 443, Network::Udp, None));
     // Port rule
@@ -503,9 +543,7 @@ fn indexed_rule_engine_priority_equivalence() {
 
 #[test]
 fn fgd_v2_merged_attrs_category_id_binding_and_hot_reload() {
-    use fletch::geodata::fgd::{
-        compile_fgd_v2_bytes, FgdGeoSiteV2Entry, FgdGeoSiteV2Input,
-    };
+    use fletch::geodata::fgd::{compile_fgd_v2_bytes, FgdGeoSiteV2Entry, FgdGeoSiteV2Input};
 
     let tmp = tempfile::tempdir().unwrap();
     // Build synthetic geosite.dat with overlapping attrs, multi-attr, and duplicate domain with different attrs
@@ -607,10 +645,7 @@ fn fgd_v2_merged_attrs_category_id_binding_and_hot_reload() {
         ("aaa-new-cat", &[(2, "aaa.test", &[])]),
         (
             "google",
-            &[
-                (2, "google.com", &[]),
-                (2, "fresh.google.cn", &["cn"]),
-            ],
+            &[(2, "google.com", &[]), (2, "fresh.google.cn", &["cn"])],
         ),
         ("cn", &[(2, "qq.com", &[])]),
     ]);
@@ -691,29 +726,49 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
         )
     };
     assert!(entry.data.read().matches(&mk_dom("adtrack.example"), &geo));
-    assert!(entry.data.read().matches(&mk_dom("x.y.adtrack.example"), &geo));
-    assert!(!entry.data.read().matches(&mk_dom("subonly-ad.example"), &geo));
-    assert!(entry.data.read().matches(&mk_dom("a.subonly-ad.example"), &geo));
+    assert!(entry
+        .data
+        .read()
+        .matches(&mk_dom("x.y.adtrack.example"), &geo));
+    assert!(!entry
+        .data
+        .read()
+        .matches(&mk_dom("subonly-ad.example"), &geo));
+    assert!(entry
+        .data
+        .read()
+        .matches(&mk_dom("a.subonly-ad.example"), &geo));
     assert!(entry.data.read().matches(&mk_dom("exact-ad.example"), &geo));
-    assert!(!entry.data.read().matches(&mk_dom("a.exact-ad.example"), &geo));
+    assert!(!entry
+        .data
+        .read()
+        .matches(&mk_dom("a.exact-ad.example"), &geo));
 
     // Cold reload in a fresh entry mounts `.fgd` cache directly
     let entry2 = RuleProviderEntry::new("ads".to_string(), cfg_mrs_dom, tmp.path());
     assert_eq!(entry2.load_from_disk(&geo).unwrap(), 3);
     #[cfg(windows)]
     assert!(entry2.is_fgd_mmap());
-    assert!(entry2.data.read().matches(&mk_dom("x.adtrack.example"), &geo));
+    assert!(entry2
+        .data
+        .read()
+        .matches(&mk_dom("x.adtrack.example"), &geo));
 
     // Hot-refresh over an ALREADY-MAPPED Windows `.fgd` file succeeds cleanly!
     let mrs_bytes2 = encode_mrs_domain_set_zstd(&["+.brandnew.example".to_string()]);
     assert_eq!(entry2.apply_bytes(&mrs_bytes2, &geo).unwrap(), 1);
-    assert!(entry2.data.read().matches(&mk_dom("a.brandnew.example"), &geo));
+    assert!(entry2
+        .data
+        .read()
+        .matches(&mk_dom("a.brandnew.example"), &geo));
     assert!(!entry2.data.read().matches(&mk_dom("adtrack.example"), &geo));
 
     // 2. MRS IpCidr provider -> zero-copy mmap `.fgd`
     let mrs_ip_path = tmp.path().join("rules").join("cnip.mrs");
-    let mrs_ip_bytes =
-        encode_mrs_ipcidr_set_zstd(&["10.20.0.0/16".parse().unwrap(), "2001:db8::/32".parse().unwrap()]);
+    let mrs_ip_bytes = encode_mrs_ipcidr_set_zstd(&[
+        "10.20.0.0/16".parse().unwrap(),
+        "2001:db8::/32".parse().unwrap(),
+    ]);
     std::fs::write(&mrs_ip_path, &mrs_ip_bytes).unwrap();
     let ip_entry = RuleProviderEntry::new(
         "cnip".to_string(),
@@ -733,7 +788,10 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
         Network::Tcp,
         "tun",
         None,
-        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4)), 443)),
+        TargetAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4)),
+            443,
+        )),
     );
     m_ip.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4)));
     assert!(ip_entry.data.read().matches(&m_ip, &geo));
@@ -760,7 +818,10 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
     #[cfg(windows)]
     assert!(cls_entry.is_fgd_mmap());
     assert!(!cls_entry.data.read().needs_ip()); // IP-CIDR had no-resolve!
-    assert!(cls_entry.data.read().matches(&mk_dom("api.classical.org"), &geo));
+    assert!(cls_entry
+        .data
+        .read()
+        .matches(&mk_dom("api.classical.org"), &geo));
     let m_port = Metadata::from_target(
         Network::Tcp,
         "mixed",
@@ -772,7 +833,10 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
         Network::Tcp,
         "tun",
         None,
-        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 80)),
+        TargetAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
+            80,
+        )),
     );
     m_cls_ip.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
     assert!(cls_entry.data.read().matches(&m_cls_ip, &geo));
@@ -913,7 +977,10 @@ fn lazy_mmdb_zero_startup_and_dynamic_on_demand_load() {
         geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
         Some(13335)
     );
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1))), None);
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1))),
+        None
+    );
     assert!(geo.has_asn_mmdb_loaded());
 
     // 5. Compiling & activating fletch.fgd unmounts country.mmdb back to Unloaded
@@ -987,11 +1054,7 @@ fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
     )
     .unwrap();
     // Override `cn` with exact BGP CIDRs + service `cloudflare`
-    std::fs::write(
-        geoip_dir.join("cn.txt"),
-        "223.5.5.0/24\n2400:3200::/32\n",
-    )
-    .unwrap();
+    std::fs::write(geoip_dir.join("cn.txt"), "223.5.5.0/24\n2400:3200::/32\n").unwrap();
     std::fs::write(
         geoip_dir.join("cloudflare.txt"),
         "1.1.1.0/24\n2606:4700:4700::/48\n",
@@ -1144,7 +1207,11 @@ fn four_in_one_fgd_embedded_asn_and_hot_reload() {
         ..Default::default()
     })
     .unwrap();
-    assert!(stats.asn_ranges >= 7, "expected normalized v4+v6 ASN ranges, got {}", stats.asn_ranges);
+    assert!(
+        stats.asn_ranges >= 7,
+        "expected normalized v4+v6 ASN ranges, got {}",
+        stats.asn_ranges
+    );
 
     // Verify `verify_asn_mmdb` works directly on 4-in-1 `fletch.fgd`
     let verify_json = verify_asn_mmdb(&fgd_path).unwrap();
@@ -1167,30 +1234,70 @@ fn four_in_one_fgd_embedded_asn_and_hot_reload() {
     assert!(!geo.has_asn_mmdb_loaded());
 
     // Narrow /24 (AS13335) wins over enclosing /16 (AS9999), while sibling IPs stay AS9999
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 0, 5))), Some(9999));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), Some(13335));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 2, 1))), Some(9999));
-    // /16 boundary straddling (`1.2.255.0 - 1.3.0.255`)
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 2, 254, 255))), None);
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 2, 255, 10))), Some(12345));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 3, 0, 200))), Some(12345));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 3, 1, 0))), None);
-    // Coalesced adjacent /24s (8.8.8.0/24 + 8.8.9.0/24)
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), Some(15169));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 9, 9))), Some(15169));
-    // Multi-bucket /8 block (17.0.0.0/8 across 256 /16 buckets)
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 0, 0, 1))), Some(714));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 128, 42, 7))), Some(714));
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 255, 255, 254))), Some(714));
-    // ASN=0 skipped
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))), None);
-    // IPv6 ASN
     assert_eq!(
-        geo.lookup_asn(IpAddr::V6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap())),
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 0, 5))),
+        Some(9999)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
         Some(13335)
     );
     assert_eq!(
-        geo.lookup_asn(IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap())),
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 2, 1))),
+        Some(9999)
+    );
+    // /16 boundary straddling (`1.2.255.0 - 1.3.0.255`)
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 2, 254, 255))),
+        None
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 2, 255, 10))),
+        Some(12345)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 3, 0, 200))),
+        Some(12345)
+    );
+    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 3, 1, 0))), None);
+    // Coalesced adjacent /24s (8.8.8.0/24 + 8.8.9.0/24)
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+        Some(15169)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 9, 9))),
+        Some(15169)
+    );
+    // Multi-bucket /8 block (17.0.0.0/8 across 256 /16 buckets)
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 0, 0, 1))),
+        Some(714)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 128, 42, 7))),
+        Some(714)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(17, 255, 255, 254))),
+        Some(714)
+    );
+    // ASN=0 skipped
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        None
+    );
+    // IPv6 ASN
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V6(
+            "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap()
+        )),
+        Some(13335)
+    );
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V6(
+            "2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()
+        )),
         Some(15169)
     );
     assert!(!geo.has_asn_mmdb_loaded());
@@ -1216,7 +1323,10 @@ fn four_in_one_fgd_embedded_asn_and_hot_reload() {
     let mut meta_src = Metadata::from_target(
         Network::Tcp,
         "tun",
-        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(17, 42, 1, 2)), 54321)),
+        Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(17, 42, 1, 2)),
+            54321,
+        )),
         TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443)),
     );
     meta_src.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
@@ -1236,7 +1346,10 @@ fn four_in_one_fgd_embedded_asn_and_hot_reload() {
     let reloaded = geo.reload_staged_or_active_fgd().unwrap();
     assert!(reloaded.has_asn);
     assert_eq!(reloaded.asn_ranges, 1);
-    assert_eq!(geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), Some(4134));
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        Some(4134)
+    );
     assert!(!geo.has_asn_mmdb_loaded());
 }
 
@@ -1341,7 +1454,10 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
             TargetAddr::Domain(h.to_string(), port),
         )
     };
-    assert!(cls_comment.data.read().matches(&mk_dom("x.cmt.example", 443), &geo));
+    assert!(cls_comment
+        .data
+        .read()
+        .matches(&mk_dom("x.cmt.example", 443), &geo));
 
     // Recursive RULE-SET cycle guard
     struct CyclicRuleSet(Arc<GeoDatabase>);
@@ -1358,10 +1474,14 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
         }
     }
     let cyclic_engine = RuleEngine::compile(
-        &["RULE-SET,loop_a,PROXY".to_string(), "MATCH,DIRECT".to_string()],
+        &[
+            "RULE-SET,loop_a,PROXY".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ],
         geo.clone(),
     );
-    let _ = cyclic_engine.match_rule_sync(&mk_dom("loop.test", 443), Some(&CyclicRuleSet(geo.clone())));
+    let _ =
+        cyclic_engine.match_rule_sync(&mk_dom("loop.test", 443), Some(&CyclicRuleSet(geo.clone())));
 
     // 3. ProxyProvider: SS %3D padded userinfo, ?plugin= skip, VLESS invalid reality pbk skip & valid reality parse
     let sub_lines = "\
@@ -1372,11 +1492,26 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
         vless://22222222-2222-2222-2222-222222222222@10.0.0.4:443?security=tls&sni=ok.example#VLESS-OK\n";
     let parsed_proxies = parse_proxy_provider_payload(sub_lines).unwrap();
     let names: Vec<&str> = parsed_proxies.iter().map(|p| p.name.as_str()).collect();
-    assert!(names.contains(&"SS-Padded"), "SS %3D padded base64 must parse: {names:?}");
-    assert!(!names.contains(&"SS-Plugin"), "SS ?plugin= must be skipped: {names:?}");
-    assert!(!names.contains(&"VLESS-Reality"), "invalid VLESS reality pbk must be skipped: {names:?}");
-    assert!(names.contains(&"VLESS-Reality-OK"), "valid VLESS reality must parse: {names:?}");
-    let vr = parsed_proxies.iter().find(|p| p.name == "VLESS-Reality-OK").unwrap();
+    assert!(
+        names.contains(&"SS-Padded"),
+        "SS %3D padded base64 must parse: {names:?}"
+    );
+    assert!(
+        !names.contains(&"SS-Plugin"),
+        "SS ?plugin= must be skipped: {names:?}"
+    );
+    assert!(
+        !names.contains(&"VLESS-Reality"),
+        "invalid VLESS reality pbk must be skipped: {names:?}"
+    );
+    assert!(
+        names.contains(&"VLESS-Reality-OK"),
+        "valid VLESS reality must parse: {names:?}"
+    );
+    let vr = parsed_proxies
+        .iter()
+        .find(|p| p.name == "VLESS-Reality-OK")
+        .unwrap();
     assert_eq!(vr.tls, Some(true));
     assert_eq!(vr.flow.as_deref(), Some("xtls-rprx-vision"));
     assert_eq!(vr.client_fingerprint.as_deref(), Some("firefox"));
@@ -1384,7 +1519,10 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     let ro = vr.reality_opts.as_ref().expect("reality-opts parsed");
     assert_eq!(ro.public_key, "JIW9uxUzrvRXHKaPfzkSDrqrunIUelrajXlOSTk2EUU");
     assert_eq!(ro.short_id, "0123456789abcdef");
-    assert!(names.contains(&"VLESS-OK"), "valid VLESS TLS must parse: {names:?}");
+    assert!(
+        names.contains(&"VLESS-OK"),
+        "valid VLESS TLS must parse: {names:?}"
+    );
 
     // 4. RuleEngine: nested parens AND/OR/NOT, multi-port, prefixless IP-CIDR, ::ffff:, empty rules -> DIRECT
     let eng = RuleEngine::compile(
@@ -1396,9 +1534,18 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
         ],
         geo.clone(),
     );
-    assert_eq!(eng.match_rule_sync(&mk_dom("x.alpha.test", 443), None).0, "LOGIC_PROXY");
-    assert_eq!(eng.match_rule_sync(&mk_dom("x.beta.test", 80), None).0, "PORT_PROXY");
-    assert_eq!(eng.match_rule_sync(&mk_dom("other.test", 8005), None).0, "PORT_PROXY");
+    assert_eq!(
+        eng.match_rule_sync(&mk_dom("x.alpha.test", 443), None).0,
+        "LOGIC_PROXY"
+    );
+    assert_eq!(
+        eng.match_rule_sync(&mk_dom("x.beta.test", 80), None).0,
+        "PORT_PROXY"
+    );
+    assert_eq!(
+        eng.match_rule_sync(&mk_dom("other.test", 8005), None).0,
+        "PORT_PROXY"
+    );
 
     let mut m_v4 = Metadata::from_target(
         Network::Tcp,
@@ -1420,7 +1567,10 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     assert_eq!(eng.match_rule_sync(&m_v6_mapped, None).0, "IP_PROXY");
 
     let empty_eng = RuleEngine::compile(&[], geo.clone());
-    assert_eq!(empty_eng.match_rule_sync(&mk_dom("any.test", 1234), None).0, "DIRECT");
+    assert_eq!(
+        empty_eng.match_rule_sync(&mk_dom("any.test", 1234), None).0,
+        "DIRECT"
+    );
 
     // 5. raw_compile & fgd: @!cn vs @-ads, attributed SubOnly, cyclic include:, duplicate FGD tags, corrupted LOUDS select1
     let dlc2 = tmp.path().join("dlc_audit");
@@ -1446,13 +1596,31 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     .unwrap();
     let fgd_loaded = FgdFile::open_mmap(&audit_fgd).unwrap();
     // @!cn requires literal `!cn` attr (not negation of `cn`), while @-ads excludes `ads`
-    assert_eq!(fgd_loaded.match_geosite("not-cn", "overseas.test"), Some(true));
-    assert_eq!(fgd_loaded.match_geosite("not-cn", "untagged.test"), Some(false));
-    assert_eq!(fgd_loaded.match_geosite("not-cn", "cn-only.test"), Some(false));
-    assert_eq!(fgd_loaded.match_geosite("not-cn", "overseas-ad.test"), Some(false));
+    assert_eq!(
+        fgd_loaded.match_geosite("not-cn", "overseas.test"),
+        Some(true)
+    );
+    assert_eq!(
+        fgd_loaded.match_geosite("not-cn", "untagged.test"),
+        Some(false)
+    );
+    assert_eq!(
+        fgd_loaded.match_geosite("not-cn", "cn-only.test"),
+        Some(false)
+    );
+    assert_eq!(
+        fgd_loaded.match_geosite("not-cn", "overseas-ad.test"),
+        Some(false)
+    );
     // Attributed SubOnly (.subonly-cn.test @cn) must match subdomains, NOT apex
-    assert_eq!(fgd_loaded.match_geosite("base@cn", "a.subonly-cn.test"), Some(true));
-    assert_eq!(fgd_loaded.match_geosite("base@cn", "subonly-cn.test"), Some(false));
+    assert_eq!(
+        fgd_loaded.match_geosite("base@cn", "a.subonly-cn.test"),
+        Some(true)
+    );
+    assert_eq!(
+        fgd_loaded.match_geosite("base@cn", "subonly-cn.test"),
+        Some(false)
+    );
     // Cyclic include terminated and kept both lists' domains
     assert_eq!(fgd_loaded.match_geosite("cyc-a", "cyca.test"), Some(true));
     assert_eq!(fgd_loaded.match_geosite("cyc-a", "cycb.test"), Some(true));
@@ -1460,10 +1628,8 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     // Duplicate GeoIP tags merged during compile_fgd_v2_bytes
     let i1 = FgdGeoIpInput::from_cidrs(&["10.1.0.0/16".parse().unwrap()], false);
     let i2 = FgdGeoIpInput::from_cidrs(&["10.2.0.0/16".parse().unwrap()], false);
-    let (merged_bytes, _, _) = compile_fgd_v2_bytes(
-        &[],
-        &[("dup".to_string(), i1), ("DUP".to_string(), i2)],
-    );
+    let (merged_bytes, _, _) =
+        compile_fgd_v2_bytes(&[], &[("dup".to_string(), i1), ("DUP".to_string(), i2)]);
     let merged_fgd = FgdFile::from_bytes(merged_bytes).unwrap();
     assert_eq!(
         merged_fgd.match_geoip("dup", IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
@@ -1489,22 +1655,53 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
 
     // 6. FakeIpPool: /30 & /32 safe bounds, LRU eviction & lookup promotion, cursor persistence & bijection,
     //    wildcard_domain_match, rule-set: filter
-    let pool_32 = FakeIpPool::new(true, "198.18.0.5/32", None, "blacklist", Vec::new(), geo.clone(), None);
+    let pool_32 = FakeIpPool::new(
+        true,
+        "198.18.0.5/32",
+        None,
+        "blacklist",
+        Vec::new(),
+        geo.clone(),
+        None,
+    );
     let ip32 = pool_32.allocate_v4("single.example");
     assert_eq!(ip32, Ipv4Addr::new(198, 18, 0, 5));
-    assert_eq!(pool_32.lookup(IpAddr::V4(ip32)).as_deref(), Some("single.example"));
+    assert_eq!(
+        pool_32.lookup(IpAddr::V4(ip32)).as_deref(),
+        Some("single.example")
+    );
 
-    let pool_30 = FakeIpPool::new(true, "198.18.0.1/30", None, "blacklist", Vec::new(), geo.clone(), None);
+    let pool_30 = FakeIpPool::new(
+        true,
+        "198.18.0.1/30",
+        None,
+        "blacklist",
+        Vec::new(),
+        geo.clone(),
+        None,
+    );
     // /30 usable host range has 2 usable host IPs (.1, .2); allocating 3 domains triggers LRU eviction
     let ip_a = pool_30.allocate_v4("a.lru.test");
     let ip_b = pool_30.allocate_v4("b.lru.test");
     assert_ne!(ip_a, ip_b);
     // Lookup promotes `a.lru.test` so `b.lru.test` becomes LRU and is evicted first when `c` arrives
-    assert_eq!(pool_30.lookup(IpAddr::V4(ip_a)).as_deref(), Some("a.lru.test"));
+    assert_eq!(
+        pool_30.lookup(IpAddr::V4(ip_a)).as_deref(),
+        Some("a.lru.test")
+    );
     let ip_c = pool_30.allocate_v4("c.lru.test");
-    assert_eq!(ip_c, ip_b, "LRU eviction must evict least-recently-used b.lru.test");
-    assert_eq!(pool_30.lookup(IpAddr::V4(ip_a)).as_deref(), Some("a.lru.test"));
-    assert_eq!(pool_30.lookup(IpAddr::V4(ip_c)).as_deref(), Some("c.lru.test"));
+    assert_eq!(
+        ip_c, ip_b,
+        "LRU eviction must evict least-recently-used b.lru.test"
+    );
+    assert_eq!(
+        pool_30.lookup(IpAddr::V4(ip_a)).as_deref(),
+        Some("a.lru.test")
+    );
+    assert_eq!(
+        pool_30.lookup(IpAddr::V4(ip_c)).as_deref(),
+        Some("c.lru.test")
+    );
 
     // Persistence + cursor + bijection across reload
     let cache_path = tmp.path().join("fakeip.cache");
@@ -1548,9 +1745,18 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     assert!(wildcard_domain_match("+.example.com", "sub.example.com"));
     assert!(!wildcard_domain_match(".example.com", "example.com"));
     assert!(wildcard_domain_match(".example.com", "sub.example.com"));
-    assert!(wildcard_domain_match("+.a.*.example.com", "a.foo.example.com"));
-    assert!(wildcard_domain_match("+.a.*.example.com", "deep.a.foo.example.com"));
-    assert!(!wildcard_domain_match("+.a.*.example.com", "b.foo.example.com"));
+    assert!(wildcard_domain_match(
+        "+.a.*.example.com",
+        "a.foo.example.com"
+    ));
+    assert!(wildcard_domain_match(
+        "+.a.*.example.com",
+        "deep.a.foo.example.com"
+    ));
+    assert!(!wildcard_domain_match(
+        "+.a.*.example.com",
+        "b.foo.example.com"
+    ));
 
     // rule-set: filter in FakeIpPool
     struct StaticRuleSet(&'static str, &'static str);
@@ -1574,4 +1780,272 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     pool_rs.set_rule_sets(Some(Arc::new(StaticRuleSet("direct-domains", "skip.me"))));
     assert!(!pool_rs.should_fake("skip.me"));
     assert!(pool_rs.should_fake("proxy.me"));
+}
+
+#[tokio::test]
+async fn regression_v0161_yaml_share_links_multiframe_mrs_and_dns_filters() {
+    use fletch::dns::FakeIpPool;
+    use fletch::provider::mrs::wrap_zstd_raw_frame;
+    use fletch::provider::proxy_provider::parse_single_share_link;
+    use fletch::rules::RuleSetLookup;
+    use fletch::transport::reality::parse_reality_short_id;
+
+    // 1. Unquoted YAML scalars (`0e...`, `0b...`, leading zeros, numeric name, scalar alpn, YAML 1.1 bools)
+    let yaml = r#"
+secret: 001234
+allow-lan: yes
+ipv6: no
+proxies:
+  - name: 2024
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 550e8400-e29b-41d4-a716-446655440000
+    tls: "true"
+    alpn: h2
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: 0e123456
+  - { name: bin-sid, type: vless, server: 1.2.3.4, port: 443, uuid: 550e8400-e29b-41d4-a716-446655440000, tls: true, reality-opts: { public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: 0b1010 } }
+  - name: lead-zero
+    type: trojan
+    server: 1.2.3.4
+    port: 443
+    password: 007788
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: 00123456
+proxy-groups:
+  - name: 999
+    type: select
+    proxies: [2024, bin-sid, DIRECT]
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    assert_eq!(cfg.secret, "001234");
+    assert!(cfg.allow_lan);
+    assert!(!cfg.ipv6);
+    assert!(
+        cfg.tcp_concurrent,
+        "omitted default=true field must stay true"
+    );
+    assert_eq!(cfg.proxies[0].name, "2024");
+    assert_eq!(cfg.proxies[0].alpn, Some(vec!["h2".to_string()]));
+    assert_eq!(
+        cfg.proxies[0].reality_opts.as_ref().unwrap().short_id,
+        "0e123456"
+    );
+    assert_eq!(
+        parse_reality_short_id(&cfg.proxies[0].reality_opts.as_ref().unwrap().short_id).unwrap(),
+        [0x0e, 0x12, 0x34, 0x56, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        cfg.proxies[1].reality_opts.as_ref().unwrap().short_id,
+        "0b1010"
+    );
+    assert_eq!(
+        parse_reality_short_id(&cfg.proxies[1].reality_opts.as_ref().unwrap().short_id).unwrap(),
+        [0x0b, 0x10, 0x10, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(cfg.proxies[2].password.as_deref(), Some("007788"));
+    assert_eq!(
+        cfg.proxies[2].reality_opts.as_ref().unwrap().short_id,
+        "00123456"
+    );
+    assert_eq!(
+        parse_reality_short_id(&cfg.proxies[2].reality_opts.as_ref().unwrap().short_id).unwrap(),
+        [0x00, 0x12, 0x34, 0x56, 0, 0, 0, 0]
+    );
+    assert_eq!(cfg.proxy_groups[0].name, "999");
+    assert_eq!(
+        cfg.proxy_groups[0].proxies,
+        vec!["2024", "bin-sid", "DIRECT"]
+    );
+
+    // 2. Proxy-provider YAML `<<` merge anchor + single bad node skipped without dropping healthy nodes
+    let prov_yaml = r#"
+base: &base
+  type: trojan
+  server: edge.example.com
+  port: 443
+  tls: true
+proxies:
+  - <<: *base
+    name: GoodMerged
+    password: 009988
+  - name: BrokenNode
+    type: vless
+    server: bad.example.com
+    port: not-a-port
+"#;
+    let parsed_nodes = parse_proxy_provider_payload(prov_yaml).unwrap();
+    assert_eq!(parsed_nodes.len(), 1);
+    assert_eq!(parsed_nodes[0].name, "GoodMerged");
+    assert_eq!(parsed_nodes[0].password.as_deref(), Some("009988"));
+
+    // 3. Share-link colon credentials, REALITY `+` pbk, and httpupgrade/h2 transport options
+    let hy2 = parse_single_share_link("hy2://user:p%40ss@example.com:443#h").unwrap();
+    assert_eq!(hy2.password.as_deref(), Some("user:p@ss"));
+    let tr = parse_single_share_link(
+        "trojan://pw1:pw2@example.com:443?type=httpupgrade&host=cdn.example.com&path=%2Fup#t",
+    )
+    .unwrap();
+    assert_eq!(tr.password.as_deref(), Some("pw1:pw2"));
+    assert_eq!(tr.network.as_deref(), Some("httpupgrade"));
+    assert_eq!(tr.ws_opts.as_ref().unwrap().path, "/up");
+    assert_eq!(
+        tr.ws_opts
+            .as_ref()
+            .unwrap()
+            .headers
+            .get("Host")
+            .map(String::as_str),
+        Some("cdn.example.com")
+    );
+    let tuic = parse_single_share_link(
+        "tuic://550e8400-e29b-41d4-a716-446655440000%3Apass@example.com:443#tu",
+    )
+    .unwrap();
+    assert_eq!(
+        tuic.uuid.as_deref(),
+        Some("550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert_eq!(tuic.password.as_deref(), Some("pass"));
+    let s5 = parse_single_share_link("socks5://u%3Ap@example.com:1080#s").unwrap();
+    assert_eq!(s5.username.as_deref(), Some("u"));
+    assert_eq!(s5.password.as_deref(), Some("p"));
+    let vl_plus = parse_single_share_link(
+        "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=reality&pbk=AAAA+BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA&sid=0e12&type=h2&host=h2.example.com&path=/h2p#vl"
+    ).unwrap();
+    assert_eq!(
+        vl_plus.reality_opts.as_ref().unwrap().public_key,
+        "AAAA+BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+    );
+    assert_eq!(vl_plus.network.as_deref(), Some("h2"));
+    assert_eq!(vl_plus.h2_opts.as_ref().unwrap().path, "/h2p");
+    assert_eq!(
+        vl_plus.h2_opts.as_ref().unwrap().host,
+        vec!["h2.example.com".to_string()]
+    );
+
+    // 4. Multi-frame + RFC 8878 skippable-frame Zstd `.mrs` parsing
+    {
+        let mut raw_mrs = Vec::new();
+        raw_mrs.extend_from_slice(b"MRS\x01");
+        raw_mrs.push(1); // IpCidr
+        raw_mrs.extend_from_slice(&1i64.to_be_bytes()); // count = 1
+        raw_mrs.extend_from_slice(&0i64.to_be_bytes()); // extra = 0
+        raw_mrs.push(1); // version = 1
+        raw_mrs.extend_from_slice(&1i64.to_be_bytes()); // 1 range
+        let s = Ipv4Addr::new(10, 77, 0, 0).to_ipv6_mapped().octets();
+        let e = Ipv4Addr::new(10, 77, 0, 255).to_ipv6_mapped().octets();
+        raw_mrs.extend_from_slice(&s);
+        raw_mrs.extend_from_slice(&e);
+        let split = raw_mrs.len() / 2;
+        let mut multi = Vec::new();
+        // Leading RFC 8878 skippable frame (magic 0x184D2A50 + 4-byte payload)
+        multi.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18]);
+        multi.extend_from_slice(&4u32.to_le_bytes());
+        multi.extend_from_slice(b"META");
+        multi.extend_from_slice(&wrap_zstd_raw_frame(&raw_mrs[..split]));
+        // Mid-stream skippable frame (magic 0x184D2A5F + 2-byte payload)
+        multi.extend_from_slice(&[0x5F, 0x2A, 0x4D, 0x18]);
+        multi.extend_from_slice(&2u32.to_le_bytes());
+        multi.extend_from_slice(b"OK");
+        multi.extend_from_slice(&wrap_zstd_raw_frame(&raw_mrs[split..]));
+        match parse_mrs(&multi, MrsBehavior::IpCidr).unwrap() {
+            MrsRuleSet::IpCidr(set) => {
+                assert!(set.matches(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 42))));
+                assert!(!set.matches(IpAddr::V4(Ipv4Addr::new(10, 78, 0, 1))));
+            }
+            _ => panic!("expected IpCidr MRS"),
+        }
+    }
+
+    // 5. Mixed-case `rule-set:Direct` in `fake-ip-filter`
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    struct CaseSensitiveRs(&'static str, &'static str);
+    impl RuleSetLookup for CaseSensitiveRs {
+        fn matches_rule_set(&self, name: &str, meta: &Metadata) -> bool {
+            name == self.0 && meta.dst_host.eq_ignore_ascii_case(self.1)
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+    let pool_cs = FakeIpPool::new(
+        true,
+        "198.18.0.1/16",
+        None,
+        "blacklist",
+        vec!["rule-set:Direct".to_string()],
+        geo.clone(),
+        None,
+    );
+    pool_cs.set_rule_sets(Some(Arc::new(CaseSensitiveRs("Direct", "mixed.case.test"))));
+    assert!(
+        !pool_cs.should_fake("mixed.case.test"),
+        "mixed-case rule-set:Direct must match case-sensitively"
+    );
+    assert!(pool_cs.should_fake("other.case.test"));
+
+    // 6. Comma-separated `geosite:cn,private` in `nameserver-policy` inherits `geosite:` onto secondary token
+    {
+        use fletch::dns::DnsResolver;
+        use fletch::geodata::fgd::{compile_fgd_bytes, FgdGeoSiteInput};
+        let gs_cn = FgdGeoSiteInput {
+            suffixes: vec!["cn-item.test".into()],
+            ..Default::default()
+        };
+        let gs_priv = FgdGeoSiteInput {
+            suffixes: vec!["priv-item.test".into()],
+            ..Default::default()
+        };
+        let (fgd_bytes, _, _) =
+            compile_fgd_bytes(&[("cn".into(), gs_cn), ("private".into(), gs_priv)], &[]);
+        std::fs::write(tmp.path().join("fletch.fgd"), &fgd_bytes).unwrap();
+        let geo_pol = Arc::new(GeoDatabase::open(tmp.path()));
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+                if let Ok(req) = hickory_proto::op::Message::from_vec(&buf[..n]) {
+                    let mut resp = hickory_proto::op::Message::new();
+                    resp.set_id(req.id());
+                    resp.set_message_type(hickory_proto::op::MessageType::Response);
+                    resp.set_recursion_desired(true);
+                    resp.set_recursion_available(true);
+                    if let Some(q) = req.queries().first() {
+                        resp.add_query(q.clone());
+                        resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(
+                                Ipv4Addr::new(198, 51, 100, 77),
+                            )),
+                        ));
+                    }
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = udp.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+        let dns_yaml = format!(
+            r#"
+dns:
+  enable: true
+  nameserver:
+    - 127.0.0.1:1
+  nameserver-policy:
+    "geosite:cn,private": "127.0.0.1:{dns_port}"
+"#
+        );
+        let dcfg = parse_and_validate_yaml(&dns_yaml).unwrap();
+        let resolver = DnsResolver::new(&dcfg.dns, &dcfg.hosts, geo_pol, false);
+        let ips = resolver.resolve("sub.priv-item.test").await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+    }
 }

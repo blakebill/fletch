@@ -1,179 +1,270 @@
-#[cfg(not(windows))]
 use crate::common::Network;
-#[cfg(not(windows))]
-use std::net::SocketAddr;
-
+use std::{net::SocketAddr, sync::Arc};
 #[derive(Debug, Clone)]
-pub struct ProcessInfo { pub pid: u32, pub name: String, pub path: String }
-
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+}
 #[cfg(not(windows))]
-pub fn find_process_for_socket(_network: Network, _src: SocketAddr) -> Option<ProcessInfo> { None }
-
+pub fn find_process_for_socket(_: Network, _: SocketAddr) -> Option<Arc<ProcessInfo>> {
+    None
+}
 #[cfg(windows)]
 pub use win::find_process_for_socket;
 
 #[cfg(windows)]
 mod win {
-    use super::ProcessInfo;
-    use crate::common::Network;
-    use lru::LruCache;
-    use parking_lot::{Mutex, RwLock};
-    use std::collections::HashMap;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME},
-        NetworkManagement::IpHelper::*,
-        Networking::WinSock::{AF_INET, AF_INET6},
-        System::Threading::{
-            GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    use super::*;
+    use std::{
+        cell::RefCell,
+        collections::HashMap,
+        hash::{BuildHasherDefault, Hasher},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        num::NonZeroUsize,
+        sync::{
+            atomic::{AtomicU64, Ordering::*},
+            OnceLock,
         },
     };
-
-    const SNAP_TTL: Duration = Duration::from_millis(50);
-    const SNAP_MIN_REFRESH: Duration = Duration::from_millis(2);
-    const PID_FAST_TTL: Duration = Duration::from_secs(2);
-    const PID_CACHE_TTL: Duration = Duration::from_secs(30);
-    const TCP_SKIP: [u32; 3] = [2, 11, 12]; // LISTEN, TIME_WAIT, DELETE_TCB
-
-    #[derive(Default)]
-    struct SocketPidSnapshot {
-        tcp: HashMap<(IpAddr, u16), u32>, udp: HashMap<(IpAddr, u16), u32>,
-        buf: Vec<u32>, built_at: Option<Instant>,
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER},
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable as GetTcp, GetExtendedUdpTable as GetUdp,
+            MIB_TCP6ROW_OWNER_PID as T6R, MIB_TCP6TABLE_OWNER_PID as T6T,
+            MIB_TCPROW_OWNER_PID as T4R, MIB_TCPTABLE_OWNER_PID as T4T,
+            MIB_UDP6ROW_OWNER_PID as U6R, MIB_UDP6TABLE_OWNER_PID as U6T,
+            MIB_UDPROW_OWNER_PID as U4R, MIB_UDPTABLE_OWNER_PID as U4T,
+            TCP_TABLE_OWNER_PID_ALL as TCP_ALL, UDP_TABLE_OWNER_PID as UDP_PID,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6},
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    use {arc_swap::ArcSwapOption, lru::LruCache, parking_lot::Mutex};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
     }
-    impl SocketPidSnapshot {
-        fn lookup_one(map: &HashMap<(IpAddr, u16), u32>, ip: IpAddr, port: u16, udp: bool) -> Option<u32> {
-            map.get(&(ip, port)).copied().or_else(|| {
-                let any = if ip.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
-                    else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
-                udp.then(|| map.get(&(any, port)).copied()).flatten()
-            })
+    #[derive(Default)]
+    struct U64Hash(u64);
+    impl Hasher for U64Hash {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
         }
-        fn lookup(&self, network: Network, src: SocketAddr) -> Option<u32> {
-            let (map, udp) = match network {
-                Network::Tcp => (&self.tcp, false), Network::Udp => (&self.udp, true),
+        #[inline]
+        fn write(&mut self, _: &[u8]) {}
+        #[inline]
+        fn write_u64(&mut self, v: u64) {
+            let h = v.wrapping_mul(0x517c_c1b7_2722_0a95);
+            self.0 = h ^ (h >> 32);
+        }
+    }
+    type U64Map<V> = HashMap<u64, V, BuildHasherDefault<U64Hash>>;
+    type V6Map = HashMap<(Ipv6Addr, u16), Arc<ProcessInfo>>;
+    type TlsSlot = (u64, u64, u8, SocketAddr, Option<Arc<ProcessInfo>>);
+    #[inline]
+    fn v4k(ip: Ipv4Addr, p: u16) -> u64 {
+        ((u32::from(ip) as u64) << 16) | p as u64
+    }
+    struct Snap {
+        id: u64,
+        built_ms: u64,
+        tcp4: U64Map<Arc<ProcessInfo>>,
+        udp4: U64Map<Arc<ProcessInfo>>,
+        tcp6: V6Map,
+        udp6: V6Map,
+    }
+    impl Snap {
+        #[inline]
+        fn lookup(&self, net: Network, src: SocketAddr) -> Option<Arc<ProcessInfo>> {
+            let (m4, m6, u) = if matches!(net, Network::Tcp) {
+                (&self.tcp4, &self.tcp6, false)
+            } else {
+                (&self.udp4, &self.udp6, true)
             };
             let p = src.port();
+            let g4 = |ip| {
+                m4.get(&v4k(ip, p))
+                    .or_else(|| u.then(|| m4.get(&(p as u64))).flatten())
+            };
+            let g6 = |ip| {
+                m6.get(&(ip, p))
+                    .or_else(|| u.then(|| m6.get(&(Ipv6Addr::UNSPECIFIED, p))).flatten())
+            };
             match src.ip() {
-                IpAddr::V4(v4) => Self::lookup_one(map, v4.into(), p, udp)
-                    .or_else(|| Self::lookup_one(map, v4.to_ipv6_mapped().into(), p, udp)),
-                IpAddr::V6(v6) => Self::lookup_one(map, v6.into(), p, udp)
-                    .or_else(|| v6.to_ipv4_mapped().and_then(|v4| Self::lookup_one(map, v4.into(), p, udp))),
+                IpAddr::V4(v4) => g4(v4).or_else(|| g6(v4.to_ipv6_mapped())),
+                IpAddr::V6(v6) => g6(v6).or_else(|| v6.to_ipv4_mapped().and_then(g4)),
             }
-        }
-        fn refresh(&mut self) {
-            self.tcp.clear(); self.udp.clear();
-            let (buf, tcp, udp) = (&mut self.buf, &mut self.tcp, &mut self.udp);
-            let port = |raw: u32| u16::from_be((raw & 0xFFFF) as u16);
-            macro_rules! scan {
-                ($r:ty, $t:ty, $api:ident, $af:ident, $cls:ident, |$x:ident| $f:expr) => {
-                    scan_table::<$r>(buf, std::mem::offset_of!($t, table),
-                        |p, s| unsafe { $api(p as *mut _, s, 0, $af as u32, $cls, 0) }, |$x| $f)
-                };
-            }
-            let mut add_t = |ip: IpAddr, p, pid, st| if pid != 0 && !TCP_SKIP.contains(&st) {
-                tcp.entry((ip, port(p))).or_insert(pid);
-            };
-            let mut add_u = |ip: IpAddr, p, pid| if pid != 0 { udp.entry((ip, port(p))).or_insert(pid); };
-            scan!(MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, GetExtendedTcpTable, AF_INET,
-                TCP_TABLE_OWNER_PID_ALL, |r| add_t(r.dwLocalAddr.to_ne_bytes().into(),
-                    r.dwLocalPort, r.dwOwningPid, r.dwState));
-            scan!(MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, GetExtendedTcpTable, AF_INET6,
-                TCP_TABLE_OWNER_PID_ALL, |r| add_t(r.ucLocalAddr.into(),
-                    r.dwLocalPort, r.dwOwningPid, r.dwState));
-            scan!(MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, GetExtendedUdpTable, AF_INET,
-                UDP_TABLE_OWNER_PID, |r| add_u(r.dwLocalAddr.to_ne_bytes().into(),
-                    r.dwLocalPort, r.dwOwningPid));
-            scan!(MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, GetExtendedUdpTable, AF_INET6,
-                UDP_TABLE_OWNER_PID, |r| add_u(r.ucLocalAddr.into(), r.dwLocalPort, r.dwOwningPid));
-            self.built_at = Some(Instant::now());
+            .cloned()
         }
     }
-
-    fn scan_table<R>(
-        buf: &mut Vec<u32>, row_off: usize,
-        mut fetch: impl FnMut(*mut u8, &mut u32) -> u32, mut on_row: impl FnMut(R),
+    fn fetch<R>(
+        buf: &mut Vec<u32>,
+        off: usize,
+        mut api: impl FnMut(*mut std::ffi::c_void, &mut u32) -> u32,
+        mut f: impl FnMut(R),
     ) {
-        if buf.len() < 1024 { buf.resize(16 * 1024, 0); }
+        if buf.len() < 1024 {
+            buf.resize(16 * 1024, 0);
+        }
         for _ in 0..3 {
-            let cap = buf.len().saturating_mul(4);
-            let mut size = cap.min(u32::MAX as usize) as u32;
-            let rc = fetch(buf.as_mut_ptr() as *mut u8, &mut size);
-            if rc == 0 {
-                let (valid, rsz) = ((size as usize).min(cap), std::mem::size_of::<R>());
-                if valid >= 4 && valid >= row_off && rsz > 0 {
-                    let count = (buf[0] as usize).min((valid - row_off) / rsz);
-                    unsafe {
-                        let rows = (buf.as_ptr() as *const u8).add(row_off) as *const R;
-                        for i in 0..count { on_row(rows.add(i).read_unaligned()); }
+            let mut sz = (buf.len() * 4).min(u32::MAX as usize) as u32;
+            match api(buf.as_mut_ptr() as _, &mut sz) {
+                0 => {
+                    let (v, rsz) = ((sz as usize).min(buf.len() * 4), std::mem::size_of::<R>());
+                    if v >= off.max(4) && rsz > 0 {
+                        let ptr = unsafe { (buf.as_ptr() as *const u8).add(off) as *const R };
+                        for i in 0..(buf[0] as usize).min((v - off) / rsz) {
+                            f(unsafe { ptr.add(i).read_unaligned() });
+                        }
                     }
+                    return;
                 }
-                return;
+                ERROR_INSUFFICIENT_BUFFER => buf.resize(
+                    (sz as usize).saturating_add(4096).min(16 << 20).div_ceil(4),
+                    0,
+                ),
+                _ => return,
             }
-            if rc != ERROR_INSUFFICIENT_BUFFER { return; }
-            buf.resize((size as usize).saturating_add(4096).min(16 * 1024 * 1024).div_ceil(4), 0);
         }
     }
-
-    fn lookup_pid(network: Network, src: SocketAddr) -> Option<u32> {
-        static SNAP: OnceLock<RwLock<SocketPidSnapshot>> = OnceLock::new();
-        let lock = SNAP.get_or_init(|| RwLock::new(SocketPidSnapshot::default()));
-        let check = |snap: &SocketPidSnapshot| -> Option<Option<u32>> {
-            let age = Instant::now().saturating_duration_since(snap.built_at?);
-            if age > SNAP_TTL { return None; }
-            snap.lookup(network, src).map(Some).or_else(|| (age < SNAP_MIN_REFRESH).then_some(None))
-        };
-        if let Some(res) = check(&lock.read()) { return res; }
-        let mut snap = lock.write();
-        if let Some(res) = check(&snap) { return res; }
-        snap.refresh();
-        snap.lookup(network, src)
-    }
-
-    fn resolve_pid_exe(pid: u32) -> Option<ProcessInfo> {
-        static CACHE: OnceLock<Mutex<LruCache<u32, (Instant, u64, ProcessInfo)>>> = OnceLock::new();
-        if pid == 0 { return None; }
-        let cache = CACHE.get_or_init(|| {
-            Mutex::new(LruCache::new(std::num::NonZeroUsize::new(512).unwrap()))
-        });
-        let prev = {
-            let mut g = cache.lock();
-            if let Some((ts, ct, info)) = g.get(&pid) {
-                let age = ts.elapsed();
-                if age <= PID_FAST_TTL { return Some(info.clone()); }
-                if age <= PID_CACHE_TTL { Some((*ct, info.clone())) } else { g.pop(&pid); None }
-            } else { None }
-        };
+    fn resolve_pid(pid: u32, now: u64) -> Option<Arc<ProcessInfo>> {
+        static CACHE: OnceLock<Mutex<LruCache<u32, (u64, Arc<ProcessInfo>)>>> = OnceLock::new();
+        let cache =
+            CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())));
+        if let Some((ts, i)) = cache.lock().get(&pid) {
+            if now.saturating_sub(*ts) <= 30_000 {
+                return Some(Arc::clone(i));
+            }
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let (mut b, mut l) = ([0u16; 2048], 2048u32);
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut l) } != 0;
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() { return None; }
-            let mut ft = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
-            if GetProcessTimes(handle, &mut ft[0], &mut ft[1], &mut ft[2], &mut ft[3]) == 0 {
-                CloseHandle(handle); return None;
-            }
-            let ct = ((ft[0].dwHighDateTime as u64) << 32) | (ft[0].dwLowDateTime as u64);
-            if let Some((cached_ct, info)) = prev.filter(|(c, _)| *c == ct) {
-                CloseHandle(handle);
-                cache.lock().put(pid, (Instant::now(), cached_ct, info.clone()));
-                return Some(info);
-            }
-            let query = |b: &mut [u16]| {
-                let mut l = b.len() as u32;
-                (QueryFullProcessImageNameW(handle, 0, b.as_mut_ptr(), &mut l) != 0)
-                    .then(|| String::from_utf16_lossy(&b[..l as usize]))
-            };
-            let path = query(&mut [0u16; 512]).or_else(|| query(&mut vec![0u16; 2048]));
-            CloseHandle(handle);
-            let path = path.filter(|p| !p.is_empty())?;
-            let name = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let info = ProcessInfo { pid, name: name.to_string(), path };
-            cache.lock().put(pid, (Instant::now(), ct, info.clone()));
-            Some(info)
+            CloseHandle(h);
         }
+        if !ok || l == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&b[..(l as usize).min(b.len())]);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .into();
+        let info = Arc::new(ProcessInfo { pid, name, path });
+        cache.lock().put(pid, (now, Arc::clone(&info)));
+        Some(info)
     }
-
-    pub fn find_process_for_socket(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
-        resolve_pid_exe(lookup_pid(network, src)?)
+    pub fn find_process_for_socket(net: Network, src: SocketAddr) -> Option<Arc<ProcessInfo>> {
+        static SNAP: ArcSwapOption<Snap> = ArcSwapOption::const_empty();
+        static SNAP_CUR: AtomicU64 = AtomicU64::new(0);
+        static REFRESH: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        thread_local! {
+        static TLS: RefCell<TlsSlot> = RefCell::new((0, 0, 0, SocketAddr::from(([0; 4], 0)), None)); }
+        let (nk, tick) = (matches!(net, Network::Udp) as u8, || unsafe {
+            GetTickCount64()
+        });
+        let now0 = tick();
+        let cur = SNAP_CUR.load(Acquire);
+        if cur != 0 {
+            if let Some(hit) = TLS.with(|c| {
+                let r = c.borrow();
+                (r.0 == cur && now0 <= r.1 && r.2 == nk && r.3 == src).then(|| r.4.clone())
+            }) {
+                return hit;
+            }
+        }
+        let save_tls = |id: u64, exp: u64, val: &Option<Arc<ProcessInfo>>| {
+            TLS.with(|c| *c.borrow_mut() = (id, exp, nk, src, val.clone()));
+        };
+        let check = |now: u64| -> Option<Option<Arc<ProcessInfo>>> {
+            let g = SNAP.load();
+            let s = g.as_deref()?;
+            let age = now.saturating_sub(s.built_ms);
+            if age > 50 {
+                return None;
+            }
+            let hit = s.lookup(net, src);
+            if hit.is_some() {
+                save_tls(s.id, s.built_ms.saturating_add(50), &hit);
+                Some(hit)
+            } else if age < 2 {
+                save_tls(s.id, s.built_ms.saturating_add(2), &None);
+                Some(None)
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = check(now0) {
+            return hit;
+        }
+        let mut buf = REFRESH.lock();
+        let now = tick();
+        if let Some(hit) = check(now) {
+            return hit;
+        }
+        let (mut tcp4, mut udp4, mut tcp6, mut udp6) = (
+            U64Map::default(),
+            U64Map::default(),
+            V6Map::new(),
+            V6Map::new(),
+        );
+        let mut seen = U64Map::<Option<Arc<ProcessInfo>>>::default();
+        let mut res = |pid: u32| -> Option<Arc<ProcessInfo>> {
+            (pid != 0).then(|| {
+                seen.entry(pid as u64)
+                    .or_insert_with(|| resolve_pid(pid, now))
+                    .clone()
+            })?
+        };
+        macro_rules! scan {
+            ($af:ident $r:ty, $t:ty, $f:ident, $c:ident, $m:expr, |$x:ident| $ok:expr => $k:expr) => {
+                fetch::<$r>(
+                    &mut buf,
+                    std::mem::offset_of!($t, table),
+                    |p, s| unsafe { $f(p as *mut _, s, 0, $af as u32, $c, 0) },
+                    |$x| {
+                        if $ok {
+                            if let Some(i) = res($x.dwOwningPid) {
+                                $m.entry($k).or_insert(i);
+                            }
+                        }
+                    },
+                );
+            };
+        }
+        scan!(AF_INET T4R, T4T, GetTcp, TCP_ALL, tcp4, |r| ![2, 11, 12].contains(&r.dwState)
+            => v4k(r.dwLocalAddr.to_ne_bytes().into(), u16::from_be(r.dwLocalPort as u16)));
+        scan!(AF_INET6 T6R, T6T, GetTcp, TCP_ALL, tcp6, |r| ![2, 11, 12].contains(&r.dwState)
+            => (r.ucLocalAddr.into(), u16::from_be(r.dwLocalPort as u16)));
+        scan!(AF_INET U4R, U4T, GetUdp, UDP_PID, udp4, |r| true
+            => v4k(r.dwLocalAddr.to_ne_bytes().into(), u16::from_be(r.dwLocalPort as u16)));
+        scan!(AF_INET6 U6R, U6T, GetUdp, UDP_PID, udp6, |r| true
+            => (r.ucLocalAddr.into(), u16::from_be(r.dwLocalPort as u16)));
+        let (built_ms, id) = (tick(), SNAP_CUR.load(Relaxed).wrapping_add(1).max(1));
+        let snap = Arc::new(Snap {
+            id,
+            built_ms,
+            tcp4,
+            udp4,
+            tcp6,
+            udp6,
+        });
+        let hit = snap.lookup(net, src);
+        SNAP.store(Some(snap));
+        SNAP_CUR.store(id, Release);
+        save_tls(
+            id,
+            built_ms.saturating_add(if hit.is_some() { 50 } else { 2 }),
+            &hit,
+        );
+        hit
     }
 }

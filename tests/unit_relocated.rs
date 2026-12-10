@@ -52,11 +52,7 @@ fn make_a_response(req_bytes: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
     resp.to_vec().expect("encode dns response")
 }
 
-async fn spawn_udp_dns_server(
-    ip: Ipv4Addr,
-    delay: Duration,
-    hits: Arc<AtomicUsize>,
-) -> SocketAddr {
+async fn spawn_udp_dns_server(ip: Ipv4Addr, delay: Duration, hits: Arc<AtomicUsize>) -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
@@ -74,11 +70,7 @@ async fn spawn_udp_dns_server(
     addr
 }
 
-async fn spawn_tcp_dns_server(
-    ip: Ipv4Addr,
-    delay: Duration,
-    hits: Arc<AtomicUsize>,
-) -> SocketAddr {
+async fn spawn_tcp_dns_server(ip: Ipv4Addr, delay: Duration, hits: Arc<AtomicUsize>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -154,7 +146,9 @@ impl DnsDetourDialer for MockRespectRulesDialer {
             let res_opt = self.resolver_weak.read().upgrade();
             if let Some(res) = res_opt {
                 // Nested query on 1.1.1.1/port 1 must NOT re-enter dial_dns_tcp because IN_DNS_DETOUR is active.
-                let _ = res.exchange_wire_for_test("tcp://127.0.0.1:1", "nested.example").await;
+                let _ = res
+                    .exchange_wire_for_test("tcp://127.0.0.1:1", "nested.example")
+                    .await;
             }
         }
         let stream = TcpStream::connect(self.tcp_target).await?;
@@ -226,11 +220,17 @@ async fn respect_rules_routes_via_detour_and_prevents_recursion() {
     resolver.set_detour_dialer(Arc::downgrade(&dialer) as Weak<dyn DnsDetourDialer>);
 
     let overseas_ips = resolver.resolve("overseas.example").await.unwrap();
-    assert_eq!(overseas_ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert_eq!(
+        overseas_ips,
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+    );
     assert_eq!(dialer.detour_calls.load(Ordering::SeqCst), 1);
 
     let direct_ips = resolver.resolve("local.example").await.unwrap();
-    assert_eq!(direct_ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    assert_eq!(
+        direct_ips,
+        vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]
+    );
     assert_eq!(dialer.detour_calls.load(Ordering::SeqCst), 1);
     assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
 }
@@ -257,21 +257,30 @@ async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
     let ips1 = resolver.resolve("race-first.example").await.unwrap();
     let d1 = t1.elapsed();
     assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
-    assert!(d1 < Duration::from_millis(900), "first staggered race took {d1:?}");
+    assert!(
+        d1 < Duration::from_millis(900),
+        "first staggered race took {d1:?}"
+    );
 
     let t2 = Instant::now();
     let ips2 = resolver.resolve("race-second.example").await.unwrap();
     let d2 = t2.elapsed();
     assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
-    assert!(d2 < Duration::from_millis(160), "promoted fast backup took {d2:?}");
+    assert!(
+        d2 < Duration::from_millis(160),
+        "promoted fast backup took {d2:?}"
+    );
 }
 
 #[tokio::test]
 async fn singleflight_deduplicates_concurrent_queries() {
     let hits = Arc::new(AtomicUsize::new(0));
-    let udp_addr =
-        spawn_udp_dns_server(Ipv4Addr::new(203, 0, 113, 7), Duration::from_millis(50), hits.clone())
-            .await;
+    let udp_addr = spawn_udp_dns_server(
+        Ipv4Addr::new(203, 0, 113, 7),
+        Duration::from_millis(50),
+        hits.clone(),
+    )
+    .await;
 
     let mut cfg = DnsConfig::default();
     cfg.enable = true;
@@ -293,11 +302,9 @@ async fn singleflight_deduplicates_concurrent_queries() {
 #[tokio::test]
 async fn doh_h2_connection_reused_across_queries() {
     fletch::init_crypto_provider();
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])
-    .unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
@@ -355,7 +362,10 @@ async fn doh_h2_connection_reused_across_queries() {
     let resolver = make_test_resolver(&cfg, Some(client_tls));
 
     for i in 0..4 {
-        let ips = resolver.resolve(&format!("h2-reuse-{i}.example")).await.unwrap();
+        let ips = resolver
+            .resolve(&format!("h2-reuse-{i}.example"))
+            .await
+            .unwrap();
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
     }
     assert_eq!(

@@ -1,412 +1,716 @@
-use crate::common::{
-    stream::{AbortOnDropTcpStream, BoxedStream, PrefixedStream},
-    Metadata, Network, TargetAddr,
-};
-use crate::tunnel::Tunnel;
-use anyhow::{bail, Result};
-use bytes::{BufMut, BytesMut};
-use parking_lot::RwLock;
-use socket2::{Domain, Protocol, Socket, Type};
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{atomic::{AtomicBool, Ordering}, Arc},
-    time::Duration,
-};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream, UdpSocket}};
-use tokio_util::sync::CancellationToken;
-
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_UDP_ASSOC_RELAYS: usize = 16;
-
-fn dual_stack_ips(v4: Ipv4Addr, v6: Ipv6Addr, ipv6: bool) -> Vec<(IpAddr, bool)> {
-    let mut out = vec![(IpAddr::V4(v4), true)];
-    if ipv6 { out.push((IpAddr::V6(v6), false)); }
-    out
-}
-
-pub fn resolve_inbound_bind_ips(allow_lan: bool, bind_address: &str, ipv6: bool) -> Vec<(IpAddr, bool)> {
-    if !allow_lan { return dual_stack_ips(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST, ipv6); }
-    let t = bind_address.trim();
-    let bare = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(t);
-    if bare.is_empty() || bare == "*" { return dual_stack_ips(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, ipv6); }
-    if let Ok(ip) = bare.parse::<IpAddr>() { return vec![(ip, true)]; }
-    crate::klog_warn!("[inbound] Invalid bind-address '{bind_address}'; falling back to wildcard bind");
-    dual_stack_ips(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, ipv6)
-}
-
-#[inline]
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip { IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip), v4 => v4 }
-}
-#[inline]
-fn is_transient_udp_err(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ConnectionReset || matches!(e.raw_os_error(), Some(10040) | Some(10054))
-}
-
-async fn run_handshake<F: std::future::Future<Output = Result<T>>, T>(sd: &CancellationToken, fut: F) -> Result<Option<T>> {
-    tokio::select! {
-        _ = sd.cancelled() => Ok(None),
-        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, fut) => match res {
-            Ok(inner) => inner.map(Some),
-            Err(_) => bail!("inbound proxy handshake timed out after {}s", HANDSHAKE_TIMEOUT.as_secs()),
+use {
+    crate::{
+        common::{
+            stream::{tune_tcp_stream, AbortOnDropTcpStream, BoxedStream, PrefixedStream},
+            Metadata,
+            Network::{Tcp, Udp},
+            TargetAddr::{self, Domain, Ip},
         },
+        klog_debug, klog_warn,
+        log_store::LogLevel::Info,
+        tunnel::{ActiveConnection, Tunnel},
+    },
+    anyhow::{anyhow, bail, Context, Result},
+    bytes::{BufMut, BytesMut},
+    parking_lot::RwLock,
+    socket2::{Domain as S2Dom, Protocol, Socket, Type},
+    std::{
+        collections::{hash_map::Entry, HashMap},
+        future::Future,
+        io,
+        net::{
+            IpAddr::{self, V4, V6},
+            Ipv4Addr, Ipv6Addr, SocketAddr,
+        },
+        sync::{
+            atomic::{AtomicBool, Ordering::*},
+            Arc,
+        },
+        time::Duration,
+    },
+    tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream, UdpSocket},
+        spawn,
+        sync::Notify,
+        time::{sleep, timeout},
+    },
+    tokio_util::sync::CancellationToken,
+};
+const HS_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_UDP_RELAYS: usize = 16;
+#[inline]
+fn canon_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        V6(v) => v.to_ipv4_mapped().map(V4).unwrap_or(ip),
+        v4 => v4,
     }
 }
-
-async fn tunnel_tcp_target(
-    tunnel: &Tunnel, stream: TcpStream, leftover: Vec<u8>, inbound: &str, peer: SocketAddr, target: TargetAddr,
-) -> Result<()> {
-    tunnel.handle_inbound_tcp_socket(stream, leftover, Metadata::from_target(Network::Tcp, inbound, Some(peer), target)).await
+#[inline]
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+#[inline]
+fn transient_udp(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionReset || matches!(e.raw_os_error(), Some(10040 | 10054))
+}
+#[inline]
+fn tcp_meta(p: &'static str, peer: SocketAddr, t: TargetAddr) -> Metadata {
+    Metadata::from_target(Tcp, p, Some(peer), t)
+}
+#[inline]
+fn s5_rep(c: u8) -> [u8; 10] {
+    [5, c, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+#[inline]
+fn e_if(f: bool, e: anyhow::Error) -> Result<()> {
+    if f {
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+#[inline]
+fn hp(s: &str) -> Result<TargetAddr> {
+    TargetAddr::parse_host_port(s)
 }
 
-pub async fn start_mixed_listener(bind_addr: SocketAddr, tunnel: Arc<Tunnel>, shutdown: CancellationToken) -> Result<SocketAddr> {
-    let sock = Socket::new(if bind_addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 }, Type::STREAM, Some(Protocol::TCP))
-        .map_err(|e| anyhow::anyhow!("Failed to create Mixed proxy socket for {bind_addr}: {e}"))?;
-    if bind_addr.is_ipv6() { let _ = sock.set_only_v6(true); }
-    #[cfg(not(windows))] let _ = sock.set_reuse_address(true);
+pub fn resolve_inbound_bind_ips(
+    allow_lan: bool,
+    bind_addr: &str,
+    ipv6: bool,
+) -> Vec<(IpAddr, bool)> {
+    let dual = |a, b| {
+        if ipv6 {
+            vec![(V4(a), true), (V6(b), false)]
+        } else {
+            vec![(V4(a), true)]
+        }
+    };
+    if !allow_lan {
+        return dual(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+    }
+    let t = bind_addr.trim();
+    let bare = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(t);
+    if bare.is_empty() || bare == "*" {
+        return dual(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED);
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return vec![(ip, true)];
+    }
+    klog_warn!("[inbound] Invalid bind-address '{bind_addr}'; wildcard");
+    dual(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED)
+}
+
+async fn run_hs<F: Future<Output = Result<T>>, T>(
+    sd: &CancellationToken,
+    fut: F,
+) -> Result<Option<T>> {
+    tokio::select! { _ = sd.cancelled() => Ok(None),
+    r = timeout(HS_TIMEOUT, fut) => match r { Ok(inner) => inner.map(Some),
+        Err(_) => bail!("inbound handshake timeout ({}s)", HS_TIMEOUT.as_secs()) } }
+}
+
+pub async fn start_mixed_listener(
+    bind: SocketAddr,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<SocketAddr> {
+    let dom = if bind.is_ipv6() {
+        S2Dom::IPV6
+    } else {
+        S2Dom::IPV4
+    };
+    let sock =
+        Socket::new(dom, Type::STREAM, Some(Protocol::TCP)).with_context(|| format!("m {bind}"))?;
+    if bind.is_ipv6() {
+        let _ = sock.set_only_v6(true);
+    }
+    #[cfg(not(windows))]
+    let _ = sock.set_reuse_address(true);
     sock.set_nonblocking(true)?;
-    sock.bind(&bind_addr.into()).map_err(|e| anyhow::anyhow!("Failed to bind Mixed proxy listener on {bind_addr}: {e}"))?;
-    sock.listen(1024).map_err(|e| anyhow::anyhow!("Failed to listen on Mixed proxy socket {bind_addr}: {e}"))?;
-    let listener = TcpListener::from_std(sock.into())
-        .map_err(|e| anyhow::anyhow!("Failed to adopt Mixed proxy listener on {bind_addr}: {e}"))?;
-    let local = listener.local_addr()?;
-    crate::flog_event!(crate::log_store::LogLevel::Info, "inbound", "mixed_ready", "Mixed proxy listening at {local}");
-    tokio::spawn(async move {
+    sock.bind(&bind.into())
+        .with_context(|| format!("bind {bind}"))?;
+    sock.listen(1024)
+        .with_context(|| format!("listen {bind}"))?;
+    let ln = TcpListener::from_std(sock.into()).with_context(|| format!("adopt {bind}"))?;
+    let local = ln.local_addr()?;
+    crate::flog_event!(
+        Info,
+        "inbound",
+        "mixed_ready",
+        "Mixed proxy listening at {local}"
+    );
+    spawn(async move {
         loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                res = listener.accept() => match res {
-                    Ok((stream, peer)) => {
-                        crate::common::stream::tune_tcp_stream(&stream);
-                        let (t, sd) = (tunnel.clone(), shutdown.clone());
-                        tokio::spawn(async move {
-                            if let Err(err) = handle_mixed_client(stream, peer, t, sd).await {
-                                crate::klog_debug!("mixed client {peer} closed: {err:#}");
-                            }
-                        });
-                    }
-                    Err(e) => { crate::klog_warn!("mixed accept error: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; }
+            let res = tokio::select! { _ = sd.cancelled() => break, r = ln.accept() => r };
+            let Ok((s, peer)) = res else {
+                klog_warn!("mixed accept: {}", res.unwrap_err());
+                sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            tune_tcp_stream(&s);
+            let (t, c) = (tun.clone(), sd.clone());
+            spawn(async move {
+                if let Err(e) = handle_client(s, peer, t, c).await {
+                    klog_debug!("mixed client {peer} closed: {e:#}");
                 }
-            }
+            });
         }
     });
     Ok(local)
 }
 
-async fn handle_mixed_client(mut stream: TcpStream, peer: SocketAddr, tunnel: Arc<Tunnel>, shutdown: CancellationToken) -> Result<()> {
-    let mut buf = [0u8; 512];
-    let Some(n) = run_handshake(&shutdown, async { Ok(stream.read(&mut buf).await?) }).await? else { return Ok(()); };
-    if n == 0 { return Ok(()); }
-    match buf[0] {
-        0x05 => handle_socks5(stream, &buf[..n], peer, tunnel, shutdown).await,
-        0x04 => {
-            let (wrapped, abort_linger) = AbortOnDropTcpStream::pair(stream);
-            let cli: BoxedStream = if n > 1 { Box::new(PrefixedStream::new(buf[1..n].to_vec(), wrapped)) } else { Box::new(wrapped) };
-            handle_socks4(cli, peer, tunnel, shutdown, abort_linger).await
+async fn handle_client(
+    mut s: TcpStream,
+    peer: SocketAddr,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<()> {
+    let mut b = [0u8; 512];
+    let Some(n) = run_hs(&sd, async { Ok(s.read(&mut b).await?) }).await? else {
+        return Ok(());
+    };
+    match (n, b[0]) {
+        (0, _) => Ok(()),
+        (_, 0x05) => handle_socks5(s, &b[..n], peer, tun, sd).await,
+        (_, 0x04) => {
+            let (w, ab) = AbortOnDropTcpStream::pair(s);
+            let cli: BoxedStream = if n > 1 {
+                Box::new(PrefixedStream::new(b[1..n].to_vec(), w))
+            } else {
+                Box::new(w)
+            };
+            handle_socks4(cli, peer, tun, sd, ab).await
         }
-        _ => handle_http(stream, &buf[..n], peer, tunnel, shutdown).await,
+        _ => handle_http(s, &b[..n], peer, tun, sd).await,
     }
 }
 
-async fn read_cstr(stream: &mut BoxedStream, max_len: usize, label: &str) -> Result<Vec<u8>> {
+async fn read_cstr(s: &mut BoxedStream, max: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     loop {
-        let b = stream.read_u8().await?;
-        if b == 0 { return Ok(out); }
-        if out.len() >= max_len { bail!("{label} exceeds {max_len} bytes"); }
+        let b = s.read_u8().await?;
+        if b == 0 {
+            return Ok(out);
+        }
+        if out.len() >= max {
+            bail!("SOCKS4 string > {max}B");
+        }
         out.push(b);
     }
 }
-
 async fn handle_socks4(
-    mut stream: BoxedStream, peer: SocketAddr, tunnel: Arc<Tunnel>, shutdown: CancellationToken,
-    abort_linger: Arc<AtomicBool>,
+    mut s: BoxedStream,
+    peer: SocketAddr,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+    ab: Arc<AtomicBool>,
 ) -> Result<()> {
-    let Some(target) = run_handshake(&shutdown, async {
-        let (cmd, port, mut ip) = (stream.read_u8().await?, stream.read_u16().await?, [0u8; 4]);
-        stream.read_exact(&mut ip).await?;
-        let _ = read_cstr(&mut stream, 512, "SOCKS4 userid").await?;
-        let target = if ip[..3] == [0, 0, 0] && ip[3] != 0 {
-            let host = String::from_utf8(read_cstr(&mut stream, 512, "SOCKS4a domain").await?)?;
-            if host.trim().is_empty() { bail!("SOCKS4a domain is empty"); }
-            TargetAddr::Domain(host, port)
-        } else { TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port)) };
-        if cmd != 0x01 { let _ = stream.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await; bail!("unsupported SOCKS4 command {cmd}"); }
-        stream.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
-        Ok(target)
-    }).await? else { return Ok(()); };
-    tunnel.handle_tcp_stream_with_abort(
-        stream,
-        Metadata::from_target(Network::Tcp, "Socks4", Some(peer), target),
-        Some(&abort_linger),
-    ).await
+    let Some(tgt) = run_hs(&sd, async {
+        let (cmd, port, mut ip) = (s.read_u8().await?, s.read_u16().await?, [0u8; 4]);
+        s.read_exact(&mut ip).await?;
+        let _ = read_cstr(&mut s, 512).await?;
+        let tgt = if ip[..3] == [0, 0, 0] && ip[3] != 0 {
+            let h = String::from_utf8(read_cstr(&mut s, 512).await?)?;
+            if h.trim().is_empty() {
+                bail!("empty SOCKS4a domain");
+            }
+            Domain(h, port)
+        } else {
+            Ip((V4(Ipv4Addr::from(ip)), port).into())
+        };
+        if cmd != 1 || port == 0 {
+            let _ = s.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await;
+            bail!("bad SOCKS4 (cmd={cmd}, port={port})");
+        }
+        s.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
+        Ok(tgt)
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    tun.handle_tcp_stream_with_abort(s, tcp_meta("Socks4", peer, tgt), Some(&ab))
+        .await
 }
 
-async fn read_at_least(stream: &mut TcpStream, buf: &mut [u8], filled: &mut usize, need: usize) -> Result<()> {
-    while *filled < need {
-        let n = stream.read(&mut buf[*filled..]).await?;
-        if n == 0 { bail!("unexpected EOF during SOCKS5 handshake"); }
-        *filled += n;
+async fn read_need(s: &mut TcpStream, b: &mut [u8], len: &mut usize, need: usize) -> Result<()> {
+    while *len < need {
+        let n = s.read(&mut b[*len..]).await?;
+        if n == 0 {
+            bail!("EOF in SOCKS5");
+        }
+        *len += n;
     }
     Ok(())
 }
-
+async fn s5_fail(s: &mut TcpStream, rep: &[u8], m: &str) -> anyhow::Error {
+    let _ = s.write_all(rep).await;
+    anyhow!("{m}")
+}
 async fn handle_socks5(
-    mut stream: TcpStream, initial: &[u8], peer: SocketAddr, tunnel: Arc<Tunnel>, shutdown: CancellationToken,
+    mut s: TcpStream,
+    init: &[u8],
+    peer: SocketAddr,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
 ) -> Result<()> {
-    let (mut buf, mut filled) = ([0u8; 512], initial.len());
-    buf[..filled].copy_from_slice(initial);
-    let Some((cmd, target, req_len, udp_opt)) = run_handshake(&shutdown, async {
-        read_at_least(&mut stream, &mut buf, &mut filled, 2).await?;
-        let (nm, glen) = (buf[1] as usize, 2 + buf[1] as usize);
-        read_at_least(&mut stream, &mut buf, &mut filled, glen).await?;
-        if nm == 0 || !buf[2..glen].contains(&0x00) {
-            let _ = stream.write_all(&[0x05, 0xFF]).await;
-            bail!("SOCKS5 client does not support No-Auth (0x00)");
+    let (mut b, mut len) = ([0u8; 512], init.len());
+    b[..len].copy_from_slice(init);
+    let Some((cmd, tgt, rlen, udp)) = run_hs(&sd, async {
+        read_need(&mut s, &mut b, &mut len, 2).await?;
+        let glen = 2 + b[1] as usize;
+        read_need(&mut s, &mut b, &mut len, glen).await?;
+        if b[1] == 0 || !b[2..glen].contains(&0) {
+            return Err(s5_fail(&mut s, &[5, 0xFF], "SOCKS5 no No-Auth").await);
         }
-        stream.write_all(&[0x05, 0x00]).await?;
-        if filled > glen { buf.copy_within(glen..filled, 0); filled -= glen; } else { filled = 0; }
-        read_at_least(&mut stream, &mut buf, &mut filled, 4).await?;
-        if buf[0] != 0x05 { bail!("invalid SOCKS5 request version"); }
-        let cmd = buf[1];
-        let rlen = match buf[3] {
-            0x01 => 10, 0x04 => 22,
-            0x03 => { read_at_least(&mut stream, &mut buf, &mut filled, 5).await?; 7 + (buf[4] as usize) }
-            other => bail!("invalid SOCKS5 address type: 0x{other:02x}"),
-        };
-        read_at_least(&mut stream, &mut buf, &mut filled, rlen).await?;
-        let (target, _) = TargetAddr::parse_socks5_slice(&buf[3..rlen])?;
-        match cmd {
-            0x01 => { stream.write_all(&[0x05, 0, 0, 0x01, 0, 0, 0, 0, 0, 0]).await?; Ok((cmd, target, rlen, None)) }
-            0x03 => {
-                let udp = Arc::new(UdpSocket::bind(SocketAddr::new(stream.local_addr()?.ip(), 0)).await?);
-                #[cfg(windows)] { use std::os::windows::io::AsRawSocket; crate::dns::disable_udp_connreset_raw(udp.as_raw_socket() as usize); }
-                let mut reply = BytesMut::with_capacity(32);
-                reply.put_slice(&[0x05, 0x00, 0x00]);
-                TargetAddr::Ip(udp.local_addr()?).write_socks5(&mut reply)?;
-                stream.write_all(&reply).await?;
-                Ok((cmd, target, rlen, Some(udp)))
+        s.write_all(&[5, 0]).await?;
+        if len > glen {
+            b.copy_within(glen..len, 0);
+            len -= glen;
+        } else {
+            len = 0;
+        }
+        read_need(&mut s, &mut b, &mut len, 4).await?;
+        if b[0] != 5 {
+            bail!("bad SOCKS5 ver");
+        }
+        let rlen = match b[3] {
+            1 => 10,
+            4 => 22,
+            3 => {
+                read_need(&mut s, &mut b, &mut len, 5).await?;
+                7 + b[4] as usize
             }
-            other => { let _ = stream.write_all(&[0x05, 0x07, 0, 0x01, 0, 0, 0, 0, 0, 0]).await; bail!("unsupported SOCKS5 command 0x{other:02x}"); }
+            x => bail!("bad SOCKS5 atyp 0x{x:02x}"),
+        };
+        read_need(&mut s, &mut b, &mut len, rlen).await?;
+        let (tgt, _) = TargetAddr::parse_socks5_slice(&b[3..rlen])?;
+        match b[1] {
+            1 if tgt.port() == 0 => Err(s5_fail(&mut s, &s5_rep(1), "SOCKS5 port 0").await),
+            1 => {
+                s.write_all(&s5_rep(0)).await?;
+                Ok((1, tgt, rlen, None))
+            }
+            3 => {
+                let udp = Arc::new(UdpSocket::bind((s.local_addr()?.ip(), 0)).await?);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawSocket;
+                    crate::dns::disable_udp_connreset_raw(udp.as_raw_socket() as usize);
+                }
+                let mut r = BytesMut::with_capacity(32);
+                r.put_slice(&[5, 0, 0]);
+                Ip(udp.local_addr()?).write_socks5(&mut r)?;
+                s.write_all(&r).await?;
+                Ok((3, tgt, rlen, Some(udp)))
+            }
+            x => Err(s5_fail(&mut s, &s5_rep(7), &format!("cmd 0x{x:02x}")).await),
         }
-    }).await? else { return Ok(()); };
-    if cmd == 0x01 {
-        let left = if filled > req_len { buf[req_len..filled].to_vec() } else { Vec::new() };
-        tunnel_tcp_target(&tunnel, stream, left, "Socks5", peer, target).await
-    } else { handle_socks5_udp_associate(stream, udp_opt.unwrap(), peer, tunnel, shutdown).await }
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    if cmd == 1 {
+        let left = if len > rlen {
+            b[rlen..len].to_vec()
+        } else {
+            Vec::new()
+        };
+        tun.handle_inbound_tcp_socket(s, left, tcp_meta("Socks5", peer, tgt))
+            .await
+    } else {
+        handle_socks5_udp(s, udp.unwrap(), peer, tun, sd).await
+    }
 }
 
-struct RelaySlot {
-    relay: Arc<dyn crate::proxy::PacketRelay>,
-    active: Arc<crate::tunnel::ActiveConnection>,
+#[derive(Default)]
+struct FakeRev {
+    host: HashMap<String, IpAddr>,
+    ip: HashMap<IpAddr, IpAddr>,
+    port: HashMap<u16, Option<IpAddr>>,
 }
-struct UdpAssocState {
-    peer_tcp: SocketAddr, client_udp: SocketAddr, udp_sock: Arc<UdpSocket>, tunnel: Arc<Tunnel>,
-    fake_host_rev: Arc<RwLock<HashMap<String, IpAddr>>>, fake_ip_rev: Arc<RwLock<HashMap<IpAddr, IpAddr>>>,
-    cancel: CancellationToken, relays: HashMap<String, RelaySlot>, r2c_tasks: Vec<tokio::task::JoinHandle<()>>,
+impl FakeRev {
+    fn record(&mut self, m: &Metadata, fip: IpAddr) {
+        if !m.dst_host.is_empty() {
+            self.host.insert(m.dst_host.to_ascii_lowercase(), fip);
+        }
+        if let Some(rip) = m.dst_ip {
+            self.ip.insert(canon_ip(rip), fip);
+        }
+        match self.port.entry(m.dst_port) {
+            Entry::Vacant(v) => {
+                v.insert(Some(fip));
+            }
+            Entry::Occupied(mut o) if *o.get() != Some(fip) => {
+                o.insert(None);
+            }
+            _ => {}
+        }
+    }
+    fn rewrite(&self, src: TargetAddr) -> TargetAddr {
+        match src {
+            Domain(h, p) => match self.host.get(&h.to_ascii_lowercase()) {
+                Some(&f) => Ip((f, p).into()),
+                None => Domain(h, p),
+            },
+            Ip(sa) => self
+                .ip
+                .get(&canon_ip(sa.ip()))
+                .copied()
+                .or_else(|| self.port.get(&sa.port()).and_then(|&x| x))
+                .map_or(Ip(sa), |f| Ip((f, sa.port()).into())),
+        }
+    }
 }
 
-impl UdpAssocState {
+type RelaySlot = (
+    Arc<dyn crate::proxy::PacketRelay>,
+    Arc<ActiveConnection>,
+    Arc<AtomicBool>,
+);
+struct UdpAssoc {
+    tcp: SocketAddr,
+    udp: Arc<UdpSocket>,
+    tun: Arc<Tunnel>,
+    fake: Arc<RwLock<FakeRev>>,
+    sweep: Arc<Notify>,
+    cancel: CancellationToken,
+    relays: HashMap<String, RelaySlot>,
+    r2c: Vec<tokio::task::JoinHandle<()>>,
+}
+impl UdpAssoc {
+    fn sweep_dead(&mut self) {
+        let conns = &self.tun.connections;
+        self.relays.retain(|_, (_, act, dead)| {
+            let ok = !dead.load(Acquire) && !act.stats.cancel.is_cancelled();
+            if !ok {
+                conns.unregister(act.id);
+            }
+            ok
+        });
+        self.r2c.retain(|t| !t.is_finished());
+    }
     fn teardown(&mut self) {
         self.cancel.cancel();
-        for t in self.r2c_tasks.drain(..) { t.abort(); }
-        for (_, s) in self.relays.drain() { self.tunnel.connections.unregister(s.active.id); }
+        for t in self.r2c.drain(..) {
+            t.abort();
+        }
+        for (_, (_, a, _)) in self.relays.drain() {
+            self.tun.connections.unregister(a.id);
+        }
     }
-    async fn dispatch(&mut self, raw_target: TargetAddr, payload: &[u8], is_first: bool) -> Result<()> {
+    async fn dispatch(
+        &mut self,
+        cli: SocketAddr,
+        raw: TargetAddr,
+        data: &[u8],
+        first: bool,
+    ) -> Result<()> {
         let mut meta = Metadata::from_target(
-            Network::Udp, "Socks5", Some(SocketAddr::new(self.peer_tcp.ip(), self.client_udp.port())), raw_target.clone(),
+            Udp,
+            "Socks5",
+            Some(SocketAddr::new(self.tcp.ip(), cli.port())),
+            raw.clone(),
         );
-        if let Err(err) = self.tunnel.prepare_udp_meta(&mut meta, Some(payload)) {
-            if is_first { return Err(err); }
-            crate::klog_debug!("[Socks5 UDP] dropped datagram: {err:#}");
-            return Ok(());
+        if let Err(e) = self.tun.prepare_udp_meta(&mut meta, Some(data)) {
+            return e_if(first, e);
         }
-        let (ob, rt, rp) = self.tunnel.resolve_route(&mut meta).await;
-        let ob_name = ob.name().to_string();
-        if ob_name.eq_ignore_ascii_case("REJECT") || ob_name.eq_ignore_ascii_case("REJECT-DROP") {
-            if is_first { bail!("UDP rejected by {ob_name} outbound"); }
-            return Ok(());
+        let (ob, rt, rp) = self.tun.resolve_route(&mut meta).await;
+        let name = ob.name().to_string();
+        if eq_ci(&name, "REJECT") || eq_ci(&name, "REJECT-DROP") {
+            return e_if(first, anyhow!("UDP rejected by {name}"));
         }
-        let fake_orig = match (&raw_target, meta.is_fake_ip) { (TargetAddr::Ip(sa), true) => Some(sa.ip()), _ => None };
-        if let Some(fip) = fake_orig {
-            if !meta.dst_host.is_empty() { self.fake_host_rev.write().insert(meta.dst_host.to_ascii_lowercase(), fip); }
-            if let Some(rip) = meta.dst_ip { self.fake_ip_rev.write().insert(canonical_ip(rip), fip); }
+        let f_orig = meta
+            .is_fake_ip
+            .then(|| match &raw {
+                Ip(sa) => Some(sa.ip()),
+                Domain(h, _) => h.parse().ok(),
+            })
+            .flatten();
+        if let Some(fip) = f_orig {
+            self.fake.write().record(&meta, fip);
         }
-        if self.relays.get(&ob_name).is_some_and(|e| e.active.stats.cancel.is_cancelled()) {
-            if let Some(old) = self.relays.remove(&ob_name) { self.tunnel.connections.unregister(old.active.id); }
-        }
-        let (relay, active) = if let Some(s) = self.relays.get(&ob_name) {
-            (s.relay.clone(), s.active.clone())
+        self.sweep_dead();
+        let (relay, act) = if let Some((r, a, _)) = self.relays.get(&name) {
+            (r.clone(), a.clone())
         } else {
-            if self.relays.len() >= MAX_UDP_ASSOC_RELAYS {
-                crate::klog_debug!("[Socks5 UDP] reached max {MAX_UDP_ASSOC_RELAYS} outbound relays for {}", self.client_udp);
+            if self.relays.len() >= MAX_UDP_RELAYS {
                 return Ok(());
             }
-            let dialed = match ob.dial_udp(&meta).await {
+            let d = match ob.dial_udp(&meta).await {
                 Ok(d) => d,
-                Err(e) if is_first => return Err(e),
-                Err(e) => { crate::klog_debug!("[Socks5 UDP] dial via '{ob_name}' failed: {e:#}"); return Ok(()); }
+                Err(e) => return e_if(first, e),
             };
-            let active = self.tunnel.connections.register(&meta, rt, rp, dialed.chain.clone());
-            let relay = dialed.conn;
-            self.relays.insert(ob_name, RelaySlot { relay: relay.clone(), active: active.clone() });
-            let (us, rr, ar, tr, hr, ir, ac, cc, cu) = (
-                self.udp_sock.clone(), relay.clone(), active.clone(), self.tunnel.connections.traffic.clone(),
-                self.fake_host_rev.clone(), self.fake_ip_rev.clone(), self.cancel.clone(),
-                active.stats.cancel.clone(), self.client_udp,
+            let act = self.tun.connections.register(&meta, rt, rp, d.chain);
+            let (relay, dead) = (d.conn, Arc::new(AtomicBool::new(false)));
+            self.relays
+                .insert(name.clone(), (relay.clone(), act.clone(), dead.clone()));
+            let (us, rr, ar, tun, fk, ac, sn) = (
+                self.udp.clone(),
+                relay.clone(),
+                act.clone(),
+                self.tun.clone(),
+                self.fake.clone(),
+                self.cancel.clone(),
+                self.sweep.clone(),
             );
-            self.r2c_tasks.push(tokio::spawn(async move {
+            self.r2c.push(spawn(async move {
                 let mut rb = vec![0u8; 65535];
                 loop {
-                    let res = tokio::select! { _ = ac.cancelled() => break, _ = cc.cancelled() => break, r = rr.recv_from(&mut rb) => r };
-                    let Ok((n, mut src_t)) = res else { break };
-                    match &src_t {
-                        TargetAddr::Domain(h, p) => if let Some(&f) = hr.read().get(&h.to_ascii_lowercase()) { src_t = TargetAddr::Ip(SocketAddr::new(f, *p)); },
-                        TargetAddr::Ip(sa) => if let Some(&f) = ir.read().get(&canonical_ip(sa.ip())) { src_t = TargetAddr::Ip(SocketAddr::new(f, sa.port())); },
+                    let r = tokio::select! { _ = ac.cancelled() => break,
+                    _ = ar.stats.cancel.cancelled() => break, r = rr.recv_from(&mut rb) => r };
+                    let Ok((n, st)) = r else { break };
+                    let mut p = BytesMut::with_capacity(32 + n);
+                    p.put_slice(&[0, 0, 0]);
+                    if fk.read().rewrite(st).write_socks5(&mut p).is_err() {
+                        continue;
                     }
-                    let mut pkt = BytesMut::with_capacity(32 + n);
-                    pkt.put_slice(&[0, 0, 0]);
-                    if src_t.write_socks5(&mut pkt).is_err() { continue; }
-                    pkt.put_slice(&rb[..n]);
-                    if us.send_to(&pkt, cu).await.is_err() { break; }
-                    ar.stats.download.fetch_add(n as u64, Ordering::Relaxed);
-                    tr.add_download(n as u64);
+                    p.put_slice(&rb[..n]);
+                    if us.send_to(&p, cli).await.is_err() {
+                        break;
+                    }
+                    ar.stats.download.fetch_add(n as u64, Relaxed);
+                    tun.connections.traffic.add_download(n as u64);
                 }
+                dead.store(true, Release);
+                sn.notify_one();
             }));
-            (relay, active)
+            (relay, act)
         };
-        if let Ok(sent) = relay.send_to(payload, &meta.target_addr()).await {
-            active.stats.upload.fetch_add(sent as u64, Ordering::Relaxed);
-            self.tunnel.connections.traffic.add_upload(sent as u64);
-            if let Some(fip) = fake_orig.filter(|_| !meta.dst_host.is_empty()) {
-                let ips = self.tunnel.dns.lookup_cached_ips_any(&meta.dst_host);
-                if !ips.is_empty() { let mut m = self.fake_ip_rev.write(); for rip in ips { m.insert(canonical_ip(rip), fip); } }
+        match relay.send_to(data, &meta.target_addr()).await {
+            Ok(n) => {
+                act.stats.upload.fetch_add(n as u64, Relaxed);
+                self.tun.connections.traffic.add_upload(n as u64);
+                if let Some(fip) = f_orig.filter(|_| !meta.dst_host.is_empty()) {
+                    let ips = self.tun.dns.lookup_cached_ips_any(&meta.dst_host);
+                    if !ips.is_empty() {
+                        let mut m = self.fake.write();
+                        for r in ips {
+                            m.ip.insert(canon_ip(r), fip);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some((_, a, d)) = self.relays.remove(&name) {
+                    d.store(true, Release);
+                    a.stats.cancel.cancel();
+                }
+                self.tun.connections.unregister(act.id);
             }
         }
         Ok(())
     }
 }
 
-async fn handle_socks5_udp_associate(
-    mut ctrl_tcp: TcpStream, udp_sock: Arc<UdpSocket>, peer_tcp: SocketAddr, tunnel: Arc<Tunnel>, shutdown: CancellationToken,
+async fn handle_socks5_udp(
+    mut ctrl: TcpStream,
+    udp: Arc<UdpSocket>,
+    tcp: SocketAddr,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
 ) -> Result<()> {
-    let (mut buf, mut cbuf, exp_ip) = (vec![0u8; 65535], [0u8; 64], canonical_ip(peer_tcp.ip()));
-    let (fn_, cli_udp, ftgt, off) = loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            res = udp_sock.recv_from(&mut buf) => match res {
-                Ok((n, src)) if canonical_ip(src.ip()) == exp_ip && n >= 4 && buf[2] == 0 => {
-                    if let Ok((t, o)) = TargetAddr::parse_socks5_slice(&buf[3..n]) { break (n, src, t, o); }
-                }
-                Ok(_) => {}
-                Err(e) if is_transient_udp_err(&e) => {}
-                Err(e) => return Err(e.into()),
-            },
-            c = ctrl_tcp.read(&mut cbuf) => if matches!(c, Ok(0) | Err(_)) { return Ok(()); },
-        }
+    let (mut buf, mut cb, exp) = (vec![0u8; 65535], [0u8; 64], canon_ip(tcp.ip()));
+    let (mut peer_lock, mut ret): (Option<SocketAddr>, Result<()>) = (None, Ok(()));
+    let mut st = UdpAssoc {
+        tcp,
+        udp: udp.clone(),
+        tun,
+        fake: Arc::new(RwLock::new(FakeRev::default())),
+        sweep: Arc::new(Notify::new()),
+        cancel: CancellationToken::new(),
+        relays: HashMap::new(),
+        r2c: Vec::new(),
     };
-    let mut st = UdpAssocState {
-        peer_tcp, client_udp: cli_udp, udp_sock: udp_sock.clone(), tunnel,
-        fake_host_rev: Arc::new(RwLock::new(HashMap::new())), fake_ip_rev: Arc::new(RwLock::new(HashMap::new())),
-        cancel: CancellationToken::new(), relays: HashMap::new(), r2c_tasks: Vec::new(),
-    };
-    if let Err(e) = st.dispatch(ftgt, &buf[3 + off..fn_], true).await { st.teardown(); return Err(e); }
-    let first_c = st.relays.values().next().map(|s| s.active.stats.cancel.clone()).unwrap_or_default();
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = first_c.cancelled(), if st.relays.len() == 1 => break,
-            c = ctrl_tcp.read(&mut cbuf) => if matches!(c, Ok(0) | Err(_)) { break; },
-            res = udp_sock.recv_from(&mut buf) => match res {
-                Ok((n, src)) if src == cli_udp && n >= 4 && buf[2] == 0 => {
-                    if let Ok((t, o)) = TargetAddr::parse_socks5_slice(&buf[3..n]) { let _ = st.dispatch(t, &buf[3 + o..n], false).await; }
-                }
-                Ok(_) => {}
-                Err(e) if is_transient_udp_err(&e) => {}
-                Err(_) => break,
-            },
-        }
+        _ = sd.cancelled() => break, _ = st.sweep.notified() => st.sweep_dead(),
+        c = ctrl.read(&mut cb) => if matches!(c, Ok(0) | Err(_)) { break; },
+        r = udp.recv_from(&mut buf) => match r {
+            Ok((n, src)) if n >= 4 && buf[2] == 0
+                && peer_lock.map_or_else(|| canon_ip(src.ip()) == exp, |p| src == p) =>
+            { let Ok((t, o)) = TargetAddr::parse_socks5_slice(&buf[3..n]) else { continue };
+                if t.port() == 0 { continue; }
+                let first = peer_lock.replace(src).is_none();
+                if let Err(e) = st.dispatch(src, t, &buf[3 + o..n], first).await {
+                    if first { ret = Err(e); break; } } }
+            Ok(_) => {} Err(e) if transient_udp(&e) => {}
+            Err(e) => { if peer_lock.is_none() { ret = Err(e.into()); } break; } } }
     }
     st.teardown();
-    Ok(())
-}
-
-async fn read_http_header(stream: &mut TcpStream, initial: &[u8]) -> Result<(Vec<u8>, usize)> {
-    let (mut buf, mut tmp, mut scan) = (Vec::with_capacity(1024), [0u8; 1024], 0usize);
-    buf.extend_from_slice(initial);
-    loop {
-        if let Some(pos) = buf[scan..].windows(4).position(|w| w == b"\r\n\r\n") { return Ok((buf, scan + pos + 4)); }
-        if buf.len() >= 32 * 1024 { break; }
-        scan = buf.len().saturating_sub(3);
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 { break; }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    bail!("incomplete HTTP proxy request headers")
+    ret
 }
 
 async fn handle_http(
-    mut stream: TcpStream, initial: &[u8], peer: SocketAddr, tunnel: Arc<Tunnel>, shutdown: CancellationToken,
+    mut s: TcpStream,
+    init: &[u8],
+    peer: SocketAddr,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
 ) -> Result<()> {
-    let Some((hdr_bytes, end_idx)) = run_handshake(&shutdown, read_http_header(&mut stream, initial)).await? else { return Ok(()); };
-    let (head_str, leftover) = (std::str::from_utf8(&hdr_bytes[..end_idx])?, hdr_bytes[end_idx..].to_vec());
-    let lines: Vec<&str> = head_str.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let mut parts = lines.first().copied().unwrap_or("").split_whitespace();
-    let (method, uri, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("HTTP/1.1"));
-    if method.is_empty() || uri.is_empty() { bail!("malformed HTTP proxy request line"); }
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let target = TargetAddr::parse_host_port(uri)?;
-        let Some(()) = run_handshake(&shutdown, async {
-            stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?; Ok(())
-        }).await? else { return Ok(()); };
-        return tunnel_tcp_target(&tunnel, stream, leftover, "HTTP", peer, target).await;
-    }
-    let hdr_lines = &lines[1..];
-    let (target, origin_path, host_hdr, is_abs) = if uri.contains("://") {
-        let p = url::Url::parse(uri).map_err(|e| anyhow::anyhow!("invalid HTTP proxy URI '{uri}': {e}"))?;
-        if !p.scheme().eq_ignore_ascii_case("http") {
-            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n").await;
-            let _ = stream.shutdown().await;
-            bail!("unsupported HTTP proxy URI scheme '{}'", p.scheme());
-        }
-        let raw_h = p.host_str().ok_or_else(|| anyhow::anyhow!("HTTP proxy URI missing host"))?.to_string();
-        let bare = raw_h.trim_start_matches('[').trim_end_matches(']').to_string();
-        if bare.is_empty() { bail!("HTTP proxy URI has empty host"); }
-        let port = p.port().unwrap_or(80);
-        let mut path = if p.path().is_empty() { "/".into() } else { p.path().to_string() };
-        if let Some(q) = p.query() { path.push('?'); path.push_str(q); }
-        let tgt = match bare.parse::<IpAddr>() { Ok(ip) => TargetAddr::Ip(SocketAddr::new(ip, port)), Err(_) => TargetAddr::Domain(bare, port) };
-        (tgt, path, if port == 80 { raw_h } else { format!("{raw_h}:{port}") }, true)
-    } else {
-        let found = hdr_lines.iter().copied().take_while(|l| !l.is_empty())
-            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_string()))
-            .filter(|h| !h.is_empty()).ok_or_else(|| anyhow::anyhow!("HTTP request missing absolute URI and Host header"))?;
-        let tgt = if let Some(rest) = found.strip_prefix('[') {
-            let end = rest.find(']').ok_or_else(|| anyhow::anyhow!("unterminated IPv6 Host header '{found}'"))?;
-            match &rest[end + 1..] {
-                "" => TargetAddr::parse_host_port(&format!("{found}:80"))?,
-                s if s.starts_with(':') => TargetAddr::parse_host_port(&found)?,
-                _ => bail!("invalid bracketed IPv6 Host header '{found}'"),
+    let Some((raw, end)) = run_hs(&sd, async {
+        let (mut b, mut tmp, mut scan) = (init.to_vec(), [0u8; 1024], 0usize);
+        loop {
+            if let Some(p) = b[scan..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok((b, scan + p + 4));
             }
-        } else if found.contains(':') { TargetAddr::parse_host_port(&found)? }
-        else { TargetAddr::parse_host_port(&format!("{found}:80"))? };
-        (tgt, uri.to_string(), found, false)
+            if b.len() >= 32 * 1024 {
+                bail!("HTTP header > 32KiB");
+            }
+            scan = b.len().saturating_sub(3);
+            let n = s.read(&mut tmp).await?;
+            if n == 0 {
+                bail!("incomplete HTTP headers");
+            }
+            b.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await?
+    else {
+        return Ok(());
     };
-    let mut out = Vec::with_capacity(hdr_bytes.len() + 48);
-    out.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
-    let mut saw_host = false;
-    for &l in hdr_lines.iter().take_while(|l| !l.is_empty()) {
+    let (head, left) = (std::str::from_utf8(&raw[..end])?, raw[end..].to_vec());
+    let lines: Vec<&str> = head
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut p = lines.first().copied().unwrap_or("").split_whitespace();
+    let (Some(m), Some(uri), Some(ver), None) = (p.next(), p.next(), p.next(), p.next()) else {
+        bail!("bad HTTP request line");
+    };
+    if !ver.starts_with("HTTP/") {
+        bail!("bad HTTP ver '{ver}'");
+    }
+    if eq_ci(m, "CONNECT") {
+        let tgt = hp(uri)?;
+        if tgt.port() == 0 {
+            bail!("HTTP CONNECT port 0");
+        }
+        let Some(()) = run_hs(&sd, async {
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            Ok(())
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        return tun
+            .handle_inbound_tcp_socket(s, left, tcp_meta("HTTP", peer, tgt))
+            .await;
+    }
+    let hdrs = &lines[1..];
+    let is_abs = !uri.starts_with('/')
+        && uri.split_once("://").is_some_and(|(sc, _)| {
+            !sc.is_empty()
+                && sc.bytes().enumerate().all(|(i, b)| {
+                    if i == 0 {
+                        b.is_ascii_alphabetic()
+                    } else {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+                    }
+                })
+        });
+    let (tgt, path, host_hdr) = if is_abs {
+        let u = url::Url::parse(uri).with_context(|| format!("bad HTTP URI '{uri}'"))?;
+        if !eq_ci(u.scheme(), "http") {
+            let _ = s
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = s.shutdown().await;
+            bail!("unsupported scheme '{}'", u.scheme());
+        }
+        let rh = u
+            .host_str()
+            .ok_or_else(|| anyhow!("HTTP URI missing host"))?
+            .to_string();
+        let bare = rh.trim_start_matches('[').trim_end_matches(']').to_string();
+        if bare.is_empty() {
+            bail!("HTTP URI empty host");
+        }
+        let port = u.port().unwrap_or(80);
+        let mut path = if u.path().is_empty() {
+            "/".into()
+        } else {
+            u.path().to_string()
+        };
+        if let Some(q) = u.query() {
+            path.push('?');
+            path.push_str(q);
+        }
+        let t = bare
+            .parse::<IpAddr>()
+            .map(|ip| Ip((ip, port).into()))
+            .unwrap_or_else(|_| Domain(bare, port));
+        (
+            t,
+            path,
+            if port == 80 {
+                rh
+            } else {
+                format!("{rh}:{port}")
+            },
+        )
+    } else {
+        let h = hdrs
+            .iter()
+            .copied()
+            .take_while(|l| !l.is_empty())
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| eq_ci(k.trim(), "host"))
+                    .map(|(_, v)| v.trim().to_string())
+            })
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| anyhow!("HTTP missing Host"))?;
+        let t = if let Some(r) = h.strip_prefix('[') {
+            let i = r.find(']').ok_or_else(|| anyhow!("bad IPv6 Host '{h}'"))?;
+            match &r[i + 1..] {
+                "" => hp(&format!("{h}:80"))?,
+                x if x.starts_with(':') => hp(&h)?,
+                _ => bail!("bad IPv6 Host '{h}'"),
+            }
+        } else if h.contains(':') {
+            hp(&h)?
+        } else {
+            hp(&format!("{h}:80"))?
+        };
+        (t, uri.to_string(), h)
+    };
+    if tgt.port() == 0 {
+        bail!("HTTP port 0");
+    }
+    let (mut out, mut saw_host) = (format!("{m} {path} {ver}\r\n").into_bytes(), false);
+    for &l in hdrs.iter().take_while(|l| !l.is_empty()) {
         if let Some((k, _)) = l.split_once(':') {
             let kl = k.trim();
-            if kl.eq_ignore_ascii_case("proxy-connection") || kl.eq_ignore_ascii_case("proxy-authorization") || kl.eq_ignore_ascii_case("connection") { continue; }
-            if kl.eq_ignore_ascii_case("host") { if is_abs { continue; } saw_host = true; }
+            if eq_ci(kl, "proxy-connection")
+                || eq_ci(kl, "proxy-authorization")
+                || eq_ci(kl, "connection")
+            {
+                continue;
+            }
+            if eq_ci(kl, "host") {
+                if is_abs {
+                    continue;
+                }
+                saw_host = true;
+            }
         }
         out.extend_from_slice(l.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if is_abs || !saw_host { out.extend_from_slice(format!("Host: {host_hdr}\r\n").as_bytes()); }
+    if is_abs || !saw_host {
+        out.extend_from_slice(format!("Host: {host_hdr}\r\n").as_bytes());
+    }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out.extend_from_slice(&leftover);
-    tunnel_tcp_target(&tunnel, stream, out, "HTTP", peer, target).await
+    out.extend_from_slice(&left);
+    tun.handle_inbound_tcp_socket(s, out, tcp_meta("HTTP", peer, tgt))
+        .await
 }

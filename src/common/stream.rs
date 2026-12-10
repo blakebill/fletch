@@ -1,46 +1,63 @@
-use std::future::Future;
-use std::io::{self, Result as IoResult};
-use std::pin::Pin;
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc};
-use std::task::{ready, Context, Poll};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
-use tokio_util::sync::CancellationToken;
+use std::{
+    future::Future,
+    io::{self, ErrorKind as K, Result as IoResult},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
+        Arc,
+    },
+    task::{ready, Context, Poll},
+    time::{Duration, Instant},
+};
+use {
+    tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
+        net::TcpStream,
+    },
+    tokio_util::sync::CancellationToken,
+};
 
-static TCP_KEEPALIVE_IDLE_SECS: AtomicU64 = AtomicU64::new(15);
-static TCP_KEEPALIVE_INTERVAL_SECS: AtomicU64 = AtomicU64::new(15);
+static KA_IDLE: AtomicU64 = AtomicU64::new(15);
+static KA_IV: AtomicU64 = AtomicU64::new(15);
 
-pub fn set_tcp_keepalive_config(idle_secs: u64, interval_secs: u64) {
-    TCP_KEEPALIVE_IDLE_SECS.store(idle_secs, Ordering::Relaxed);
-    TCP_KEEPALIVE_INTERVAL_SECS.store(interval_secs, Ordering::Relaxed);
+pub fn set_tcp_keepalive_config(idle: u64, iv: u64) {
+    KA_IDLE.store(idle, Relaxed);
+    KA_IV.store(iv, Relaxed);
 }
 pub fn tcp_keepalive_config() -> (u64, u64) {
-    (TCP_KEEPALIVE_IDLE_SECS.load(Ordering::Relaxed), TCP_KEEPALIVE_INTERVAL_SECS.load(Ordering::Relaxed))
+    (KA_IDLE.load(Relaxed), KA_IV.load(Relaxed))
 }
 #[inline]
 pub fn tune_tcp_socket(sock: &socket2::Socket) {
-    let sr = socket2::SockRef::from(sock);
-    let _ = sr.set_tcp_nodelay(true);
-    let idle = TCP_KEEPALIVE_IDLE_SECS.load(Ordering::Relaxed);
+    let _ = sock.set_tcp_nodelay(true);
+    let _ = sock.set_send_buffer_size(512 * 1024);
+    let idle = KA_IDLE.load(Relaxed);
     if idle > 0 {
-        let _ = sr.set_keepalive(true);
-        let mut ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(idle.clamp(1, 7200)));
-        let iv = TCP_KEEPALIVE_INTERVAL_SECS.load(Ordering::Relaxed);
-        if iv > 0 { ka = ka.with_interval(Duration::from_secs(iv.clamp(1, 600))); }
-        let _ = sr.set_tcp_keepalive(&ka);
+        let _ = sock.set_keepalive(true);
+        let mut ka =
+            socket2::TcpKeepalive::new().with_time(Duration::from_secs(idle.clamp(1, 7200)));
+        let iv = KA_IV.load(Relaxed);
+        if iv > 0 {
+            ka = ka.with_interval(Duration::from_secs(iv.clamp(1, 600)));
+        }
+        let _ = sock.set_tcp_keepalive(&ka);
     } else {
-        let _ = sr.set_keepalive(false);
+        let _ = sock.set_keepalive(false);
     }
 }
-#[inline] pub fn tune_tcp_stream(stream: &TcpStream) { let _ = stream.set_nodelay(true); }
+#[inline]
+pub fn tune_tcp_stream(s: &TcpStream) {
+    let sr = socket2::SockRef::from(s);
+    let _ = sr.set_tcp_nodelay(true);
+    let _ = sr.set_send_buffer_size(512 * 1024);
+}
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> AsyncStream for T {}
 pub type BoxedStream = Box<dyn AsyncStream>;
 
 macro_rules! delegate_io {
-    (flush_shutdown) => {
+    (fs) => {
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
             Pin::new(&mut self.inner).poll_flush(cx)
         }
@@ -48,432 +65,542 @@ macro_rules! delegate_io {
             Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     };
-    (read $ty:ty) => {
-        impl AsyncRead for $ty {
-            fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>)
-                -> Poll<IoResult<()>> { Pin::new(&mut self.inner).poll_read(cx, b) }
+    (w) => {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<IoResult<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, b)
         }
+        delegate_io!(fs);
     };
-    (write_generic $ty:ident) => {
-        impl<S: AsyncWrite + Unpin> AsyncWrite for $ty<S> {
-            fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8])
-                -> Poll<IoResult<usize>> { Pin::new(&mut self.inner).poll_write(cx, b) }
-            delegate_io!(flush_shutdown);
+    (r) => {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            b: &mut ReadBuf<'_>,
+        ) -> Poll<IoResult<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, b)
         }
     };
 }
 
-pub struct PrefixedStream<S> { prefix: Vec<u8>, pos: usize, inner: S }
+pub struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
 impl<S> PrefixedStream<S> {
-    pub fn new(prefix: Vec<u8>, inner: S) -> Self { Self { prefix, pos: 0, inner } }
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
 }
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<IoResult<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
         if self.pos < self.prefix.len() {
-            let rem = &self.prefix[self.pos..];
-            let n = rem.len().min(b.remaining());
-            b.put_slice(&rem[..n]);
+            let n = (self.prefix.len() - self.pos).min(b.remaining());
+            b.put_slice(&self.prefix[self.pos..self.pos + n]);
             self.pos += n;
-            if self.pos == self.prefix.len() { self.prefix.clear(); self.prefix.shrink_to_fit(); }
+            if self.pos == self.prefix.len() {
+                self.prefix = Vec::new();
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, b)
     }
 }
-delegate_io!(write_generic PrefixedStream);
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    delegate_io!(w);
+}
 
-#[repr(align(64))] #[derive(Default)] struct CachePaddedAtomicU64(AtomicU64);
+#[repr(align(64))]
 #[derive(Default)]
-pub struct TrafficCounters { upload_total: CachePaddedAtomicU64, download_total: CachePaddedAtomicU64 }
+struct PaddedU64(AtomicU64);
+#[derive(Default)]
+pub struct TrafficCounters {
+    up: PaddedU64,
+    dn: PaddedU64,
+}
 impl TrafficCounters {
-    #[inline] pub fn add_upload(&self, n: u64) { self.upload_total.0.fetch_add(n, Ordering::Relaxed); }
-    #[inline] pub fn add_download(&self, n: u64) { self.download_total.0.fetch_add(n, Ordering::Relaxed); }
+    #[inline]
+    pub fn add_upload(&self, n: u64) {
+        self.up.0.fetch_add(n, Relaxed);
+    }
+    #[inline]
+    pub fn add_download(&self, n: u64) {
+        self.dn.0.fetch_add(n, Relaxed);
+    }
     pub fn totals(&self) -> (u64, u64) {
-        (self.upload_total.0.load(Ordering::Relaxed), self.download_total.0.load(Ordering::Relaxed))
+        (self.up.0.load(Relaxed), self.dn.0.load(Relaxed))
     }
 }
-pub struct ConnCounters { pub upload: AtomicU64, pub download: AtomicU64, pub cancel: CancellationToken }
+pub struct ConnCounters {
+    pub upload: AtomicU64,
+    pub download: AtomicU64,
+    pub cancel: CancellationToken,
+}
 impl ConnCounters {
-    #[inline] pub fn new() -> Self {
-        Self { upload: AtomicU64::new(0), download: AtomicU64::new(0), cancel: CancellationToken::new() }
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            upload: AtomicU64::new(0),
+            download: AtomicU64::new(0),
+            cancel: CancellationToken::new(),
+        }
     }
 }
-pub type StreamCb = Box<dyn FnOnce(Option<&io::Error>, Duration) + Send + Sync>;
 
+pub type StreamCb = Box<dyn FnOnce(Option<&io::Error>, Duration) + Send + Sync>;
 #[derive(Default)]
 pub struct StreamObserveHooks {
     pub on_first_write: Option<StreamCb>,
     pub on_first_byte: Option<StreamCb>,
 }
 
-struct StreamObserver {
-    active: bool,
+pub struct FirstByteObserveStream {
+    inner: BoxedStream,
     created_at: Option<Instant>,
-    write_started_at: Option<Instant>,
+    write_at: Option<Instant>,
     armed_at: Option<Instant>,
     on_first_write: Option<StreamCb>,
     on_first_byte: Option<StreamCb>,
 }
-impl StreamObserver {
-    #[inline]
-    fn empty() -> Self {
-        Self { active: false, created_at: None, write_started_at: None, armed_at: None, on_first_write: None, on_first_byte: None }
-    }
-    fn from_hooks(hooks: StreamObserveHooks) -> Self {
-        let active = hooks.on_first_write.is_some() || hooks.on_first_byte.is_some();
-        Self {
-            active, created_at: hooks.on_first_byte.is_some().then(Instant::now),
-            write_started_at: None, armed_at: None,
-            on_first_write: hooks.on_first_write, on_first_byte: hooks.on_first_byte,
-        }
-    }
-    #[inline] fn refresh(&mut self) { self.active = self.on_first_write.is_some() || self.on_first_byte.is_some(); }
-    fn fire_fb(&mut self, err: Option<&io::Error>) {
-        if let Some(cb) = self.on_first_byte.take() {
-            let lat = self.armed_at.or(self.created_at).map_or(Duration::ZERO, |t| t.elapsed());
-            self.refresh();
-            cb(err, lat);
-        }
-    }
-    fn poll_read(&mut self, inner: &mut BoxedStream, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<IoResult<()>> {
-        if !self.active || self.on_first_byte.is_none() || b.remaining() == 0 {
-            return Pin::new(inner).poll_read(cx, b);
-        }
-        let before = b.filled().len();
-        match Pin::new(inner).poll_read(cx, b) {
-            Poll::Ready(Ok(())) => {
-                if b.filled().len() > before { self.fire_fb(None); }
-                else if self.armed_at.is_some() {
-                    let e = io::Error::new(io::ErrorKind::UnexpectedEof, "eof before first byte");
-                    self.fire_fb(Some(&e));
-                } else { self.on_first_byte = None; self.refresh(); }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => { self.fire_fb(Some(&e)); Poll::Ready(Err(e)) }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-    fn poll_write(&mut self, inner: &mut BoxedStream, cx: &mut Context<'_>, b: &[u8]) -> Poll<IoResult<usize>> {
-        if !self.active || b.is_empty() { return Pin::new(inner).poll_write(cx, b); }
-        let now = Instant::now();
-        if self.on_first_write.is_some() {
-            let ws = *self.write_started_at.get_or_insert(now);
-            return match Pin::new(inner).poll_write(cx, b) {
-                Poll::Ready(Ok(0)) => {
-                    let e = io::Error::new(io::ErrorKind::WriteZero, "write zero on first write");
-                    if let Some(cb) = self.on_first_write.take() { self.refresh(); cb(Some(&e), ws.elapsed()); }
-                    Poll::Ready(Err(e))
-                }
-                Poll::Ready(Ok(n)) => {
-                    if self.on_first_byte.is_some() && self.armed_at.is_none() { self.armed_at = Some(now); }
-                    if let Some(cb) = self.on_first_write.take() { self.refresh(); cb(None, ws.elapsed()); }
-                    Poll::Ready(Ok(n))
-                }
-                Poll::Ready(Err(e)) => {
-                    if let Some(cb) = self.on_first_write.take() { self.refresh(); cb(Some(&e), ws.elapsed()); }
-                    Poll::Ready(Err(e))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-        let res = Pin::new(inner).poll_write(cx, b);
-        if matches!(res, Poll::Ready(Ok(n)) if n > 0) && self.armed_at.is_none() { self.armed_at = Some(now); }
-        res
-    }
-}
-
-pub struct FirstByteObserveStream { inner: BoxedStream, obs: StreamObserver }
 impl FirstByteObserveStream {
     pub fn new(
-        inner: BoxedStream, cb: impl FnOnce(Option<&io::Error>, Duration) + Send + Sync + 'static,
+        inner: BoxedStream,
+        cb: impl FnOnce(Option<&io::Error>, Duration) + Send + Sync + 'static,
     ) -> Self {
-        Self::from_hooks(inner, StreamObserveHooks { on_first_write: None, on_first_byte: Some(Box::new(cb)) })
+        Self::from_hooks(
+            inner,
+            StreamObserveHooks {
+                on_first_write: None,
+                on_first_byte: Some(Box::new(cb)),
+            },
+        )
     }
-    pub fn from_hooks(inner: BoxedStream, hooks: StreamObserveHooks) -> Self {
-        Self { inner, obs: StreamObserver::from_hooks(hooks) }
+    pub fn from_hooks(inner: BoxedStream, h: StreamObserveHooks) -> Self {
+        Self {
+            inner,
+            created_at: h.on_first_byte.is_some().then(Instant::now),
+            write_at: None,
+            armed_at: None,
+            on_first_write: h.on_first_write,
+            on_first_byte: h.on_first_byte,
+        }
+    }
+    fn fire(slot: &mut Option<StreamCb>, err: Option<&io::Error>, since: Option<Instant>) {
+        if let Some(cb) = slot.take() {
+            cb(err, since.map_or(Duration::ZERO, |t| t.elapsed()));
+        }
     }
 }
 impl AsyncRead for FirstByteObserveStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<IoResult<()>> {
-        let this = self.get_mut();
-        this.obs.poll_read(&mut this.inner, cx, b)
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        let t = self.get_mut();
+        if t.on_first_byte.is_none() || b.remaining() == 0 {
+            return Pin::new(&mut t.inner).poll_read(cx, b);
+        }
+        let (before, res, since) = (
+            b.filled().len(),
+            Pin::new(&mut t.inner).poll_read(cx, b),
+            t.armed_at.or(t.created_at),
+        );
+        match &res {
+            Poll::Ready(Ok(())) if b.filled().len() > before => {
+                Self::fire(&mut t.on_first_byte, None, since)
+            }
+            Poll::Ready(Ok(())) if t.armed_at.is_some() || t.on_first_write.is_some() => {
+                t.on_first_write = None;
+                let e = io::Error::new(K::UnexpectedEof, "eof before first byte");
+                Self::fire(&mut t.on_first_byte, Some(&e), since);
+            }
+            Poll::Ready(Ok(())) => t.on_first_byte = None,
+            Poll::Ready(Err(e)) => Self::fire(&mut t.on_first_byte, Some(e), since),
+            Poll::Pending => {}
+        }
+        res
     }
 }
 impl AsyncWrite for FirstByteObserveStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<IoResult<usize>> {
-        let this = self.get_mut();
-        this.obs.poll_write(&mut this.inner, cx, b)
+        let t = self.get_mut();
+        if (t.on_first_write.is_none() && t.on_first_byte.is_none()) || b.is_empty() {
+            return Pin::new(&mut t.inner).poll_write(cx, b);
+        }
+        let now = Instant::now();
+        let ws = t
+            .on_first_write
+            .is_some()
+            .then(|| *t.write_at.get_or_insert(now));
+        let res = Pin::new(&mut t.inner).poll_write(cx, b);
+        match &res {
+            Poll::Ready(Ok(0)) if ws.is_some() => {
+                let e = io::Error::new(K::WriteZero, "write zero on first write");
+                Self::fire(&mut t.on_first_write, Some(&e), ws);
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(n)) => {
+                if *n > 0 && t.on_first_byte.is_some() {
+                    t.armed_at.get_or_insert(now);
+                }
+                Self::fire(&mut t.on_first_write, None, ws);
+            }
+            Poll::Ready(Err(e)) => Self::fire(&mut t.on_first_write, Some(e), ws),
+            Poll::Pending => {}
+        }
+        res
     }
-    delegate_io!(flush_shutdown);
+    delegate_io!(fs);
 }
 
-pub struct TrackedStream { inner: BoxedStream, conn: Arc<ConnCounters>, global: Arc<TrafficCounters>, obs: StreamObserver }
+pub struct TrackedStream {
+    inner: FirstByteObserveStream,
+    conn: Arc<ConnCounters>,
+    global: Arc<TrafficCounters>,
+}
 impl TrackedStream {
-    /// Automatically unboxes a `FirstByteObserveStream` so Smart-routed connections keep a single vtable layer.
     pub fn new(inner: BoxedStream, conn: Arc<ConnCounters>, global: Arc<TrafficCounters>) -> Self {
-        if (&*inner as &dyn std::any::Any).is::<FirstByteObserveStream>() {
-            if let Ok(b) = (inner as Box<dyn std::any::Any + Send + Sync>).downcast::<FirstByteObserveStream>() {
-                let FirstByteObserveStream { inner, obs } = *b;
-                return Self { inner, conn, global, obs };
-            }
-            unreachable!()
+        let obs = if (&*inner as &dyn std::any::Any).is::<FirstByteObserveStream>() {
+            *(inner as Box<dyn std::any::Any + Send + Sync>)
+                .downcast::<FirstByteObserveStream>()
+                .unwrap()
+        } else {
+            FirstByteObserveStream::from_hooks(inner, StreamObserveHooks::default())
+        };
+        Self {
+            inner: obs,
+            conn,
+            global,
         }
-        Self { inner, conn, global, obs: StreamObserver::empty() }
     }
     fn cancelled() -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed by controller")
+        io::Error::new(K::ConnectionAborted, "connection closed by controller")
     }
 }
 impl AsyncRead for TrackedStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> Poll<IoResult<()>> {
-        let this = self.get_mut();
-        if this.conn.cancel.is_cancelled() { return Poll::Ready(Err(Self::cancelled())); }
-        let before = b.filled().len();
-        let res = if this.obs.active { this.obs.poll_read(&mut this.inner, cx, b) }
-            else { Pin::new(&mut this.inner).poll_read(cx, b) };
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        let t = self.get_mut();
+        if t.conn.cancel.is_cancelled() {
+            return Poll::Ready(Err(Self::cancelled()));
+        }
+        let (before, res) = (b.filled().len(), Pin::new(&mut t.inner).poll_read(cx, b));
         if matches!(res, Poll::Ready(Ok(()))) {
             let d = (b.filled().len() - before) as u64;
-            if d > 0 { this.conn.download.fetch_add(d, Ordering::Relaxed); this.global.add_download(d); }
+            if d > 0 {
+                t.conn.download.fetch_add(d, Relaxed);
+                t.global.add_download(d);
+            }
         }
         res
     }
 }
 impl AsyncWrite for TrackedStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<IoResult<usize>> {
-        let this = self.get_mut();
-        if this.conn.cancel.is_cancelled() { return Poll::Ready(Err(Self::cancelled())); }
-        let res = if this.obs.active { this.obs.poll_write(&mut this.inner, cx, b) }
-            else { Pin::new(&mut this.inner).poll_write(cx, b) };
+        let t = self.get_mut();
+        if t.conn.cancel.is_cancelled() {
+            return Poll::Ready(Err(Self::cancelled()));
+        }
+        let res = Pin::new(&mut t.inner).poll_write(cx, b);
         if let Poll::Ready(Ok(n)) = res {
             let d = n as u64;
-            if d > 0 { this.conn.upload.fetch_add(d, Ordering::Relaxed); this.global.add_upload(d); }
+            if d > 0 {
+                t.conn.upload.fetch_add(d, Relaxed);
+                t.global.add_upload(d);
+            }
         }
         res
     }
-    delegate_io!(flush_shutdown);
+    delegate_io!(fs);
 }
 
 pub struct AbortOnDropTcpStream {
     inner: TcpStream,
-    abort_linger: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
 }
 impl AbortOnDropTcpStream {
     pub fn pair(inner: TcpStream) -> (Self, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(false));
-        (Self { inner, abort_linger: flag.clone() }, flag)
+        (
+            Self {
+                inner,
+                abort: flag.clone(),
+            },
+            flag,
+        )
     }
 }
-delegate_io!(read AbortOnDropTcpStream);
+impl AsyncRead for AbortOnDropTcpStream {
+    delegate_io!(r);
+}
 impl AsyncWrite for AbortOnDropTcpStream {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<IoResult<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, b)
-    }
-    delegate_io!(flush_shutdown);
+    delegate_io!(w);
 }
 impl Drop for AbortOnDropTcpStream {
     fn drop(&mut self) {
-        if self.abort_linger.load(Ordering::Acquire) {
+        if self.abort.load(Acquire) {
             let _ = socket2::SockRef::from(&self.inner).set_linger(Some(Duration::ZERO));
         }
     }
 }
 
 pub const RELAY_INIT_BUFFER_BYTES: usize = 8 * 1024;
-pub const RELAY_MID_BUFFER_BYTES: usize = 32 * 1024 - 128;
-pub const RELAY_BUFFER_BYTES: usize = 64 * 1024 - 256;
+pub const RELAY_MID_BUFFER_BYTES: usize = 32 * 1024;
+pub const RELAY_BUFFER_BYTES: usize = 128 * 1024;
 pub const DEFAULT_HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
-const RELAY_GROW_MID: u64 = 16 * 1024;
-const RELAY_GROW_MAX: u64 = 128 * 1024;
-const RELAY_MAX_CHUNKS_PER_POLL: usize = 64;
 
-#[derive(Clone, Copy)] enum CopyStep { Pending, Yield, Done(u64) }
 #[derive(Default)]
-struct AdaptiveCopyBuf {
-    buf: Vec<u8>, pos: usize, cap: usize, amt: u64, activity: u64, read_done: bool, need_flush: bool,
+struct CopyHalf {
+    buf: Vec<u8>,
+    pos: usize,
+    cap: usize,
+    amt: u64,
+    act: u64,
+    eof: bool,
+    dirty: bool,
+    done: bool,
 }
-impl AdaptiveCopyBuf {
-    #[inline] fn ensure_buf(&mut self) {
-        let t = if self.amt >= RELAY_GROW_MAX { RELAY_BUFFER_BYTES }
-            else if self.amt >= RELAY_GROW_MID { RELAY_MID_BUFFER_BYTES } else { RELAY_INIT_BUFFER_BYTES };
-        if self.buf.len() < t { self.buf = vec![0u8; t]; }
-    }
-    fn poll_copy<R: AsyncRead + ?Sized, W: AsyncWrite + ?Sized>(
-        &mut self, cx: &mut Context<'_>, mut r: Pin<&mut R>, mut w: Pin<&mut W>,
-    ) -> Poll<IoResult<CopyStep>> {
+impl CopyHalf {
+    fn poll<R: AsyncRead + ?Sized, W: AsyncWrite + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut r: Pin<&mut R>,
+        mut w: Pin<&mut W>,
+    ) -> Poll<IoResult<bool>> {
+        if self.done {
+            return Poll::Ready(Ok(false));
+        }
         let mut chunks = 0usize;
-        loop {
-            if self.pos == self.cap && !self.read_done {
-                if chunks >= RELAY_MAX_CHUNKS_PER_POLL { return Poll::Ready(Ok(CopyStep::Yield)); }
-                self.ensure_buf();
+        while !self.eof || self.pos < self.cap {
+            if self.pos == self.cap {
+                if chunks >= 64 {
+                    return Poll::Ready(Ok(true));
+                }
+                let want = if self.amt >= 128 * 1024 {
+                    RELAY_BUFFER_BYTES
+                } else if self.amt >= 16 * 1024 {
+                    RELAY_MID_BUFFER_BYTES
+                } else {
+                    RELAY_INIT_BUFFER_BYTES
+                };
+                if self.buf.len() < want {
+                    self.buf.resize(want, 0);
+                }
                 let mut rb = ReadBuf::new(&mut self.buf);
                 match r.as_mut().poll_read(cx, &mut rb) {
-                    Poll::Ready(Ok(())) => match rb.filled().len() {
-                        0 => self.read_done = true,
-                        n => {
-                            self.pos = 0; self.cap = n; chunks += 1;
-                            self.activity = self.activity.wrapping_add(1);
+                    Poll::Ready(res) => {
+                        res?;
+                        match rb.filled().len() {
+                            0 => {
+                                self.eof = true;
+                                break;
+                            }
+                            n => {
+                                self.pos = 0;
+                                self.cap = n;
+                                chunks += 1;
+                                self.act = self.act.wrapping_add(1);
+                            }
                         }
-                    },
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    }
                     Poll::Pending => {
-                        if self.need_flush { ready!(w.as_mut().poll_flush(cx))?; self.need_flush = false; }
-                        return Poll::Ready(Ok(CopyStep::Pending));
+                        if self.dirty {
+                            ready!(w.as_mut().poll_flush(cx))?;
+                            self.dirty = false;
+                        }
+                        return Poll::Pending;
                     }
                 }
             }
             while self.pos < self.cap {
                 let n = ready!(w.as_mut().poll_write(cx, &self.buf[self.pos..self.cap]))?;
-                if n == 0 { return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"))); }
-                self.pos += n; self.amt += n as u64;
-                self.activity = self.activity.wrapping_add(1); self.need_flush = true;
-            }
-            if self.pos == self.cap && self.read_done {
-                if self.need_flush { ready!(w.as_mut().poll_flush(cx))?; self.need_flush = false; }
-                self.buf = Vec::new();
-                return Poll::Ready(Ok(CopyStep::Done(self.amt)));
-            }
-        }
-    }
-}
-
-enum TransferState { Running(AdaptiveCopyBuf), ShuttingDown(u64), Done(u64) }
-impl TransferState {
-    #[inline] fn activity(&self) -> u64 { match self { Self::Running(b) => b.activity, _ => u64::MAX } }
-    #[inline] fn amt(&self) -> u64 {
-        match self { Self::Running(b) => b.amt, Self::ShuttingDown(n) | Self::Done(n) => *n }
-    }
-}
-
-fn poll_transfer<R: AsyncRead + ?Sized, W: AsyncWrite + ?Sized>(
-    cx: &mut Context<'_>, state: &mut TransferState, mut r: Pin<&mut R>, mut w: Pin<&mut W>,
-) -> IoResult<CopyStep> {
-    loop {
-        match state {
-            TransferState::Running(buf) => match buf.poll_copy(cx, r.as_mut(), w.as_mut()) {
-                Poll::Pending | Poll::Ready(Ok(CopyStep::Pending)) => return Ok(CopyStep::Pending),
-                Poll::Ready(Err(e)) => return Err(e),
-                Poll::Ready(Ok(CopyStep::Yield)) => return Ok(CopyStep::Yield),
-                Poll::Ready(Ok(CopyStep::Done(amt))) => *state = TransferState::ShuttingDown(amt),
-            },
-            TransferState::ShuttingDown(amt) => {
-                let amt = *amt;
-                match w.as_mut().poll_shutdown(cx) {
-                    Poll::Pending => return Ok(CopyStep::Pending),
-                    Poll::Ready(Err(e)) if !matches!(
-                        e.kind(),
-                        io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::ConnectionReset | io::ErrorKind::InvalidInput
-                    ) => return Err(e),
-                    _ => { *state = TransferState::Done(amt); return Ok(CopyStep::Done(amt)); }
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(K::WriteZero, "write zero")));
                 }
+                self.pos += n;
+                self.amt += n as u64;
+                self.act = self.act.wrapping_add(1);
+                self.dirty = true;
             }
-            TransferState::Done(amt) => return Ok(CopyStep::Done(*amt)),
         }
+        if self.dirty {
+            ready!(w.as_mut().poll_flush(cx))?;
+            self.dirty = false;
+        }
+        self.buf = Vec::new();
+        if let Err(e) = ready!(w.as_mut().poll_shutdown(cx)) {
+            if !matches!(
+                e.kind(),
+                K::NotConnected | K::BrokenPipe | K::ConnectionReset | K::InvalidInput
+            ) {
+                return Poll::Ready(Err(e));
+            }
+        }
+        self.done = true;
+        Poll::Ready(Ok(false))
     }
 }
+
+trait Io: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Io for T {}
 
 struct BidirectionalRelay<'a, A, B> {
     a: &'a mut A,
     b: &'a mut B,
-    a_to_b: TransferState,
-    b_to_a: TransferState,
-    half_close_idle: Duration,
-    hard_remote_eof: bool,
-    err_on_timeout: bool,
+    ab: CopyHalf,
+    ba: CopyHalf,
+    half_close: Duration,
+    managed: bool,
+    last_act: u64,
+    idle_dl: Option<tokio::time::Instant>,
+    remote_dl: Option<tokio::time::Instant>,
     sleep: Option<(tokio::time::Instant, Pin<Box<tokio::time::Sleep>>)>,
-    idle_deadline: Option<tokio::time::Instant>,
-    remote_eof_deadline: Option<tokio::time::Instant>,
-    last_activity: u64,
 }
-impl<'a, A, B> BidirectionalRelay<'a, A, B> {
-    fn new(a: &'a mut A, b: &'a mut B, half_close_idle: Duration, hard_remote_eof: bool, err_on_timeout: bool) -> Self {
-        Self {
-            a, b,
-            a_to_b: TransferState::Running(AdaptiveCopyBuf::default()),
-            b_to_a: TransferState::Running(AdaptiveCopyBuf::default()),
-            half_close_idle, hard_remote_eof, err_on_timeout,
-            sleep: None, idle_deadline: None, remote_eof_deadline: None, last_activity: 0,
-        }
-    }
-}
-impl<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin> Future
-    for BidirectionalRelay<'_, A, B>
-{
+impl<A: Io, B: Io> Future for BidirectionalRelay<'_, A, B> {
     type Output = IoResult<(u64, u64)>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let ab = poll_transfer(cx, &mut this.a_to_b, Pin::new(&mut *this.a), Pin::new(&mut *this.b))?;
-        let ba = poll_transfer(cx, &mut this.b_to_a, Pin::new(&mut *this.b), Pin::new(&mut *this.a))?;
-        if let (CopyStep::Done(a), CopyStep::Done(b)) = (ab, ba) {
-            return Poll::Ready(Ok((a, b)));
+        let t = self.get_mut();
+        let step = |p: Poll<IoResult<bool>>| -> IoResult<Option<bool>> {
+            match p {
+                Poll::Ready(r) => Ok(Some(r?)),
+                Poll::Pending => Ok(None),
+            }
+        };
+        let ba_res = t.ba.poll(cx, Pin::new(&mut *t.b), Pin::new(&mut *t.a));
+        let ab_res = t.ab.poll(cx, Pin::new(&mut *t.a), Pin::new(&mut *t.b));
+        let (ba, ab) = (step(ba_res)?, step(ab_res)?);
+        if ab == Some(false) && ba == Some(false) {
+            return Poll::Ready(Ok((t.ab.amt, t.ba.amt)));
         }
-        if matches!(ab, CopyStep::Yield) || matches!(ba, CopyStep::Yield) {
+        if ab == Some(true) || ba == Some(true) {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let (ab_done, ba_done) = (matches!(ab, CopyStep::Done(_)), matches!(ba, CopyStep::Done(_)));
-        if !ab_done && !ba_done {
+        if ab != Some(false) && ba != Some(false) {
             return Poll::Pending;
         }
-        let now = tokio::time::Instant::now();
-        let act = if ab_done { this.b_to_a.activity() } else { this.a_to_b.activity() };
-        let idle_dl = match this.idle_deadline {
-            Some(dl) if act == this.last_activity => dl,
+        let (now, act) = (
+            tokio::time::Instant::now(),
+            if ab == Some(false) {
+                t.ba.act
+            } else {
+                t.ab.act
+            },
+        );
+        let idle = match t.idle_dl {
+            Some(dl) if act == t.last_act => dl,
             _ => {
-                this.last_activity = act;
-                let dl = now + this.half_close_idle;
-                this.idle_deadline = Some(dl);
-                dl
+                t.last_act = act;
+                *t.idle_dl.insert(now + t.half_close)
             }
         };
-        let want_dl = if ba_done && this.hard_remote_eof {
-            idle_dl.min(*this.remote_eof_deadline.get_or_insert(now + this.half_close_idle))
+        let want = if ba == Some(false) && t.managed {
+            idle.min(*t.remote_dl.get_or_insert(now + t.half_close))
         } else {
-            idle_dl
+            idle
         };
-        let finish = |a: u64, b: u64, err: bool| {
-            if err { Err(io::Error::new(io::ErrorKind::TimedOut, "tcp half-close finishing timeout")) }
-            else { Ok((a, b)) }
+        let end = |a: u64, b: u64, m: bool| {
+            if m {
+                Err(io::Error::new(
+                    K::TimedOut,
+                    "tcp half-close finishing timeout",
+                ))
+            } else {
+                Ok((a, b))
+            }
         };
-        if now >= want_dl {
-            return Poll::Ready(finish(this.a_to_b.amt(), this.b_to_a.amt(), this.err_on_timeout));
+        if now >= want {
+            return Poll::Ready(end(t.ab.amt, t.ba.amt, t.managed));
         }
-        let (sched_dl, sleep) = this.sleep.get_or_insert_with(|| (want_dl, Box::pin(tokio::time::sleep_until(want_dl))));
-        if want_dl != *sched_dl {
-            *sched_dl = want_dl;
-            sleep.as_mut().reset(want_dl);
+        let (sched, sl) = t
+            .sleep
+            .get_or_insert_with(|| (want, Box::pin(tokio::time::sleep_until(want))));
+        if want != *sched {
+            *sched = want;
+            sl.as_mut().reset(want);
         }
-        if sleep.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(finish(this.a_to_b.amt(), this.b_to_a.amt(), this.err_on_timeout));
+        if sl.as_mut().poll(cx).is_ready() {
+            Poll::Ready(end(t.ab.amt, t.ba.amt, t.managed))
+        } else {
+            Poll::Pending
         }
-        Poll::Pending
     }
 }
 
-pub async fn relay_bidirectional_with_half_close_timeout<
-    A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin,
->(mut client: A, mut remote: B, cancel: CancellationToken, half_close_idle: Duration) -> IoResult<(u64, u64)> {
-    let mut relay = BidirectionalRelay::new(&mut client, &mut remote, half_close_idle, false, false);
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Ok((relay.a_to_b.amt(), relay.b_to_a.amt())),
-        res = &mut relay => res,
-    }
-}
-
-pub async fn relay_bidirectional<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin>(
-    client: A, remote: B, cancel: CancellationToken,
+async fn run_relay<A: Io, B: Io>(
+    a: &mut A,
+    b: &mut B,
+    cancel: CancellationToken,
+    half_close: Duration,
+    managed: bool,
 ) -> IoResult<(u64, u64)> {
-    relay_bidirectional_with_half_close_timeout(client, remote, cancel, DEFAULT_HALF_CLOSE_IDLE_TIMEOUT).await
+    let mut r = BidirectionalRelay {
+        a,
+        b,
+        ab: CopyHalf::default(),
+        ba: CopyHalf::default(),
+        half_close,
+        managed,
+        last_act: 0,
+        idle_dl: None,
+        remote_dl: None,
+        sleep: None,
+    };
+    tokio::select! { biased;
+    _ = cancel.cancelled() => if managed { Err(TrackedStream::cancelled()) } else { Ok((r.ab.amt, r.ba.amt)) },
+    res = &mut r => res }
 }
-
+pub async fn relay_bidirectional_with_half_close_timeout<
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+>(
+    mut client: A,
+    mut remote: B,
+    cancel: CancellationToken,
+    half_close_idle: Duration,
+) -> IoResult<(u64, u64)> {
+    run_relay(&mut client, &mut remote, cancel, half_close_idle, false).await
+}
+pub async fn relay_bidirectional<
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+>(
+    client: A,
+    remote: B,
+    cancel: CancellationToken,
+) -> IoResult<(u64, u64)> {
+    relay_bidirectional_with_half_close_timeout(
+        client,
+        remote,
+        cancel,
+        DEFAULT_HALF_CLOSE_IDLE_TIMEOUT,
+    )
+    .await
+}
 pub async fn relay_bidirectional_managed<
-    A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin,
->(client: &mut A, remote: &mut B, cancel: CancellationToken, half_close_timeout: Duration) -> IoResult<(u64, u64)> {
-    let mut relay = BidirectionalRelay::new(client, remote, half_close_timeout, true, true);
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed by controller")),
-        res = &mut relay => res,
-    }
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+>(
+    client: &mut A,
+    remote: &mut B,
+    cancel: CancellationToken,
+    half_close_timeout: Duration,
+) -> IoResult<(u64, u64)> {
+    run_relay(client, remote, cancel, half_close_timeout, true).await
 }
