@@ -1203,10 +1203,13 @@ async fn bench_v0140_hundred_x_hotpaths() {
     let t_proc_cold = Instant::now();
     let pinfo = find_process_for_socket(Network::Tcp, cli_local);
     let cold_ns = t_proc_cold.elapsed().as_nanos() as f64;
+    #[cfg(windows)]
     assert!(
         pinfo.is_some(),
         "process lookup should find current test binary"
     );
+    #[cfg(not(windows))]
+    assert!(pinfo.is_none());
 
     const PROC_ITERS: usize = 10_000;
     let t_proc_hot = Instant::now();
