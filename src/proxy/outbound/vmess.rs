@@ -22,9 +22,9 @@ use {
     std::collections::VecDeque,
     uuid::Uuid,
 };
-const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
-const CHUNK_SIZE: usize = 16 * 1024;
-const SALTS: [&[u8]; 9] = [
+pub(crate) const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
+pub(crate) const CHUNK_SIZE: usize = 16 * 1024;
+pub(crate) const SALTS: [&[u8]; 9] = [
     b"AES Auth ID Encryption",
     b"VMess Header AEAD Key_Length",
     b"VMess Header AEAD Nonce_Length",
@@ -53,7 +53,7 @@ impl VmessSecurity {
         }
     }
 }
-const SHA256_IV: [u32; 8] = [
+pub(crate) const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 const K256: [u32; 64] = [
@@ -123,7 +123,7 @@ const fn hmac_pad(salt: &[u8], byte: u8) -> [u8; 64] {
 }
 const BASE_I: [u32; 8] = sha256_compress(SHA256_IV, hmac_pad(b"VMess AEAD KDF", 0x36));
 const BASE_O: [u32; 8] = sha256_compress(SHA256_IV, hmac_pad(b"VMess AEAD KDF", 0x5c));
-const MIDS: [([u32; 8], [u32; 8]); 9] = {
+pub(crate) const MIDS: [([u32; 8], [u32; 8]); 9] = {
     let (mut m, mut i) = ([([0u32; 8], [0u32; 8]); 9], 0);
     while i < 9 {
         m[i] = (
@@ -229,7 +229,7 @@ mod shani {
         out
     }
 }
-fn sha256_soft(mut h: [u32; 8], pref: u64, data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_soft(mut h: [u32; 8], pref: u64, data: &[u8]) -> [u8; 32] {
     let mut ch = data.chunks_exact(64);
     for c in &mut ch {
         h = sha256_compress(h, arr(c));
@@ -250,7 +250,7 @@ fn sha256_soft(mut h: [u32; 8], pref: u64, data: &[u8]) -> [u8; 32] {
     out
 }
 #[inline(always)]
-fn kdf_mid(mi: &[u32; 8], mo: &[u32; 8], data: &[u8]) -> [u8; 32] {
+pub(crate) fn kdf_mid(mi: &[u32; 8], mo: &[u32; 8], data: &[u8]) -> [u8; 32] {
     #[cfg(target_arch = "x86_64")]
     if data.len() == 16 {
         use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -313,7 +313,7 @@ pub fn vmess_kdf(data: &[u8], path: &[&[u8]]) -> [u8; 32] {
     outer[64..].copy_from_slice(&vmess_kdf(&[&ipad[..], data].concat(), rest));
     vmess_kdf(&outer, rest)
 }
-fn make_aead(sec: VmessSecurity, k: &[u8; 16]) -> Result<Option<RingAead>> {
+pub(crate) fn make_aead(sec: VmessSecurity, k: &[u8; 16]) -> Result<Option<RingAead>> {
     match sec {
         VmessSecurity::None | VmessSecurity::Zero => Ok(None),
         VmessSecurity::Aes128Gcm => Ok(Some(RingAead::new(&AES_128_GCM, k)?)),
@@ -327,7 +327,7 @@ fn make_aead(sec: VmessSecurity, k: &[u8; 16]) -> Result<Option<RingAead>> {
     }
 }
 #[inline]
-fn vmess_nonce(c: u16, iv: &[u8; 16]) -> [u8; 12] {
+pub(crate) fn vmess_nonce(c: u16, iv: &[u8; 16]) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[..2].copy_from_slice(&c.to_be_bytes());
     n[2..12].copy_from_slice(&iv[2..12]);

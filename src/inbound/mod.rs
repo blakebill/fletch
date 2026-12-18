@@ -1,23 +1,167 @@
 pub mod mixed;
+pub mod server;
 pub mod tun;
 use {
     crate::{
-        config::{RawConfig, TunConfig},
+        common::{Metadata, TargetAddr},
+        config::{ListenerConfig, RawConfig, TunConfig},
         dns::start_dns_listener,
         log_store::LogLevel::Warning,
-        tunnel::{InboundRebinder, Tunnel},
+        proxy::{OutboundHandler, PacketRelay},
+        tunnel::{ActiveConnection, InboundRebinder, Tunnel},
     },
     anyhow::{anyhow, Result},
     mixed::{resolve_inbound_bind_ips, start_mixed_listener},
+    server::start_configured_listeners,
     std::{
+        collections::HashMap,
+        future::Future,
         net::SocketAddr,
         path::PathBuf,
-        sync::{Arc, Weak},
+        sync::{
+            atomic::{AtomicBool, Ordering::*},
+            Arc, Weak,
+        },
         time::Duration,
     },
-    tokio::{sync::Mutex, time::sleep},
+    tokio::{
+        sync::{Mutex, Notify},
+        task::JoinHandle,
+        time::sleep,
+    },
     tokio_util::sync::CancellationToken,
 };
+const MAX_UDP_RELAYS: usize = 16;
+type UdpRelaySlot = (Arc<dyn PacketRelay>, Arc<ActiveConnection>, Arc<AtomicBool>);
+
+pub(crate) struct UdpRelayPool {
+    pub(crate) tun: Arc<Tunnel>,
+    pub(crate) cancel: CancellationToken,
+    relays: HashMap<String, UdpRelaySlot>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl UdpRelayPool {
+    pub(crate) fn new(tun: Arc<Tunnel>, cancel: CancellationToken) -> Self {
+        Self {
+            tun,
+            cancel,
+            relays: HashMap::new(),
+            tasks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn sweep_dead(&mut self) {
+        let conns = &self.tun.connections;
+        self.relays.retain(|_, (_, act, dead)| {
+            let alive = !dead.load(Acquire) && !act.stats.cancel.is_cancelled();
+            if !alive {
+                conns.unregister(act.id);
+            }
+            alive
+        });
+        self.tasks.retain(|t| !t.is_finished());
+    }
+
+    pub(crate) async fn get_or_dial<F, Fut>(
+        &mut self,
+        ob: Arc<dyn OutboundHandler>,
+        rt: String,
+        rp: String,
+        meta: &Metadata,
+        on_dead: Option<Arc<Notify>>,
+        on_rx: F,
+    ) -> Result<Option<(String, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
+    where
+        F: Fn(TargetAddr, Vec<u8>) -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        let name = ob.name().to_string();
+        self.sweep_dead();
+        if let Some((r, a, _)) = self.relays.get(&name) {
+            return Ok(Some((name, r.clone(), a.clone())));
+        }
+        if self.relays.len() >= MAX_UDP_RELAYS {
+            return Ok(None);
+        }
+        let dialed = ob.dial_udp(meta).await?;
+        let act = self.tun.connections.register(meta, rt, rp, dialed.chain);
+        let dead = Arc::new(AtomicBool::new(false));
+        let relay = dialed.conn;
+        self.relays
+            .insert(name.clone(), (relay.clone(), act.clone(), dead.clone()));
+        let (rr, ar, tun, ac, dflag) = (
+            relay.clone(),
+            act.clone(),
+            self.tun.clone(),
+            self.cancel.clone(),
+            dead,
+        );
+        self.tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let res = tokio::select! {
+                    biased;
+                    _ = ac.cancelled() => break,
+                    _ = ar.stats.cancel.cancelled() => break,
+                    r = rr.recv_from(&mut buf) => r,
+                };
+                let Ok((n, src)) = res else { break };
+                if !on_rx(src, buf[..n].to_vec()).await {
+                    break;
+                }
+                ar.stats.download.fetch_add(n as u64, Relaxed);
+                tun.connections.traffic.add_download(n as u64);
+            }
+            dflag.store(true, Release);
+            if let Some(n) = on_dead {
+                n.notify_one();
+            }
+        }));
+        Ok(Some((name, relay, act)))
+    }
+
+    pub(crate) async fn send_payload(
+        &mut self,
+        name: &str,
+        relay: &Arc<dyn PacketRelay>,
+        act: &Arc<ActiveConnection>,
+        target: &TargetAddr,
+        data: &[u8],
+    ) -> Result<()> {
+        match relay.send_to(data, target).await {
+            Ok(n) => {
+                act.stats.upload.fetch_add(n as u64, Relaxed);
+                self.tun.connections.traffic.add_upload(n as u64);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some((_, a, d)) = self.relays.remove(name) {
+                    d.store(true, Release);
+                    a.stats.cancel.cancel();
+                }
+                self.tun.connections.unregister(act.id);
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn teardown(&mut self) {
+        self.cancel.cancel();
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        for (_, (_, a, _)) in self.relays.drain() {
+            self.tun.connections.unregister(a.id);
+        }
+    }
+}
+
+impl Drop for UdpRelayPool {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
 type Slot<T> = (CancellationToken, Option<T>);
 type TunSlot = (TunConfig, bool, CancellationToken, tun::TunHandle);
 async fn pause(ms: u64) {
@@ -109,6 +253,7 @@ pub struct LiveInboundRebinder {
     manage_tun: bool,
     op_lock: Mutex<()>,
     mixed: Mutex<Slot<(bool, String, bool, Vec<u16>)>>,
+    listeners: Mutex<Slot<(bool, Vec<ListenerConfig>)>>,
     dns: Mutex<Slot<String>>,
     tun: Mutex<Option<TunSlot>>,
 }
@@ -119,7 +264,8 @@ impl LiveInboundRebinder {
         root: CancellationToken,
         manage_tun: bool,
     ) -> Arc<Self> {
-        let (m, d) = (
+        let (m, l, d) = (
+            Mutex::new((root.child_token(), None)),
             Mutex::new((root.child_token(), None)),
             Mutex::new((root.child_token(), None)),
         );
@@ -130,6 +276,7 @@ impl LiveInboundRebinder {
             manage_tun,
             op_lock: Mutex::new(()),
             mixed: m,
+            listeners: l,
             dns: d,
             tun: Mutex::new(None),
         })
@@ -138,6 +285,30 @@ impl LiveInboundRebinder {
         let ps = Tunnel::listen_ports_from_config(c);
         self.rebind(c.allow_lan, c.bind_address.clone(), c.ipv6, ps)
             .await
+    }
+    pub async fn sync_listeners(&self, ls: &[ListenerConfig], v6: bool) -> Result<()> {
+        let Some(t) = self.tunnel.upgrade() else {
+            return Ok(());
+        };
+        let want = (!ls.is_empty()).then(|| (v6, ls.to_vec()));
+        let mut st = self.listeners.lock().await;
+        if st.1 == want {
+            return Ok(());
+        }
+        let ov =
+            st.1.as_ref()
+                .is_some_and(|(_, prev)| ls.iter().any(|n| prev.iter().any(|p| p.port == n.port)));
+        let wd = self.workdir.clone();
+        swap_slot!(
+            st,
+            self.root,
+            want,
+            Some(if ov { 35 } else { 0 }),
+            20,
+            |cfg_pair, tok, _p| {
+                start_configured_listeners(&t, &wd, &cfg_pair.1, cfg_pair.0, &tok)
+            }
+        )
     }
     async fn open_tun(&self, t: &Arc<Tunnel>, c: TunConfig, v6: bool) -> Result<TunSlot> {
         let tok = self.root.child_token();
@@ -224,6 +395,11 @@ impl LiveInboundRebinder {
             s.1 = None;
         }
         {
+            let mut s = self.listeners.lock().await;
+            s.0.cancel();
+            s.1 = None;
+        }
+        {
             let mut s = self.dns.lock().await;
             s.0.cancel();
             s.1 = None;
@@ -255,8 +431,9 @@ impl InboundRebinder for LiveInboundRebinder {
     }
     async fn sync_runtime_services(&self, c: &RawConfig) -> Result<()> {
         let _op = self.op_lock.lock().await;
-        let (pm, pd) = (
+        let (pm, pl, pd) = (
             self.mixed.lock().await.1.clone(),
+            self.listeners.lock().await.1.clone(),
             self.dns.lock().await.1.clone(),
         );
         let w = (
@@ -269,13 +446,20 @@ impl InboundRebinder for LiveInboundRebinder {
         if chg {
             self.rebind(w.0, w.1, w.2, w.3).await?;
         }
-        let mut res = self.sync_dns(c.dns.enable, &c.dns.listen).await;
+        let mut res = self.sync_listeners(&c.listeners, c.ipv6).await;
         if res.is_ok() {
-            res = self.sync_tun(&c.tun, c.ipv6).await;
+            res = self.sync_dns(c.dns.enable, &c.dns.listen).await;
+            if res.is_ok() {
+                res = self.sync_tun(&c.tun, c.ipv6).await;
+                if res.is_err() {
+                    let _ = self
+                        .sync_dns(pd.is_some(), pd.as_deref().unwrap_or(""))
+                        .await;
+                }
+            }
             if res.is_err() {
-                let _ = self
-                    .sync_dns(pd.is_some(), pd.as_deref().unwrap_or(""))
-                    .await;
+                let (pv6, pls) = pl.clone().unwrap_or((false, Vec::new()));
+                let _ = self.sync_listeners(&pls, pv6).await;
             }
         }
         if res.is_err() && chg {

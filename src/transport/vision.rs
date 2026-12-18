@@ -21,7 +21,8 @@ use {
     bytes::{Buf, BufMut, BytesMut},
 };
 use {
-    rustls::{pki_types::ServerName, ClientConnection},
+    rustls::{pki_types::ServerName, ClientConnection, Connection, ServerConfig, ServerConnection},
+    std::sync::Arc,
     tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
 };
 type P<T> = Poll<IoRes<T>>;
@@ -30,7 +31,7 @@ const CMD_CONT: u8 = 0;
 const CMD_END: u8 = 1;
 const CMD_DIRECT: u8 = 2;
 #[inline]
-fn xorshift64(s: &mut u64) -> u64 {
+pub(crate) fn xorshift64(s: &mut u64) -> u64 {
     let mut x = *s;
     x ^= x << 13;
     x ^= x >> 7;
@@ -38,9 +39,41 @@ fn xorshift64(s: &mut u64) -> u64 {
     *s = x;
     x
 }
-pub struct RustlsEngine(ClientConnection);
+#[inline]
+pub(crate) fn is_tls_client_hello(b: &[u8]) -> bool {
+    b.len() >= 6 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01
+}
+pub(crate) fn detect_tls13_server_hello(b: &[u8]) -> Option<bool> {
+    if b.len() < 6 || b[0..3] != [0x16, 0x03, 0x03] || b[5] != 0x02 {
+        return None;
+    }
+    let (re, sid) = (
+        5 + be16(&b[3..]) as usize,
+        b.get(43).copied().unwrap_or(0) as usize,
+    );
+    let av = b.len().min(re);
+    if av >= 55 + sid
+        && be16(&b[44 + sid..]) != 0x1305
+        && b[49 + sid..av]
+            .windows(6)
+            .any(|w| w == [0, 0x2b, 0, 2, 3, 4])
+    {
+        return Some(true);
+    }
+    (b.len() >= re).then_some(false)
+}
+pub struct RustlsEngine(Connection);
 pub type RustlsRecordStream<S> = TlsRecordStream<RustlsEngine, S>;
 impl RustlsEngine {
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.0.alpn_protocol()
+    }
+    pub fn export_keying_material(&self, out: &mut [u8], label: &[u8], ctx: &[u8]) -> IoRes<()> {
+        self.0
+            .export_keying_material(out, label, Some(ctx))
+            .map_err(inv_err)?;
+        Ok(())
+    }
     fn flush_tx(&mut self, out: &mut BytesMut) -> IoRes<()> {
         while self.0.wants_write() {
             self.0.write_tls(&mut (&mut *out).writer())?;
@@ -96,12 +129,12 @@ impl TlsRecordEngine for RustlsEngine {
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> RustlsRecordStream<S> {
-    pub async fn connect(mut inner: S, opts: &TlsOptions, to: Duration) -> Result<Self> {
-        let sni = normalize_tls_sni(&opts.sni);
-        let name =
-            ServerName::try_from(sni.clone()).map_err(|_| anyhow!("invalid TLS SNI: {sni}"))?;
-        let conn = ClientConnection::new(build_rustls_client_config(opts), name)
-            .map_err(|e| anyhow!("rustls: {e}"))?;
+    async fn run_handshake(
+        mut inner: S,
+        conn: Connection,
+        to: Duration,
+        label: &str,
+    ) -> Result<Self> {
         let (mut eng, mut raw, mut wb) = (
             RustlsEngine(conn),
             BytesMut::with_capacity(RECORD_SLAB_CAP),
@@ -127,10 +160,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsRecordStream<S> {
                 }
                 Ok::<(), anyhow::Error>(())
             },
-            &format!("TLS timeout {sni}"),
+            label,
         )
         .await?;
         Ok(TlsRecordStream::new(inner, eng, raw))
+    }
+    pub async fn connect(inner: S, opts: &TlsOptions, to: Duration) -> Result<Self> {
+        let sni = normalize_tls_sni(&opts.sni);
+        let name =
+            ServerName::try_from(sni.clone()).map_err(|_| anyhow!("invalid TLS SNI: {sni}"))?;
+        let conn = ClientConnection::new(build_rustls_client_config(opts), name)
+            .map_err(|e| anyhow!("rustls: {e}"))?;
+        Self::run_handshake(
+            inner,
+            Connection::Client(conn),
+            to,
+            &format!("TLS timeout {sni}"),
+        )
+        .await
+    }
+    pub async fn accept(inner: S, cfg: Arc<ServerConfig>, to: Duration) -> Result<Self> {
+        let conn = ServerConnection::new(cfg).map_err(|e| anyhow!("rustls server: {e}"))?;
+        Self::run_handshake(
+            inner,
+            Connection::Server(conn),
+            to,
+            "server TLS record handshake timeout",
+        )
+        .await
     }
 }
 pub enum VisionOuterStream {
@@ -211,13 +268,17 @@ impl AsyncWrite for VisionOuterStream {
 }
 #[derive(Default)]
 struct TrafficState {
+    is_server: bool,
     txp: u8,
     rxp: u8,
     is_tls: bool,
     xtls: bool,
     tx_p: [u8; 6],
     tx_n: u8,
-    rx_p: Vec<u8>,
+    ch_p: [u8; 6],
+    ch_n: u8,
+    sh_p: Vec<u8>,
+    sh_rem: u8,
     th: [u8; 5],
     thl: u8,
     trem: usize,
@@ -225,6 +286,41 @@ struct TrafficState {
     desync: bool,
 }
 impl TrafficState {
+    fn feed_ch(&mut self, d: &[u8]) {
+        let cur = self.ch_n as usize;
+        if cur < 6 {
+            let n = d.len().min(6 - cur);
+            self.ch_p[cur..cur + n].copy_from_slice(&d[..n]);
+            self.ch_n = (cur + n) as u8;
+        }
+        if is_tls_client_hello(&self.ch_p[..self.ch_n as usize]) {
+            self.is_tls = true;
+        }
+    }
+    fn feed_sh(&mut self, d: &[u8]) {
+        if d.is_empty() || self.xtls || self.sh_rem == 0 || (self.sh_p.is_empty() && d[0] != 0x16) {
+            return;
+        }
+        self.sh_rem = self.sh_rem.saturating_sub(1);
+        let b = &mut self.sh_p;
+        if b.len() < 4096 {
+            b.extend_from_slice(&d[..d.len().min(4096 - b.len())]);
+        }
+        if b.len() >= 6 && b[0..3] == [0x16, 0x03, 0x03] && b[5] == 0x02 {
+            self.is_tls = true;
+            match detect_tls13_server_hello(b) {
+                Some(true) => {
+                    self.xtls = true;
+                    *b = Vec::new();
+                }
+                Some(false) => *b = Vec::new(),
+                None => {}
+            }
+        }
+        if !self.xtls && self.sh_rem == 0 {
+            *b = Vec::new();
+        }
+    }
     fn on_tx(&mut self, d: &[u8]) {
         if d.is_empty() {
             return;
@@ -236,39 +332,21 @@ impl TrafficState {
             self.tx_p[cur..cur + n].copy_from_slice(&d[..n]);
             self.tx_n = (cur + n) as u8;
         }
-        if self.tx_n >= 6 && self.tx_p[0] == 0x16 && self.tx_p[1] == 0x03 && self.tx_p[5] == 0x01 {
-            self.is_tls = true;
+        if self.is_server {
+            self.feed_sh(d);
+        } else {
+            self.feed_ch(d);
         }
     }
     fn on_rx(&mut self, d: &[u8]) {
-        if d.is_empty() || self.xtls || self.rxp == 0 || (self.rx_p.is_empty() && d[0] != 0x16) {
+        if d.is_empty() {
             return;
         }
         self.rxp = self.rxp.saturating_sub(1);
-        let b = &mut self.rx_p;
-        if b.len() < 4096 {
-            b.extend_from_slice(&d[..d.len().min(4096 - b.len())]);
-        }
-        if b.len() >= 6 && b[0..3] == [0x16, 0x03, 0x03] && b[5] == 0x02 {
-            self.is_tls = true;
-            let (re, sid) = (
-                5 + be16(&b[3..]) as usize,
-                b.get(43).copied().unwrap_or(0) as usize,
-            );
-            let av = b.len().min(re);
-            if av >= 55 + sid
-                && be16(&b[44 + sid..]) != 0x1305
-                && b[49 + sid..av]
-                    .windows(6)
-                    .any(|w| w == [0, 0x2b, 0, 2, 3, 4])
-            {
-                self.xtls = true;
-                *b = Vec::new();
-            }
-        }
-        if !self.xtls && (self.rxp == 0 || (b.len() >= 6 && b.len() >= 5 + be16(&b[3..]) as usize))
-        {
-            *b = Vec::new();
+        if self.is_server {
+            self.feed_ch(d);
+        } else {
+            self.feed_sh(d);
         }
     }
     fn scan_tx(&mut self, buf: &[u8]) -> (Option<usize>, Option<usize>) {
@@ -355,6 +433,12 @@ pub struct VisionStream {
 }
 impl VisionStream {
     pub fn new(o: VisionOuterStream, u: [u8; 16], req: BytesMut) -> Self {
+        Self::new_inner(o, u, req, false)
+    }
+    pub fn new_server(o: VisionOuterStream, u: [u8; 16], resp_hdr: BytesMut) -> Self {
+        Self::new_inner(o, u, resp_hdr, true)
+    }
+    fn new_inner(o: VisionOuterStream, u: [u8; 16], req: BytesMut, is_server: bool) -> Self {
         Self {
             o,
             u,
@@ -367,12 +451,14 @@ impl VisionStream {
             tmd: Mode::Padding,
             hf: false,
             rx: RxState {
-                rem: -1,
+                rem: if is_server { 0 } else { -1 },
                 ..Default::default()
             },
             tr: TrafficState {
+                is_server,
                 txp: 8,
                 rxp: 8,
+                sh_rem: 8,
                 ..Default::default()
             },
         }

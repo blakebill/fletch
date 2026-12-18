@@ -85,7 +85,12 @@ impl Device for MockTunDevice {
 
 pub fn generate_self_signed_tls() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     init_crypto_provider();
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "www.example.com".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
     let cert_der = cert.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
     (cert_der, key_der)
@@ -126,9 +131,17 @@ pub async fn start_udp_echo_server() -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            let _ = sock.send_to(&buf[..n], peer).await;
+        let mut buf = vec![0u8; 65535];
+        loop {
+            match sock.recv_from(&mut buf).await {
+                Ok((n, peer)) => {
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ConnectionReset
+                        || matches!(e.raw_os_error(), Some(10040 | 10054)) => {}
+                Err(_) => break,
+            }
         }
     });
     addr

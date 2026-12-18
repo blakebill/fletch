@@ -174,23 +174,61 @@ impl TargetAddr {
             wire_parse(d, [1, 0, 2], false, "TUIC").map(|(a, n)| (Some(a), n))
         }
     }
-    pub async fn read_socks5<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+    async fn wire_read_after_atyp<R: AsyncRead + Unpin>(
+        r: &mut R,
+        b0: u8,
+        [t4, td, t6]: [u8; 3],
+        p: &str,
+    ) -> Result<Self> {
         let mut buf = [0u8; 260];
-        buf[0] = r.read_u8().await?;
-        let (s, e) = match buf[0] {
-            1 => (1, 7),
-            4 => (1, 19),
-            3 => {
-                buf[1] = r.read_u8().await?;
-                if buf[1] == 0 {
-                    bail!("empty SOCKS5 domain");
-                }
-                (2, 4 + buf[1] as usize)
+        buf[0] = b0;
+        let (s, e) = if b0 == t4 {
+            (1, 7)
+        } else if b0 == t6 {
+            (1, 19)
+        } else if b0 == td {
+            buf[1] = r.read_u8().await?;
+            if buf[1] == 0 {
+                bail!("empty {p} domain");
             }
-            t => bail!("invalid SOCKS5 address type: 0x{t:02x}"),
+            (2, 4 + buf[1] as usize)
+        } else {
+            bail!("invalid {p} address type: 0x{b0:02x}");
         };
         r.read_exact(&mut buf[s..e]).await?;
-        Ok(wire_parse(&buf[..e], [1, 3, 4], false, "SOCKS5")?.0)
+        Ok(wire_parse(&buf[..e], [t4, td, t6], false, p)?.0)
+    }
+    pub async fn read_socks5<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+        let b0 = r.read_u8().await?;
+        Self::wire_read_after_atyp(r, b0, [1, 3, 4], "SOCKS5").await
+    }
+    pub async fn read_tuic<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Self>> {
+        let b0 = r.read_u8().await?;
+        if b0 == 0xff {
+            Ok(None)
+        } else {
+            Self::wire_read_after_atyp(r, b0, [1, 0, 2], "TUIC")
+                .await
+                .map(Some)
+        }
+    }
+    pub async fn read_vless<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+        let mut buf = [0u8; 260];
+        r.read_exact(&mut buf[..3]).await?;
+        let (s, e) = match buf[2] {
+            1 => (3, 7),
+            3 => (3, 19),
+            2 => {
+                buf[3] = r.read_u8().await?;
+                if buf[3] == 0 {
+                    bail!("empty VLESS domain");
+                }
+                (4, 4 + buf[3] as usize)
+            }
+            t => bail!("invalid VLESS address type: 0x{t:02x}"),
+        };
+        r.read_exact(&mut buf[s..e]).await?;
+        Ok(wire_parse(&buf[..e], [1, 2, 3], true, "VLESS")?.0)
     }
 }
 impl fmt::Display for TargetAddr {
@@ -203,6 +241,10 @@ impl fmt::Display for TargetAddr {
 pub struct Metadata {
     pub network: Network,
     pub inbound_type: String,
+    pub inbound_name: String,
+    pub inbound_port: u16,
+    pub inbound_user: Option<String>,
+    pub special_proxy: Option<String>,
     pub src_addr: Option<SocketAddr>,
     pub dst_host: String,
     pub dst_ip: Option<IpAddr>,
@@ -226,6 +268,10 @@ impl Metadata {
         Self {
             network: net,
             inbound_type: inbound.into(),
+            inbound_name: String::new(),
+            inbound_port: 0,
+            inbound_user: None,
+            special_proxy: None,
             src_addr: src,
             dst_host,
             dst_ip,

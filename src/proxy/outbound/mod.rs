@@ -1,5 +1,6 @@
 pub mod anytls;
 pub mod direct;
+pub mod halo;
 pub mod hysteria2;
 pub mod shadowsocks;
 pub mod socks5;
@@ -176,6 +177,9 @@ pub fn build_outbound(
         "anytls" => Ok(anytls::AnyTlsOutbound::from_config_with_concurrency(
             cfg, dns, conc,
         )),
+        "halo" => Ok(halo::HaloOutbound::from_config_with_concurrency(
+            cfg, dns, conc,
+        )?),
         "hysteria2" | "hy2" => Ok(hysteria2::Hysteria2Outbound::from_config(cfg, dns)),
         "tuic" => Ok(tuic::TuicOutbound::from_config(cfg, dns)?),
         other => bail!(
@@ -911,6 +915,25 @@ pub(crate) fn build_quic_client_config(
     cfg.transport_config(Arc::new(tr));
     Ok(cfg)
 }
+pub(crate) fn mono_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+pub(crate) fn new_quic_client_udp(remote: SocketAddr) -> Result<std::net::UdpSocket> {
+    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+    let sr = socket2::SockRef::from(&udp);
+    let _ = (
+        sr.set_recv_buffer_size(4 << 20),
+        sr.set_send_buffer_size(4 << 20),
+    );
+    Ok(udp)
+}
+pub(crate) async fn open_h3_ctrl_uni(conn: &quinn::Connection) -> Option<SendStream> {
+    match conn.open_uni().await {
+        Ok(mut u) => u.write_all(&[0, 4, 0]).await.is_ok().then_some(u),
+        _ => None,
+    }
+}
 pub(crate) async fn dial_quic_connection(
     dns: &DnsResolver,
     core: &OutboundCore,
@@ -920,12 +943,7 @@ pub(crate) async fn dial_quic_connection(
     lbl: &str,
 ) -> Result<(Endpoint, quinn::Connection)> {
     let remote = core.resolve_first(dns, lbl).await?;
-    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
-    let sr = socket2::SockRef::from(&udp);
-    let _ = (
-        sr.set_recv_buffer_size(4 << 20),
-        sr.set_send_buffer_size(4 << 20),
-    );
+    let udp = new_quic_client_udp(remote)?;
     let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let ep = if let Some(pw) = sal_pw {
         let obf = Arc::new(hysteria2::SalamanderUdpSocket::new(

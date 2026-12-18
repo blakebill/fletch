@@ -1,12 +1,24 @@
-use super::{arr, be16, inv_err, io_err, oth_err, put_or_spill, rand_bytes, read_hs_record, timed};
+use super::{
+    arr, be16, inv_err, io_err, oth_err, put_or_spill, rand_bytes, read_hs_record,
+    relay_tcp_fallback, timed,
+};
 use super::{
     tls::normalize_tls_sni, unix_secs, RecordBufs, TlsRecordEngine, TlsRecordStream,
     RECORD_SLAB_CAP,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use crate::{
+    common::{stream::BoxedStream, TargetAddr},
+    dns::DnsResolver,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::TcpStream,
+};
 use {
     anyhow::{anyhow, bail, Result},
     base64::{engine::general_purpose as b64, Engine},
+    lru::LruCache,
+    parking_lot::Mutex,
 };
 use {
     bytes::{Buf, BufMut, BytesMut},
@@ -14,13 +26,15 @@ use {
     std::{
         io::{ErrorKind as K, Result as IoRes},
         net::IpAddr,
+        num::NonZeroUsize,
     },
 };
 use {
     ring::{
         aead::*,
         digest, hkdf, hmac,
-        signature::{UnparsedPublicKey, ED25519},
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519},
     },
     std::time::Duration,
 };
@@ -205,10 +219,17 @@ pub struct RealityClientOptions {
     pub short_id: [u8; 8],
     pub fingerprint: BrowserFingerprint,
 }
-pub fn parse_reality_public_key(raw: &str) -> Result<[u8; 32]> {
+pub fn parse_reality_key(raw: &str) -> Result<[u8; 32]> {
     let s = raw.trim();
     if s.is_empty() {
-        bail!("REALITY public-key empty");
+        bail!("REALITY key empty");
+    }
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(b) = hex::decode(s) {
+            if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
+                return Ok(k);
+            }
+        }
     }
     for eng in [
         &b64::URL_SAFE_NO_PAD,
@@ -222,7 +243,10 @@ pub fn parse_reality_public_key(raw: &str) -> Result<[u8; 32]> {
             }
         }
     }
-    bail!("invalid REALITY public-key '{s}'")
+    bail!("invalid REALITY key '{s}'")
+}
+pub fn parse_reality_public_key(raw: &str) -> Result<[u8; 32]> {
+    parse_reality_key(raw)
 }
 pub fn parse_reality_short_id(raw: &str) -> Result<[u8; 8]> {
     let s = raw.trim();
@@ -390,12 +414,7 @@ fn build_client_hello(
     let (el, bl) = ((ch.len() - ep - 2) as u16, ch.len() - 4);
     ch[ep..ep + 2].copy_from_slice(&el.to_be_bytes());
     ch[1..4].copy_from_slice(&[(bl >> 16) as u8, (bl >> 8) as u8, bl as u8]);
-    let mut ak = [0u8; 32];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, &rnd[0..20])
-        .extract(&x25519_checked(priv_c, opts.public_key)?)
-        .expand(&[b"REALITY".as_slice()], HkdfLen(32))
-        .and_then(|o| o.fill(&mut ak))
-        .map_err(|_| anyhow!("REALITY HKDF failed"))?;
+    let ak = derive_reality_auth_key(&x25519_checked(priv_c, opts.public_key)?, &rnd)?;
     let mut sid = [0u8; 32];
     sid[..4].copy_from_slice(&[1, 8, 4, 0]);
     sid[4..8].copy_from_slice(&(unix_secs() as u32).to_be_bytes());
@@ -525,6 +544,64 @@ fn hkdf_label(prk: &hkdf::Prk, label: &[u8], ctx: &[u8], len: usize) -> Result<V
     .and_then(|o| o.fill(&mut out))
     .map_err(|_| anyhow!("REALITY HKDF-Expand failed"))?;
     Ok(out)
+}
+fn derive_reality_auth_key(shared: &[u8; 32], client_random: &[u8; 32]) -> Result<[u8; 32]> {
+    let mut ak = [0u8; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, &client_random[..20])
+        .extract(shared)
+        .expand(&[b"REALITY".as_slice()], HkdfLen(32))
+        .and_then(|o| o.fill(&mut ak))
+        .map_err(|_| anyhow!("REALITY HKDF failed"))?;
+    Ok(ak)
+}
+fn derive_tls13_hs(
+    s: Suite,
+    ecdh: &[u8; 32],
+    th_sh: &[u8],
+) -> Result<(hkdf::Prk, Tls13Cipher, Tls13Cipher)> {
+    let z = &[0u8; 48][..s.hl];
+    let eh = digest::digest(s.dig, &[]);
+    let early = hkdf::Salt::new(s.hkdf, z).extract(z);
+    let derived = hkdf_label(&early, b"derived", eh.as_ref(), s.hl)?;
+    let hs_sec = hkdf::Salt::new(s.hkdf, &derived).extract(ecdh);
+    let c_hs = Tls13Cipher::from_secret(s, &hkdf_label(&hs_sec, b"c hs traffic", th_sh, s.hl)?)?;
+    let s_hs = Tls13Cipher::from_secret(s, &hkdf_label(&hs_sec, b"s hs traffic", th_sh, s.hl)?)?;
+    Ok((hs_sec, c_hs, s_hs))
+}
+fn derive_tls13_app(
+    s: Suite,
+    hs_sec: &hkdf::Prk,
+    th_sf: &[u8],
+) -> Result<(Tls13Cipher, Tls13Cipher)> {
+    let z = &[0u8; 48][..s.hl];
+    let eh = digest::digest(s.dig, &[]);
+    let derived = hkdf_label(hs_sec, b"derived", eh.as_ref(), s.hl)?;
+    let master = hkdf::Salt::new(s.hkdf, &derived).extract(z);
+    let c_ap = Tls13Cipher::from_secret(s, &hkdf_label(&master, b"c ap traffic", th_sf, s.hl)?)?;
+    let s_ap = Tls13Cipher::from_secret(s, &hkdf_label(&master, b"s ap traffic", th_sf, s.hl)?)?;
+    Ok((c_ap, s_ap))
+}
+fn tls13_finished_mac(s: Suite, prk: &hkdf::Prk, th: &[u8]) -> Result<hmac::Tag> {
+    let fk = hkdf_label(prk, b"finished", &[], s.hl)?;
+    Ok(hmac::sign(&hmac::Key::new(s.hmac, &fk), th))
+}
+fn verify_tls13_finished(s: Suite, prk: &hkdf::Prk, th: &[u8], tag: &[u8]) -> Result<()> {
+    let fk = hkdf_label(prk, b"finished", &[], s.hl)?;
+    hmac::verify(&hmac::Key::new(s.hmac, &fk), th, tag)
+        .map_err(|_| anyhow!("REALITY Finished mismatch"))
+}
+fn build_tls13_cert_verify_msg(th: &[u8]) -> Vec<u8> {
+    let mut sm = Vec::with_capacity(98 + th.len());
+    sm.extend_from_slice(&[0x20u8; 64]);
+    sm.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    sm.extend_from_slice(th);
+    sm
+}
+fn put_hs_msg(typ: u8, body: &[u8], out: &mut BytesMut) {
+    let n = body.len();
+    out.reserve(4 + n);
+    out.put_slice(&[typ, (n >> 16) as u8, (n >> 8) as u8, (n & 0xff) as u8]);
+    out.put_slice(body);
 }
 struct Tls13Cipher {
     suite: Suite,
@@ -823,19 +900,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityTlsStream<S> {
         let mut tr = digest::Context::new(s.dig);
         tr.update(&ch);
         tr.update(&sh);
-        let lbl = |p: &hkdf::Prk, l, c| hkdf_label(p, l, c, s.hl);
-        let ext = |salt: &[u8], ikm: &[u8]| hkdf::Salt::new(s.hkdf, salt).extract(ikm);
-        let (ecdh, z, eh) = (
-            x25519_checked(priv_c, srv_pub)?,
-            &[0u8; 48][..s.hl],
-            digest::digest(s.dig, &[]),
-        );
-        let hs_sec = ext(&lbl(&ext(z, z), b"derived", eh.as_ref())?, &ecdh);
         let th_sh = tr.clone().finish();
-        let mut s_hs =
-            Tls13Cipher::from_secret(s, &lbl(&hs_sec, b"s hs traffic", th_sh.as_ref())?)?;
-        let mut c_hs =
-            Tls13Cipher::from_secret(s, &lbl(&hs_sec, b"c hs traffic", th_sh.as_ref())?)?;
+        let ecdh = x25519_checked(priv_c, srv_pub)?;
+        let (hs_sec, mut c_hs, mut s_hs) = derive_tls13_hs(s, &ecdh, th_sh.as_ref())?;
         hs.clear();
         let (mut got_ee, mut ed_pub, mut got_cv) = (false, None::<[u8; 32]>, false);
         loop {
@@ -867,10 +934,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityTlsStream<S> {
                         bail!("REALITY CV");
                     }
                     let th = tr.clone().finish();
-                    let mut sm = Vec::with_capacity(98 + th.as_ref().len());
-                    sm.extend_from_slice(&[0x20u8; 64]);
-                    sm.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-                    sm.extend_from_slice(th.as_ref());
+                    let sm = build_tls13_cert_verify_msg(th.as_ref());
                     UnparsedPublicKey::new(&ED25519, &pk)
                         .verify(&sm, &b[4..])
                         .map_err(|_| anyhow!("REALITY CV failed"))?;
@@ -880,12 +944,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityTlsStream<S> {
                     if !got_cv {
                         bail!("REALITY SFin before CV");
                     }
-                    hmac::verify(
-                        &hmac::Key::new(s.hmac, &lbl(&s_hs.prk, b"finished", &[])?),
-                        tr.clone().finish().as_ref(),
-                        b,
-                    )
-                    .map_err(|_| anyhow!("REALITY SFin mismatch"))?;
+                    verify_tls13_finished(s, &s_hs.prk, tr.clone().finish().as_ref(), b)?;
                     tr.update(&msg);
                     break;
                 }
@@ -895,29 +954,544 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityTlsStream<S> {
             tr.update(&msg);
         }
         let th_sf = tr.finish();
-        let master = ext(&lbl(&hs_sec, b"derived", eh.as_ref())?, z);
-        let (c_ap, s_ap) = (
-            lbl(&master, b"c ap traffic", th_sf.as_ref())?,
-            lbl(&master, b"s ap traffic", th_sf.as_ref())?,
-        );
-        let c_fd = hmac::sign(
-            &hmac::Key::new(s.hmac, &lbl(&c_hs.prk, b"finished", &[])?),
-            th_sf.as_ref(),
-        );
-        let fd = c_fd.as_ref();
-        let mut c_fin = [0u8; 52];
-        c_fin[0] = 0x14;
-        c_fin[3] = fd.len() as u8;
-        c_fin[4..4 + fd.len()].copy_from_slice(fd);
+        let (c_ap, s_ap) = derive_tls13_app(s, &hs_sec, th_sf.as_ref())?;
+        let c_fd = tls13_finished_mac(s, &c_hs.prk, th_sf.as_ref())?;
+        let mut c_fin = BytesMut::with_capacity(4 + c_fd.as_ref().len());
+        put_hs_msg(0x14, c_fd.as_ref(), &mut c_fin);
         let mut fl = BytesMut::with_capacity(128);
         fl.put_slice(&[0x14, 0x03, 0x03, 0, 1, 1]);
-        c_hs.seal(0x16, &c_fin[..4 + fd.len()], &mut fl)?;
+        c_hs.seal(0x16, &c_fin, &mut fl)?;
         stream.write_all(&fl).await?;
         stream.flush().await?;
-        Ok((
-            raw,
-            Tls13Cipher::from_secret(s, &s_ap)?,
-            Tls13Cipher::from_secret(s, &c_ap)?,
-        ))
+        Ok((raw, s_ap, c_ap))
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct RealityServerOptions {
+    pub private_key: [u8; 32],
+    pub short_ids: Vec<[u8; 8]>,
+    pub server_names: Vec<String>,
+    pub dest: String,
+    pub alpn: Vec<String>,
+    pub max_time_diff: u64,
+}
+
+pub struct RealityServerState {
+    opts: RealityServerOptions,
+    replay: Mutex<LruCache<[u8; 32], u64>>,
+}
+
+impl RealityServerState {
+    pub fn new(mut opts: RealityServerOptions) -> Self {
+        if opts.short_ids.is_empty() {
+            opts.short_ids.push([0u8; 8]);
+        }
+        opts.server_names = opts
+            .server_names
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if opts.max_time_diff == 0 {
+            opts.max_time_diff = 120;
+        }
+        Self {
+            opts,
+            replay: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
+        }
+    }
+
+    fn check_and_record_replay(&self, sid: [u8; 32], now: u64) -> bool {
+        let mut cache = self.replay.lock();
+        if cache.contains(&sid) {
+            return false;
+        }
+        cache.put(sid, now);
+        true
+    }
+}
+
+pub enum RealityAcceptOutcome<S> {
+    Authenticated(RealityTlsStream<S>),
+    FallbackHandled,
+}
+
+struct ParsedRealityCh {
+    client_random: [u8; 32],
+    sealed_sid: [u8; 32],
+    suite_id: u16,
+    suite: Suite,
+    client_pub: [u8; 32],
+    sni: String,
+    client_alpn: Vec<String>,
+}
+
+fn parse_client_hello_for_reality(ch: &[u8]) -> Option<ParsedRealityCh> {
+    if ch.len() < 76 || ch[0] != 0x01 || 4 + hs_len(ch) != ch.len() {
+        return None;
+    }
+    let client_random: [u8; 32] = arr(&ch[6..38]);
+    if ch[38] != 0x20 {
+        return None;
+    }
+    let sealed_sid: [u8; 32] = arr(&ch[39..71]);
+    let mut pos = 71;
+    if pos + 2 > ch.len() {
+        return None;
+    }
+    let cs_len = be16(&ch[pos..]) as usize;
+    pos += 2;
+    if cs_len < 2 || cs_len % 2 != 0 || pos + cs_len > ch.len() {
+        return None;
+    }
+    let mut offered_suites = [false; 3];
+    for c in ch[pos..pos + cs_len].chunks_exact(2) {
+        match be16(c) {
+            0x1301 => offered_suites[0] = true,
+            0x1303 => offered_suites[1] = true,
+            0x1302 => offered_suites[2] = true,
+            _ => {}
+        }
+    }
+    let suite_id = if offered_suites[0] {
+        0x1301
+    } else if offered_suites[1] {
+        0x1303
+    } else if offered_suites[2] {
+        0x1302
+    } else {
+        return None;
+    };
+    let suite = Suite::from_u16(suite_id).ok()?;
+    pos += cs_len;
+    if pos >= ch.len() {
+        return None;
+    }
+    let comp_len = ch[pos] as usize;
+    pos += 1 + comp_len;
+    if pos + 2 > ch.len() {
+        return None;
+    }
+    let ext_len = be16(&ch[pos..]) as usize;
+    pos += 2;
+    let ext_end = pos.checked_add(ext_len)?;
+    if ext_end > ch.len() {
+        return None;
+    }
+    let (mut sni, mut client_alpn, mut tls13, mut client_pub) =
+        (String::new(), Vec::new(), false, None::<[u8; 32]>);
+    while pos + 4 <= ext_end {
+        let et = be16(&ch[pos..]);
+        let el = be16(&ch[pos + 2..]) as usize;
+        pos += 4;
+        if pos + el > ext_end {
+            return None;
+        }
+        let eb = &ch[pos..pos + el];
+        pos += el;
+        match et {
+            0x0000 if eb.len() >= 5 => {
+                let list_len = be16(eb) as usize;
+                let mut sp = 2;
+                let se = (2 + list_len).min(eb.len());
+                while sp + 3 <= se {
+                    let nt = eb[sp];
+                    let nl = be16(&eb[sp + 1..]) as usize;
+                    sp += 3;
+                    if sp + nl > se {
+                        break;
+                    }
+                    if nt == 0 {
+                        if let Ok(h) = std::str::from_utf8(&eb[sp..sp + nl]) {
+                            sni = h.to_ascii_lowercase();
+                        }
+                        break;
+                    }
+                    sp += nl;
+                }
+            }
+            0x0010 if eb.len() >= 2 => {
+                let list_len = be16(eb) as usize;
+                let mut ap = 2;
+                let ae = (2 + list_len).min(eb.len());
+                while ap < ae {
+                    let l = eb[ap] as usize;
+                    ap += 1;
+                    if ap + l > ae {
+                        break;
+                    }
+                    if let Ok(p) = std::str::from_utf8(&eb[ap..ap + l]) {
+                        client_alpn.push(p.to_string());
+                    }
+                    ap += l;
+                }
+            }
+            0x002b if eb.len() >= 3 => {
+                let vl = eb[0] as usize;
+                if 1 + vl <= eb.len() && vl % 2 == 0 {
+                    for v in eb[1..1 + vl].chunks_exact(2) {
+                        if be16(v) == 0x0304 {
+                            tls13 = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            0x0033 if eb.len() >= 2 => {
+                let kl = be16(eb) as usize;
+                let mut kp = 2;
+                let ke = (2 + kl).min(eb.len());
+                while kp + 4 <= ke {
+                    let grp = be16(&eb[kp..]);
+                    let len = be16(&eb[kp + 2..]) as usize;
+                    kp += 4;
+                    if kp + len > ke {
+                        break;
+                    }
+                    if grp == 0x001d && len == 32 {
+                        client_pub = Some(arr(&eb[kp..kp + 32]));
+                        break;
+                    }
+                    kp += len;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !tls13 {
+        return None;
+    }
+    Some(ParsedRealityCh {
+        client_random,
+        sealed_sid,
+        suite_id,
+        suite,
+        client_pub: client_pub?,
+        sni,
+        client_alpn,
+    })
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(tag);
+    if body.len() < 0x80 {
+        out.push(body.len() as u8);
+    } else if body.len() <= 0xff {
+        out.push(0x81);
+        out.push(body.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((body.len() >> 8) as u8);
+        out.push((body.len() & 0xff) as u8);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_reality_ed25519_cert(cn_host: &str, ed_pub: &[u8; 32], sig64: &[u8; 64]) -> Vec<u8> {
+    let ver = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+    let serial = der_tlv(0x02, &[0x01]);
+    let alg_ed = der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70]));
+    let host = if cn_host.is_empty() || cn_host.len() > 64 {
+        "www.example.com"
+    } else {
+        cn_host
+    };
+    let cn = der_tlv(
+        0x30,
+        &der_tlv(
+            0x31,
+            &der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                    der_tlv(0x0c, host.as_bytes()),
+                ]
+                .concat(),
+            ),
+        ),
+    );
+    let validity = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x17, b"240101000000Z"),
+            der_tlv(0x17, b"350101000000Z"),
+        ]
+        .concat(),
+    );
+    let mut pk_bits = Vec::with_capacity(33);
+    pk_bits.push(0x00);
+    pk_bits.extend_from_slice(ed_pub);
+    let spki = der_tlv(0x30, &[alg_ed.clone(), der_tlv(0x03, &pk_bits)].concat());
+    let tbs = der_tlv(
+        0x30,
+        &[ver, serial, alg_ed.clone(), cn.clone(), validity, cn, spki].concat(),
+    );
+    let mut sig_bits = Vec::with_capacity(65);
+    sig_bits.push(0x00);
+    sig_bits.extend_from_slice(sig64);
+    der_tlv(0x30, &[tbs, alg_ed, der_tlv(0x03, &sig_bits)].concat())
+}
+
+async fn fallback_to_dest(
+    client: TcpStream,
+    raw: BytesMut,
+    dest: &str,
+    dns: &DnsResolver,
+) -> Result<()> {
+    let target = TargetAddr::parse_host_port(dest)
+        .or_else(|_| TargetAddr::parse_host_port(&format!("{dest}:443")))?;
+    relay_tcp_fallback(
+        client,
+        &raw,
+        &target,
+        dns,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+async fn read_initial_record(
+    stream: &mut TcpStream,
+    raw: &mut BytesMut,
+    to: Duration,
+) -> Result<Option<usize>> {
+    let dl = tokio::time::Instant::now() + to;
+    let mut tmp = [0u8; 2048];
+    loop {
+        if raw.len() >= 5 {
+            if raw[0] != 0x16 || raw[1] != 0x03 {
+                return Ok(None);
+            }
+            let rl = be16(&raw[3..]) as usize;
+            if rl < 76 || rl > 16_384 {
+                return Ok(None);
+            }
+            if raw.len() >= 5 + rl {
+                return Ok(Some(rl));
+            }
+        } else if !raw.is_empty() && raw[0] != 0x16 {
+            return Ok(None);
+        }
+        let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Ok(None);
+        }
+        let n = match tokio::time::timeout(rem, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => return Ok(None),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(None),
+        };
+        raw.extend_from_slice(&tmp[..n]);
+        if raw.len() > 16_645 {
+            return Ok(None);
+        }
+    }
+}
+
+pub async fn accept_reality(
+    mut stream: TcpStream,
+    state: &RealityServerState,
+    dns: &DnsResolver,
+    to: Duration,
+) -> Result<RealityAcceptOutcome<BoxedStream>> {
+    let mut raw = BytesMut::with_capacity(RECORD_SLAB_CAP);
+    let Some(rl) = read_initial_record(&mut stream, &mut raw, to).await? else {
+        if !raw.is_empty() {
+            let _ = fallback_to_dest(stream, raw, &state.opts.dest, dns).await;
+        }
+        return Ok(RealityAcceptOutcome::FallbackHandled);
+    };
+
+    let ch_slice = &raw[5..5 + rl];
+    let parsed = parse_client_hello_for_reality(ch_slice);
+    let auth_key: Option<[u8; 32]> = parsed.as_ref().and_then(|p| {
+        if !state.opts.server_names.is_empty()
+            && !state.opts.server_names.iter().any(|s| s == &p.sni)
+        {
+            return None;
+        }
+        let shared = x25519_checked(state.opts.private_key, p.client_pub).ok()?;
+        let ak = derive_reality_auth_key(&shared, &p.client_random).ok()?;
+        let mut aad = ch_slice.to_vec();
+        aad[39..71].fill(0);
+        let mut sid_ct = p.sealed_sid;
+        let open_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &ak).ok()?);
+        let pt = open_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(arr(&p.client_random[20..])),
+                Aad::from(&aad),
+                &mut sid_ct,
+            )
+            .ok()?;
+        if pt.len() != 16 {
+            return None;
+        }
+        let ts = u32::from_be_bytes(arr(&pt[4..8])) as u64;
+        let now = unix_secs();
+        if ts.abs_diff(now) > state.opts.max_time_diff {
+            return None;
+        }
+        let sid: [u8; 8] = arr(&pt[8..16]);
+        if !state.opts.short_ids.contains(&sid) {
+            return None;
+        }
+        if !state.check_and_record_replay(p.sealed_sid, now) {
+            return None;
+        }
+        Some(ak)
+    });
+
+    let (Some(p), Some(ak)) = (parsed, auth_key) else {
+        let _ = fallback_to_dest(stream, raw, &state.opts.dest, dns).await;
+        return Ok(RealityAcceptOutcome::FallbackHandled);
+    };
+
+    let ch = raw[5..5 + rl].to_vec();
+    raw.advance(5 + rl);
+
+    let (rx, tx) = timed(
+        to,
+        complete_reality_server_handshake(&mut stream, &mut raw, &ch, &p, &ak, &state.opts.alpn),
+        "REALITY server handshake timeout",
+    )
+    .await?;
+
+    Ok(RealityAcceptOutcome::Authenticated(TlsRecordStream::new(
+        Box::new(stream),
+        RealityEngine {
+            post_hs: BytesMut::new(),
+            rx,
+            tx,
+        },
+        raw,
+    )))
+}
+
+async fn complete_reality_server_handshake(
+    stream: &mut TcpStream,
+    raw: &mut BytesMut,
+    ch: &[u8],
+    p: &ParsedRealityCh,
+    auth_key: &[u8; 32],
+    server_alpn: &[String],
+) -> Result<(Tls13Cipher, Tls13Cipher)> {
+    let s = p.suite;
+    let (mut srv_eph_priv, mut srv_rand) = ([0u8; 32], [0u8; 32]);
+    rand_bytes(&mut srv_eph_priv);
+    rand_bytes(&mut srv_rand);
+    let srv_eph_pub = x25519_basepoint(srv_eph_priv);
+
+    let mut sh_body = BytesMut::with_capacity(128);
+    sh_body.put_slice(&[0x03, 0x03]);
+    sh_body.put_slice(&srv_rand);
+    sh_body.put_u8(0x20);
+    sh_body.put_slice(&p.sealed_sid);
+    sh_body.put_u16(p.suite_id);
+    sh_body.put_u8(0x00);
+    let sh_exts_len: u16 = 6 + 40;
+    sh_body.put_u16(sh_exts_len);
+    sh_body.put_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+    sh_body.put_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    sh_body.put_slice(&srv_eph_pub);
+
+    let mut sh = BytesMut::with_capacity(4 + sh_body.len());
+    put_hs_msg(0x02, &sh_body, &mut sh);
+
+    let mut tr = digest::Context::new(s.dig);
+    tr.update(ch);
+    tr.update(&sh);
+    let th_sh = tr.clone().finish();
+    let ecdh = x25519_checked(srv_eph_priv, p.client_pub)?;
+    let (hs_sec, mut c_hs, mut s_hs) = derive_tls13_hs(s, &ecdh, th_sh.as_ref())?;
+
+    let mut plain_flight = BytesMut::with_capacity(512);
+    let mut push_flight = |typ: u8, body: &[u8], tr: &mut digest::Context| {
+        let start = plain_flight.len();
+        put_hs_msg(typ, body, &mut plain_flight);
+        tr.update(&plain_flight[start..]);
+    };
+
+    // EncryptedExtensions (optionally negotiating ALPN)
+    let chosen_alpn = (!server_alpn.is_empty())
+        .then(|| {
+            server_alpn
+                .iter()
+                .find(|a| p.client_alpn.iter().any(|c| c == *a))
+                .map(String::as_str)
+        })
+        .flatten();
+    let mut ee_body = BytesMut::with_capacity(32);
+    if let Some(proto) = chosen_alpn {
+        let pb = proto.as_bytes();
+        ee_body.put_u16((4 + 2 + 1 + pb.len()) as u16);
+        ee_body.put_u16(0x0010);
+        ee_body.put_u16((2 + 1 + pb.len()) as u16);
+        ee_body.put_u16((1 + pb.len()) as u16);
+        ee_body.put_u8(pb.len() as u8);
+        ee_body.put_slice(pb);
+    } else {
+        ee_body.put_u16(0);
+    }
+    push_flight(0x08, &ee_body, &mut tr);
+
+    // Ephemeral Ed25519 Certificate with HMAC-SHA512(auth_key, ed_pub) signature
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| anyhow!("Ed25519 keygen failed"))?;
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow!("Ed25519 PKCS8 parse failed"))?;
+    let ed_pub: [u8; 32] = arr(kp.public_key().as_ref());
+    let sig64: [u8; 64] =
+        arr(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA512, auth_key), &ed_pub).as_ref());
+    let cert_der = build_reality_ed25519_cert(&p.sni, &ed_pub, &sig64);
+    let entry_len = 3 + cert_der.len() + 2;
+    let mut cert_body = BytesMut::with_capacity(4 + entry_len);
+    cert_body.put_u8(0x00);
+    cert_body.put_slice(&[
+        (entry_len >> 16) as u8,
+        (entry_len >> 8) as u8,
+        (entry_len & 0xff) as u8,
+        (cert_der.len() >> 16) as u8,
+        (cert_der.len() >> 8) as u8,
+        (cert_der.len() & 0xff) as u8,
+    ]);
+    cert_body.put_slice(&cert_der);
+    cert_body.put_u16(0);
+    push_flight(0x0b, &cert_body, &mut tr);
+
+    // CertificateVerify (Ed25519 scheme 0x0807)
+    let th_cert = tr.clone().finish();
+    let cv_sig = kp.sign(&build_tls13_cert_verify_msg(th_cert.as_ref()));
+    let mut cv_body = BytesMut::with_capacity(4 + cv_sig.as_ref().len());
+    cv_body.put_u16(0x0807);
+    cv_body.put_u16(cv_sig.as_ref().len() as u16);
+    cv_body.put_slice(cv_sig.as_ref());
+    push_flight(0x0f, &cv_body, &mut tr);
+
+    // Server Finished
+    let th_cv = tr.clone().finish();
+    let s_fin_tag = tls13_finished_mac(s, &s_hs.prk, th_cv.as_ref())?;
+    push_flight(0x14, s_fin_tag.as_ref(), &mut tr);
+    let th_sfin = tr.finish();
+
+    let mut wire = BytesMut::with_capacity(16 + sh.len() + plain_flight.len() + 32);
+    wire.put_slice(&[0x16, 0x03, 0x03, (sh.len() >> 8) as u8, sh.len() as u8]);
+    wire.put_slice(&sh);
+    wire.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+    s_hs.seal(0x16, &plain_flight, &mut wire)?;
+    stream.write_all(&wire).await?;
+    stream.flush().await?;
+
+    // Read & verify Client Finished
+    let mut hs = BytesMut::with_capacity(128);
+    let c_fin = read_hs_msg(stream, raw, &mut hs, Some(&mut c_hs)).await?;
+    if c_fin[0] != 0x14 {
+        bail!("REALITY expected client Finished, got 0x{:02x}", c_fin[0]);
+    }
+    verify_tls13_finished(s, &c_hs.prk, th_sfin.as_ref(), &c_fin[4..])?;
+
+    derive_tls13_app(s, &hs_sec, th_sfin.as_ref())
 }

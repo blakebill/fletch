@@ -8,9 +8,11 @@ use {
         },
         klog_debug, klog_warn,
         log_store::LogLevel::Info,
-        tunnel::{ActiveConnection, Tunnel},
+        transport::tls::accept_tls,
+        tunnel::Tunnel,
     },
     anyhow::{anyhow, bail, Context, Result},
+    base64::{engine::general_purpose as b64, Engine},
     bytes::{BufMut, BytesMut},
     parking_lot::RwLock,
     socket2::{Domain as S2Dom, Protocol, Socket, Type},
@@ -22,10 +24,7 @@ use {
             IpAddr::{self, V4, V6},
             Ipv4Addr, Ipv6Addr, SocketAddr,
         },
-        sync::{
-            atomic::{AtomicBool, Ordering::*},
-            Arc,
-        },
+        sync::{atomic::AtomicBool, Arc},
         time::Duration,
     },
     tokio::{
@@ -38,7 +37,6 @@ use {
     tokio_util::sync::CancellationToken,
 };
 const HS_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_UDP_RELAYS: usize = 16;
 #[inline]
 fn canon_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -54,9 +52,56 @@ fn eq_ci(a: &str, b: &str) -> bool {
 fn transient_udp(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::ConnectionReset || matches!(e.raw_os_error(), Some(10040 | 10054))
 }
-#[inline]
-fn tcp_meta(p: &'static str, peer: SocketAddr, t: TargetAddr) -> Metadata {
-    Metadata::from_target(Tcp, p, Some(peer), t)
+#[derive(Clone)]
+pub struct MixedListenerOptions {
+    pub inbound_name: String,
+    pub inbound_port: u16,
+    pub special_proxy: Option<String>,
+    pub allow_http: bool,
+    pub allow_socks: bool,
+    pub allow_udp: bool,
+    pub users: Arc<Vec<(String, String)>>,
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+}
+impl Default for MixedListenerOptions {
+    fn default() -> Self {
+        Self {
+            inbound_name: String::new(),
+            inbound_port: 0,
+            special_proxy: None,
+            allow_http: true,
+            allow_socks: true,
+            allow_udp: true,
+            users: Arc::new(Vec::new()),
+            tls: None,
+        }
+    }
+}
+impl MixedListenerOptions {
+    fn verify_user(&self, user: &str, pass: &str) -> Option<String> {
+        if self.users.is_empty() {
+            return None;
+        }
+        self.users
+            .iter()
+            .find(|(u, p)| u == user && p == pass)
+            .map(|(u, _)| u.clone())
+    }
+    fn make_meta(
+        &self,
+        net: crate::common::Network,
+        proto: &'static str,
+        peer: SocketAddr,
+        user: Option<String>,
+        t: TargetAddr,
+    ) -> Metadata {
+        let mut m = Metadata::from_target(net, proto, Some(peer), t);
+        m.inbound_name = self.inbound_name.clone();
+        m.inbound_port = self.inbound_port;
+        m.inbound_user = user;
+        m.special_proxy = self.special_proxy.clone();
+        m
+    }
 }
 #[inline]
 fn s5_rep(c: u8) -> [u8; 10] {
@@ -119,6 +164,15 @@ pub async fn start_mixed_listener(
     tun: Arc<Tunnel>,
     sd: CancellationToken,
 ) -> Result<SocketAddr> {
+    start_mixed_listener_with_opts(bind, MixedListenerOptions::default(), tun, sd).await
+}
+
+pub async fn start_mixed_listener_with_opts(
+    bind: SocketAddr,
+    mut opts: MixedListenerOptions,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<SocketAddr> {
     let dom = if bind.is_ipv6() {
         S2Dom::IPV6
     } else {
@@ -138,6 +192,10 @@ pub async fn start_mixed_listener(
         .with_context(|| format!("listen {bind}"))?;
     let ln = TcpListener::from_std(sock.into()).with_context(|| format!("adopt {bind}"))?;
     let local = ln.local_addr()?;
+    if opts.inbound_port == 0 {
+        opts.inbound_port = local.port();
+    }
+    let opts = Arc::new(opts);
     crate::flog_event!(
         Info,
         "inbound",
@@ -153,9 +211,9 @@ pub async fn start_mixed_listener(
                 continue;
             };
             tune_tcp_stream(&s);
-            let (t, c) = (tun.clone(), sd.clone());
+            let (t, c, o) = (tun.clone(), sd.clone(), opts.clone());
             spawn(async move {
-                if let Err(e) = handle_client(s, peer, t, c).await {
+                if let Err(e) = handle_client(s, peer, o, t, c).await {
                     klog_debug!("mixed client {peer} closed: {e:#}");
                 }
             });
@@ -165,10 +223,31 @@ pub async fn start_mixed_listener(
 }
 
 async fn handle_client(
-    mut s: TcpStream,
+    s: TcpStream,
     peer: SocketAddr,
+    opts: Arc<MixedListenerOptions>,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
+) -> Result<()> {
+    let local_ip = s.local_addr()?.ip();
+    if let Some(tls_cfg) = opts.tls.clone() {
+        let Some(tls) = run_hs(&sd, accept_tls(s, tls_cfg, HS_TIMEOUT)).await? else {
+            return Ok(());
+        };
+        return handle_boxed_client(Box::new(tls), local_ip, peer, opts, tun, sd, None).await;
+    }
+    let (w, ab) = AbortOnDropTcpStream::pair(s);
+    handle_boxed_client(Box::new(w), local_ip, peer, opts, tun, sd, Some(ab)).await
+}
+
+async fn handle_boxed_client(
+    mut s: BoxedStream,
+    local_ip: IpAddr,
+    peer: SocketAddr,
+    opts: Arc<MixedListenerOptions>,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+    ab: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     let mut b = [0u8; 512];
     let Some(n) = run_hs(&sd, async { Ok(s.read(&mut b).await?) }).await? else {
@@ -176,17 +255,20 @@ async fn handle_client(
     };
     match (n, b[0]) {
         (0, _) => Ok(()),
-        (_, 0x05) => handle_socks5(s, &b[..n], peer, tun, sd).await,
-        (_, 0x04) => {
-            let (w, ab) = AbortOnDropTcpStream::pair(s);
-            let cli: BoxedStream = if n > 1 {
-                Box::new(PrefixedStream::new(b[1..n].to_vec(), w))
-            } else {
-                Box::new(w)
-            };
-            handle_socks4(cli, peer, tun, sd, ab).await
+        (_, 0x05) if opts.allow_socks => {
+            handle_socks5(s, &b[..n], local_ip, peer, opts, tun, sd, ab).await
         }
-        _ => handle_http(s, &b[..n], peer, tun, sd).await,
+        (_, 0x04) if opts.allow_socks && opts.users.is_empty() => {
+            let cli: BoxedStream = if n > 1 {
+                Box::new(PrefixedStream::new(b[1..n].to_vec(), s))
+            } else {
+                s
+            };
+            handle_socks4(cli, peer, opts, tun, sd, ab).await
+        }
+        (_, 0x04) | (_, 0x05) => bail!("SOCKS disabled or requires auth on listener"),
+        _ if opts.allow_http => handle_http(s, &b[..n], peer, opts, tun, sd, ab).await,
+        _ => bail!("HTTP disabled on listener"),
     }
 }
 
@@ -206,9 +288,10 @@ async fn read_cstr(s: &mut BoxedStream, max: usize) -> Result<Vec<u8>> {
 async fn handle_socks4(
     mut s: BoxedStream,
     peer: SocketAddr,
+    opts: Arc<MixedListenerOptions>,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
-    ab: Arc<AtomicBool>,
+    ab: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     let Some(tgt) = run_hs(&sd, async {
         let (cmd, port, mut ip) = (s.read_u8().await?, s.read_u16().await?, [0u8; 4]);
@@ -234,11 +317,15 @@ async fn handle_socks4(
     else {
         return Ok(());
     };
-    tun.handle_tcp_stream_with_abort(s, tcp_meta("Socks4", peer, tgt), Some(&ab))
-        .await
+    tun.handle_tcp_stream_with_abort(
+        s,
+        opts.make_meta(Tcp, "Socks4", peer, None, tgt),
+        ab.as_deref(),
+    )
+    .await
 }
 
-async fn read_need(s: &mut TcpStream, b: &mut [u8], len: &mut usize, need: usize) -> Result<()> {
+async fn read_need(s: &mut BoxedStream, b: &mut [u8], len: &mut usize, need: usize) -> Result<()> {
     while *len < need {
         let n = s.read(&mut b[*len..]).await?;
         if n == 0 {
@@ -248,33 +335,75 @@ async fn read_need(s: &mut TcpStream, b: &mut [u8], len: &mut usize, need: usize
     }
     Ok(())
 }
-async fn s5_fail(s: &mut TcpStream, rep: &[u8], m: &str) -> anyhow::Error {
+async fn s5_fail(s: &mut BoxedStream, rep: &[u8], m: &str) -> anyhow::Error {
     let _ = s.write_all(rep).await;
+    let _ = s.flush().await;
     anyhow!("{m}")
 }
+#[allow(clippy::too_many_arguments)]
 async fn handle_socks5(
-    mut s: TcpStream,
+    mut s: BoxedStream,
     init: &[u8],
+    local_ip: IpAddr,
     peer: SocketAddr,
+    opts: Arc<MixedListenerOptions>,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
+    ab: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
-    let (mut b, mut len) = ([0u8; 512], init.len());
+    let (mut b, mut len) = ([0u8; 600], init.len());
     b[..len].copy_from_slice(init);
-    let Some((cmd, tgt, rlen, udp)) = run_hs(&sd, async {
+    let Some((cmd, tgt, rlen, udp, user)) = run_hs(&sd, async {
         read_need(&mut s, &mut b, &mut len, 2).await?;
         let glen = 2 + b[1] as usize;
         read_need(&mut s, &mut b, &mut len, glen).await?;
-        if b[1] == 0 || !b[2..glen].contains(&0) {
-            return Err(s5_fail(&mut s, &[5, 0xFF], "SOCKS5 no No-Auth").await);
-        }
-        s.write_all(&[5, 0]).await?;
+        let need_auth = !opts.users.is_empty();
+        let chosen = if need_auth {
+            if b[1] == 0 || !b[2..glen].contains(&2) {
+                return Err(s5_fail(&mut s, &[5, 0xFF], "SOCKS5 requires user/pass auth").await);
+            }
+            2u8
+        } else {
+            if b[1] == 0 || !b[2..glen].contains(&0) {
+                return Err(s5_fail(&mut s, &[5, 0xFF], "SOCKS5 no No-Auth").await);
+            }
+            0u8
+        };
+        s.write_all(&[5, chosen]).await?;
+        s.flush().await?;
         if len > glen {
             b.copy_within(glen..len, 0);
             len -= glen;
         } else {
             len = 0;
         }
+        let user = if chosen == 2 {
+            read_need(&mut s, &mut b, &mut len, 2).await?;
+            if b[0] != 1 {
+                return Err(s5_fail(&mut s, &[1, 1], "bad SOCKS5 auth ver").await);
+            }
+            let ulen = b[1] as usize;
+            read_need(&mut s, &mut b, &mut len, 2 + ulen + 1).await?;
+            let plen = b[2 + ulen] as usize;
+            let alen = 3 + ulen + plen;
+            read_need(&mut s, &mut b, &mut len, alen).await?;
+            let uname = std::str::from_utf8(&b[2..2 + ulen]).unwrap_or("");
+            let upass = std::str::from_utf8(&b[3 + ulen..alen]).unwrap_or("");
+            let Some(authed) = opts.verify_user(uname, upass) else {
+                return Err(s5_fail(&mut s, &[1, 1], "SOCKS5 auth failed").await);
+            };
+            s.write_all(&[1, 0]).await?;
+            s.flush().await?;
+            if len > alen {
+                b.copy_within(alen..len, 0);
+                len -= alen;
+            } else {
+                len = 0;
+            }
+            Some(authed)
+        } else {
+            None
+        };
         read_need(&mut s, &mut b, &mut len, 4).await?;
         if b[0] != 5 {
             bail!("bad SOCKS5 ver");
@@ -294,10 +423,12 @@ async fn handle_socks5(
             1 if tgt.port() == 0 => Err(s5_fail(&mut s, &s5_rep(1), "SOCKS5 port 0").await),
             1 => {
                 s.write_all(&s5_rep(0)).await?;
-                Ok((1, tgt, rlen, None))
+                s.flush().await?;
+                Ok((1, tgt, rlen, None, user))
             }
+            3 if !opts.allow_udp => Err(s5_fail(&mut s, &s5_rep(7), "SOCKS5 UDP disabled").await),
             3 => {
-                let udp = Arc::new(UdpSocket::bind((s.local_addr()?.ip(), 0)).await?);
+                let udp = Arc::new(UdpSocket::bind((local_ip, 0)).await?);
                 #[cfg(windows)]
                 {
                     use std::os::windows::io::AsRawSocket;
@@ -307,7 +438,8 @@ async fn handle_socks5(
                 r.put_slice(&[5, 0, 0]);
                 Ip(udp.local_addr()?).write_socks5(&mut r)?;
                 s.write_all(&r).await?;
-                Ok((3, tgt, rlen, Some(udp)))
+                s.flush().await?;
+                Ok((3, tgt, rlen, Some(udp), user))
             }
             x => Err(s5_fail(&mut s, &s5_rep(7), &format!("cmd 0x{x:02x}")).await),
         }
@@ -317,15 +449,19 @@ async fn handle_socks5(
         return Ok(());
     };
     if cmd == 1 {
-        let left = if len > rlen {
-            b[rlen..len].to_vec()
+        let cli: BoxedStream = if len > rlen {
+            Box::new(PrefixedStream::new(b[rlen..len].to_vec(), s))
         } else {
-            Vec::new()
+            s
         };
-        tun.handle_inbound_tcp_socket(s, left, tcp_meta("Socks5", peer, tgt))
-            .await
+        tun.handle_tcp_stream_with_abort(
+            cli,
+            opts.make_meta(Tcp, "Socks5", peer, user, tgt),
+            ab.as_deref(),
+        )
+        .await
     } else {
-        handle_socks5_udp(s, udp.unwrap(), peer, tun, sd).await
+        handle_socks5_udp(s, udp.unwrap(), peer, opts, user, tun, sd).await
     }
 }
 
@@ -369,42 +505,16 @@ impl FakeRev {
     }
 }
 
-type RelaySlot = (
-    Arc<dyn crate::proxy::PacketRelay>,
-    Arc<ActiveConnection>,
-    Arc<AtomicBool>,
-);
 struct UdpAssoc {
     tcp: SocketAddr,
     udp: Arc<UdpSocket>,
-    tun: Arc<Tunnel>,
+    opts: Arc<MixedListenerOptions>,
+    user: Option<String>,
     fake: Arc<RwLock<FakeRev>>,
     sweep: Arc<Notify>,
-    cancel: CancellationToken,
-    relays: HashMap<String, RelaySlot>,
-    r2c: Vec<tokio::task::JoinHandle<()>>,
+    pool: super::UdpRelayPool,
 }
 impl UdpAssoc {
-    fn sweep_dead(&mut self) {
-        let conns = &self.tun.connections;
-        self.relays.retain(|_, (_, act, dead)| {
-            let ok = !dead.load(Acquire) && !act.stats.cancel.is_cancelled();
-            if !ok {
-                conns.unregister(act.id);
-            }
-            ok
-        });
-        self.r2c.retain(|t| !t.is_finished());
-    }
-    fn teardown(&mut self) {
-        self.cancel.cancel();
-        for t in self.r2c.drain(..) {
-            t.abort();
-        }
-        for (_, (_, a, _)) in self.relays.drain() {
-            self.tun.connections.unregister(a.id);
-        }
-    }
     async fn dispatch(
         &mut self,
         cli: SocketAddr,
@@ -412,18 +522,19 @@ impl UdpAssoc {
         data: &[u8],
         first: bool,
     ) -> Result<()> {
-        let mut meta = Metadata::from_target(
+        let mut meta = self.opts.make_meta(
             Udp,
             "Socks5",
-            Some(SocketAddr::new(self.tcp.ip(), cli.port())),
+            SocketAddr::new(self.tcp.ip(), cli.port()),
+            self.user.clone(),
             raw.clone(),
         );
-        if let Err(e) = self.tun.prepare_udp_meta(&mut meta, Some(data)) {
+        if let Err(e) = self.pool.tun.prepare_udp_meta(&mut meta, Some(data)) {
             return e_if(first, e);
         }
-        let (ob, rt, rp) = self.tun.resolve_route(&mut meta).await;
-        let name = ob.name().to_string();
-        if eq_ci(&name, "REJECT") || eq_ci(&name, "REJECT-DROP") {
+        let (ob, rt, rp) = self.pool.tun.resolve_route(&mut meta).await;
+        let name = ob.name();
+        if eq_ci(name, "REJECT") || eq_ci(name, "REJECT-DROP") {
             return e_if(first, anyhow!("UDP rejected by {name}"));
         }
         let f_orig = meta
@@ -436,73 +547,49 @@ impl UdpAssoc {
         if let Some(fip) = f_orig {
             self.fake.write().record(&meta, fip);
         }
-        self.sweep_dead();
-        let (relay, act) = if let Some((r, a, _)) = self.relays.get(&name) {
-            (r.clone(), a.clone())
-        } else {
-            if self.relays.len() >= MAX_UDP_RELAYS {
-                return Ok(());
-            }
-            let d = match ob.dial_udp(&meta).await {
-                Ok(d) => d,
-                Err(e) => return e_if(first, e),
-            };
-            let act = self.tun.connections.register(&meta, rt, rp, d.chain);
-            let (relay, dead) = (d.conn, Arc::new(AtomicBool::new(false)));
-            self.relays
-                .insert(name.clone(), (relay.clone(), act.clone(), dead.clone()));
-            let (us, rr, ar, tun, fk, ac, sn) = (
-                self.udp.clone(),
-                relay.clone(),
-                act.clone(),
-                self.tun.clone(),
-                self.fake.clone(),
-                self.cancel.clone(),
-                self.sweep.clone(),
-            );
-            self.r2c.push(spawn(async move {
-                let mut rb = vec![0u8; 65535];
-                loop {
-                    let r = tokio::select! { _ = ac.cancelled() => break,
-                    _ = ar.stats.cancel.cancelled() => break, r = rr.recv_from(&mut rb) => r };
-                    let Ok((n, st)) = r else { break };
-                    let mut p = BytesMut::with_capacity(32 + n);
-                    p.put_slice(&[0, 0, 0]);
-                    if fk.read().rewrite(st).write_socks5(&mut p).is_err() {
-                        continue;
-                    }
-                    p.put_slice(&rb[..n]);
-                    if us.send_to(&p, cli).await.is_err() {
-                        break;
-                    }
-                    ar.stats.download.fetch_add(n as u64, Relaxed);
-                    tun.connections.traffic.add_download(n as u64);
-                }
-                dead.store(true, Release);
-                sn.notify_one();
-            }));
-            (relay, act)
-        };
-        match relay.send_to(data, &meta.target_addr()).await {
-            Ok(n) => {
-                act.stats.upload.fetch_add(n as u64, Relaxed);
-                self.tun.connections.traffic.add_upload(n as u64);
-                if let Some(fip) = f_orig.filter(|_| !meta.dst_host.is_empty()) {
-                    let ips = self.tun.dns.lookup_cached_ips_any(&meta.dst_host);
-                    if !ips.is_empty() {
-                        let mut m = self.fake.write();
-                        for r in ips {
-                            m.ip.insert(canon_ip(r), fip);
+        let (us, fk) = (self.udp.clone(), self.fake.clone());
+        let dialed = match self
+            .pool
+            .get_or_dial(
+                ob,
+                rt,
+                rp,
+                &meta,
+                Some(self.sweep.clone()),
+                move |st, payload| {
+                    let (us, fk) = (us.clone(), fk.clone());
+                    async move {
+                        let mut p = BytesMut::with_capacity(32 + payload.len());
+                        p.put_slice(&[0, 0, 0]);
+                        if fk.read().rewrite(st).write_socks5(&mut p).is_err() {
+                            return true;
                         }
+                        p.put_slice(&payload);
+                        us.send_to(&p, cli).await.is_ok()
+                    }
+                },
+            )
+            .await
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(()),
+            Err(e) => return e_if(first, e),
+        };
+        let (ob_name, relay, act) = dialed;
+        if self
+            .pool
+            .send_payload(&ob_name, &relay, &act, &meta.target_addr(), data)
+            .await
+            .is_ok()
+        {
+            if let Some(fip) = f_orig.filter(|_| !meta.dst_host.is_empty()) {
+                let ips = self.pool.tun.dns.lookup_cached_ips_any(&meta.dst_host);
+                if !ips.is_empty() {
+                    let mut m = self.fake.write();
+                    for r in ips {
+                        m.ip.insert(canon_ip(r), fip);
                     }
                 }
-            }
-            Err(_) => {
-                if let Some((_, a, d)) = self.relays.remove(&name) {
-                    d.store(true, Release);
-                    a.stats.cancel.cancel();
-                }
-                self.tun.connections.unregister(act.id);
             }
         }
         Ok(())
@@ -510,9 +597,11 @@ impl UdpAssoc {
 }
 
 async fn handle_socks5_udp(
-    mut ctrl: TcpStream,
+    mut ctrl: BoxedStream,
     udp: Arc<UdpSocket>,
     tcp: SocketAddr,
+    opts: Arc<MixedListenerOptions>,
+    user: Option<String>,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
 ) -> Result<()> {
@@ -521,16 +610,15 @@ async fn handle_socks5_udp(
     let mut st = UdpAssoc {
         tcp,
         udp: udp.clone(),
-        tun,
+        opts,
+        user,
         fake: Arc::new(RwLock::new(FakeRev::default())),
         sweep: Arc::new(Notify::new()),
-        cancel: CancellationToken::new(),
-        relays: HashMap::new(),
-        r2c: Vec::new(),
+        pool: super::UdpRelayPool::new(tun, CancellationToken::new()),
     };
     loop {
         tokio::select! {
-        _ = sd.cancelled() => break, _ = st.sweep.notified() => st.sweep_dead(),
+        _ = sd.cancelled() => break, _ = st.sweep.notified() => st.pool.sweep_dead(),
         c = ctrl.read(&mut cb) => if matches!(c, Ok(0) | Err(_)) { break; },
         r = udp.recv_from(&mut buf) => match r {
             Ok((n, src)) if n >= 4 && buf[2] == 0
@@ -543,16 +631,52 @@ async fn handle_socks5_udp(
             Ok(_) => {} Err(e) if transient_udp(&e) => {}
             Err(e) => { if peer_lock.is_none() { ret = Err(e.into()); } break; } } }
     }
-    st.teardown();
+    st.pool.teardown();
     ret
 }
 
+fn check_http_proxy_auth(opts: &MixedListenerOptions, hdrs: &[&str]) -> Result<Option<String>> {
+    if opts.users.is_empty() {
+        return Ok(None);
+    }
+    let raw = hdrs
+        .iter()
+        .copied()
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| {
+            l.split_once(':')
+                .filter(|(k, _)| eq_ci(k.trim(), "proxy-authorization"))
+                .map(|(_, v)| v.trim())
+        });
+    let Some(val) = raw else {
+        bail!("missing Proxy-Authorization");
+    };
+    let Some((scheme, tok)) = val.split_once(' ') else {
+        bail!("malformed Proxy-Authorization");
+    };
+    if !eq_ci(scheme.trim(), "basic") {
+        bail!("unsupported Proxy-Authorization scheme");
+    }
+    let decoded = b64::STANDARD
+        .decode(tok.trim())
+        .map_err(|_| anyhow!("invalid base64 Proxy-Authorization"))?;
+    let creds = std::str::from_utf8(&decoded).map_err(|_| anyhow!("non-utf8 credentials"))?;
+    let (u, p) = creds
+        .split_once(':')
+        .ok_or_else(|| anyhow!("missing colon in credentials"))?;
+    opts.verify_user(u, p)
+        .map(Some)
+        .ok_or_else(|| anyhow!("HTTP proxy auth rejected"))
+}
+
 async fn handle_http(
-    mut s: TcpStream,
+    mut s: BoxedStream,
     init: &[u8],
     peer: SocketAddr,
+    opts: Arc<MixedListenerOptions>,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
+    ab: Option<Arc<AtomicBool>>,
 ) -> Result<()> {
     let Some((raw, end)) = run_hs(&sd, async {
         let (mut b, mut tmp, mut scan) = (init.to_vec(), [0u8; 1024], 0usize);
@@ -587,6 +711,19 @@ async fn handle_http(
     if !ver.starts_with("HTTP/") {
         bail!("bad HTTP ver '{ver}'");
     }
+    let hdrs = &lines[1..];
+    let user = match check_http_proxy_auth(&opts, hdrs) {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Fletch\"\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = s.shutdown().await;
+            return Err(e);
+        }
+    };
     if eq_ci(m, "CONNECT") {
         let tgt = hp(uri)?;
         if tgt.port() == 0 {
@@ -601,11 +738,19 @@ async fn handle_http(
         else {
             return Ok(());
         };
+        let cli: BoxedStream = if left.is_empty() {
+            s
+        } else {
+            Box::new(PrefixedStream::new(left, s))
+        };
         return tun
-            .handle_inbound_tcp_socket(s, left, tcp_meta("HTTP", peer, tgt))
+            .handle_tcp_stream_with_abort(
+                cli,
+                opts.make_meta(Tcp, "HTTP", peer, user, tgt),
+                ab.as_deref(),
+            )
             .await;
     }
-    let hdrs = &lines[1..];
     let is_abs = !uri.starts_with('/')
         && uri.split_once("://").is_some_and(|(sc, _)| {
             !sc.is_empty()
@@ -711,6 +856,11 @@ async fn handle_http(
     }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     out.extend_from_slice(&left);
-    tun.handle_inbound_tcp_socket(s, out, tcp_meta("HTTP", peer, tgt))
-        .await
+    let cli: BoxedStream = Box::new(PrefixedStream::new(out, s));
+    tun.handle_tcp_stream_with_abort(
+        cli,
+        opts.make_meta(Tcp, "HTTP", peer, user, tgt),
+        ab.as_deref(),
+    )
+    .await
 }

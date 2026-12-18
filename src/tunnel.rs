@@ -307,6 +307,11 @@ fn normalize_stack_name(raw: &str) -> String {
 }
 fn collect_local_ports(cfg: &RawConfig) -> HashSet<u16> {
     let mut ps: HashSet<u16> = Tunnel::listen_ports_from_config(cfg).into_iter().collect();
+    for l in &cfg.listeners {
+        if l.port > 0 {
+            ps.insert(l.port);
+        }
+    }
     if let Some(p) = cfg
         .external_controller
         .trim()
@@ -762,6 +767,20 @@ impl Tunnel {
         map
     }
     pub async fn resolve_route(&self, meta: &mut Metadata) -> (Handler, String, String) {
+        if let Some(sp) = meta
+            .special_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (
+                self.get_proxy(sp)
+                    .or_else(|| self.get_proxy("DIRECT"))
+                    .expect("DIRECT present"),
+                "LISTENER".into(),
+                meta.inbound_name.clone(),
+            );
+        }
         let (target, rt, rp) = match self.get_mode() {
             TunnelMode::Direct => ("DIRECT".into(), "DIRECT".into(), String::new()),
             TunnelMode::Global => ("GLOBAL".into(), "GLOBAL".into(), String::new()),

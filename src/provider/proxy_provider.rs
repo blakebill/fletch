@@ -451,6 +451,15 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
             c.tls = Some(true);
             c
         }
+        "halo" => {
+            let mut c = base_proxy(&url, "halo", "halo", 443)?;
+            c.password = Some(userinfo(&url));
+            c.tls = Some(true);
+            c.flow = ne("flow");
+            c.obfs = ne("obfs");
+            c.obfs_password = ne("obfs-password");
+            c
+        }
         "hysteria2" | "hy2" => {
             let mut c = base_proxy(&url, "hy2", "hysteria2", 443)?;
             c.password = Some(userinfo(&url));
@@ -476,20 +485,35 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
         }
         other => bail!("unsupported share link scheme: {other}"),
     };
-    let net = q2("type", "net")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "tcp".into());
-    let grpc = q2("servicename", "service-name")
-        .or_else(|| q.get("path"))
-        .map(String::as_str);
-    set_transport(
-        &mut cfg,
-        &net,
-        q.get("host").map(String::as_str),
-        q.get("path").map(String::as_str),
-        grpc,
-        q2("headertype", "header-type").map(String::as_str),
-    );
+    if cfg.proto == "halo" {
+        if let Some(raw_net) = q2("type", "net") {
+            let nl = raw_net.trim().to_ascii_lowercase();
+            if !nl.is_empty() {
+                cfg.network = Some(nl);
+            }
+        }
+        if let Some(p) = q.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cfg.h2_opts = Some(H2Opts {
+                path: p.to_string(),
+                host: q.get("host").map(|h| csv(h)).unwrap_or_default(),
+            });
+        }
+    } else {
+        let net = q2("type", "net")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "tcp".into());
+        let grpc = q2("servicename", "service-name")
+            .or_else(|| q.get("path"))
+            .map(String::as_str);
+        set_transport(
+            &mut cfg,
+            &net,
+            q.get("host").map(String::as_str),
+            q.get("path").map(String::as_str),
+            grpc,
+            q2("headertype", "header-type").map(String::as_str),
+        );
+    }
     if let Some(s) = q2("sni", "peer") {
         cfg.sni = Some(s.clone());
     }

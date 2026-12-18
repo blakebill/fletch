@@ -48,6 +48,15 @@ pub enum GeodataCommand {
     },
     Help,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeygenCommand {
+    Halo,
+    Reality,
+    Uuid,
+    Ss2022_128,
+    Ss2022_256,
+    Help,
+}
 #[derive(Debug, Clone, Default)]
 pub struct CliArgs {
     pub show_help: bool,
@@ -61,6 +70,7 @@ pub struct CliArgs {
     pub log_format: LogFormat,
     pub graceful_stdin: bool,
     pub geodata_cmd: Option<GeodataCommand>,
+    pub keygen_cmd: Option<KeygenCommand>,
 }
 
 fn next_val<I: Iterator<Item = S>, S: AsRef<str>>(it: &mut I, arg: &str) -> Result<String, String> {
@@ -86,6 +96,14 @@ impl CliArgs {
         {
             it.next();
             args.geodata_cmd = Some(parse_geodata(it)?);
+            return Ok(args);
+        }
+        if it
+            .peek()
+            .is_some_and(|f| f.as_ref().eq_ignore_ascii_case("keygen"))
+        {
+            it.next();
+            args.keygen_cmd = Some(parse_keygen(it)?);
             return Ok(args);
         }
         while let Some(raw) = it.next() {
@@ -119,18 +137,20 @@ impl CliArgs {
     }
     pub fn help_text() -> &'static str {
         concat!(
-        "Usage: fletch [OPTIONS] [CONFIG_FILE]\n",
-        "       fletch geodata <compile|build-raw|inspect|unpack|verify-asn> [OPTIONS]\n\nOptions:\n",
-        "  -h, --help                 Show this help message\n",
-        "  -v, -V, --version          Show version banner\n",
-        "  -t, --test, --check        Validate configuration and exit\n",
-        "  -c, -f, --config <FILE>    Path to YAML configuration file\n",
-        "  -d, --workdir <DIR>        Working directory (geodata, cache, wintun.dll)\n",
-        "  --controller <ADDR>        Override external-controller listen address\n",
-        "  --ui <DIR>                 Override external-ui directory\n",
-        "  --secret <TOKEN>           Override external-controller secret\n",
-        "  --log-format <text|json>   Log output format\n",
-        "  --graceful-stdin           Watch stdin for QUIT/STOP/EXIT shutdown commands\n")
+            "Usage: fletch [OPTIONS] [CONFIG_FILE]\n",
+            "       fletch geodata <compile|build-raw|inspect|unpack|verify-asn> [OPTIONS]\n",
+            "       fletch keygen <halo|reality|uuid|ss2022-128|ss2022-256>\n\nOptions:\n",
+            "  -h, --help                 Show this help message\n",
+            "  -v, -V, --version          Show version banner\n",
+            "  -t, --test, --check        Validate configuration and exit\n",
+            "  -c, -f, --config <FILE>    Path to YAML configuration file\n",
+            "  -d, --workdir <DIR>        Working directory (geodata, cache, wintun.dll)\n",
+            "  --controller <ADDR>        Override external-controller listen address\n",
+            "  --ui <DIR>                 Override external-ui directory\n",
+            "  --secret <TOKEN>           Override external-controller secret\n",
+            "  --log-format <text|json>   Log output format\n",
+            "  --graceful-stdin           Watch stdin for QUIT/STOP/EXIT shutdown commands\n"
+        )
     }
     pub fn version_banner() -> String {
         let arch = match std::env::consts::ARCH {
@@ -206,4 +226,78 @@ fn parse_geodata<I: Iterator<Item = S>, S: AsRef<str>>(
                 apnic_file, geoip_dir, asn_ipv4_csv, asn_ipv6_csv, output }) }
         o => Err(format!(
             "unknown geodata subcommand '{o}' (expected compile, build-raw, inspect, unpack, or verify-asn)")) }
+}
+
+fn parse_keygen<I: Iterator<Item = S>, S: AsRef<str>>(mut it: I) -> Result<KeygenCommand, String> {
+    let Some(sub) = it.next() else {
+        return Ok(KeygenCommand::Help);
+    };
+    let cmd = match sub.as_ref().to_ascii_lowercase().as_str() {
+        "-h" | "--help" | "help" => KeygenCommand::Help,
+        "halo" => KeygenCommand::Halo,
+        "reality" | "x25519" => KeygenCommand::Reality,
+        "uuid" => KeygenCommand::Uuid,
+        "ss2022-128" | "ss2022-16" => KeygenCommand::Ss2022_128,
+        "ss2022-256" | "ss2022-32" | "ss2022" => KeygenCommand::Ss2022_256,
+        o => {
+            return Err(format!(
+            "unknown keygen subcommand '{o}' (expected halo, reality, uuid, ss2022-128, or ss2022-256)"
+        ))
+        }
+    };
+    if let Some(extra) = it.next() {
+        return Err(format!(
+            "unexpected argument for keygen: {}",
+            extra.as_ref()
+        ));
+    }
+    Ok(cmd)
+}
+
+pub fn generate_keygen_output(cmd: KeygenCommand) -> String {
+    use base64::{engine::general_purpose as b64, Engine};
+    use rand::RngCore;
+    let mut rng = rand::thread_rng();
+    match cmd {
+        KeygenCommand::Help => concat!(
+            "Fletch Keygen CLI:\n",
+            "  fletch keygen halo         Generate a 32-byte URL-safe Base64 master key for HALO\n",
+            "  fletch keygen reality      Generate X25519 PrivateKey, PublicKey, and ShortId\n",
+            "  fletch keygen uuid         Generate a random UUID v4\n",
+            "  fletch keygen ss2022-128   Generate a 16-byte Base64 PSK for 2022-blake3-aes-128-gcm\n",
+            "  fletch keygen ss2022-256   Generate a 32-byte Base64 PSK for 2022-blake3-aes-256-gcm / chacha20\n"
+        )
+        .into(),
+        KeygenCommand::Halo => {
+            let mut k = [0u8; 32];
+            rng.fill_bytes(&mut k);
+            format!("{}\n", b64::URL_SAFE_NO_PAD.encode(k))
+        }
+        KeygenCommand::Reality => {
+            let mut priv_k = [0u8; 32];
+            rng.fill_bytes(&mut priv_k);
+            priv_k[0] &= 248;
+            priv_k[31] = (priv_k[31] & 127) | 64;
+            let pub_k = crate::transport::reality::x25519_basepoint(priv_k);
+            let mut sid = [0u8; 8];
+            rng.fill_bytes(&mut sid);
+            format!(
+                "PrivateKey: {}\nPublicKey: {}\nShortId: {}\n",
+                b64::URL_SAFE_NO_PAD.encode(priv_k),
+                b64::URL_SAFE_NO_PAD.encode(pub_k),
+                hex::encode(sid)
+            )
+        }
+        KeygenCommand::Uuid => format!("{}\n", uuid::Uuid::new_v4()),
+        KeygenCommand::Ss2022_128 => {
+            let mut k = [0u8; 16];
+            rng.fill_bytes(&mut k);
+            format!("{}\n", b64::STANDARD.encode(k))
+        }
+        KeygenCommand::Ss2022_256 => {
+            let mut k = [0u8; 32];
+            rng.fill_bytes(&mut k);
+            format!("{}\n", b64::STANDARD.encode(k))
+        }
+    }
 }

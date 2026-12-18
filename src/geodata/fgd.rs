@@ -307,9 +307,74 @@ mod win_mmap {
         }
     }
 }
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod unix_mmap {
+    use anyhow::{anyhow, bail, Result};
+    use std::{ffi::c_void as Cv, fs::File, os::fd::AsRawFd, path::Path, ptr, slice};
+    const PROT_READ: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+    extern "C" {
+        fn mmap(addr: *mut Cv, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut Cv;
+        fn munmap(addr: *mut Cv, len: usize) -> i32;
+    }
+    pub struct UnixMmap {
+        _file: File,
+        ptr: *const u8,
+        len: usize,
+    }
+    unsafe impl Send for UnixMmap {}
+    unsafe impl Sync for UnixMmap {}
+    impl UnixMmap {
+        pub fn open(path: &Path) -> Result<Self> {
+            let file = File::open(path)?;
+            let len =
+                usize::try_from(file.metadata()?.len()).map_err(|_| anyhow!("file too large"))?;
+            if len == 0 {
+                bail!("cannot mmap empty file {}", path.display());
+            }
+            let p = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if p.is_null() || (p as isize) == -1 {
+                bail!(
+                    "mmap {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(Self {
+                _file: file,
+                ptr: p as *const u8,
+                len,
+            })
+        }
+        #[inline]
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+    impl Drop for UnixMmap {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.ptr.is_null() {
+                    let _ = munmap(self.ptr as *mut Cv, self.len);
+                }
+            }
+        }
+    }
+}
 pub enum MmapBuf {
     #[cfg(windows)]
     Mmap(win_mmap::WinMmap),
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    Mmap(unix_mmap::UnixMmap),
     Owned(Arc<[u8]>),
 }
 impl MmapBuf {
@@ -318,7 +383,11 @@ impl MmapBuf {
         {
             Ok(Self::Mmap(win_mmap::WinMmap::open(path)?))
         }
-        #[cfg(not(windows))]
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            Ok(Self::Mmap(unix_mmap::UnixMmap::open(path)?))
+        }
+        #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
         {
             Ok(Self::Owned(Arc::from(std::fs::read(path)?)))
         }
@@ -329,17 +398,17 @@ impl MmapBuf {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
             Self::Mmap(m) => m.as_slice(),
             Self::Owned(v) => v.as_ref(),
         }
     }
     pub fn is_mmap(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
         {
             matches!(self, Self::Mmap(_))
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
         {
             false
         }

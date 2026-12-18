@@ -15,8 +15,10 @@ use fletch::dns::DnsResolver;
 use fletch::geodata::fgd::{assemble_fgd_v2_bytes, encode_geoip_payload, FgdGeoIpInput};
 use fletch::geodata::GeoDatabase;
 use fletch::inbound::tun::stack::{build_udp_ip_packet, parse_ip_packet, run_tun_stack};
+#[cfg(windows)]
+use fletch::inbound::tun::wintun_ffi::EMBEDDED_WINTUN_AMD64_DLL;
 use fletch::inbound::tun::wintun_ffi::{
-    compute_deterministic_wintun_guid, ensure_extracted_wintun_dll, EMBEDDED_WINTUN_AMD64_DLL,
+    compute_deterministic_wintun_guid, ensure_extracted_wintun_dll,
 };
 use fletch::init_crypto_provider;
 use fletch::tunnel::Tunnel;
@@ -58,14 +60,21 @@ fn wintun_deterministic_guid_and_embedded_dll_extraction_match_dart_contract() {
     );
 
     let tmp = tempfile::tempdir().unwrap();
-    let dll_path = ensure_extracted_wintun_dll(tmp.path()).unwrap();
-    let extracted = std::fs::read(&dll_path).unwrap();
-    assert_eq!(extracted.len(), EMBEDDED_WINTUN_AMD64_DLL.len());
-    assert!(extracted.len() > 300_000);
-    assert_eq!(
-        Sha256::digest(&extracted),
-        Sha256::digest(EMBEDDED_WINTUN_AMD64_DLL)
-    );
+    #[cfg(windows)]
+    {
+        let dll_path = ensure_extracted_wintun_dll(tmp.path()).unwrap();
+        let extracted = std::fs::read(&dll_path).unwrap();
+        assert_eq!(extracted.len(), EMBEDDED_WINTUN_AMD64_DLL.len());
+        assert!(extracted.len() > 300_000);
+        assert_eq!(
+            Sha256::digest(&extracted),
+            Sha256::digest(EMBEDDED_WINTUN_AMD64_DLL)
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(ensure_extracted_wintun_dll(tmp.path()).is_err());
+    }
 }
 
 #[tokio::test]

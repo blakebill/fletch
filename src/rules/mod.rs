@@ -127,6 +127,9 @@ pub enum RuleMatcher {
     SrcPort(Vec<PortRange>),
     Network(Network),
     InType(String),
+    InName(String),
+    InPort(Vec<PortRange>),
+    InUser(String),
     ProcessName(String),
     ProcessPath(String),
     RuleSet(String),
@@ -233,6 +236,13 @@ fn eval_matcher(
         ),
         Network(n) => Some(md.network == *n),
         InType(t) => Some(md.inbound_type.eq_ignore_ascii_case(t)),
+        InName(n) => Some(md.inbound_name.eq_ignore_ascii_case(n)),
+        InPort(ps) => Some(md.inbound_port > 0 && ps.iter().any(|r| r.contains(md.inbound_port))),
+        InUser(u) => Some(
+            md.inbound_user
+                .as_deref()
+                .is_some_and(|x| x.eq_ignore_ascii_case(u)),
+        ),
         ProcessName(n) => Some(
             md.process_name
                 .as_deref()
@@ -413,6 +423,9 @@ fn parse_simple(rt: &str, payload: &str) -> Result<RuleMatcher> {
             _ => bail!("invalid NETWORK: {p}"),
         },
         "IN-TYPE" => InType(req()?.into()),
+        "IN-NAME" => InName(req()?.into()),
+        "IN-PORT" => InPort(parse_ports(p)?),
+        "IN-USER" => InUser(req()?.into()),
         "RULE-SET" => RuleSet(req()?.into()),
         "PROCESS-NAME" => ProcessName(req()?.to_ascii_lowercase()),
         "PROCESS-PATH" => ProcessPath(norm_path(req()?)),

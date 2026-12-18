@@ -5,6 +5,7 @@ use {
     std::path::{Path, PathBuf},
     uuid::Uuid,
 };
+#[cfg(windows)]
 pub const EMBEDDED_WINTUN_AMD64_DLL: &[u8] = include_bytes!("../../../assets/wintun_amd64.dll");
 fn md5_wt(n: &str) -> [u8; 16] {
     let mut h = Md5::new();
@@ -15,6 +16,7 @@ fn md5_wt(n: &str) -> [u8; 16] {
 pub fn compute_deterministic_wintun_guid(name: &str) -> Uuid {
     Uuid::from_bytes_le(md5_wt(name))
 }
+#[cfg(windows)]
 pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<PathBuf> {
     if !cfg!(target_arch = "x86_64") {
         bail!("wintun needs x86_64 ({})", std::env::consts::ARCH);
@@ -34,6 +36,11 @@ pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<PathBuf> {
         }
     }
     Ok(dst)
+}
+#[cfg(not(windows))]
+pub fn ensure_extracted_wintun_dll(_workdir: &Path) -> Result<PathBuf> {
+    let _ = Sha256::digest([]);
+    bail!("Wintun is only supported on Windows")
 }
 #[cfg(windows)]
 mod win {

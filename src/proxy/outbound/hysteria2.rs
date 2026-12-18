@@ -1,9 +1,11 @@
 pub use super::QuicBiStream;
 use super::{
-    base_quic_transport, build_quic_client_config, dial_quic_connection, parse_salamander_pw,
-    prelude::*,
+    base_quic_transport, build_quic_client_config, dial_quic_connection, open_h3_ctrl_uni,
+    parse_salamander_pw, prelude::*,
 };
 use super::{quic_chunks, FragAssembler, QuicConn, QuicEndpointPool};
+use crate::transport::h2::{decode_h3_headers, encode_h3_headers_frame, read_h3_headers_raw};
+pub use crate::transport::h2::{read_quic_varint_async, read_quic_varint_slice, write_quic_varint};
 use std::{
     any::Any,
     io::{self, IoSliceMut},
@@ -209,171 +211,30 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         true
     }
 }
-pub fn write_quic_varint(v: u64, out: &mut BytesMut) {
-    if v < (1 << 6) {
-        out.put_u8(v as u8);
-    } else if v < (1 << 14) {
-        out.put_u16((v as u16) | 0x4000);
-    } else if v < (1 << 30) {
-        out.put_u32((v as u32) | 0x8000_0000);
-    } else {
-        out.put_u64(v | 0xc000_0000_0000_0000);
-    }
-}
-pub fn read_quic_varint_slice(buf: &[u8]) -> Option<(u64, usize)> {
-    let f = *buf.first()?;
-    let len = 1usize << (f >> 6);
-    (buf.len() >= len).then(|| {
-        (
-            buf[1..len]
-                .iter()
-                .fold((f & 0x3f) as u64, |v, &b| (v << 8) | b as u64),
-            len,
-        )
-    })
-}
-pub async fn read_quic_varint_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64> {
-    let f = r.read_u8().await?;
-    let mut v = (f & 0x3f) as u64;
-    for _ in 1..(1usize << (f >> 6)) {
-        v = (v << 8) | r.read_u8().await? as u64;
-    }
-    Ok(v)
-}
-fn put_qpack_int(bits: u8, mask: u8, mut v: usize, out: &mut BytesMut) {
-    let mp = ((1u16 << bits) - 1) as usize;
-    if v < mp {
-        out.put_u8(mask | v as u8);
-    } else {
-        out.put_u8(mask | mp as u8);
-        v -= mp;
-        while v >= 128 {
-            out.put_u8(((v & 0x7f) as u8) | 0x80);
-            v >>= 7;
-        }
-        out.put_u8(v as u8);
-    }
-}
 fn encode_auth_h3(pw: &str, cc_rx: u64) -> Bytes {
     const AL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::thread_rng();
     let pad: String = (0..rng.gen_range(32usize..=96))
         .map(|_| AL[rng.gen_range(0..AL.len())] as char)
         .collect();
-    let (cc, mut qp) = (cc_rx.to_string(), BytesMut::with_capacity(256 + pad.len()));
-    qp.put_slice(&[0, 0, 0xc0 | 20, 0xc0 | 23]);
-    for (k, v) in [
-        (":authority", "hysteria"),
-        (":path", "/auth"),
-        ("hysteria-auth", pw),
-        ("hysteria-cc-rx", cc.as_str()),
-        ("hysteria-padding", pad.as_str()),
-    ] {
-        put_qpack_int(3, 0x20, k.len(), &mut qp);
-        qp.put_slice(k.as_bytes());
-        put_qpack_int(7, 0, v.len(), &mut qp);
-        qp.put_slice(v.as_bytes());
-    }
-    let mut f = BytesMut::with_capacity(16 + qp.len());
-    write_quic_varint(1, &mut f);
-    write_quic_varint(qp.len() as u64, &mut f);
-    f.put_slice(&qp);
-    f.freeze()
-}
-fn read_qpack_int(buf: &[u8], pos: &mut usize, bits: u8) -> Option<usize> {
-    let mp = ((1u16 << bits) - 1) as usize;
-    let mut v = (*buf.get(*pos)? as usize) & mp;
-    *pos += 1;
-    if v < mp {
-        return Some(v);
-    }
-    let mut sh = 0u32;
-    loop {
-        let b = *buf.get(*pos)?;
-        *pos += 1;
-        v = v.checked_add(((b & 0x7f) as usize).checked_shl(sh)?)?;
-        if (b & 0x80) == 0 {
-            return Some(v);
-        }
-        sh = sh.checked_add(7)?;
-        if sh > 28 {
-            return None;
-        }
-    }
-}
-fn read_qpack_str<'a>(buf: &'a [u8], pos: &mut usize, bits: u8) -> Option<(bool, &'a [u8])> {
-    let h = (*buf.get(*pos)? & (1u8 << bits)) != 0;
-    let len = read_qpack_int(buf, pos, bits)?;
-    let end = pos.checked_add(len)?;
-    let s = buf.get(*pos..end)?;
-    *pos = end;
-    Some((h, s))
+    let cc = cc_rx.to_string();
+    encode_h3_headers_frame(
+        &[0, 0, 0xc0 | 20, 0xc0 | 23],
+        &[
+            (":authority", "hysteria"),
+            (":path", "/auth"),
+            ("hysteria-auth", pw),
+            ("hysteria-cc-rx", cc.as_str()),
+            ("hysteria-padding", pad.as_str()),
+        ],
+    )
+    .freeze()
 }
 pub fn check_h3_status_233(qp: &[u8]) -> bool {
-    if qp == b"\x00\x00233" {
-        return true;
-    }
-    if qp.len() < 3 {
-        return false;
-    }
-    let (mut pos, is_233) = (0usize, |h: bool, v: &[u8]| {
-        if h {
-            v == [0x13, 0x2c, 0xff]
-        } else {
-            v == b"233"
-        }
-    });
-    if read_qpack_int(qp, &mut pos, 8).is_none() || read_qpack_int(qp, &mut pos, 7).is_none() {
-        return false;
-    }
-    while pos < qp.len() {
-        match qp[pos] {
-            b if (b & 0x80) != 0 => {
-                if read_qpack_int(qp, &mut pos, 6).is_none() {
-                    break;
-                }
-            }
-            b if (b & 0xc0) == 0x40 => {
-                let (st, Some(idx)) = ((b & 0x10) != 0, read_qpack_int(qp, &mut pos, 4)) else {
-                    break;
-                };
-                let Some((vh, val)) = read_qpack_str(qp, &mut pos, 7) else {
-                    break;
-                };
-                if st && matches!(idx, 24..=28 | 63..=71) {
-                    return is_233(vh, val);
-                }
-            }
-            b if (b & 0xe0) == 0x20 => {
-                let Some((nh, name)) = read_qpack_str(qp, &mut pos, 3) else {
-                    break;
-                };
-                let Some((vh, val)) = read_qpack_str(qp, &mut pos, 7) else {
-                    break;
-                };
-                if if nh {
-                    name == [0xb8, 0x84, 0x8d, 0x36, 0xa3]
-                } else {
-                    name == b":status"
-                } {
-                    return is_233(vh, val);
-                }
-            }
-            b if (b & 0xf0) == 0x10 => {
-                if read_qpack_int(qp, &mut pos, 4).is_none() {
-                    break;
-                }
-            }
-            _ => {
-                if read_qpack_int(qp, &mut pos, 3).is_none()
-                    || read_qpack_str(qp, &mut pos, 7).is_none()
-                {
-                    break;
-                }
-            }
-        }
-    }
-    false
+    qp == b"\x00\x00233"
+        || decode_h3_headers(qp)
+            .get(":status")
+            .is_some_and(|s| s == "233")
 }
 pub fn parse_bandwidth_bps(spec: Option<&str>) -> u64 {
     let Some(s) = spec.map(|r| r.trim().to_ascii_lowercase()) else {
@@ -539,34 +400,16 @@ impl Hysteria2Outbound {
         let auth = timed(
             secs(8),
             async {
-                let h3 = match conn.open_uni().await {
-                    Ok(mut c) => c.write_all(&[0, 4, 0]).await.is_ok().then_some(c),
-                    _ => None,
-                };
+                let h3 = open_h3_ctrl_uni(&conn).await;
                 let (mut s, mut r) = conn.open_bi().await?;
                 s.write_all(&encode_auth_h3(&self.pw, self.down_bps))
                     .await?;
                 s.finish()?;
-                for _ in 0..8 {
-                    let (ft, fl) = (
-                        read_quic_varint_async(&mut r).await?,
-                        read_quic_varint_async(&mut r).await? as usize,
-                    );
-                    if fl > 16_384 {
-                        bail!("Hy2 auth frame > 16KiB");
-                    }
-                    let mut body = vec![0u8; fl];
-                    if fl > 0 {
-                        r.read_exact(&mut body).await?;
-                    }
-                    if ft == 1 {
-                        if !check_h3_status_233(&body) {
-                            bail!("Hy2 auth rejected");
-                        }
-                        return Ok::<_, anyhow::Error>(h3);
-                    }
+                let body = read_h3_headers_raw(&mut r, "Hy2 auth").await?;
+                if !check_h3_status_233(&body) {
+                    bail!("Hy2 auth rejected");
                 }
-                bail!("Hy2 auth missing HEADERS")
+                Ok::<_, anyhow::Error>(h3)
             },
             "Hy2 auth timeout",
         )

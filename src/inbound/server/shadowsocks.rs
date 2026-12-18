@@ -1,0 +1,636 @@
+use super::{
+    bind_server_tcp, bind_server_udp, make_server_meta, spawn_tcp_accept_loop, ServerUdpDispatcher,
+    HS_TIMEOUT,
+};
+use crate::{
+    common::{
+        stream::{BoxedStream as BoxS, PrefixedStream},
+        Network, TargetAddr,
+    },
+    config::ListenerConfig,
+    proxy::outbound::{
+        inc_nonce_le,
+        shadowsocks::{
+            b3_subkey, be64, AesEcb, SsAeadKey, SsCipherKind, SsState, MAX_CHUNK_2022,
+            MAX_CHUNK_CLASSIC,
+        },
+        AeadChunkCore, AeadCodec, AeadStream, RingAead, AEAD_TAG_LEN, WRITE_BATCH_SIZE,
+    },
+    transport::{arr, be16, eof_err, oth_err, rand_bytes, timed, unix_secs},
+    tunnel::Tunnel,
+};
+use anyhow::{anyhow, bail, Result};
+use bytes::{BufMut, BytesMut};
+use chacha20poly1305::{
+    aead::{AeadInPlace, KeyInit},
+    Tag as XTag, XChaCha20Poly1305, XNonce,
+};
+use lru::LruCache;
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    io::Result as IoRes,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, ReadBuf},
+    net::{TcpStream, UdpSocket},
+    sync::mpsc,
+};
+use tokio_util::sync::CancellationToken;
+
+struct SsServerAuth {
+    kind: SsCipherKind,
+    server_key: Option<Arc<SsAeadKey>>,
+    users: Vec<(String, Arc<SsAeadKey>)>,
+    eih_users: HashMap<[u8; 16], (String, Arc<SsAeadKey>)>,
+    salt_replay: Mutex<LruCache<Vec<u8>, u64>>,
+}
+
+impl SsServerAuth {
+    fn from_listener(cfg: &ListenerConfig) -> Result<Self> {
+        let kind = SsCipherKind::parse(cfg.cipher.as_deref().unwrap_or("aes-128-gcm"))?;
+        let server_key = cfg
+            .password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|pw| SsAeadKey::from_password(kind, pw).map(Arc::new))
+            .transpose()?;
+        let mut users = Vec::new();
+        let mut eih_users = HashMap::new();
+        for u in &cfg.users {
+            if u.password.is_empty() {
+                continue;
+            }
+            let k = Arc::new(SsAeadKey::from_password(kind, &u.password)?);
+            if kind.is_2022() && kind != SsCipherKind::Ss2022ChaCha20Poly1305 {
+                let id_hash: [u8; 16] = arr(blake3::hash(&k.master).as_bytes());
+                eih_users.insert(id_hash, (u.username.clone(), k.clone()));
+            }
+            users.push((u.username.clone(), k));
+        }
+        if server_key.is_none() && users.is_empty() {
+            bail!(
+                "Shadowsocks listener '{}' has no password or users",
+                cfg.name
+            );
+        }
+        Ok(Self {
+            kind,
+            server_key,
+            users,
+            eih_users,
+            salt_replay: Mutex::new(LruCache::new(NonZeroUsize::new(8192).unwrap())),
+        })
+    }
+
+    fn candidate_keys(&self) -> impl Iterator<Item = (Option<&str>, &Arc<SsAeadKey>)> {
+        self.server_key
+            .iter()
+            .map(|k| (None, k))
+            .chain(self.users.iter().map(|(u, k)| (Some(u.as_str()), k)))
+    }
+
+    fn record_salt(&self, salt: &[u8]) -> bool {
+        let now = unix_secs();
+        let mut cache = self.salt_replay.lock();
+        if let Some(&ts) = cache.get(salt) {
+            if now.saturating_sub(ts) <= 60 {
+                return false;
+            }
+        }
+        cache.put(salt.to_vec(), now);
+        true
+    }
+}
+
+struct SsServerState {
+    key: Arc<SsAeadKey>,
+    client_salt: [u8; 32],
+    enc: Option<RingAead>,
+    en: [u8; 12],
+    dec: RingAead,
+    dn: [u8; 12],
+    sent: bool,
+}
+
+impl SsServerState {
+    fn init_resp(&mut self, wb: &mut BytesMut, init: &[u8]) -> IoRes<()> {
+        let slen = self.key.kind.key_len();
+        let mut ssalt = [0u8; 32];
+        loop {
+            rand_bytes(&mut ssalt[..slen]);
+            if ssalt[..slen] != self.client_salt[..slen] {
+                break;
+            }
+        }
+        let salt = &ssalt[..slen];
+        let cipher = self.key.aead(salt).map_err(oth_err)?;
+        wb.extend_from_slice(salt);
+        if self.key.kind.is_2022() {
+            let mut fixed = [0u8; 43];
+            let plen = 11 + slen;
+            fixed[0] = 1;
+            fixed[1..9].copy_from_slice(&unix_secs().to_be_bytes());
+            fixed[9..9 + slen].copy_from_slice(&self.client_salt[..slen]);
+            fixed[9 + slen..11 + slen].copy_from_slice(&(init.len() as u16).to_be_bytes());
+            wb.reserve(plen + AEAD_TAG_LEN + init.len() + AEAD_TAG_LEN);
+            let o = wb.len();
+            wb.extend_from_slice(&fixed[..plen]);
+            cipher
+                .seal_in_place_append(self.en, &[], wb, o)
+                .map_err(oth_err)?;
+            inc_nonce_le(&mut self.en);
+            if !init.is_empty() {
+                let bo = wb.len();
+                wb.extend_from_slice(init);
+                cipher
+                    .seal_in_place_append(self.en, &[], wb, bo)
+                    .map_err(oth_err)?;
+                inc_nonce_le(&mut self.en);
+            }
+        } else if !init.is_empty() {
+            SsState::seal_chunks(self.key.kind, &cipher, &mut self.en, init, wb)?;
+        }
+        self.enc = Some(cipher);
+        self.sent = true;
+        Ok(())
+    }
+}
+
+impl AeadCodec for SsServerState {
+    const TAG_EXTRA: usize = AEAD_TAG_LEN;
+    fn process_incoming(
+        &mut self,
+        core: &mut AeadChunkCore,
+        dst: &mut ReadBuf<'_>,
+        init: usize,
+    ) -> IoRes<()> {
+        SsState::open_chunks(self.key.kind, &self.dec, &mut self.dn, core, dst, init)
+    }
+
+    fn on_raw_eof(&mut self, core: &AeadChunkCore) -> IoRes<()> {
+        if !core.raw_in.is_empty() || core.pend_len.is_some() {
+            return Err(eof_err("Shadowsocks server stream truncated"));
+        }
+        Ok(())
+    }
+
+    fn encode_write(&mut self, buf: &[u8], wb: &mut BytesMut) -> IoRes<usize> {
+        if !self.sent {
+            let max_i = if self.key.kind.is_2022() {
+                MAX_CHUNK_2022
+            } else {
+                MAX_CHUNK_CLASSIC
+            };
+            let t = buf.len().min(max_i);
+            self.init_resp(wb, &buf[..t])?;
+            return Ok(t);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (t, cipher, mut n) = (
+            buf.len().min(WRITE_BATCH_SIZE),
+            self.enc.as_ref().unwrap(),
+            self.en,
+        );
+        SsState::seal_chunks(self.key.kind, cipher, &mut n, &buf[..t], wb)?;
+        self.en = n;
+        Ok(t)
+    }
+
+    fn on_before_flush(&mut self, wb: &mut BytesMut) -> IoRes<()> {
+        if !self.sent {
+            self.init_resp(wb, &[])?;
+        }
+        Ok(())
+    }
+}
+
+async fn handle_ss_tcp(
+    mut tcp: TcpStream,
+    peer: SocketAddr,
+    auth: Arc<SsServerAuth>,
+    cfg: ListenerConfig,
+    tun: Arc<Tunnel>,
+) -> Result<()> {
+    let slen = auth.kind.key_len();
+    let (target, user, key, csalt, dec, dn, init_plain) = timed(
+        HS_TIMEOUT,
+        async {
+            let mut csalt = [0u8; 32];
+            tcp.read_exact(&mut csalt[..slen]).await?;
+            if !auth.record_salt(&csalt[..slen]) {
+                bail!("replayed Shadowsocks salt");
+            }
+            if auth.kind.is_2022() {
+                let (user, key) = if !auth.eih_users.is_empty() {
+                    let srv = auth
+                        .server_key
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("SS2022 multi-user requires server password"))?;
+                    let mut eih = [0u8; 16];
+                    tcp.read_exact(&mut eih).await?;
+                    let id_sub = b3_subkey(
+                        "shadowsocks 2022 identity subkey",
+                        &srv.master,
+                        &csalt[..slen],
+                    );
+                    let mut blk = *aes::Block::from_slice(&eih);
+                    AesEcb::new(auth.kind, &id_sub[..slen])?.dec(&mut blk);
+                    let id_hash: [u8; 16] = blk.into();
+                    let (uname, ukey) = auth
+                        .eih_users
+                        .get(&id_hash)
+                        .ok_or_else(|| anyhow!("unknown SS2022 EIH user"))?;
+                    (Some(uname.clone()), ukey.clone())
+                } else {
+                    let k = auth
+                        .server_key
+                        .clone()
+                        .or_else(|| auth.users.first().map(|(_, k)| k.clone()))
+                        .ok_or_else(|| anyhow!("missing SS2022 key"))?;
+                    (None, k)
+                };
+                let dec = key.aead(&csalt[..slen])?;
+                let mut dn = [0u8; 12];
+                let mut fixed_ct = [0u8; 11 + AEAD_TAG_LEN];
+                tcp.read_exact(&mut fixed_ct).await?;
+                let fixed = dec.open_in_place(dn, &[], &mut fixed_ct)?;
+                inc_nonce_le(&mut dn);
+                if fixed[0] != 0 || be64(&fixed[1..]).abs_diff(unix_secs()) > 30 {
+                    bail!("invalid SS2022 request header");
+                }
+                let var_len = be16(&fixed[9..]) as usize;
+                let mut var_ct = vec![0u8; var_len + AEAD_TAG_LEN];
+                tcp.read_exact(&mut var_ct).await?;
+                let var = dec.open_in_place(dn, &[], &mut var_ct)?;
+                inc_nonce_le(&mut dn);
+                let (target, consumed) = TargetAddr::parse_socks5_slice(var)?;
+                if consumed + 2 > var.len() {
+                    bail!("SS2022 variable header missing padding len");
+                }
+                let pad_len = be16(&var[consumed..]) as usize;
+                let data_off = consumed + 2 + pad_len;
+                if data_off > var.len() {
+                    bail!("SS2022 padding out of bounds");
+                }
+                Ok::<_, anyhow::Error>((
+                    target,
+                    user,
+                    key,
+                    csalt,
+                    dec,
+                    dn,
+                    var[data_off..].to_vec(),
+                ))
+            } else {
+                let mut len_ct = [0u8; 2 + AEAD_TAG_LEN];
+                tcp.read_exact(&mut len_ct).await?;
+                let mut matched = None;
+                for (uname, k) in auth.candidate_keys() {
+                    let dec = k.aead(&csalt[..slen])?;
+                    let mut try_ct = len_ct;
+                    if let Ok(pl) = dec.open_in_place([0u8; 12], &[], &mut try_ct) {
+                        let clen = (be16(pl) & 0x3fff) as usize;
+                        matched = Some((uname.map(str::to_string), k.clone(), dec, clen));
+                        break;
+                    }
+                }
+                let (user, key, dec, clen) =
+                    matched.ok_or_else(|| anyhow!("Shadowsocks auth failed"))?;
+                let mut dn = [0u8; 12];
+                inc_nonce_le(&mut dn);
+                let mut body_ct = vec![0u8; clen + AEAD_TAG_LEN];
+                tcp.read_exact(&mut body_ct).await?;
+                let body = dec.open_in_place(dn, &[], &mut body_ct)?;
+                inc_nonce_le(&mut dn);
+                let (target, consumed) = TargetAddr::parse_socks5_slice(body)?;
+                Ok((target, user, key, csalt, dec, dn, body[consumed..].to_vec()))
+            }
+        },
+        "Shadowsocks server handshake timeout",
+    )
+    .await?;
+
+    let stream = AeadStream::new_stream(
+        Box::new(tcp) as BoxS,
+        SsServerState {
+            key,
+            client_salt: csalt,
+            enc: None,
+            en: [0; 12],
+            dec,
+            dn,
+            sent: false,
+        },
+    );
+    let cli: BoxS = if init_plain.is_empty() {
+        Box::new(stream)
+    } else {
+        Box::new(PrefixedStream::new(init_plain, stream))
+    };
+    let meta = make_server_meta(Network::Tcp, "Shadowsocks", &cfg, peer, user, target);
+    tun.handle_tcp_stream(cli, meta).await
+}
+
+struct SsUdpSession {
+    disp: ServerUdpDispatcher<(SocketAddr, u64)>,
+    key: Arc<SsAeadKey>,
+    srv_sid: u64,
+    srv_pid: u64,
+    last_active: Instant,
+    replay: (u64, u64),
+}
+
+fn check_udp_replay(state: &mut (u64, u64), pid: u64) -> bool {
+    if state.1 == 0 {
+        *state = (pid, 1);
+        return true;
+    }
+    if pid > state.0 {
+        let s = pid - state.0;
+        state.1 = if s >= 64 { 1 } else { (state.1 << s) | 1 };
+        state.0 = pid;
+        true
+    } else {
+        let d = state.0 - pid;
+        if d >= 64 || (state.1 & (1u64 << d)) != 0 {
+            return false;
+        }
+        state.1 |= 1u64 << d;
+        true
+    }
+}
+
+fn encrypt_ss_udp_resp(
+    key: &SsAeadKey,
+    srv_sid: u64,
+    srv_pid: u64,
+    cli_sid: u64,
+    src: &TargetAddr,
+    payload: &[u8],
+) -> Result<BytesMut> {
+    match key.kind {
+        k if !k.is_2022() => {
+            let sl = k.key_len();
+            let mut pkt = BytesMut::with_capacity(sl + 64 + payload.len() + AEAD_TAG_LEN);
+            pkt.resize(sl, 0);
+            rand_bytes(&mut pkt[..sl]);
+            let c = key.aead(&pkt[..sl])?;
+            src.write_socks5(&mut pkt)?;
+            pkt.extend_from_slice(payload);
+            c.seal_in_place_append([0u8; 12], &[], &mut pkt, sl)?;
+            Ok(pkt)
+        }
+        SsCipherKind::Ss2022ChaCha20Poly1305 => {
+            let cipher = XChaCha20Poly1305::new_from_slice(&key.master)
+                .map_err(|_| anyhow!("bad XChaCha key"))?;
+            let mut pkt = BytesMut::with_capacity(120 + payload.len() + AEAD_TAG_LEN);
+            pkt.resize(24, 0);
+            rand_bytes(&mut pkt[..24]);
+            let nonce = *XNonce::from_slice(&pkt[..24]);
+            pkt.put_u64(srv_sid);
+            pkt.put_u64(srv_pid);
+            pkt.put_u8(1);
+            pkt.put_u64(unix_secs());
+            pkt.put_u64(cli_sid);
+            pkt.put_u16(0);
+            src.write_socks5(&mut pkt)?;
+            pkt.extend_from_slice(payload);
+            let tag = cipher
+                .encrypt_in_place_detached(&nonce, b"", &mut pkt[24..])
+                .map_err(|_| anyhow!("SS2022 XChaCha UDP enc"))?;
+            pkt.extend_from_slice(&tag);
+            Ok(pkt)
+        }
+        k => {
+            let mut hdr = [0u8; 16];
+            hdr[..8].copy_from_slice(&srv_sid.to_be_bytes());
+            hdr[8..16].copy_from_slice(&srv_pid.to_be_bytes());
+            let mut hblk = aes::Block::from(hdr);
+            AesEcb::new(k, &key.master)?.enc(&mut hblk);
+            let body_c = key.aead(&hdr[..8])?;
+            let mut pkt = BytesMut::with_capacity(96 + payload.len() + AEAD_TAG_LEN);
+            pkt.extend_from_slice(&hblk);
+            let bo = pkt.len();
+            pkt.put_u8(1);
+            pkt.put_u64(unix_secs());
+            pkt.put_u64(cli_sid);
+            pkt.put_u16(0);
+            src.write_socks5(&mut pkt)?;
+            pkt.extend_from_slice(payload);
+            body_c.seal_in_place_append(arr(&hdr[4..]), &[], &mut pkt, bo)?;
+            Ok(pkt)
+        }
+    }
+}
+
+fn decrypt_ss_udp_req(
+    auth: &SsServerAuth,
+    pkt: &mut [u8],
+) -> Result<(
+    Option<String>,
+    Arc<SsAeadKey>,
+    u64,
+    u64,
+    TargetAddr,
+    Vec<u8>,
+)> {
+    match auth.kind {
+        k if !k.is_2022() => {
+            let sl = k.key_len();
+            if pkt.len() <= sl + AEAD_TAG_LEN {
+                bail!("short classic SS UDP");
+            }
+            let salt = &pkt[..sl];
+            for (uname, key) in auth.candidate_keys() {
+                let mut body = pkt[sl..].to_vec();
+                if let Ok(p) = key.aead(salt)?.open_in_place([0u8; 12], &[], &mut body) {
+                    let (addr, c) = TargetAddr::parse_socks5_slice(p)?;
+                    return Ok((
+                        uname.map(str::to_string),
+                        key.clone(),
+                        0,
+                        0,
+                        addr,
+                        p[c..].to_vec(),
+                    ));
+                }
+            }
+            bail!("classic SS UDP auth failed")
+        }
+        SsCipherKind::Ss2022ChaCha20Poly1305 => {
+            if pkt.len() <= 24 + AEAD_TAG_LEN {
+                bail!("short SS2022 XChaCha UDP");
+            }
+            let key = auth
+                .server_key
+                .clone()
+                .or_else(|| auth.users.first().map(|(_, k)| k.clone()))
+                .ok_or_else(|| anyhow!("missing SS2022 XChaCha key"))?;
+            let cipher = XChaCha20Poly1305::new_from_slice(&key.master)
+                .map_err(|_| anyhow!("bad XChaCha key"))?;
+            let nonce = *XNonce::from_slice(&pkt[..24]);
+            let clen = pkt.len() - 24 - AEAD_TAG_LEN;
+            let (ct, tag) = pkt[24..].split_at_mut(clen);
+            cipher
+                .decrypt_in_place_detached(&nonce, b"", ct, XTag::from_slice(tag))
+                .map_err(|_| anyhow!("SS2022 XChaCha UDP dec"))?;
+            if ct.len() < 27 {
+                bail!("short SS2022 XChaCha body");
+            }
+            let (csid, pid) = (be64(&ct[..8]), be64(&ct[8..16]));
+            let body = &ct[16..];
+            if body[0] != 0 || be64(&body[1..9]).abs_diff(unix_secs()) > 30 {
+                bail!("bad SS2022 UDP header");
+            }
+            let aoff = 11 + be16(&body[9..11]) as usize;
+            if aoff >= body.len() {
+                bail!("SS2022 UDP pad OOB");
+            }
+            let (addr, c) = TargetAddr::parse_socks5_slice(&body[aoff..])?;
+            Ok((None, key, csid, pid, addr, body[aoff + c..].to_vec()))
+        }
+        k => {
+            let has_eih = !auth.eih_users.is_empty();
+            let min_len = 16 + if has_eih { 16 } else { 0 } + AEAD_TAG_LEN;
+            if pkt.len() <= min_len {
+                bail!("short SS2022 AES UDP");
+            }
+            let srv = auth
+                .server_key
+                .as_ref()
+                .or_else(|| auth.users.first().map(|(_, k)| k))
+                .ok_or_else(|| anyhow!("missing SS2022 key"))?;
+            let ecb = AesEcb::new(k, &srv.master)?;
+            let mut hblk = *aes::Block::from_slice(&pkt[..16]);
+            ecb.dec(&mut hblk);
+            let hdr: [u8; 16] = hblk.into();
+            let (csid, pid) = (be64(&hdr[..8]), be64(&hdr[8..16]));
+            let (user, key, body_off) = if has_eih {
+                let mut eblk = *aes::Block::from_slice(&pkt[16..32]);
+                ecb.dec(&mut eblk);
+                let mut uh = [0u8; 16];
+                for i in 0..16 {
+                    uh[i] = eblk[i] ^ hdr[i];
+                }
+                let (uname, ukey) = auth
+                    .eih_users
+                    .get(&uh)
+                    .ok_or_else(|| anyhow!("unknown SS2022 UDP EIH user"))?;
+                (Some(uname.clone()), ukey.clone(), 32)
+            } else {
+                (None, srv.clone(), 16)
+            };
+            let body =
+                key.aead(&hdr[..8])?
+                    .open_in_place(arr(&hdr[4..]), &[], &mut pkt[body_off..])?;
+            if body.len() < 11 || body[0] != 0 || be64(&body[1..9]).abs_diff(unix_secs()) > 30 {
+                bail!("bad SS2022 AES UDP header");
+            }
+            let aoff = 11 + be16(&body[9..11]) as usize;
+            if aoff >= body.len() {
+                bail!("SS2022 AES UDP pad OOB");
+            }
+            let (addr, c) = TargetAddr::parse_socks5_slice(&body[aoff..])?;
+            Ok((user, key, csid, pid, addr, body[aoff + c..].to_vec()))
+        }
+    }
+}
+
+pub async fn start_shadowsocks_listener(
+    bind: SocketAddr,
+    cfg: ListenerConfig,
+    tun: Arc<Tunnel>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let auth = Arc::new(SsServerAuth::from_listener(&cfg)?);
+    let tcp_ln = bind_server_tcp(bind)?;
+    let udp_sock = if cfg.udp.unwrap_or(true) {
+        Some(Arc::new(UdpSocket::from_std(bind_server_udp(
+            bind, false,
+        )?)?))
+    } else {
+        None
+    };
+
+    let (t_auth, t_cfg, t_tun) = (auth.clone(), cfg.clone(), tun.clone());
+    spawn_tcp_accept_loop(tcp_ln, "SS", cancel.clone(), move |s, peer| {
+        handle_ss_tcp(s, peer, t_auth.clone(), t_cfg.clone(), t_tun.clone())
+    });
+
+    if let Some(udp) = udp_sock {
+        tokio::spawn(async move {
+            let (resp_tx, mut resp_rx) =
+                mpsc::channel::<((SocketAddr, u64), Vec<u8>, TargetAddr)>(256);
+            let mut sessions: HashMap<(SocketAddr, u64), SsUdpSession> = HashMap::new();
+            let mut buf = vec![0u8; 65535];
+            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = sweep.tick() => {
+                        let now = Instant::now();
+                        sessions.retain(|_, s| now.saturating_duration_since(s.last_active) < Duration::from_secs(60));
+                    }
+                    Some(((peer, csid), data, src)) = resp_rx.recv() => {
+                        if let Some(s) = sessions.get_mut(&(peer, csid)) {
+                            let p = s.srv_pid;
+                            s.srv_pid = s.srv_pid.wrapping_add(1);
+                            if let Ok(enc) = encrypt_ss_udp_resp(&s.key, s.srv_sid, p, csid, &src, &data) {
+                                let _ = udp.send_to(&enc, peer).await;
+                            }
+                        }
+                    }
+                    r = udp.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = r else { continue };
+                        let Ok((user, key, csid, pid, target, payload)) = decrypt_ss_udp_req(&auth, &mut buf[..n]) else {
+                            continue;
+                        };
+                        let skey = (peer, csid);
+                        let now = Instant::now();
+                        let entry = sessions.entry(skey).or_insert_with(|| {
+                            let srv_sid: u64 = loop {
+                                let s: u64 = rand::random();
+                                if s != csid {
+                                    break s;
+                                }
+                            };
+                            SsUdpSession {
+                                disp: ServerUdpDispatcher::with_tx(
+                                    tun.clone(),
+                                    cfg.clone(),
+                                    "Shadowsocks",
+                                    peer,
+                                    user,
+                                    skey,
+                                    resp_tx.clone(),
+                                    cancel.child_token(),
+                                ),
+                                key,
+                                srv_sid,
+                                srv_pid: 0,
+                                last_active: now,
+                                replay: (0, 0),
+                            }
+                        });
+                        if auth.kind.is_2022() && !check_udp_replay(&mut entry.replay, pid) {
+                            continue;
+                        }
+                        entry.last_active = now;
+                        let _ = entry.disp.send(target, &payload).await;
+                    }
+                }
+            }
+            sessions.clear();
+        });
+    }
+    Ok(())
+}

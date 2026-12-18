@@ -1,9 +1,14 @@
 use super::{arr, clean_path, copy_buf, eof_err, format_uri_host, inv_err, io_err};
 use super::{oth_err, put_or_spill, read_http_headers, timed, LazyHeaderStream, RespHeaderMode};
 use std::{
+    collections::HashMap,
     future::Future,
     io::{ErrorKind as K, Result as IoRes},
     pin::Pin,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use {
@@ -20,7 +25,7 @@ use {
         ready, Context as Ctx,
         Poll::{self, Ready},
     },
-    tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
 };
 type P<T> = Poll<IoRes<T>>;
 enum Rx {
@@ -36,8 +41,50 @@ pub struct H2Stream {
     out: BytesMut,
     tx: BytesMut,
     grpc: bool,
+    srv_grpc: bool,
+    acct: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
+}
+impl Drop for H2Stream {
+    fn drop(&mut self) {
+        if let Some((_, act)) = &self.acct {
+            act.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 impl H2Stream {
+    pub fn from_client_parts(
+        send: h2::SendStream<Bytes>,
+        resp: h2::client::ResponseFuture,
+        bytes: Arc<AtomicU64>,
+        active: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            send,
+            rx: Rx::Resp(Mutex::new(resp)),
+            raw: BytesMut::new(),
+            out: BytesMut::with_capacity(8192),
+            tx: BytesMut::new(),
+            grpc: false,
+            srv_grpc: false,
+            acct: Some((bytes, active)),
+        }
+    }
+    pub fn from_server_parts(
+        send: h2::SendStream<Bytes>,
+        recv: h2::RecvStream,
+        grpc: bool,
+    ) -> Self {
+        Self {
+            send,
+            rx: Rx::Data(recv),
+            raw: BytesMut::with_capacity(if grpc { 8192 } else { 0 }),
+            out: BytesMut::with_capacity(8192),
+            tx: BytesMut::new(),
+            grpc,
+            srv_grpc: grpc,
+            acct: None,
+        }
+    }
     async fn connect(s: BoxS, uri: String, grpc: bool, to: Duration) -> Result<Self> {
         let mut b = Request::builder()
             .method(if grpc { Method::POST } else { Method::PUT })
@@ -62,6 +109,8 @@ impl H2Stream {
             out: BytesMut::with_capacity(8192),
             tx: BytesMut::new(),
             grpc,
+            srv_grpc: false,
+            acct: None,
         })
     }
     fn poll_cap(&mut self, cx: &mut Ctx<'_>, want: usize) -> P<usize> {
@@ -86,6 +135,9 @@ impl H2Stream {
             self.send
                 .send_data(self.tx.split_to(n).freeze(), false)
                 .map_err(oth_err)?;
+            if let Some((b, _)) = &self.acct {
+                b.fetch_add(n as u64, Ordering::Relaxed);
+            }
         }
         Ready(Ok(()))
     }
@@ -192,6 +244,11 @@ impl AsyncRead for H2Stream {
                     Some(Err(e)) => return Ready(Err(oth_err(e))),
                     Some(Ok(c)) => {
                         let _ = recv.flow_control().release_capacity(c.len());
+                        if !c.is_empty() {
+                            if let Some((b, _)) = &t.acct {
+                                b.fetch_add(c.len() as u64, Ordering::Relaxed);
+                            }
+                        }
                         if !t.grpc {
                             if !c.is_empty() {
                                 put_or_spill(&c, &mut t.out, buf);
@@ -258,7 +315,16 @@ impl AsyncWrite for H2Stream {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
         ready!(self.as_mut().poll_flush(cx))?;
-        let _ = self.get_mut().send.send_data(Bytes::new(), true);
+        let t = self.get_mut();
+        if t.srv_grpc {
+            let mut tr = http::HeaderMap::new();
+            tr.insert("grpc-status", http::HeaderValue::from_static("0"));
+            if t.send.send_trailers(tr).is_err() {
+                let _ = t.send.send_data(Bytes::new(), true);
+            }
+        } else {
+            let _ = t.send.send_data(Bytes::new(), true);
+        }
         Ready(Ok(()))
     }
 }
@@ -331,4 +397,488 @@ pub async fn connect_http_upgrade_with_headers(
     } else {
         Box::new(PrefixedStream::new(left, s))
     })
+}
+
+pub async fn accept_h2_connection<S, F, Fut>(
+    s: S,
+    grpc: bool,
+    expected_path: String,
+    to: Duration,
+    on_stream: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let mut conn = timed(to, h2::server::handshake(s), "server H2 handshake timeout").await?;
+    let want_path = if grpc {
+        let svc = expected_path.trim_matches('/');
+        if svc.is_empty() {
+            "/GunService/".to_string()
+        } else {
+            format!("/{svc}/")
+        }
+    } else {
+        clean_path(&expected_path)
+    };
+    let on_stream = std::sync::Arc::new(on_stream);
+    while let Some(res) = conn.accept().await {
+        let (req, mut respond) = match res {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        let path = req.uri().path();
+        let path_ok = if grpc {
+            path.starts_with(&want_path)
+        } else {
+            want_path == "/" || path == want_path
+        };
+        if !path_ok {
+            if let Ok(r) = http::Response::builder().status(404).body(()) {
+                let _ = respond.send_response(r, true);
+            }
+            continue;
+        }
+        let mut rb = http::Response::builder().status(200);
+        if grpc {
+            rb = rb.header("content-type", "application/grpc");
+        }
+        let Ok(resp) = rb.body(()) else {
+            continue;
+        };
+        let Ok(send) = respond.send_response(resp, false) else {
+            continue;
+        };
+        let h2_stream = H2Stream::from_server_parts(send, req.into_body(), grpc);
+        let cb = on_stream.clone();
+        tokio::spawn(async move {
+            cb(h2_stream).await;
+        });
+    }
+    Ok(())
+}
+
+pub async fn accept_http_obfs(mut s: BoxS, to: Duration) -> Result<BoxS> {
+    let (_, _, left) = timed(
+        to,
+        read_http_headers(&mut s, 8192, "EOF HTTP obfs request"),
+        "server HTTP obfs timeout",
+    )
+    .await?;
+    let inner: BoxS = if left.is_empty() {
+        s
+    } else {
+        Box::new(PrefixedStream::new(left, s))
+    };
+    Ok(Box::new(LazyHeaderStream::new(
+        inner,
+        BytesMut::from("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n".as_bytes()),
+        RespHeaderMode::None,
+    )))
+}
+
+pub async fn accept_http_upgrade(mut s: BoxS, expected_path: &str, to: Duration) -> Result<BoxS> {
+    let want_path = clean_path(expected_path);
+    let left = timed(
+        to,
+        async {
+            let (mut h, mut tmp) = (Vec::with_capacity(512), [0u8; 512]);
+            let end = loop {
+                if h.len() >= 8192 {
+                    anyhow::bail!("HTTPUpgrade request > 8192B");
+                }
+                let prev = h.len();
+                let n = s.read(&mut tmp).await?;
+                if n == 0 {
+                    anyhow::bail!("EOF HTTPUpgrade request");
+                }
+                h.extend_from_slice(&tmp[..n]);
+                let sc = prev.saturating_sub(3);
+                if let Some(p) = h[sc..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    break sc + p + 4;
+                }
+            };
+            let first = std::str::from_utf8(
+                &h[..h.windows(2).position(|w| w == b"\r\n").unwrap_or(end)],
+            )
+            .unwrap_or("");
+            let req_path = first.split_whitespace().nth(1).unwrap_or("");
+            let req_clean = req_path.split('?').next().unwrap_or(req_path);
+            if want_path != "/" && req_clean != want_path {
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut s,
+                    b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                anyhow::bail!("HTTPUpgrade path mismatch: {req_clean}");
+            }
+            tokio::io::AsyncWriteExt::write_all(
+                &mut s,
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await?;
+            tokio::io::AsyncWriteExt::flush(&mut s).await?;
+            Ok::<Vec<u8>, anyhow::Error>(h[end..].to_vec())
+        },
+        "server HTTPUpgrade timeout",
+    )
+    .await?;
+    Ok(if left.is_empty() {
+        s
+    } else {
+        Box::new(PrefixedStream::new(left, s))
+    })
+}
+
+pub fn write_quic_varint(v: u64, out: &mut BytesMut) {
+    if v < (1 << 6) {
+        out.put_u8(v as u8);
+    } else if v < (1 << 14) {
+        out.put_u16((v as u16) | 0x4000);
+    } else if v < (1 << 30) {
+        out.put_u32((v as u32) | 0x8000_0000);
+    } else {
+        out.put_u64(v | 0xc000_0000_0000_0000);
+    }
+}
+
+pub fn read_quic_varint_slice(buf: &[u8]) -> Option<(u64, usize)> {
+    let f = *buf.first()?;
+    let len = 1usize << (f >> 6);
+    (buf.len() >= len).then(|| {
+        (
+            buf[1..len]
+                .iter()
+                .fold((f & 0x3f) as u64, |v, &b| (v << 8) | b as u64),
+            len,
+        )
+    })
+}
+
+pub async fn read_quic_varint_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64> {
+    let f = r.read_u8().await?;
+    let mut v = (f & 0x3f) as u64;
+    for _ in 1..(1usize << (f >> 6)) {
+        v = (v << 8) | r.read_u8().await? as u64;
+    }
+    Ok(v)
+}
+
+pub fn put_qpack_int(bits: u8, mask: u8, mut v: usize, out: &mut BytesMut) {
+    let mp = ((1u16 << bits) - 1) as usize;
+    if v < mp {
+        out.put_u8(mask | v as u8);
+    } else {
+        out.put_u8(mask | mp as u8);
+        v -= mp;
+        while v >= 128 {
+            out.put_u8(((v & 0x7f) as u8) | 0x80);
+            v >>= 7;
+        }
+        out.put_u8(v as u8);
+    }
+}
+
+fn read_qpack_int(buf: &[u8], pos: &mut usize, bits: u8) -> Option<usize> {
+    let mp = ((1u16 << bits) - 1) as usize;
+    let mut v = (*buf.get(*pos)? as usize) & mp;
+    *pos += 1;
+    if v < mp {
+        return Some(v);
+    }
+    let mut sh = 0u32;
+    loop {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        v = v.checked_add(((b & 0x7f) as usize).checked_shl(sh)?)?;
+        if (b & 0x80) == 0 {
+            return Some(v);
+        }
+        sh = sh.checked_add(7)?;
+        if sh > 28 {
+            return None;
+        }
+    }
+}
+
+// RFC 7541 Appendix B canonical HPACK/QPACK static Huffman codes for printable ASCII + NUL.
+const HUFFMAN_CODES: &[(u8, u32, u8)] = &[
+    (b'0', 0x00, 5),
+    (b'1', 0x01, 5),
+    (b'2', 0x02, 5),
+    (b'a', 0x03, 5),
+    (b'c', 0x04, 5),
+    (b'e', 0x05, 5),
+    (b'i', 0x06, 5),
+    (b'o', 0x07, 5),
+    (b's', 0x08, 5),
+    (b't', 0x09, 5),
+    (b' ', 0x14, 6),
+    (b'%', 0x15, 6),
+    (b'-', 0x16, 6),
+    (b'.', 0x17, 6),
+    (b'/', 0x18, 6),
+    (b'3', 0x19, 6),
+    (b'4', 0x1a, 6),
+    (b'5', 0x1b, 6),
+    (b'6', 0x1c, 6),
+    (b'7', 0x1d, 6),
+    (b'8', 0x1e, 6),
+    (b'9', 0x1f, 6),
+    (b'=', 0x20, 6),
+    (b'A', 0x21, 6),
+    (b'_', 0x22, 6),
+    (b'b', 0x23, 6),
+    (b'd', 0x24, 6),
+    (b'f', 0x25, 6),
+    (b'g', 0x26, 6),
+    (b'h', 0x27, 6),
+    (b'l', 0x28, 6),
+    (b'm', 0x29, 6),
+    (b'n', 0x2a, 6),
+    (b'p', 0x2b, 6),
+    (b'r', 0x2c, 6),
+    (b'u', 0x2d, 6),
+    (b':', 0x5c, 7),
+    (b'B', 0x5d, 7),
+    (b'C', 0x5e, 7),
+    (b'D', 0x5f, 7),
+    (b'E', 0x60, 7),
+    (b'F', 0x61, 7),
+    (b'G', 0x62, 7),
+    (b'H', 0x63, 7),
+    (b'I', 0x64, 7),
+    (b'J', 0x65, 7),
+    (b'K', 0x66, 7),
+    (b'L', 0x67, 7),
+    (b'M', 0x68, 7),
+    (b'N', 0x69, 7),
+    (b'O', 0x6a, 7),
+    (b'P', 0x6b, 7),
+    (b'Q', 0x6c, 7),
+    (b'R', 0x6d, 7),
+    (b'S', 0x6e, 7),
+    (b'T', 0x6f, 7),
+    (b'U', 0x70, 7),
+    (b'V', 0x71, 7),
+    (b'W', 0x72, 7),
+    (b'Y', 0x73, 7),
+    (b'j', 0x74, 7),
+    (b'k', 0x75, 7),
+    (b'q', 0x76, 7),
+    (b'v', 0x77, 7),
+    (b'w', 0x78, 7),
+    (b'x', 0x79, 7),
+    (b'y', 0x7a, 7),
+    (b'z', 0x7b, 7),
+    (b'&', 0xf8, 8),
+    (b'*', 0xf9, 8),
+    (b',', 0xfa, 8),
+    (b';', 0xfb, 8),
+    (b'X', 0xfc, 8),
+    (b'Z', 0xfd, 8),
+    (b'!', 0x3f8, 10),
+    (b'"', 0x3f9, 10),
+    (b'(', 0x3fa, 10),
+    (b')', 0x3fb, 10),
+    (b'?', 0x3fc, 10),
+    (b'\'', 0x7fa, 11),
+    (b'+', 0x7fb, 11),
+    (b'|', 0x7fc, 11),
+    (b'#', 0xffa, 12),
+    (b'>', 0xffb, 12),
+    (0, 0x1ff8, 13),
+    (b'$', 0x1ff9, 13),
+    (b'@', 0x1ffa, 13),
+    (b'[', 0x1ffb, 13),
+    (b']', 0x1ffc, 13),
+    (b'~', 0x1ffd, 13),
+    (b'^', 0x3ffc, 14),
+    (b'}', 0x3ffd, 14),
+    (b'<', 0x7ffc, 15),
+    (b'`', 0x7ffd, 15),
+    (b'{', 0x7ffe, 15),
+    (b'\\', 0x7fff0, 19),
+];
+
+pub(crate) fn decode_hpack_huffman(input: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, mut acc, mut bits) = (Vec::with_capacity(input.len() * 2), 0u64, 0u8);
+    for &byte in input {
+        acc = (acc << 8) | byte as u64;
+        bits += 8;
+        while bits >= 5 {
+            let mut matched = None;
+            for &(sym, code, len) in HUFFMAN_CODES {
+                if bits >= len {
+                    let top = ((acc >> (bits - len)) & ((1u64 << len) - 1)) as u32;
+                    if top == code {
+                        matched = Some((sym, len));
+                        break;
+                    }
+                }
+            }
+            if let Some((sym, len)) = matched {
+                out.push(sym);
+                bits -= len;
+                acc &= (1u64 << bits) - 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if bits > 7 || (bits > 0 && acc != (1u64 << bits) - 1) {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_qpack_str(buf: &[u8], pos: &mut usize, bits: u8) -> Option<String> {
+    let h = (*buf.get(*pos)? & (1u8 << bits)) != 0;
+    let len = read_qpack_int(buf, pos, bits)?;
+    let end = pos.checked_add(len)?;
+    let raw = buf.get(*pos..end)?;
+    *pos = end;
+    let bytes = if h {
+        decode_hpack_huffman(raw)?
+    } else {
+        raw.to_vec()
+    };
+    String::from_utf8(bytes).ok()
+}
+
+fn static_qpack_name(idx: usize) -> Option<&'static str> {
+    match idx {
+        0 => Some(":authority"),
+        1 => Some(":path"),
+        5 => Some("cookie"),
+        15..=21 => Some(":method"),
+        22 | 23 => Some(":scheme"),
+        24..=28 | 63..=71 => Some(":status"),
+        84 => Some("authorization"),
+        95 => Some("user-agent"),
+        _ => None,
+    }
+}
+
+fn static_qpack_pair(idx: usize) -> Option<(&'static str, &'static str)> {
+    match idx {
+        1 => Some((":path", "/")),
+        17 => Some((":method", "GET")),
+        18 => Some((":method", "HEAD")),
+        20 => Some((":method", "POST")),
+        22 => Some((":scheme", "http")),
+        23 => Some((":scheme", "https")),
+        25 => Some((":status", "200")),
+        27 => Some((":status", "404")),
+        _ => None,
+    }
+}
+
+pub fn encode_h3_headers_frame(prefix: &[u8], headers: &[(&str, &str)]) -> BytesMut {
+    let mut qp = BytesMut::with_capacity(256);
+    qp.put_slice(prefix);
+    for &(k, v) in headers {
+        put_qpack_int(3, 0x20, k.len(), &mut qp);
+        qp.put_slice(k.as_bytes());
+        put_qpack_int(7, 0, v.len(), &mut qp);
+        qp.put_slice(v.as_bytes());
+    }
+    let mut frame = BytesMut::with_capacity(16 + qp.len());
+    write_quic_varint(1, &mut frame);
+    write_quic_varint(qp.len() as u64, &mut frame);
+    frame.put_slice(&qp);
+    frame
+}
+
+pub fn encode_h3_response_headers(status: &str, headers: &[(&str, &str)]) -> BytesMut {
+    let mut all = Vec::with_capacity(1 + headers.len());
+    all.push((":status", status));
+    all.extend_from_slice(headers);
+    encode_h3_headers_frame(&[0, 0], &all)
+}
+
+pub fn encode_h3_data_frame(body: &[u8]) -> BytesMut {
+    let mut frame = BytesMut::with_capacity(16 + body.len());
+    write_quic_varint(0, &mut frame);
+    write_quic_varint(body.len() as u64, &mut frame);
+    frame.put_slice(body);
+    frame
+}
+
+pub fn decode_h3_headers(qp: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut pos = 0usize;
+    if read_qpack_int(qp, &mut pos, 8).is_none() || read_qpack_int(qp, &mut pos, 7).is_none() {
+        return map;
+    }
+    while pos < qp.len() {
+        let b = qp[pos];
+        if (b & 0x80) != 0 {
+            let is_static = (b & 0x40) != 0;
+            let Some(idx) = read_qpack_int(qp, &mut pos, 6) else {
+                break;
+            };
+            if is_static {
+                if let Some((k, v)) = static_qpack_pair(idx) {
+                    map.insert(k.to_string(), v.to_string());
+                }
+            }
+        } else if (b & 0xc0) == 0x40 {
+            let is_static = (b & 0x10) != 0;
+            let Some(idx) = read_qpack_int(qp, &mut pos, 4) else {
+                break;
+            };
+            let Some(val) = read_qpack_str(qp, &mut pos, 7) else {
+                break;
+            };
+            if is_static {
+                if let Some(k) = static_qpack_name(idx) {
+                    map.insert(k.to_string(), val);
+                }
+            }
+        } else if (b & 0xe0) == 0x20 {
+            let Some(name) = read_qpack_str(qp, &mut pos, 3) else {
+                break;
+            };
+            let Some(val) = read_qpack_str(qp, &mut pos, 7) else {
+                break;
+            };
+            map.insert(name.to_ascii_lowercase(), val);
+        } else if (b & 0xf0) == 0x10 {
+            if read_qpack_int(qp, &mut pos, 4).is_none() {
+                break;
+            }
+        } else if read_qpack_int(qp, &mut pos, 3).is_none()
+            || read_qpack_str(qp, &mut pos, 7).is_none()
+        {
+            break;
+        }
+    }
+    map
+}
+
+pub async fn read_h3_headers_raw<R: AsyncRead + Unpin>(r: &mut R, lbl: &str) -> Result<Vec<u8>> {
+    for _ in 0..8 {
+        let ft = read_quic_varint_async(r).await?;
+        let fl = read_quic_varint_async(r).await? as usize;
+        if fl > 16_384 {
+            bail!("{lbl} H3 frame > 16KiB");
+        }
+        let mut body = vec![0u8; fl];
+        if fl > 0 {
+            r.read_exact(&mut body).await?;
+        }
+        if ft == 1 {
+            return Ok(body);
+        }
+    }
+    bail!("{lbl} H3 missing HEADERS")
+}
+
+pub async fn read_h3_headers_map<R: AsyncRead + Unpin>(
+    r: &mut R,
+    lbl: &str,
+) -> Result<HashMap<String, String>> {
+    Ok(decode_h3_headers(&read_h3_headers_raw(r, lbl).await?))
 }

@@ -341,8 +341,10 @@ fn fgd_compile_mmap_roundtrip_and_corruption_guard() {
     assert!(!geo.has_country_mmdb_loaded());
 
     let (backend, gs_cnt, gi_cnt) = geo.backend_info();
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert_eq!(backend, "fgd-mmap");
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    let _ = backend;
     assert_eq!(gs_cnt, stats.geosite_categories);
     assert_eq!(gi_cnt, 2);
 
@@ -391,7 +393,7 @@ fn fgd_compile_mmap_roundtrip_and_corruption_guard() {
     let fgd_ro = FgdFile::open_mmap(&fgd_path).unwrap();
     let report = fgd_ro.inspect();
     assert!(report.crc32_ok);
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert!(report.is_mmap);
     drop(fgd_ro);
 
@@ -714,7 +716,7 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
     let entry = RuleProviderEntry::new("ads".to_string(), cfg_mrs_dom.clone(), tmp.path());
     assert_eq!(entry.load_from_disk(&geo).unwrap(), 3);
     assert!(entry.fgd_cache_path().exists());
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert!(entry.is_fgd_mmap());
 
     let mk_dom = |h: &str| {
@@ -747,7 +749,7 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
     // Cold reload in a fresh entry mounts `.fgd` cache directly
     let entry2 = RuleProviderEntry::new("ads".to_string(), cfg_mrs_dom, tmp.path());
     assert_eq!(entry2.load_from_disk(&geo).unwrap(), 3);
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert!(entry2.is_fgd_mmap());
     assert!(entry2
         .data
@@ -782,7 +784,7 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
         tmp.path(),
     );
     assert_eq!(ip_entry.load_from_disk(&geo).unwrap(), 2);
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert!(ip_entry.is_fgd_mmap());
     let mut m_ip = Metadata::from_target(
         Network::Tcp,
@@ -815,7 +817,7 @@ fn rule_providers_unify_to_mmap_fgd_cache_and_hot_refresh() {
         tmp.path(),
     );
     assert_eq!(cls_entry.load_from_disk(&geo).unwrap(), 3);
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert!(cls_entry.is_fgd_mmap());
     assert!(!cls_entry.data.read().needs_ip()); // IP-CIDR had no-resolve!
     assert!(cls_entry
@@ -1093,6 +1095,7 @@ fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
 
     // Mount live GeoDatabase (active mmap on fletch.fgd + demand-mounted ASN.mmdb)
     let geo = GeoDatabase::open(&workdir);
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert_eq!(geo.backend_info().0, "fgd-mmap");
     assert!(geo.match_geosite("google@cn", "maps.google.cn"));
     assert!(geo.match_geosite("google@cn", "dl.google.com"));
@@ -1229,6 +1232,7 @@ fn four_in_one_fgd_embedded_asn_and_hot_reload() {
 
     // Mount GeoDatabase with ZERO ASN.mmdb on disk
     let geo = Arc::new(GeoDatabase::open(&workdir));
+    #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
     assert_eq!(geo.backend_info().0, "fgd-mmap");
     assert_eq!(geo.backend_asn_info(), (true, stats.asn_ranges));
     assert!(!geo.has_asn_mmdb_loaded());

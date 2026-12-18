@@ -1,5 +1,7 @@
 use fletch::{
-    cli::{default_unpack_output_path, CliArgs, GeodataCommand, FLETCH_VERSION},
+    cli::{
+        default_unpack_output_path, generate_keygen_output, CliArgs, GeodataCommand, FLETCH_VERSION,
+    },
     common::absolutize_path,
     config::load_config_from_file,
     geodata::{
@@ -124,6 +126,10 @@ async fn main() {
         run_geodata_cmd(cmd);
         return;
     }
+    if let Some(cmd) = args.keygen_cmd {
+        print!("{}", generate_keygen_output(cmd));
+        return;
+    }
 
     let res_cfg = args.config_file.as_deref().map(absolutize_path);
     let workdir = args
@@ -180,6 +186,10 @@ async fn main() {
         .bind_initial_mixed(&init_cfg)
         .await
         .unwrap_or_else(|e| fatal("inbound", format_args!("{e:#}")));
+    rebinder
+        .sync_listeners(&init_cfg.listeners, init_cfg.ipv6)
+        .await
+        .unwrap_or_else(|e| fatal("server", format_args!("{e:#}")));
     rebinder
         .sync_dns(init_cfg.dns.enable, &init_cfg.dns.listen)
         .await

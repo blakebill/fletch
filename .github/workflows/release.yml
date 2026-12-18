@@ -1,6 +1,9 @@
 name: Build, Test & Release Fletch
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -26,10 +29,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release-windows:
+  meta:
     runs-on: windows-2025
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      should_release: ${{ steps.meta.outputs.should_release }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -93,9 +100,19 @@ jobs:
 
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "zip_name=fletch-windows-amd64-v$ver.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_release=$($shouldRelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           exit 0
+
+  build-windows:
+    needs: meta
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -104,6 +121,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-amd64
 
       - name: Build fletch.exe (release)
         shell: pwsh
@@ -120,6 +139,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
           & $exe geodata --help
           if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
+          & $exe keygen --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
 
       - name: Run full release test suite
         shell: pwsh
@@ -131,11 +152,11 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
-      - name: Package zip and SHA256SUMS
-        if: steps.meta.outputs.should_release == 'true'
+      - name: Package Windows zip
+        if: needs.meta.outputs.should_release == 'true'
         shell: pwsh
         env:
-          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          VER: ${{ needs.meta.outputs.version }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $stage = "dist/stage"
@@ -145,24 +166,134 @@ jobs:
           foreach ($extra in @("LICENSE", "LICENSE.txt", "README.md")) {
             if (Test-Path $extra) { Copy-Item $extra $stage -Force }
           }
-          $zipPath = Join-Path $outDir $env:ZIP_NAME
+          $zipName = "fletch-windows-amd64-v$($env:VER).zip"
+          $zipPath = Join-Path $outDir $zipName
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $($env:ZIP_NAME)" | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
           Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
 
+      - name: Upload Windows artifact
+        if: needs.meta.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-amd64
+          path: dist/release/fletch-windows-amd64-*.zip
+          if-no-files-found: error
+
+  build-linux:
+    needs: meta
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            target: x86_64-unknown-linux-musl
+            run_tests: true
+          - deb_arch: arm64
+            target: aarch64-unknown-linux-musl
+            run_tests: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate packaging scripts
+        run: bash -n scripts/install.sh scripts/package-deb.sh
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }},x86_64-unknown-linux-gnu
+
+      - name: Setup Zig and cargo-zigbuild
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.deb_arch }}
+
+      - name: Build static Linux binary (${{ matrix.target }})
+        run: |
+          cargo zigbuild --release --locked --target "${{ matrix.target }}"
+          BIN="target/${{ matrix.target }}/release/fletch"
+          ls -lh "$BIN"
+          file "$BIN"
+
+      - name: Run full release test suite (Linux amd64)
+        if: matrix.run_tests
+        run: cargo test --release --locked --target x86_64-unknown-linux-gnu -- --test-threads=1
+
+      - name: Package .deb and static .tar.gz
+        if: needs.meta.outputs.should_release == 'true'
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          BIN="target/${TARGET}/release/fletch"
+          bash scripts/package-deb.sh "$VER" "$DEB_ARCH" "$BIN" dist/release
+          dpkg-deb --info "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
+          dpkg-deb --contents "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
+
+      - name: Smoke-test Debian package installation (amd64)
+        if: needs.meta.outputs.should_release == 'true' && matrix.run_tests
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          sudo dpkg -i "dist/release/fletch_${VER}_amd64.deb"
+          fletch --version
+          fletch keygen reality
+          fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+          sudo dpkg -P fletch
+
+      - name: Upload Linux artifacts (${{ matrix.deb_arch }})
+        if: needs.meta.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.deb_arch }}
+          path: |
+            dist/release/fletch_${{ needs.meta.outputs.version }}_${{ matrix.deb_arch }}.deb
+            dist/release/fletch-linux-${{ matrix.deb_arch }}-v${{ needs.meta.outputs.version }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [meta, build-windows, build-linux]
+    if: needs.meta.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd dist/release
+          sha256sum fletch-* fletch_* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
-        if: steps.meta.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
           draft: ${{ inputs.draft == true }}
           make_latest: ${{ inputs.draft == true && 'false' || 'true' }}
-          files: |
-            dist/release/${{ steps.meta.outputs.zip_name }}
-            dist/release/SHA256SUMS.txt
+          files: dist/release/*
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

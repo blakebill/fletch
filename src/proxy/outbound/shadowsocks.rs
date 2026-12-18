@@ -23,10 +23,10 @@ use {
     std::sync::atomic::{AtomicU64, Ordering},
     tokio::{net::UdpSocket, sync::Mutex},
 };
-const MAX_CHUNK_CLASSIC: usize = 0x3fff;
-const MAX_CHUNK_2022: usize = 65_535;
+pub(crate) const MAX_CHUNK_CLASSIC: usize = 0x3fff;
+pub(crate) const MAX_CHUNK_2022: usize = 65_535;
 #[inline]
-fn be64(b: &[u8]) -> u64 {
+pub(crate) fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(arr(b))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,19 +72,19 @@ impl SsCipherKind {
     }
 }
 #[inline]
-fn b3_subkey(ctx: &str, k: &[u8], s: &[u8]) -> [u8; 32] {
+pub(crate) fn b3_subkey(ctx: &str, k: &[u8], s: &[u8]) -> [u8; 32] {
     let (mut mat, tot) = ([0u8; 64], k.len() + s.len());
     mat[..k.len()].copy_from_slice(k);
     mat[k.len()..tot].copy_from_slice(s);
     blake3::derive_key(ctx, &mat[..tot])
 }
-struct SsAeadKey {
-    kind: SsCipherKind,
-    ipsks: Vec<Vec<u8>>,
-    master: Vec<u8>,
+pub(crate) struct SsAeadKey {
+    pub(crate) kind: SsCipherKind,
+    pub(crate) ipsks: Vec<Vec<u8>>,
+    pub(crate) master: Vec<u8>,
 }
 impl SsAeadKey {
-    fn from_password(kind: SsCipherKind, pw: &str) -> Result<Self> {
+    pub(crate) fn from_password(kind: SsCipherKind, pw: &str) -> Result<Self> {
         let kl = kind.key_len();
         if !kind.is_2022() {
             let (mut key, mut prev) = (Vec::with_capacity(kl + 16), Vec::new());
@@ -128,7 +128,7 @@ impl SsAeadKey {
             master,
         })
     }
-    fn aead(&self, salt: &[u8]) -> Result<RingAead> {
+    pub(crate) fn aead(&self, salt: &[u8]) -> Result<RingAead> {
         let (mut out, kl) = ([0u8; 32], self.kind.key_len());
         if self.kind.is_2022() {
             out = b3_subkey("shadowsocks 2022 session subkey", &self.master, salt);
@@ -141,12 +141,12 @@ impl SsAeadKey {
     }
 }
 #[derive(Clone)]
-enum AesEcb {
+pub(crate) enum AesEcb {
     A128(Aes128),
     A256(Aes256),
 }
 impl AesEcb {
-    fn new(kind: SsCipherKind, key: &[u8]) -> Result<Self> {
+    pub(crate) fn new(kind: SsCipherKind, key: &[u8]) -> Result<Self> {
         match kind {
             SsCipherKind::Ss2022Aes128Gcm => Ok(Self::A128(
                 Aes128::new_from_slice(key).map_err(|_| anyhow!("bad AES-128 key"))?,
@@ -157,13 +157,13 @@ impl AesEcb {
             _ => bail!("AES-ECB N/A for {kind:?}"),
         }
     }
-    fn enc(&self, b: &mut aes::Block) {
+    pub(crate) fn enc(&self, b: &mut aes::Block) {
         match self {
             Self::A128(c) => c.encrypt_block(b),
             Self::A256(c) => c.encrypt_block(b),
         }
     }
-    fn dec(&self, b: &mut aes::Block) {
+    pub(crate) fn dec(&self, b: &mut aes::Block) {
         match self {
             Self::A128(c) => c.decrypt_block(b),
             Self::A256(c) => c.decrypt_block(b),
@@ -192,7 +192,52 @@ pub struct SsState {
     hdr_ok: bool,
 }
 impl SsState {
-    fn seal_chunks(
+    pub(crate) fn open_chunks(
+        kind: SsCipherKind,
+        cipher: &RingAead,
+        nonce: &mut [u8; 12],
+        core: &mut AeadChunkCore,
+        dst: &mut ReadBuf<'_>,
+        init: usize,
+    ) -> IoRes<()> {
+        let ri = &mut core.raw_in;
+        while dst.remaining() > 0 {
+            if let Some(clen) = core.pend_len {
+                if clen > dst.remaining() && dst.filled().len() > init {
+                    break;
+                }
+                let need = clen + AEAD_TAG_LEN;
+                if ri.len() < need {
+                    break;
+                }
+                let p = cipher
+                    .open_in_place(*nonce, &[], &mut ri[..need])
+                    .map_err(inv_err)?;
+                inc_nonce_le(nonce);
+                put_or_spill(p, &mut core.plain_in, dst);
+                ri.advance(need);
+                core.pend_len = None;
+            } else {
+                let need = 2 + AEAD_TAG_LEN;
+                if ri.len() < need {
+                    break;
+                }
+                let pl = cipher
+                    .open_in_place(*nonce, &[], &mut ri[..need])
+                    .map_err(inv_err)?;
+                inc_nonce_le(nonce);
+                let raw = be16(pl);
+                ri.advance(need);
+                core.pend_len = Some(if kind.is_2022() {
+                    raw as usize
+                } else {
+                    (raw & 0x3fff) as usize
+                });
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn seal_chunks(
         kind: SsCipherKind,
         cipher: &RingAead,
         nonce: &mut [u8; 12],
@@ -324,41 +369,7 @@ impl AeadCodec for SsState {
             }
         }
         let cipher = self.dec.as_ref().unwrap();
-        while dst.remaining() > 0 {
-            if let Some(clen) = core.pend_len {
-                if clen > dst.remaining() && dst.filled().len() > init {
-                    break;
-                }
-                let need = clen + AEAD_TAG_LEN;
-                if ri.len() < need {
-                    break;
-                }
-                let p = cipher
-                    .open_in_place(self.dn, &[], &mut ri[..need])
-                    .map_err(inv_err)?;
-                inc_nonce_le(&mut self.dn);
-                put_or_spill(p, &mut core.plain_in, dst);
-                ri.advance(need);
-                core.pend_len = None;
-            } else {
-                let need = 2 + AEAD_TAG_LEN;
-                if ri.len() < need {
-                    break;
-                }
-                let pl = cipher
-                    .open_in_place(self.dn, &[], &mut ri[..need])
-                    .map_err(inv_err)?;
-                inc_nonce_le(&mut self.dn);
-                let raw = be16(pl);
-                ri.advance(need);
-                core.pend_len = Some(if self.key.kind.is_2022() {
-                    raw as usize
-                } else {
-                    (raw & 0x3fff) as usize
-                });
-            }
-        }
-        Ok(())
+        Self::open_chunks(self.key.kind, cipher, &mut self.dn, core, dst, init)
     }
     fn poll_pre_read<S: AsyncWrite + Unpin>(
         &mut self,

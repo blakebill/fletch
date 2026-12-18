@@ -1,4 +1,5 @@
 pub mod h2;
+pub mod halo;
 pub mod reality;
 pub mod tls;
 pub mod vision;
@@ -25,7 +26,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
 use tokio_util::io::poll_read_buf;
@@ -95,6 +96,25 @@ pub async fn dial_ips_tcp(
         }
     }
     Err(err)
+}
+pub(crate) async fn relay_tcp_fallback<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    buffered: &[u8],
+    target: &crate::common::TargetAddr,
+    dns: &DnsResolver,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let (host, ip, port) = match target {
+        crate::common::TargetAddr::Ip(sa) => (String::new(), Some(sa.ip()), sa.port()),
+        crate::common::TargetAddr::Domain(h, p) => (h.clone(), None, *p),
+    };
+    let mut up = dial_direct_tcp(dns, &host, ip, port, true, Duration::from_secs(8)).await?;
+    if !buffered.is_empty() {
+        up.write_all(buffered).await?;
+        up.flush().await?;
+    }
+    let _ = crate::common::stream::relay_bidirectional(&mut client, &mut up, cancel).await;
+    Ok(())
 }
 #[inline]
 pub(crate) fn rand_bytes(b: &mut [u8]) {
@@ -317,6 +337,9 @@ impl<E, S> TlsRecordStream<E, S> {
                 ..Default::default()
             },
         }
+    }
+    pub(crate) fn engine(&self) -> &E {
+        &self.e
     }
     pub fn switch_rx_to_raw(&mut self) {
         self.b.rx_raw = true;

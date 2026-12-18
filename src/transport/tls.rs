@@ -3,20 +3,32 @@ use rustls::client::{
     Resumption,
 };
 use rustls::{
-    pki_types::{CertificateDer as Cert, ServerName, UnixTime},
-    ClientConfig, DigitallySignedStruct as Dss,
+    pki_types::{
+        pem::PemObject, CertificateDer as Cert, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
+        UnixTime,
+    },
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+    ClientConfig, DigitallySignedStruct as Dss, ServerConfig,
 };
-use tokio_rustls::{client::TlsStream, TlsConnector};
+use tokio_rustls::{
+    client::TlsStream, server::TlsStream as ServerTlsStream, TlsAcceptor, TlsConnector,
+};
 use {
-    super::timed,
-    anyhow::{anyhow, Result},
+    super::{timed, unix_secs},
+    anyhow::{anyhow, bail, Context, Result},
     dashmap::DashMap,
+    parking_lot::RwLock,
 };
 use {
     rustls::RootCertStore,
     std::{
-        sync::{Arc, OnceLock},
-        time::Duration,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicU64, Ordering::Relaxed},
+            Arc, OnceLock,
+        },
+        time::{Duration, SystemTime},
     },
     tokio::io::{AsyncRead, AsyncWrite},
 };
@@ -115,4 +127,198 @@ pub async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
     let name = ServerName::try_from(sni.clone()).map_err(|_| anyhow!("invalid TLS SNI: {sni}"))?;
     let fut = TlsConnector::from(build_rustls_client_config(opts)).connect(name, stream);
     timed(timeout, fut, &format!("TLS timeout for {sni}")).await
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerTlsOptions {
+    pub cert: Option<String>,
+    pub key: Option<String>,
+    pub self_signed: bool,
+    pub sni_hint: Option<String>,
+    pub alpn: Vec<String>,
+    pub workdir: PathBuf,
+    pub reload_interval_secs: u64,
+}
+
+fn is_inline_pem(raw: &str) -> bool {
+    raw.trim_start().starts_with("-----BEGIN ")
+}
+
+fn resolve_cert_path(raw: &str, workdir: &Path) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
+    } else {
+        workdir.join(p)
+    }
+}
+
+fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>> {
+    let certs: Vec<Cert<'static>> = Cert::pem_slice_iter(cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("invalid PEM certificate: {e}"))?;
+    if certs.is_empty() {
+        bail!("PEM certificate file contains no certificates");
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| anyhow!("invalid PEM private key: {e}"))?;
+    #[allow(deprecated)]
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|e| anyhow!("unsupported private key algorithm: {e}"))?;
+    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+}
+
+fn generate_self_signed_certified_key(sni_hint: Option<&str>) -> Result<Arc<CertifiedKey>> {
+    let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    if let Some(s) = sni_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if !sans.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            sans.push(s.to_string());
+        }
+    }
+    let cert = rcgen::generate_simple_self_signed(sans)
+        .map_err(|e| anyhow!("self-signed certificate generation failed: {e}"))?;
+    let cert_der = cert.cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+    #[allow(deprecated)]
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
+        .map_err(|e| anyhow!("self-signed signing key failed: {e}"))?;
+    Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+#[derive(Debug)]
+struct HotReloadCertResolver {
+    files: Option<(PathBuf, PathBuf)>,
+    interval_secs: u64,
+    last_check: AtomicU64,
+    state: RwLock<(Arc<CertifiedKey>, Option<SystemTime>, Option<SystemTime>)>,
+}
+
+impl HotReloadCertResolver {
+    fn from_options(opts: &ServerTlsOptions) -> Result<Self> {
+        let cert_raw = opts
+            .cert
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let key_raw = opts.key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match (cert_raw, key_raw) {
+            (Some(c), Some(k)) => {
+                if is_inline_pem(c) || is_inline_pem(k) {
+                    let cb = if is_inline_pem(c) {
+                        c.as_bytes().to_vec()
+                    } else {
+                        let p = resolve_cert_path(c, &opts.workdir);
+                        std::fs::read(&p).with_context(|| format!("read cert {}", p.display()))?
+                    };
+                    let kb = if is_inline_pem(k) {
+                        k.as_bytes().to_vec()
+                    } else {
+                        let p = resolve_cert_path(k, &opts.workdir);
+                        std::fs::read(&p).with_context(|| format!("read key {}", p.display()))?
+                    };
+                    let ck = load_certified_key_from_pem(&cb, &kb)?;
+                    Ok(Self {
+                        files: None,
+                        interval_secs: opts.reload_interval_secs,
+                        last_check: AtomicU64::new(unix_secs()),
+                        state: RwLock::new((ck, None, None)),
+                    })
+                } else {
+                    let cp = resolve_cert_path(c, &opts.workdir);
+                    let kp = resolve_cert_path(k, &opts.workdir);
+                    let cb = std::fs::read(&cp)
+                        .with_context(|| format!("read certificate {}", cp.display()))?;
+                    let kb = std::fs::read(&kp)
+                        .with_context(|| format!("read private-key {}", kp.display()))?;
+                    let ck = load_certified_key_from_pem(&cb, &kb)?;
+                    let (cm, km) = (file_mtime(&cp), file_mtime(&kp));
+                    Ok(Self {
+                        files: Some((cp, kp)),
+                        interval_secs: opts.reload_interval_secs,
+                        last_check: AtomicU64::new(unix_secs()),
+                        state: RwLock::new((ck, cm, km)),
+                    })
+                }
+            }
+            (None, None) if opts.self_signed => {
+                let ck = generate_self_signed_certified_key(opts.sni_hint.as_deref())?;
+                Ok(Self {
+                    files: None,
+                    interval_secs: opts.reload_interval_secs,
+                    last_check: AtomicU64::new(unix_secs()),
+                    state: RwLock::new((ck, None, None)),
+                })
+            }
+            _ => {
+                bail!("server TLS requires both certificate and private-key (or self-signed: true)")
+            }
+        }
+    }
+
+    fn maybe_reload(&self) {
+        let Some((cp, kp)) = &self.files else {
+            return;
+        };
+        let now = unix_secs();
+        let prev = self.last_check.load(Relaxed);
+        if self.interval_secs > 0 && now.saturating_sub(prev) < self.interval_secs {
+            return;
+        }
+        if self
+            .last_check
+            .compare_exchange(prev, now, Relaxed, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let (cm, km) = (file_mtime(cp), file_mtime(kp));
+        let unchanged = {
+            let guard = self.state.read();
+            guard.1 == cm && guard.2 == km
+        };
+        if unchanged {
+            return;
+        }
+        let (Ok(cb), Ok(kb)) = (std::fs::read(cp), std::fs::read(kp)) else {
+            return;
+        };
+        if let Ok(ck) = load_certified_key_from_pem(&cb, &kb) {
+            let mut w = self.state.write();
+            *w = (ck, cm, km);
+            crate::klog_info!("[TLS] Hot-reloaded certificate {}", cp.display());
+        }
+    }
+}
+
+impl ResolvesServerCert for HotReloadCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.maybe_reload();
+        let ck = self.state.read().0.clone();
+        Some(ck)
+    }
+}
+
+pub fn build_rustls_server_config(opts: &ServerTlsOptions) -> Result<Arc<ServerConfig>> {
+    crate::init_crypto_provider();
+    let resolver = Arc::new(HotReloadCertResolver::from_options(opts)?);
+    let mut cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    if !opts.alpn.is_empty() {
+        cfg.alpn_protocols = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+    }
+    Ok(Arc::new(cfg))
+}
+
+pub async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    cfg: Arc<ServerConfig>,
+    timeout: Duration,
+) -> Result<ServerTlsStream<S>> {
+    let fut = TlsAcceptor::from(cfg).accept(stream);
+    timed(timeout, fut, "server TLS handshake timeout").await
 }

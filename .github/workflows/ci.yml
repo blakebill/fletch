@@ -28,6 +28,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-amd64
 
       - name: Build fletch.exe (release)
         shell: pwsh
@@ -44,6 +46,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
           & $exe geodata --help
           if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
+          & $exe keygen --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
 
       - name: Run full release test suite
         shell: pwsh
@@ -54,3 +58,52 @@ jobs:
             cargo test --release --target x86_64-pc-windows-msvc -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+
+  test-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate shell scripts
+        run: bash -n scripts/install.sh scripts/package-deb.sh
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-amd64
+
+      - name: Check client and server feature gates
+        run: |
+          cargo check --locked --no-default-features --features client
+          cargo check --locked --no-default-features --features server
+
+      - name: Build static Linux binary and verify Debian package
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          BIN="target/x86_64-unknown-linux-musl/release/fletch"
+          "$BIN" --version
+          "$BIN" geodata --help
+          "$BIN" keygen reality
+          VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' Cargo.toml | head -n 1)"
+          bash scripts/package-deb.sh "$VER" amd64 "$BIN" dist/ci
+          dpkg-deb --info "dist/ci/fletch_${VER}_amd64.deb"
+          sudo dpkg -i "dist/ci/fletch_${VER}_amd64.deb"
+          fletch --version
+          fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+          sudo dpkg -P fletch
+
+      - name: Run full release test suite (Linux)
+        run: cargo test --release --locked --target x86_64-unknown-linux-gnu -- --test-threads=1

@@ -60,7 +60,7 @@ cfg_struct!(RawConfig {
     (external_controller, external_ui, external_ui_url): String,
     #[serde(deserialize_with = "de_string_lenient")] secret: String,
     profile: ProfileConfig, sniffer: SnifferConfig, hosts: HashMap<String, StringOrVec>,
-    dns: DnsConfig, tun: TunConfig, proxies: Vec<ProxyConfig>,
+    dns: DnsConfig, tun: TunConfig, listeners: Vec<ListenerConfig>, proxies: Vec<ProxyConfig>,
     proxy_providers: HashMap<String, ProxyProviderConfig>, proxy_groups: Vec<ProxyGroupConfig>,
     rule_providers: HashMap<String, RuleProviderConfig>, rules: Vec<String> });
 cfg_struct!(ProfileConfig { #[serde(deserialize_with = "de_bool_lenient")] (store_selected, store_fake_ip): bool });
@@ -153,6 +153,83 @@ cfg_struct!(ProxyGroupConfig {
 cfg_struct!(RuleProviderConfig {
     #[serde(rename = "type")] provider_type: String, behavior: String,
     (format, url, path): Option<String>, interval: Option<u64> });
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct ListenerUserConfig {
+    #[serde(alias = "name", deserialize_with = "de_string_lenient")]
+    pub username: String,
+    #[serde(deserialize_with = "de_string_lenient")]
+    pub password: String,
+    #[serde(deserialize_with = "de_string_lenient")]
+    pub uuid: String,
+    pub flow: Option<String>,
+    #[serde(
+        rename = "alterId",
+        alias = "alter-id",
+        deserialize_with = "de_opt_u16_lenient"
+    )]
+    pub alter_id: Option<u16>,
+}
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct RealityServerConfig {
+    #[serde(deserialize_with = "de_string_lenient")]
+    pub dest: String,
+    #[serde(deserialize_with = "de_string_lenient")]
+    pub private_key: String,
+    #[serde(alias = "short-ids", deserialize_with = "de_string_vec_lenient")]
+    pub short_id: Vec<String>,
+    #[serde(
+        alias = "servername",
+        alias = "sni",
+        deserialize_with = "de_string_vec_lenient"
+    )]
+    pub server_names: Vec<String>,
+    pub max_time_diff: Option<u64>,
+}
+cfg_struct!(ListenerConfig {
+    #[serde(deserialize_with = "de_string_lenient")] name: String,
+    #[serde(rename = "type")] proto: String,
+    #[serde(deserialize_with = "de_string_lenient")] listen: String,
+    #[serde(deserialize_with = "de_u16_lenient")] port: u16,
+    (proxy, cipher, network, flow, ws_path, grpc_service_name, fallback, obfs,
+     congestion_controller, sni, servername): Option<String>,
+    #[serde(deserialize_with = "de_opt_string_lenient")]
+    (username, password, uuid, obfs_password, up, down): Option<String>,
+    #[serde(alias = "cert", deserialize_with = "de_opt_string_lenient")] certificate: Option<String>,
+    #[serde(alias = "key", deserialize_with = "de_opt_string_lenient")] private_key: Option<String>,
+    #[serde(deserialize_with = "de_opt_bool_lenient")] (tls, self_signed, udp): Option<bool>,
+    #[serde(deserialize_with = "de_opt_string_vec_lenient")] alpn: Option<Vec<String>>,
+    #[serde(deserialize_with = "de_listener_users")] users: Vec<ListenerUserConfig>,
+    ws_opts: Option<WsOpts>, h2_opts: Option<H2Opts>, http_opts: Option<HttpOpts>,
+    grpc_opts: Option<GrpcOpts>,
+    #[serde(alias = "reality-opts")] reality_config: Option<RealityServerConfig>,
+    padding_scheme: Option<StringOrVec> });
+impl ListenerConfig {
+    pub fn effective_network(&self) -> &str {
+        self.network.as_deref().unwrap_or("tcp")
+    }
+    pub fn has_pem_pair(&self) -> bool {
+        self.certificate
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .private_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+    pub fn tls_configured(&self) -> bool {
+        self.has_pem_pair() || self.self_signed == Some(true)
+    }
+    pub fn effective_sni(&self) -> Option<String> {
+        [self.sni.as_deref(), self.servername.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+}
 
 type DeRes<T, E> = std::result::Result<T, E>;
 fn yaml_scalar(v: Value) -> Option<String> {
@@ -229,11 +306,47 @@ fn de_opt_string_vec_lenient<'de, D: Deserializer<'de>>(
             .map(|s| vec![s]),
     })
 }
+fn de_listener_users<'de, D: Deserializer<'de>>(d: D) -> DeRes<Vec<ListenerUserConfig>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Sequence(vs)) => vs
+            .into_iter()
+            .map(|v| serde_yaml::from_value(v).map_err(serde::de::Error::custom))
+            .collect(),
+        Some(Value::Mapping(m)) => {
+            let mut out = Vec::with_capacity(m.len());
+            for (k, v) in m {
+                let Some(ks) = yaml_scalar(k) else {
+                    continue;
+                };
+                let vs = yaml_scalar(v).unwrap_or_default();
+                let uuid = if uuid::Uuid::parse_str(ks.trim()).is_ok() {
+                    ks.trim().to_string()
+                } else {
+                    String::new()
+                };
+                out.push(ListenerUserConfig {
+                    username: ks,
+                    password: vs,
+                    uuid,
+                    flow: None,
+                    alter_id: None,
+                });
+            }
+            Ok(out)
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "listener users must be a sequence or mapping",
+        )),
+    }
+}
 
 pub(crate) fn quote_sensitive_yaml_scalars(yaml: &str) -> Cow<'_, str> {
     const KEYS: &[&str] = &[
         "short-id",
         "short_id",
+        "private-key",
+        "private_key",
         "password",
         "secret",
         "obfs-password",
@@ -431,8 +544,25 @@ pub fn parse_and_validate_yaml(yaml: &str) -> Result<RawConfig> {
     strip_nulls(&mut val);
     let mut cfg: RawConfig = serde_yaml::from_value(val).context("invalid YAML configuration")?;
     cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
+    normalize_listeners(&mut cfg.listeners);
     validate_config(&cfg)?;
     Ok(cfg)
+}
+fn normalize_listeners(ls: &mut [ListenerConfig]) {
+    for l in ls {
+        if l.port == 0 {
+            let t = l.listen.trim();
+            if let Ok(sa) = t.parse::<std::net::SocketAddr>() {
+                l.listen = sa.ip().to_string();
+                l.port = sa.port();
+            } else if let Some((h, p)) = t.rsplit_once(':') {
+                if let Ok(port) = p.parse::<u16>() {
+                    l.listen = h.trim_matches(|c| c == '[' || c == ']').to_string();
+                    l.port = port;
+                }
+            }
+        }
+    }
 }
 
 fn check_re(who: &str, name: &str, f: &Option<String>, ef: &Option<String>) -> Result<()> {
@@ -618,7 +748,265 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
             crate::rules::parse_rule_line(t).with_context(|| format!("invalid rule {i}: '{l}'"))?;
         }
     }
+    validate_listeners(&cfg.listeners, &known)?;
     validate_proxy_group_acyclic(cfg)
+}
+
+fn validate_listeners(ls: &[ListenerConfig], known: &HashSet<&str>) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ls.len());
+    for l in ls {
+        if l.name.trim().is_empty() {
+            bail!("listener entry missing name");
+        }
+        if !seen.insert(&l.name) {
+            bail!("duplicate listener name '{}'", l.name);
+        }
+        if l.port == 0 {
+            bail!("listener '{}' missing valid port", l.name);
+        }
+        if let Some(p) = l.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !known.contains(p) {
+                bail!("listener '{}' references unknown proxy '{p}'", l.name);
+            }
+        }
+        let has_cert = l
+            .certificate
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_key = l
+            .private_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_cert != has_key {
+            bail!(
+                "listener '{}' must provide both certificate and private-key",
+                l.name
+            );
+        }
+        let req_tls = |what: &str| -> Result<()> {
+            if !l.tls_configured() {
+                bail!(
+                    "listener '{}' ({what}) requires certificate+private-key or self-signed: true",
+                    l.name
+                );
+            }
+            Ok(())
+        };
+        let has_pw = l.password.as_deref().is_some_and(|s| !s.is_empty())
+            || l.users.iter().any(|u| !u.password.is_empty());
+        let check_net = |n: &str| -> Result<()> {
+            let nl = n.trim().to_ascii_lowercase();
+            if !matches!(
+                nl.as_str(),
+                "" | "tcp" | "ws" | "h2" | "grpc" | "http" | "httpupgrade"
+            ) {
+                bail!("listener '{}' unsupported network '{nl}'", l.name);
+            }
+            Ok(())
+        };
+        let proto = l.proto.trim().to_ascii_lowercase();
+        match proto.as_str() {
+            "mixed" | "http" | "socks" | "socks5" => {
+                if l.tls == Some(true) {
+                    req_tls(&proto)?;
+                }
+            }
+            "ss" | "shadowsocks" => {
+                let cipher = l.cipher.as_deref().unwrap_or("aes-128-gcm");
+                let kind = crate::proxy::outbound::shadowsocks::SsCipherKind::parse(cipher)
+                    .with_context(|| format!("listener '{}'", l.name))?;
+                if kind.is_2022() {
+                    let pw = l.password.as_deref().unwrap_or("");
+                    if pw.is_empty() && l.users.is_empty() {
+                        bail!("listener '{}' (SS-2022) requires password", l.name);
+                    }
+                    if !pw.is_empty() {
+                        crate::proxy::outbound::shadowsocks::SsAeadKey::from_password(kind, pw)
+                            .with_context(|| format!("listener '{}' password", l.name))?;
+                    }
+                    for u in &l.users {
+                        crate::proxy::outbound::shadowsocks::SsAeadKey::from_password(
+                            kind,
+                            &u.password,
+                        )
+                        .with_context(|| format!("listener '{}' user '{}'", l.name, u.username))?;
+                    }
+                } else if !has_pw {
+                    bail!("listener '{}' (Shadowsocks) requires password", l.name);
+                }
+            }
+            "trojan" => {
+                if !has_pw {
+                    bail!("listener '{}' (Trojan) requires password or users", l.name);
+                }
+                check_net(l.effective_network())?;
+                if l.tls.unwrap_or(true) {
+                    req_tls("Trojan")?;
+                }
+            }
+            "vless" => {
+                let mut cnt = 0usize;
+                if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    uuid::Uuid::parse_str(u).map_err(|e| {
+                        anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name)
+                    })?;
+                    cnt += 1;
+                }
+                for u in &l.users {
+                    let raw = if u.uuid.trim().is_empty() {
+                        u.password.trim()
+                    } else {
+                        u.uuid.trim()
+                    };
+                    uuid::Uuid::parse_str(raw).map_err(|e| {
+                        anyhow::anyhow!(
+                            "listener '{}' user '{}' invalid uuid '{raw}': {e}",
+                            l.name,
+                            u.username
+                        )
+                    })?;
+                    cnt += 1;
+                }
+                if cnt == 0 {
+                    bail!("listener '{}' (VLESS) requires uuid or users", l.name);
+                }
+                check_net(l.effective_network())?;
+                let check_flow = |f: Option<&str>| -> Result<bool> {
+                    match f.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                        None | Some("") => Ok(false),
+                        Some("xtls-rprx-vision" | "xtls-rprx-vision-udp443") => Ok(true),
+                        Some(o) => bail!("listener '{}' unsupported VLESS flow '{o}'", l.name),
+                    }
+                };
+                let mut any_vision = check_flow(l.flow.as_deref())?;
+                for u in &l.users {
+                    any_vision |= check_flow(u.flow.as_deref())?;
+                }
+                if any_vision
+                    && !matches!(
+                        l.effective_network().trim().to_ascii_lowercase().as_str(),
+                        "" | "tcp"
+                    )
+                {
+                    bail!("listener '{}' VLESS Vision requires network: tcp", l.name);
+                }
+                if let Some(rc) = &l.reality_config {
+                    if rc.dest.trim().is_empty() {
+                        bail!("listener '{}' REALITY requires dest", l.name);
+                    }
+                    crate::transport::reality::parse_reality_public_key(&rc.private_key)
+                        .with_context(|| format!("listener '{}' REALITY private-key", l.name))?;
+                    for sid in &rc.short_id {
+                        crate::transport::reality::parse_reality_short_id(sid)
+                            .with_context(|| format!("listener '{}' REALITY short-id", l.name))?;
+                    }
+                } else if l.tls == Some(true) || any_vision {
+                    req_tls("VLESS")?;
+                }
+            }
+            "vmess" => {
+                let mut cnt = 0usize;
+                if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    uuid::Uuid::parse_str(u).map_err(|e| {
+                        anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name)
+                    })?;
+                    cnt += 1;
+                }
+                for u in &l.users {
+                    if u.alter_id.unwrap_or(0) != 0 {
+                        bail!(
+                            "listener '{}' VMess only supports AEAD (alterId: 0)",
+                            l.name
+                        );
+                    }
+                    let raw = if u.uuid.trim().is_empty() {
+                        u.password.trim()
+                    } else {
+                        u.uuid.trim()
+                    };
+                    uuid::Uuid::parse_str(raw).map_err(|e| {
+                        anyhow::anyhow!(
+                            "listener '{}' user '{}' invalid uuid '{raw}': {e}",
+                            l.name,
+                            u.username
+                        )
+                    })?;
+                    cnt += 1;
+                }
+                if cnt == 0 {
+                    bail!("listener '{}' (VMess) requires uuid or users", l.name);
+                }
+                check_net(l.effective_network())?;
+                if l.tls == Some(true) {
+                    req_tls("VMess")?;
+                }
+            }
+            "anytls" => {
+                if !has_pw {
+                    bail!("listener '{}' (AnyTLS) requires password or users", l.name);
+                }
+                req_tls("AnyTLS")?;
+            }
+            "halo" => {
+                if !has_pw {
+                    bail!("listener '{}' (HALO) requires password or users", l.name);
+                }
+                req_tls("HALO")?;
+                if let Some(n) = l.network.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+                    if !matches!(n.as_str(), "" | "auto" | "quic" | "h3" | "h2" | "tcp") {
+                        bail!("listener '{}' unsupported HALO network '{n}'", l.name);
+                    }
+                }
+                if let Some(f) = l.flow.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+                    if !matches!(
+                        f.as_str(),
+                        "" | "auto" | "halo-splice" | "splice" | "halo-cdn" | "cdn"
+                    ) {
+                        bail!("listener '{}' unsupported HALO flow '{f}'", l.name);
+                    }
+                }
+            }
+            "hysteria2" | "hy2" => {
+                if !has_pw {
+                    bail!(
+                        "listener '{}' (Hysteria2) requires password or users",
+                        l.name
+                    );
+                }
+                req_tls("Hysteria2")?;
+            }
+            "tuic" => {
+                let mut cnt = 0usize;
+                if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    uuid::Uuid::parse_str(u).map_err(|e| {
+                        anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name)
+                    })?;
+                    cnt += 1;
+                }
+                for u in &l.users {
+                    let raw = if u.uuid.trim().is_empty() {
+                        u.username.trim()
+                    } else {
+                        u.uuid.trim()
+                    };
+                    uuid::Uuid::parse_str(raw).map_err(|e| {
+                        anyhow::anyhow!(
+                            "listener '{}' user '{}' invalid TUIC uuid '{raw}': {e}",
+                            l.name,
+                            u.username
+                        )
+                    })?;
+                    cnt += 1;
+                }
+                if cnt == 0 {
+                    bail!("listener '{}' (TUIC) requires uuid or users", l.name);
+                }
+                req_tls("TUIC")?;
+            }
+            other => bail!("listener '{}' unsupported type '{other}'", l.name),
+        }
+    }
+    Ok(())
 }
 
 fn validate_proxy_group_acyclic(cfg: &RawConfig) -> Result<()> {

@@ -1,14 +1,10 @@
-use super::{prelude::*, FramedStreamUdpRelay, UdpStreamCodec};
+use super::{mono_ms, prelude::*, FramedStreamUdpRelay, UdpStreamCodec};
 use crate::transport::tls::{connect_tls, TlsOptions};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
-    OnceLock,
-};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::{
     collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::Instant,
 };
 use {
     arc_swap::ArcSwap,
@@ -22,33 +18,33 @@ use {
     tokio::sync::{mpsc, Notify},
     tokio_util::sync::{CancellationToken, PollSender},
 };
-const CMD_WASTE: u8 = 0;
-const CMD_SYN: u8 = 1;
-const CMD_PSH: u8 = 2;
-const CMD_FIN: u8 = 3;
-const CMD_SETTINGS: u8 = 4;
-const CMD_ALERT: u8 = 5;
-const CMD_UPDATE_PAD: u8 = 6;
-const CMD_SYNACK: u8 = 7;
-const CMD_HEART_REQ: u8 = 8;
-const CMD_HEART_RESP: u8 = 9;
-const DEFAULT_PAD: &str = concat!(
+pub(crate) const CMD_WASTE: u8 = 0;
+pub(crate) const CMD_SYN: u8 = 1;
+pub(crate) const CMD_PSH: u8 = 2;
+pub(crate) const CMD_FIN: u8 = 3;
+pub(crate) const CMD_SETTINGS: u8 = 4;
+pub(crate) const CMD_ALERT: u8 = 5;
+pub(crate) const CMD_UPDATE_PAD: u8 = 6;
+pub(crate) const CMD_SYNACK: u8 = 7;
+pub(crate) const CMD_HEART_REQ: u8 = 8;
+pub(crate) const CMD_HEART_RESP: u8 = 9;
+pub(crate) const DEFAULT_PAD: &str = concat!(
     "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n",
     "3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000"
 );
-const READ_SLAB_CAP: usize = 128 * 1024;
-const SMALL_CAP: usize = 4096;
-const MAX_Q: usize = 4 * 1024 * 1024;
+pub(crate) const READ_SLAB_CAP: usize = 128 * 1024;
+pub(crate) const SMALL_CAP: usize = 4096;
+pub(crate) const MAX_Q: usize = 4 * 1024 * 1024;
 const MAX_SESS: usize = 256;
 const MAX_IDLE: usize = 32;
 const HB_IDLE_MS: u64 = 12_000;
 const HB_TO_MS: u64 = 8_000;
-struct PaddingScheme {
-    stop: u32,
+pub(crate) struct PaddingScheme {
+    pub(crate) stop: u32,
     rules: HashMap<u32, (usize, usize)>,
 }
 impl PaddingScheme {
-    fn parse(spec: &str) -> Self {
+    pub(crate) fn parse(spec: &str) -> Self {
         let (mut stop, mut rules) = (0u32, HashMap::new());
         for line in spec
             .lines()
@@ -87,7 +83,7 @@ impl PaddingScheme {
         }
         Self { stop, rules }
     }
-    fn target_len(&self, idx: u32) -> Option<usize> {
+    pub(crate) fn target_len(&self, idx: u32) -> Option<usize> {
         let &(lo, hi) = (idx < self.stop).then(|| self.rules.get(&idx)).flatten()?;
         Some(if lo >= hi {
             lo
@@ -106,12 +102,7 @@ struct StreamChan {
     queued: Arc<AtomicUsize>,
 }
 #[inline]
-fn mono_ms() -> u64 {
-    static E: OnceLock<Instant> = OnceLock::new();
-    E.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
-#[inline]
-fn encode_into(cmd: u8, sid: u32, data: &[u8], out: &mut BytesMut) {
+pub(crate) fn encode_into(cmd: u8, sid: u32, data: &[u8], out: &mut BytesMut) {
     out.reserve(7 + data.len());
     out.put_u8(cmd);
     out.put_u32(sid);
@@ -119,7 +110,7 @@ fn encode_into(cmd: u8, sid: u32, data: &[u8], out: &mut BytesMut) {
     out.put_slice(data);
 }
 #[inline]
-fn encode_frame(cmd: u8, sid: u32, data: &[u8]) -> Bytes {
+pub(crate) fn encode_frame(cmd: u8, sid: u32, data: &[u8]) -> Bytes {
     let mut b = BytesMut::with_capacity(7 + data.len());
     encode_into(cmd, sid, data, &mut b);
     b.freeze()
