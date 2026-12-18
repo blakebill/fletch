@@ -253,7 +253,8 @@ jobs:
           sudo dpkg -i "dist/release/fletch_${VER}_amd64.deb"
           fletch --version
           fletch keygen reality
-          fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+          fletch keygen halo
+          sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
           sudo dpkg -P fletch
 
       - name: Upload Linux artifacts (${{ matrix.deb_arch }})

@@ -454,16 +454,17 @@ impl TunTxSink {
         }
     }
     pub fn send_inline_or_spawn(&self, pkt: Vec<u8>) {
-        if let Self::Channel(tx) = self {
-            if let Err(TrySendError::Full(p)) = tx.try_send(pkt) {
-                let tx = tx.clone();
-                spawn(async move {
-                    let _ = tx.send(p).await;
-                });
+        match self {
+            Self::Channel(tx) => {
+                if let Err(TrySendError::Full(p)) = tx.try_send(pkt) {
+                    let tx = tx.clone();
+                    spawn(async move {
+                        let _ = tx.send(p).await;
+                    });
+                }
             }
-        } else {
             #[cfg(windows)]
-            {
+            _ => {
                 self.with_wt(|s| {
                     let _ = s.send_udp_packet(&pkt);
                 });
@@ -471,18 +472,12 @@ impl TunTxSink {
         }
     }
     pub async fn send_one(&self, pkt: Vec<u8>) -> bool {
-        if let Self::Channel(tx) = self {
-            tx.send(pkt).await.is_ok()
-        } else {
+        match self {
+            Self::Channel(tx) => tx.send(pkt).await.is_ok(),
             #[cfg(windows)]
-            {
-                self.with_wt(|s| s.send_udp_packet(&pkt).is_ok())
-                    .unwrap_or(false)
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
+            _ => self
+                .with_wt(|s| s.send_udp_packet(&pkt).is_ok())
+                .unwrap_or(false),
         }
     }
 }
@@ -569,7 +564,11 @@ impl RxToken for VRx<'_> {
         r
     }
 }
-struct VTx<'a>(&'a TunTxSink, &'a mut VecDeque<Vec<u8>>, &'a mut Vec<u8>);
+struct VTx<'a>(
+    &'a TunTxSink,
+    &'a mut VecDeque<Vec<u8>>,
+    #[cfg_attr(not(windows), allow(dead_code))] &'a mut Vec<u8>,
+);
 impl TxToken for VTx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         match self.0 {
@@ -1195,10 +1194,14 @@ impl SmolShard<'_> {
         self.socks.remove(h);
     }
     fn drain_tx(&mut self) {
-        if let TunTxSink::Channel(tx) = &self.udp.sink {
-            while let Some(p) = self.dev.tx_q.pop_front() {
-                let _ = tx.try_send(p);
+        match &self.udp.sink {
+            TunTxSink::Channel(tx) => {
+                while let Some(p) = self.dev.tx_q.pop_front() {
+                    let _ = tx.try_send(p);
+                }
             }
+            #[cfg(windows)]
+            _ => {}
         }
     }
     fn handle_inbound(&mut self, pkt: Vec<u8>) {

@@ -60,6 +60,7 @@ impl TunHandle {
         self.stop.store(true, SeqCst);
         clear_tun(&self.tunnel);
     }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     pub async fn close(mut self) {
         self.mark_stopped();
         #[cfg(windows)]

@@ -34,7 +34,7 @@ fletch keygen ss2022-128
 
 # Edit /etc/fletch/config.yaml, validate, and start systemd service
 sudo nano /etc/fletch/config.yaml
-fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
 sudo systemctl enable --now fletch
 sudo journalctl -u fletch -f
 ```

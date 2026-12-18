@@ -308,6 +308,7 @@ print_next_steps() {
  Next steps:
    1) Generate server credentials:
         fletch keygen reality
+        fletch keygen halo
         fletch keygen uuid
         fletch keygen ss2022-128
 
@@ -315,7 +316,7 @@ print_next_steps() {
         sudo nano /etc/fletch/config.yaml
 
    3) Validate and start service:
-        fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+        sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
         sudo systemctl enable --now fletch
         sudo journalctl -u fletch -f
 ============================================================

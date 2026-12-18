@@ -69,7 +69,7 @@ EOF
 chmod 0644 "${PKG_ROOT}/lib/systemd/system/fletch.service"
 
 cat > "${PKG_ROOT}/usr/lib/sysctl.d/99-fletch.conf" <<'EOF'
-# Allow Fletch QUIC (Hysteria2 / TUIC) listeners to allocate 4 MiB UDP socket buffers.
+# Allow Fletch QUIC (HALO / Hysteria2 / TUIC) listeners to allocate 4 MiB UDP socket buffers.
 net.core.rmem_max = 8388608
 net.core.wmem_max = 8388608
 EOF
@@ -79,10 +79,11 @@ cat > "${PKG_ROOT}/etc/fletch/config.yaml" <<'EOF'
 # Fletch Server / Kernel Configuration
 # Generate credentials with:
 #   fletch keygen reality
+#   fletch keygen halo
 #   fletch keygen uuid
 #   fletch keygen ss2022-128
 # Validate after editing:
-#   fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+#   sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
 # Apply changes:
 #   sudo systemctl restart fletch
 
@@ -169,7 +170,7 @@ Installed-Size: ${INSTALLED_KB}
 Maintainer: Fletch Developers <https://github.com/blakebill/fletch>
 Homepage: https://github.com/blakebill/fletch
 Description: Independent pure-Rust multi-protocol proxy client and server kernel
- Fletch is a lightweight, zero-OpenSSL Rust proxy kernel supporting VLESS
+ Fletch is a lightweight, zero-OpenSSL Rust proxy kernel supporting HALO, VLESS
  (REALITY + XTLS-Vision + XUDP), Hysteria2, TUIC v5, AnyTLS v2, Shadowsocks
  (Classic + 2022 EIH), Trojan, VMess AEAD, HTTP/SOCKS5/Mixed, and hot-reload.
 EOF

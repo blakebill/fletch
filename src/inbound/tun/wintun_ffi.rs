@@ -1,5 +1,7 @@
+#[cfg(windows)]
+use anyhow::Context;
 use {
-    anyhow::{bail, Context, Result},
+    anyhow::{bail, Result},
     md5::{Digest as _, Md5},
     sha2::Sha256,
     std::path::{Path, PathBuf},
