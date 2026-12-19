@@ -203,6 +203,9 @@ jobs:
           test -f /usr/share/doc/fletch/copyright
           fletch --version
           sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+          echo "# user-customized" | sudo tee -a /etc/fletch/config.yaml >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
+          grep -q "# user-customized" /etc/fletch/config.yaml
           sudo dpkg -P fletch
 
       - name: Run full release test suite (Linux ${{ matrix.deb_arch }})

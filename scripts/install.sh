@@ -105,10 +105,10 @@ do_uninstall() {
   if command -v dpkg >/dev/null 2>&1 && dpkg -s fletch >/dev/null 2>&1; then
     if [ "$purge" -eq 1 ]; then
       log "Purging Debian package fletch..."
-      dpkg -P fletch
+      DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
     else
       log "Removing Debian package fletch (preserving /etc/fletch/config.yaml)..."
-      dpkg -r fletch
+      DEBIAN_FRONTEND=noninteractive dpkg -r fletch </dev/null
     fi
   else
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -210,6 +210,14 @@ verify_sha256() {
   fi
 }
 
+install_deb() {
+  local deb_path="$1"
+  DEBIAN_FRONTEND=noninteractive dpkg \
+    --force-confdef \
+    --force-confold \
+    -i "$deb_path" </dev/null
+}
+
 install_from_tarball() {
   local tar_path="$1"
   local ext_dir="$2"
@@ -299,7 +307,7 @@ install_from_source() {
   if command -v dpkg >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1; then
     log "Packaging and installing Debian package (v${ver}, ${arch})..."
     (cd "$src_dir" && bash scripts/package-deb.sh "$ver" "$arch" "target/release/fletch" "${tmp_dir}/dist")
-    dpkg -i "${tmp_dir}/dist/fletch_${ver}_${arch}.deb"
+    install_deb "${tmp_dir}/dist/fletch_${ver}_${arch}.deb"
   else
     log "Installing compiled binary and systemd service..."
     (cd "$src_dir" && bash scripts/package-deb.sh "$ver" "$arch" "target/release/fletch" "${tmp_dir}/dist" 2>/dev/null || true)
@@ -404,7 +412,7 @@ main() {
 
   if [ "$use_deb" -eq 1 ]; then
     log "Installing ${asset_name} via dpkg..."
-    dpkg -i "${TMP_DIR}/${asset_name}"
+    install_deb "${TMP_DIR}/${asset_name}"
   else
     log "Installing ${asset_name}..."
     install_from_tarball "${TMP_DIR}/${asset_name}" "${TMP_DIR}/ext"

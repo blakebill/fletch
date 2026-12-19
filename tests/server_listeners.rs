@@ -608,7 +608,10 @@ async fn vless_server_tls_ws_h2_grpc_vision_and_reality_fallback() {
                 if let Ok(mut ts) = a.accept(s).await {
                     let mut buf = [0u8; 8192];
                     while let Ok(n) = ts.read(&mut buf).await {
-                        if n == 0 || ts.write_all(&buf[..n]).await.is_err() {
+                        if n == 0
+                            || ts.write_all(&buf[..n]).await.is_err()
+                            || ts.flush().await.is_err()
+                        {
                             break;
                         }
                     }
@@ -1816,7 +1819,10 @@ skip-cert-verify: true
                 if let Ok(mut tls) = acc.accept(s).await {
                     let mut buf = vec![0u8; 16_384];
                     while let Ok(n) = tls.read(&mut buf).await {
-                        if n == 0 || tls.write_all(&buf[..n]).await.is_err() {
+                        if n == 0
+                            || tls.write_all(&buf[..n]).await.is_err()
+                            || tls.flush().await.is_err()
+                        {
                             break;
                         }
                     }
@@ -1864,13 +1870,23 @@ skip-cert-verify: true
     let inner_payload: Vec<u8> = (0..65_536usize)
         .map(|i| ((i * 13 + 7) & 0xff) as u8)
         .collect();
-    inner_tls.write_all(&inner_payload).await.unwrap();
-    inner_tls.flush().await.unwrap();
     let mut inner_got = vec![0u8; inner_payload.len()];
-    tokio::time::timeout(Duration::from_secs(5), inner_tls.read_exact(&mut inner_got))
+    {
+        let (mut r, mut w) = tokio::io::split(&mut inner_tls);
+        let (wres, rres) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    w.write_all(&inner_payload).await?;
+                    w.flush().await
+                },
+                r.read_exact(&mut inner_got),
+            )
+        })
         .await
-        .expect("inner TLS splice echo timeout")
-        .expect("inner TLS splice echo read");
+        .expect("inner TLS splice echo timeout");
+        wres.expect("inner TLS splice echo write");
+        rres.expect("inner TLS splice echo read");
+    }
     assert_eq!(inner_got, inner_payload);
     let _ = inner_tls.shutdown().await;
     inner_cancel.cancel();
@@ -2776,12 +2792,16 @@ listeners:
                 r = inner_tls_ln.accept() => r,
             };
             let Ok((s, _)) = res else { break };
+            let _ = socket2::SockRef::from(&s).set_send_buffer_size(16 * 1024);
             let acc = inner_acc.clone();
             tokio::spawn(async move {
                 if let Ok(mut tls) = acc.accept(s).await {
                     let mut buf = vec![0u8; 64 * 1024];
                     while let Ok(n) = tls.read(&mut buf).await {
-                        if n == 0 || tls.write_all(&buf[..n]).await.is_err() {
+                        if n == 0
+                            || tls.write_all(&buf[..n]).await.is_err()
+                            || tls.flush().await.is_err()
+                        {
                             break;
                         }
                     }
