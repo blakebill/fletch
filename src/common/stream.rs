@@ -51,6 +51,41 @@ pub fn tune_tcp_stream(s: &TcpStream) {
     let _ = sr.set_tcp_nodelay(true);
     let _ = sr.set_send_buffer_size(512 * 1024);
 }
+#[inline]
+pub fn tune_quic_udp_socket(sock: &socket2::Socket) {
+    const SIZES: [usize; 7] = [
+        4 << 20,
+        7 << 19,
+        3 << 20,
+        2 << 20,
+        1 << 20,
+        512 << 10,
+        256 << 10,
+    ];
+    for sz in SIZES {
+        if sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in SIZES {
+        if sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
+#[inline]
+pub fn tune_udp_socket(sock: &socket2::Socket) {
+    for sz in [1 << 20, 512 << 10, 256 << 10] {
+        if sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in [1 << 20, 512 << 10, 256 << 10] {
+        if sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::any::Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> AsyncStream for T {}

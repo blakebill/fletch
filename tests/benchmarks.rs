@@ -2160,18 +2160,22 @@ listeners:
     });
 
     let pretty = serde_json::to_string_pretty(&report).unwrap();
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let docs_json = manifest_dir
-        .join("docs")
-        .join("halo")
-        .join("benchmarks_v0171.json");
-    if let Some(parent) = docs_json.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(&docs_json, &pretty).unwrap();
-    if let Some(ws_root) = manifest_dir.parent() {
-        let ws_json = ws_root.join("results_halo_v0171.json");
-        std::fs::write(&ws_json, &pretty).unwrap();
+    if std::env::var_os("FLETCH_WRITE_BENCH_JSON")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let docs_json = manifest_dir
+            .join("docs")
+            .join("halo")
+            .join("benchmarks_v0171.json");
+        if let Some(parent) = docs_json.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&docs_json, &pretty).unwrap();
+        if let Some(ws_root) = manifest_dir.parent() {
+            let ws_json = ws_root.join("results_halo_v0171.json");
+            std::fs::write(&ws_json, &pretty).unwrap();
+        }
     }
     println!("=== V0171_HALO_BENCHMARK_SUMMARY ===\n{pretty}");
 

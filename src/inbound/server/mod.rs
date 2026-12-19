@@ -10,7 +10,7 @@ pub mod vmess;
 use super::UdpRelayPool;
 use crate::{
     common::{
-        stream::{tune_tcp_stream, BoxedStream},
+        stream::{tune_quic_udp_socket, tune_tcp_stream, tune_udp_socket, BoxedStream},
         Metadata, Network, TargetAddr,
     },
     config::ListenerConfig,
@@ -108,8 +108,9 @@ pub(crate) fn bind_server_udp(addr: SocketAddr, buf_4m: bool) -> Result<std::net
     #[cfg(not(windows))]
     let _ = sock.set_reuse_address(true);
     if buf_4m {
-        let _ = sock.set_recv_buffer_size(4 << 20);
-        let _ = sock.set_send_buffer_size(4 << 20);
+        tune_quic_udp_socket(&sock);
+    } else {
+        tune_udp_socket(&sock);
     }
     #[cfg(windows)]
     {

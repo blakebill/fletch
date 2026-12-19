@@ -2420,6 +2420,8 @@ fn bind_physical_socket(v6: bool, lo: bool, tcp: bool) -> Result<Socket> {
             let _ = s.set_send_buffer_size(1 << 20);
             let _ = s.set_recv_buffer_size(1 << 20);
         }
+    } else {
+        cs::tune_udp_socket(&s);
     }
     #[cfg(windows)]
     if !tcp {

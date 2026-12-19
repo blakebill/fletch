@@ -1082,11 +1082,7 @@ pub(crate) fn mono_ms() -> u64 {
 }
 pub(crate) fn new_quic_client_udp(remote: SocketAddr) -> Result<std::net::UdpSocket> {
     let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
-    let sr = socket2::SockRef::from(&udp);
-    let _ = (
-        sr.set_recv_buffer_size(4 << 20),
-        sr.set_send_buffer_size(4 << 20),
-    );
+    crate::common::stream::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
     Ok(udp)
 }
 pub(crate) async fn open_h3_ctrl_uni(conn: &quinn::Connection) -> Option<SendStream> {

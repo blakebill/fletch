@@ -2219,6 +2219,24 @@ async fn halo_benchmark_and_jitter_profile() {
     init_crypto_provider();
     fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);
 
+    {
+        let probe_udp = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        fletch::common::stream::tune_quic_udp_socket(&probe_udp);
+        assert!(
+            probe_udp.recv_buffer_size().unwrap() >= 256 * 1024,
+            "QUIC UDP recv buffer fell back below 256 KiB"
+        );
+        assert!(
+            probe_udp.send_buffer_size().unwrap() >= 256 * 1024,
+            "QUIC UDP send buffer fell back below 256 KiB"
+        );
+    }
+
     let halo_pw = generate_keygen_output(KeygenCommand::Halo)
         .trim()
         .to_string();
@@ -2333,13 +2351,21 @@ skip-cert-verify: true
         req[..4].copy_from_slice(&seq.to_be_bytes());
         let s0 = std::time::Instant::now();
         udp_relay.send_to(&req, &udp_target).await.unwrap();
-        if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(500), udp_relay.recv_from(&mut ubuf)).await
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout_at(deadline, udp_relay.recv_from(&mut ubuf)).await
         {
+            if n >= 4 {
+                let got_seq = u32::from_be_bytes([ubuf[0], ubuf[1], ubuf[2], ubuf[3]]);
+                if got_seq < seq {
+                    continue;
+                }
+            }
             if n == req.len() && ubuf[..n] == req {
                 udp_ok += 1;
                 udp_probe_lats.push(s0.elapsed().as_micros() as u64);
             }
+            break;
         }
     }
 
