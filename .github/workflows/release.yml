@@ -304,7 +304,9 @@ jobs:
           "$BIN" keygen halo
 
       - name: Run full release test suite (Linux ${{ matrix.deb_arch }})
-        run: cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
+        run: |
+          sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
+          cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
 
       - name: Package .deb and static .tar.gz (${{ matrix.deb_arch }})
         if: needs.meta.outputs.should_release == 'true'
@@ -324,14 +326,17 @@ jobs:
           VER: ${{ needs.meta.outputs.version }}
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          sudo dpkg -i "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
+          sudo DEBIAN_FRONTEND=noninteractive dpkg -i "dist/release/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
           test -f /usr/share/doc/fletch/LICENSE
           test -f /usr/share/doc/fletch/copyright
           fletch --version
           fletch keygen reality
           fletch keygen halo
           sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
-          sudo dpkg -P fletch
+          echo "# user-customized" | sudo tee -a /etc/fletch/config.yaml >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "dist/release/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
+          sudo grep -q "# user-customized" /etc/fletch/config.yaml
+          sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
 
       - name: Upload Linux artifacts (${{ matrix.deb_arch }})
         if: needs.meta.outputs.should_release == 'true'

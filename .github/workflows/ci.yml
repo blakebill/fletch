@@ -198,18 +198,20 @@ jobs:
           bash scripts/package-deb.sh "$VER" "$DEB_ARCH" "$BIN" dist/ci
           sha256sum "$BIN" "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
           dpkg-deb --info "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
-          sudo dpkg -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
+          sudo DEBIAN_FRONTEND=noninteractive dpkg -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
           test -f /usr/share/doc/fletch/LICENSE
           test -f /usr/share/doc/fletch/copyright
           fletch --version
           sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
           echo "# user-customized" | sudo tee -a /etc/fletch/config.yaml >/dev/null
           sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
-          grep -q "# user-customized" /etc/fletch/config.yaml
-          sudo dpkg -P fletch
+          sudo grep -q "# user-customized" /etc/fletch/config.yaml
+          sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
 
       - name: Run full release test suite (Linux ${{ matrix.deb_arch }})
-        run: cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
+        run: |
+          sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
+          cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
 
   test-macos:
     runs-on: macos-latest

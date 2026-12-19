@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 if [ "$#" -lt 4 ]; then
   echo "Usage: $0 <version> <deb_arch:amd64|arm64> <binary_path> <out_dir>" >&2
