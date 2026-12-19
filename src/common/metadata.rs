@@ -253,6 +253,7 @@ pub struct Metadata {
     pub process_path: Option<String>,
     pub sniffed_host: Option<String>,
     pub is_fake_ip: bool,
+    pub block_private_egress: bool,
 }
 impl Metadata {
     pub fn from_target(
@@ -280,6 +281,7 @@ impl Metadata {
             process_path: None,
             sniffed_host: None,
             is_fake_ip: false,
+            block_private_egress: false,
         }
     }
     pub fn effective_host(&self) -> &str {

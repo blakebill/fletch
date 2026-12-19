@@ -1,6 +1,6 @@
 # Enforce LF line endings for text files and keep DLLs binary
 * text=auto eol=lf
-*.sh text eol=lf
+*.sh text eol=lf linguist-detectable=false
 *.yml text eol=lf
 *.yaml text eol=lf
 *.dll binary

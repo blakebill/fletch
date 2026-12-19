@@ -60,6 +60,7 @@ pub struct MixedListenerOptions {
     pub allow_http: bool,
     pub allow_socks: bool,
     pub allow_udp: bool,
+    pub block_private_egress: bool,
     pub users: Arc<Vec<(String, String)>>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
 }
@@ -72,6 +73,7 @@ impl Default for MixedListenerOptions {
             allow_http: true,
             allow_socks: true,
             allow_udp: true,
+            block_private_egress: false,
             users: Arc::new(Vec::new()),
             tls: None,
         }
@@ -100,6 +102,7 @@ impl MixedListenerOptions {
         m.inbound_port = self.inbound_port;
         m.inbound_user = user;
         m.special_proxy = self.special_proxy.clone();
+        m.block_private_egress = self.block_private_egress;
         m
     }
 }

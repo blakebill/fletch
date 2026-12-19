@@ -7,15 +7,14 @@ use crate::{
     config::ListenerConfig,
     klog_debug,
     proxy::outbound::{
-        base_quic_transport,
         hysteria2::{
-            parse_bandwidth_bps, read_quic_varint_async, read_quic_varint_slice, write_quic_varint,
-            BrutalConfig, QuicBiStream,
+            build_hy2_transport, make_hy2_padding, parse_bandwidth_bps, parse_hy2_udp_packet,
+            read_quic_varint_async, send_hy2_udp_packet, skip_hy2_padding, write_quic_varint,
+            QuicBiStream,
         },
-        open_h3_ctrl_uni, quic_chunks, FragAssembler,
+        open_h3_ctrl_uni, FragAssembler,
     },
     transport::{
-        arr, be16,
         h2::{encode_h3_response_headers, read_h3_headers_map},
         timed,
     },
@@ -23,7 +22,6 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use bytes::{BufMut, BytesMut};
-use rand::Rng;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -59,14 +57,6 @@ impl Hy2Auth {
     }
 }
 
-fn make_hy2_padding() -> String {
-    const AL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut rng = rand::thread_rng();
-    (0..rng.gen_range(32usize..=96))
-        .map(|_| AL[rng.gen_range(0..AL.len())] as char)
-        .collect()
-}
-
 async fn handle_hy2_tcp_bi(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -88,16 +78,7 @@ async fn handle_hy2_tcp_bi(
             }
             let mut ab = vec![0u8; alen];
             recv.read_exact(&mut ab).await?;
-            let mut pad = read_quic_varint_async(&mut recv).await? as usize;
-            if pad > 65536 {
-                bail!("Hy2 req pad > 64KiB");
-            }
-            let mut sc = [0u8; 1024];
-            while pad > 0 {
-                let t = pad.min(1024);
-                recv.read_exact(&mut sc[..t]).await?;
-                pad -= t;
-            }
+            skip_hy2_padding(&mut recv).await?;
             TargetAddr::parse_host_port(std::str::from_utf8(&ab)?)
         },
         "Hy2 TCP req timeout",
@@ -200,59 +181,16 @@ async fn handle_hy2_connection(
                         sessions.retain(|_, (_, _, last)| now.saturating_duration_since(*last) < Duration::from_secs(60));
                     }
                     Some((sid, data, src)) = resp_rx.recv() => {
-                        let addr_s = src.host_port_string();
-                        let (ab, ov) = (addr_s.as_bytes(), 12 + addr_s.len());
-                        let max_p = dc
-                            .max_datagram_size()
-                            .unwrap_or(1200)
-                            .max(256)
-                            .saturating_sub(ov)
-                            .max(64);
-                        let Ok(chs) = quic_chunks(&data, max_p, "Hy2") else {
-                            continue;
-                        };
                         let pid = next_pid;
                         next_pid = next_pid.wrapping_add(1);
-                        let fc = chs.len() as u8;
-                        for (i, ch) in chs.into_iter().enumerate() {
-                            let mut pkt = BytesMut::with_capacity(ov + ch.len());
-                            pkt.put_u32(sid);
-                            pkt.put_u16(pid);
-                            pkt.put_slice(&[i as u8, fc]);
-                            write_quic_varint(ab.len() as u64, &mut pkt);
-                            pkt.put_slice(ab);
-                            pkt.put_slice(ch);
-                            let _ = dc.send_datagram(pkt.freeze());
-                        }
+                        let _ = send_hy2_udp_packet(&dc, sid, pid, &src, &data);
                     }
                     r = dc.read_datagram() => {
                         let Ok(raw) = r else { break };
-                        if raw.len() < 9 {
-                            continue;
-                        }
-                        let (sid, pid, fid, fc) = (
-                            u32::from_be_bytes(arr(&raw[..4])),
-                            be16(&raw[4..]),
-                            raw[6] as usize,
-                            raw[7],
-                        );
-                        let Some((al, vl)) = read_quic_varint_slice(&raw[8..]) else {
+                        let Some(p) = parse_hy2_udp_packet(&raw) else {
                             continue;
                         };
-                        let off = 8 + vl;
-                        let Some(end) = usize::try_from(al)
-                            .ok()
-                            .and_then(|a| off.checked_add(a))
-                            .filter(|&e| e <= raw.len())
-                        else {
-                            continue;
-                        };
-                        let Ok(s) = std::str::from_utf8(&raw[off..end]) else {
-                            continue;
-                        };
-                        let Ok(addr) = TargetAddr::parse_host_port(s) else {
-                            continue;
-                        };
+                        let sid = p.sid;
                         if !sessions.contains_key(&sid) && sessions.len() >= 256 {
                             continue;
                         }
@@ -273,12 +211,12 @@ async fn handle_hy2_connection(
                             )
                         });
                         *last = Instant::now();
-                        if fc <= 1 {
-                            let _ = disp.send(addr, &raw[end..]).await;
+                        if p.fc <= 1 {
+                            let _ = disp.send(p.addr, p.payload).await;
                         } else if let Some((full, ca)) =
-                            reasm.insert(pid, fid, fc, Some(addr.clone()), &raw[end..])
+                            reasm.insert(p.pid, p.fid, p.fc, Some(p.addr.clone()), p.payload)
                         {
-                            let _ = disp.send(ca.unwrap_or(addr), &full).await;
+                            let _ = disp.send(ca.unwrap_or(p.addr), &full).await;
                         }
                     }
                 }
@@ -315,20 +253,10 @@ pub async fn start_hysteria2_listener(
     cancel: CancellationToken,
 ) -> Result<()> {
     let auth = Arc::new(Hy2Auth::from_listener(&cfg)?);
-    let mut tr = base_quic_transport(128);
-    let down_bps = parse_bandwidth_bps(cfg.down.as_deref());
-    let up_bps = parse_bandwidth_bps(cfg.up.as_deref());
-    if down_bps > 0 {
-        let sw = (down_bps / 2).clamp(2 << 20, 64 << 20) as u32;
-        tr.stream_receive_window(sw.into());
-        tr.receive_window(sw.saturating_mul(2).min(64 << 20).into());
-    }
-    if up_bps > 0 {
-        tr.send_window(up_bps.clamp(8 << 20, 64 << 20));
-        tr.congestion_controller_factory(Arc::new(BrutalConfig {
-            bytes_per_sec: up_bps,
-        }));
-    }
+    let tr = build_hy2_transport(
+        parse_bandwidth_bps(cfg.up.as_deref()),
+        parse_bandwidth_bps(cfg.down.as_deref()),
+    );
     let (cf, sd) = (cfg.clone(), cancel.clone());
     spawn_quic_server(bind, &cfg, workdir, tr, "Hy2", cancel, move |inc| {
         handle_hy2_connection(inc, auth.clone(), cf.clone(), tun.clone(), sd.clone())

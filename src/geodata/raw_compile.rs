@@ -1,6 +1,6 @@
 use crate::common::strip_rule_comment;
 use crate::geodata::fgd::{
-    self, merge_ranges, wildcard_to_regex, FgdAsnInput, FgdCompileStats, FgdFile, FgdGeoIpInput,
+    self, wildcard_to_regex, FgdAsnInput, FgdCompileStats, FgdFile, FgdGeoIpInput,
     FgdGeoSiteV2Entry, FgdGeoSiteV2Input, MmapBuf, FGD_MAGIC_V2,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,6 +16,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::Instant,
 };
 #[derive(Debug, Clone, Default)]
@@ -40,6 +41,7 @@ enum Kind {
 }
 type RawRule = (Kind, String, Vec<String>);
 type RulesMap = HashMap<String, Vec<RawRule>>;
+type CachedRulesMap = HashMap<String, Arc<[RawRule]>>;
 type DlcMap = HashMap<String, (Vec<RawRule>, Vec<(String, Vec<String>, Vec<String>)>)>;
 type GiMap = BTreeMap<String, FgdGeoIpInput>;
 fn lc_ne(s: &str) -> Option<String> {
@@ -203,14 +205,14 @@ fn dir_files(dir: Option<&Path>) -> Result<Vec<(String, PathBuf)>> {
 fn resolve_cat(
     cat: &str,
     fs: &DlcMap,
-    res: &mut RulesMap,
+    res: &mut CachedRulesMap,
     vis: &mut HashSet<String>,
-) -> (Vec<RawRule>, bool) {
+) -> (Arc<[RawRule]>, bool) {
     if let Some(c) = res.get(cat) {
         return (c.clone(), false);
     }
     if !vis.insert(cat.into()) {
-        return (vec![], true);
+        return (Arc::from([]), true);
     }
     let (mut out, mut cyc) = (vec![], false);
     if let Some((rules, incs)) = fs.get(cat) {
@@ -219,19 +221,25 @@ fn resolve_cat(
             let (ch, c) = resolve_cat(src, fs, res, vis);
             cyc |= c;
             if must.is_empty() && ban.is_empty() {
-                out.extend(ch);
+                out.extend(ch.iter().cloned());
             } else {
-                out.extend(ch.into_iter().filter(|r| {
-                    must.iter().all(|a| r.2.contains(a)) && ban.iter().all(|a| !r.2.contains(a))
-                }));
+                out.extend(
+                    ch.iter()
+                        .filter(|r| {
+                            must.iter().all(|a| r.2.contains(a))
+                                && ban.iter().all(|a| !r.2.contains(a))
+                        })
+                        .cloned(),
+                );
             }
         }
     }
     vis.remove(cat);
+    let arc: Arc<[RawRule]> = Arc::from(out);
     if !cyc {
-        res.insert(cat.into(), out.clone());
+        res.insert(cat.into(), arc.clone());
     }
-    (out, cyc)
+    (arc, cyc)
 }
 fn build_gs_v2(rules: &[RawRule]) -> FgdGeoSiteV2Input {
     let ats: BTreeSet<_> = rules.iter().flat_map(|r| r.2.iter().cloned()).collect();
@@ -278,20 +286,28 @@ fn parse_apnic(path: Option<&Path>, map: &mut GiMap) -> Result<()> {
     let Some(p) = path else { return Ok(()) };
     let mut ap = GiMap::new();
     for_lines(p, 128 << 10, true, |t| {
-        let cs: Vec<&str> = t.split('|').map(str::trim).collect();
-        if cs.len() < 7 {
+        let mut cs = t.split('|').map(str::trim);
+        let (Some(_), Some(cc_raw), Some(kind), Some(addr), Some(val), Some(_), Some(status)) = (
+            cs.next(),
+            cs.next(),
+            cs.next(),
+            cs.next(),
+            cs.next(),
+            cs.next(),
+            cs.next(),
+        ) else {
+            return;
+        };
+        if cc_raw.len() != 2 || !matches!(status, "allocated" | "assigned") {
             return;
         }
-        let cc = cs[1].to_ascii_lowercase();
-        if cc.len() != 2 || !matches!(cs[6], "allocated" | "assigned") {
-            return;
-        }
-        match cs[2] {
+        let cc = cc_raw.to_ascii_lowercase();
+        match kind {
             "ipv4" => {
-                if let Some((ip, n)) = cs[3]
+                if let Some((ip, n)) = addr
                     .parse::<Ipv4Addr>()
                     .ok()
-                    .zip(cs[4].parse::<u32>().ok().filter(|&n| n > 0))
+                    .zip(val.parse::<u32>().ok().filter(|&n| n > 0))
                 {
                     let s = u32::from(ip);
                     ap.entry(cc)
@@ -301,10 +317,10 @@ fn parse_apnic(path: Option<&Path>, map: &mut GiMap) -> Result<()> {
                 }
             }
             "ipv6" => {
-                if let Some(n) = cs[3]
+                if let Some(n) = addr
                     .parse::<Ipv6Addr>()
                     .ok()
-                    .zip(cs[4].parse::<u8>().ok())
+                    .zip(val.parse::<u8>().ok())
                     .and_then(|(ip, p)| Ipv6Net::new(ip, p).ok())
                 {
                     ap.entry(cc).or_default().push_net(IpNet::V6(n));
@@ -371,20 +387,18 @@ fn parse_asn<A: FromStr, T: From<A> + FromStr + Ord>(
         s.trim().parse::<u32>().ok().filter(|&v| v != 0)
     };
     for_lines(p, 128 << 10, true, |l| {
-        let cs: Vec<&str> = l
-            .split(if l.contains('\t') { '\t' } else { ',' })
-            .map(sq)
-            .collect();
-        if cs.len() < 2 {
+        let sep = if l.contains('\t') { '\t' } else { ',' };
+        let mut cs = l.split(sep).map(sq);
+        let (Some(c0), Some(c1)) = (cs.next(), cs.next()) else {
             return;
-        }
-        if cs[0].contains('/') {
-            if let (Some((s, e)), Some(a)) = (cidr(cs[0]), pa(cs[1])) {
+        };
+        if c0.contains('/') {
+            if let (Some((s, e)), Some(a)) = (cidr(c0), pa(c1)) {
                 out.push((s, e, a));
             }
             return;
         }
-        let Some(a) = cs.get(2).and_then(|c| pa(c)) else {
+        let Some(a) = cs.next().and_then(pa) else {
             return;
         };
         let pv = |s: &str| {
@@ -393,7 +407,7 @@ fn parse_asn<A: FromStr, T: From<A> + FromStr + Ord>(
                 .ok()
                 .or_else(|| s.parse::<T>().ok())
         };
-        if let (Some(s), Some(e)) = (pv(cs[0]), pv(cs[1])) {
+        if let (Some(s), Some(e)) = (pv(c0), pv(c1)) {
             if s <= e {
                 out.push((s, e, a));
             }
@@ -422,7 +436,11 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
     }
     let mut names: Vec<String> = dlc.keys().cloned().collect();
     names.sort();
-    let (mut res, mut vis, mut gs) = (RulesMap::with_capacity(names.len()), HashSet::new(), vec![]);
+    let (mut res, mut vis, mut gs) = (
+        CachedRulesMap::with_capacity(names.len()),
+        HashSet::new(),
+        vec![],
+    );
     for n in names {
         let (rs, _) = resolve_cat(&n, &dlc, &mut res, &mut vis);
         if !rs.is_empty() {
@@ -443,11 +461,7 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
     }
     let gi: Vec<_> = gm
         .into_iter()
-        .filter_map(|(c, mut i)| {
-            i.v4 = merge_ranges(i.v4);
-            i.v6 = merge_ranges(i.v6);
-            (!i.v4.is_empty() || !i.v6.is_empty()).then_some((c, i))
-        })
+        .filter(|(_, i)| !i.v4.is_empty() || !i.v6.is_empty())
         .collect();
     let mut asn = FgdAsnInput::default();
     parse_asn::<Ipv4Addr, u32>(opts.asn_ipv4_csv.as_deref(), &mut asn.v4, |s| {
@@ -466,17 +480,16 @@ pub fn compile_fgd_from_raw(opts: &RawBuildOptions) -> Result<FgdCompileStats> {
     }
     let (bytes, total_domain_rules, total_ip_ranges, asn_ranges) =
         fgd::compile_fgd_v2_with_asn_bytes(&gs, &gi, asn_opt);
-    crate::common::write_bytes_atomic(&opts.output_path, &bytes)?;
-    Ok(FgdCompileStats {
-        output_path: opts.output_path.to_string_lossy().into_owned(),
-        file_size: bytes.len() as u64,
-        geosite_categories: gs.len(),
-        geoip_categories: gi.len(),
+    FgdCompileStats::write_and_finish(
+        &opts.output_path,
+        &bytes,
+        gs.len(),
+        gi.len(),
         total_domain_rules,
         total_ip_ranges,
         asn_ranges,
-        compile_ms: start.elapsed().as_millis() as u64,
-    })
+        start,
+    )
 }
 pub fn verify_asn_mmdb(path: &Path) -> Result<serde_json::Value> {
     let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;

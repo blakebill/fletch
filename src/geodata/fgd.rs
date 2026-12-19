@@ -2,12 +2,11 @@
 use crate::rules::HostLower;
 use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
-use parking_lot::RwLock;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::Serialize;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     fs::File,
 };
 use std::{
@@ -15,8 +14,8 @@ use std::{
     net::IpAddr,
     path::Path,
     str,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, OnceLock},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 pub const FGD_MAGIC_V2: [u8; 4] = *b"FGD\x02";
 pub const FGD_FLAG_HAS_ASN: u32 = 1 << 0;
@@ -237,9 +236,18 @@ pub(crate) fn normalize_asn_ranges<T: IpUint>(mut rs: Vec<(T, T, u32)>) -> Vec<(
     }
     out
 }
+fn open_nonempty_file(path: &Path) -> Result<(File, usize)> {
+    let file = File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).map_err(|_| anyhow!("file too large"))?;
+    if len == 0 {
+        bail!("cannot mmap empty file {}", path.display());
+    }
+    Ok((file, len))
+}
 #[cfg(windows)]
 mod win_mmap {
-    use anyhow::{anyhow, bail, Result};
+    use super::open_nonempty_file;
+    use anyhow::{bail, Result};
     use std::{ffi::c_void as Cv, fs::File, os::windows::io::AsRawHandle, path::Path, ptr, slice};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE as H};
     #[link(name = "kernel32")]
@@ -258,12 +266,7 @@ mod win_mmap {
     unsafe impl Sync for WinMmap {}
     impl WinMmap {
         pub fn open(path: &Path) -> Result<Self> {
-            let file = File::open(path)?;
-            let len =
-                usize::try_from(file.metadata()?.len()).map_err(|_| anyhow!("file too large"))?;
-            if len == 0 {
-                bail!("cannot mmap empty file {}", path.display());
-            }
+            let (file, len) = open_nonempty_file(path)?;
             unsafe {
                 let m = CreateFileMappingW(
                     file.as_raw_handle() as H,
@@ -309,7 +312,8 @@ mod win_mmap {
 }
 #[cfg(all(unix, target_pointer_width = "64"))]
 mod unix_mmap {
-    use anyhow::{anyhow, bail, Result};
+    use super::open_nonempty_file;
+    use anyhow::{bail, Result};
     use std::{ffi::c_void as Cv, fs::File, os::fd::AsRawFd, path::Path, ptr, slice};
     const PROT_READ: i32 = 1;
     const MAP_PRIVATE: i32 = 2;
@@ -326,12 +330,7 @@ mod unix_mmap {
     unsafe impl Sync for UnixMmap {}
     impl UnixMmap {
         pub fn open(path: &Path) -> Result<Self> {
-            let file = File::open(path)?;
-            let len =
-                usize::try_from(file.metadata()?.len()).map_err(|_| anyhow!("file too large"))?;
-            if len == 0 {
-                bail!("cannot mmap empty file {}", path.display());
-            }
+            let (file, len) = open_nonempty_file(path)?;
             let p = unsafe {
                 mmap(
                     ptr::null_mut(),
@@ -1048,21 +1047,77 @@ impl<'a> FgdGeoSiteViewV2<'a> {
             _ => 0,
         }
     }
-    fn compile_regexes(&self) -> Vec<(u64, Regex)> {
+    fn compile_regex_set(&self) -> CachedRegexSet {
         let GeoSiteMeta::Flat(m) = self.meta else {
-            return vec![];
+            return CachedRegexSet::Empty;
         };
-        let (mut out, mut p) = (Vec::with_capacity(m.re_c as usize), m.re_o as usize);
+        let (mut pats, mut masks, mut p) = (
+            Vec::with_capacity(m.re_c as usize),
+            Vec::with_capacity(m.re_c as usize),
+            m.re_o as usize,
+        );
         for _ in 0..m.re_c {
             let Some((mk, r)) = next_tagged(self.data, m.attr_c > 0, m.mask_b as usize, &mut p)
             else {
                 break;
             };
-            if let Some(re) = str::from_utf8(r).ok().and_then(|s| Regex::new(s).ok()) {
-                out.push((mk, re));
+            if let Ok(s) = str::from_utf8(r) {
+                pats.push(s);
+                masks.push(mk);
             }
         }
-        out
+        if pats.is_empty() {
+            return CachedRegexSet::Empty;
+        }
+        if let Ok(set) = RegexSet::new(&pats) {
+            return CachedRegexSet::Set { set, masks };
+        }
+        let mut valid_pats = Vec::with_capacity(pats.len());
+        let mut valid_masks = Vec::with_capacity(pats.len());
+        let mut list = Vec::with_capacity(pats.len());
+        for (s, mk) in pats.into_iter().zip(masks) {
+            if let Ok(re) = Regex::new(s) {
+                valid_pats.push(s);
+                valid_masks.push(mk);
+                list.push((mk, re));
+            }
+        }
+        if valid_pats.is_empty() {
+            return CachedRegexSet::Empty;
+        }
+        if let Ok(set) = RegexSet::new(&valid_pats) {
+            CachedRegexSet::Set {
+                set,
+                masks: valid_masks,
+            }
+        } else {
+            CachedRegexSet::List(list)
+        }
+    }
+}
+enum CachedRegexSet {
+    Empty,
+    Set { set: RegexSet, masks: Vec<u64> },
+    List(Vec<(u64, Regex)>),
+}
+impl CachedRegexSet {
+    #[inline]
+    fn matches(&self, domain_lower: &str, rp: u64, rn: u64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Set { set, masks } => {
+                if rp == 0 && rn == 0 {
+                    set.is_match(domain_lower)
+                } else {
+                    set.matches(domain_lower)
+                        .into_iter()
+                        .any(|i| (masks[i] & rp) == rp && (masks[i] & rn) == 0)
+                }
+            }
+            Self::List(v) => v
+                .iter()
+                .any(|(m, re)| (*m & rp) == rp && (*m & rn) == 0 && re.is_match(domain_lower)),
+        }
     }
 }
 #[inline(always)]
@@ -1502,6 +1557,30 @@ pub struct FgdCompileStats {
     pub asn_ranges: u64,
     pub compile_ms: u64,
 }
+impl FgdCompileStats {
+    pub(crate) fn write_and_finish(
+        out_p: &Path,
+        bytes: &[u8],
+        geosite_categories: usize,
+        geoip_categories: usize,
+        total_domain_rules: u64,
+        total_ip_ranges: u64,
+        asn_ranges: u64,
+        start: Instant,
+    ) -> Result<Self> {
+        crate::common::write_bytes_atomic(out_p, bytes)?;
+        Ok(Self {
+            output_path: out_p.to_string_lossy().into_owned(),
+            file_size: bytes.len() as u64,
+            geosite_categories,
+            geoip_categories,
+            total_domain_rules,
+            total_ip_ranges,
+            asn_ranges,
+            compile_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FgdInspectReport {
     pub format_version: u8,
@@ -1751,8 +1830,9 @@ pub fn unpack_fgd_zst(zst_path: &Path, output_path: &Path) -> Result<FgdInspectR
         256 << 20,
     )
     .map_err(|e| anyhow!("invalid zstd {}: {e}", zst_path.display()))?;
-    FgdFile::from_bytes(dec.clone())?.verify_checksum()?;
-    crate::common::write_bytes_atomic(output_path, &dec)?;
+    let parsed = FgdFile::from_bytes(dec)?;
+    parsed.verify_checksum()?;
+    crate::common::write_bytes_atomic(output_path, parsed.backing.as_slice())?;
     Ok(FgdFile::open_mmap(output_path)?.inspect())
 }
 #[derive(Clone, Copy)]
@@ -1803,7 +1883,7 @@ pub struct FgdFile {
     build_unix_sec: u64,
     body_crc32: u32,
     asn_meta: Option<FgdAsnMeta>,
-    regex_cache: RwLock<HashMap<usize, Arc<Vec<(u64, Regex)>>>>,
+    regex_cache: Vec<OnceLock<CachedRegexSet>>,
 }
 impl FgdFile {
     pub fn open_mmap(path: &Path) -> Result<Self> {
@@ -1884,6 +1964,7 @@ impl FgdFile {
             None
         };
         let (build_unix_sec, body_crc32) = (rd_u64(d, 40), rd_u32(d, 48));
+        let regex_cache = (0..gs_dir.len()).map(|_| OnceLock::new()).collect();
         Ok(Self {
             backing,
             generation: 0,
@@ -1892,7 +1973,7 @@ impl FgdFile {
             build_unix_sec,
             body_crc32,
             asn_meta,
-            regex_cache: RwLock::new(HashMap::new()),
+            regex_cache,
         })
     }
     pub fn version(&self) -> u8 {
@@ -2012,15 +2093,8 @@ impl FgdFile {
             return true;
         }
         if view.regex_count() > 0 {
-            let cached = self.regex_cache.read().get(&idx).cloned();
-            let c = cached.unwrap_or_else(|| {
-                let f = Arc::new(view.compile_regexes());
-                self.regex_cache.write().insert(idx, f.clone());
-                f
-            });
-            return c.iter().any(|(m, re)| {
-                (*m & h.req_pos) == h.req_pos && (*m & h.req_neg) == 0 && re.is_match(domain_lower)
-            });
+            let c = self.regex_cache[idx].get_or_init(|| view.compile_regex_set());
+            return c.matches(domain_lower, h.req_pos, h.req_neg);
         }
         false
     }

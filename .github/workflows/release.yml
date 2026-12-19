@@ -105,7 +105,7 @@ jobs:
 
   build-windows:
     needs: meta
-    runs-on: windows-2025
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
@@ -113,13 +113,13 @@ jobs:
       matrix:
         include:
           - win_arch: amd64
+            runner: windows-2025
             target: x86_64-pc-windows-msvc
             pe_machine: 34404
-            run_tests: true
           - win_arch: arm64
+            runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             pe_machine: 43620
-            run_tests: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -146,6 +146,7 @@ jobs:
             if (Test-Path $vsw) {
               $vsPath = (& $vsw -latest -products * -property installationPath | Select-Object -First 1)
               if ($vsPath) {
+                $llvmDirs += (Join-Path $vsPath "VC\Tools\Llvm\ARM64\bin")
                 $llvmDirs += (Join-Path $vsPath "VC\Tools\Llvm\x64\bin")
               }
             }
@@ -168,7 +169,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           PE_MACHINE: ${{ matrix.pe_machine }}
-          RUN_TESTS: ${{ matrix.run_tests }}
         run: |
           if (Test-Path "Cargo.lock") {
             cargo build --release --locked --target $env:TARGET
@@ -187,23 +187,20 @@ jobs:
           }
           $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
           $machine = [BitConverter]::ToUInt16($hdr, $peOff + 4)
-          Write-Host ("Built {0} ({1} bytes, PE Machine: 0x{2:X4})" -f $exe, (Get-Item $exe).Length, $machine)
+          Write-Host ("Built {0} ({1} bytes, PE Machine: 0x{2:X4}, SHA256: {3})" -f $exe, (Get-Item $exe).Length, $machine, (Get-FileHash $exe -Algorithm SHA256).Hash)
           if ($machine -ne [int]$env:PE_MACHINE) {
             throw "Unexpected PE machine type: got $machine, expected $env:PE_MACHINE"
           }
-          if ($env:RUN_TESTS -eq "true") {
-            & $exe --version
-            if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
-            & $exe geodata --help
-            if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
-            & $exe keygen --help
-            if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
-          }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
+          & $exe geodata --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
+          & $exe keygen --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
           exit 0
 
-      - name: Run full release test suite
-        if: matrix.run_tests
+      - name: Run full release test suite (Windows ${{ matrix.win_arch }})
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
@@ -214,6 +211,8 @@ jobs:
             cargo test --release --target $env:TARGET -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Package Windows zip (${{ matrix.win_arch }})
         if: needs.meta.outputs.should_release == 'true'
@@ -247,7 +246,7 @@ jobs:
 
   build-linux:
     needs: meta
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
@@ -255,11 +254,13 @@ jobs:
       matrix:
         include:
           - deb_arch: amd64
-            target: x86_64-unknown-linux-musl
-            run_tests: true
+            runner: ubuntu-24.04
+            musl_target: x86_64-unknown-linux-musl
+            gnu_target: x86_64-unknown-linux-gnu
           - deb_arch: arm64
-            target: aarch64-unknown-linux-musl
-            run_tests: false
+            runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+            gnu_target: aarch64-unknown-linux-gnu
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -269,57 +270,62 @@ jobs:
       - name: Validate packaging scripts
         run: bash -n scripts/install.sh scripts/package-deb.sh
 
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }},x86_64-unknown-linux-gnu
-
-      - name: Setup Zig and cargo-zigbuild
-        uses: mlugg/setup-zig@v1
-        with:
-          version: 0.13.0
-
-      - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@cargo-zigbuild
+          targets: ${{ matrix.musl_target }},${{ matrix.gnu_target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: release-linux-${{ matrix.deb_arch }}
 
-      - name: Build static Linux binary (${{ matrix.target }})
+      - name: Build static Linux binary (${{ matrix.musl_target }})
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
-          cargo zigbuild --release --locked --target "${{ matrix.target }}"
-          BIN="target/${{ matrix.target }}/release/fletch"
+          cargo build --release --locked --target "$MUSL_TARGET"
+          BIN="target/${MUSL_TARGET}/release/fletch"
           ls -lh "$BIN"
           file "$BIN"
+          "$BIN" --version
+          "$BIN" geodata --help
+          "$BIN" keygen reality
+          "$BIN" keygen halo
 
-      - name: Run full release test suite (Linux amd64)
-        if: matrix.run_tests
-        run: cargo test --release --locked --target x86_64-unknown-linux-gnu -- --test-threads=1
+      - name: Run full release test suite (Linux ${{ matrix.deb_arch }})
+        run: cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
 
-      - name: Package .deb and static .tar.gz
+      - name: Package .deb and static .tar.gz (${{ matrix.deb_arch }})
         if: needs.meta.outputs.should_release == 'true'
         env:
           VER: ${{ needs.meta.outputs.version }}
           DEB_ARCH: ${{ matrix.deb_arch }}
-          TARGET: ${{ matrix.target }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
-          BIN="target/${TARGET}/release/fletch"
+          BIN="target/${MUSL_TARGET}/release/fletch"
           bash scripts/package-deb.sh "$VER" "$DEB_ARCH" "$BIN" dist/release
           dpkg-deb --info "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
           dpkg-deb --contents "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
 
-      - name: Smoke-test Debian package installation (amd64)
-        if: needs.meta.outputs.should_release == 'true' && matrix.run_tests
+      - name: Smoke-test Debian package installation (${{ matrix.deb_arch }})
+        if: needs.meta.outputs.should_release == 'true'
         env:
           VER: ${{ needs.meta.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          sudo dpkg -i "dist/release/fletch_${VER}_amd64.deb"
+          sudo dpkg -i "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
           fletch --version
           fletch keygen reality
           fletch keygen halo
-          sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+          sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
           sudo dpkg -P fletch
 
       - name: Upload Linux artifacts (${{ matrix.deb_arch }})

@@ -198,7 +198,8 @@ cfg_struct!(ListenerConfig {
     (username, password, uuid, obfs_password, up, down): Option<String>,
     #[serde(alias = "cert", deserialize_with = "de_opt_string_lenient")] certificate: Option<String>,
     #[serde(alias = "key", deserialize_with = "de_opt_string_lenient")] private_key: Option<String>,
-    #[serde(deserialize_with = "de_opt_bool_lenient")] (tls, self_signed, udp): Option<bool>,
+    #[serde(deserialize_with = "de_opt_bool_lenient")]
+    (tls, self_signed, udp, block_private_egress): Option<bool>,
     #[serde(deserialize_with = "de_opt_string_vec_lenient")] alpn: Option<Vec<String>>,
     #[serde(deserialize_with = "de_listener_users")] users: Vec<ListenerUserConfig>,
     ws_opts: Option<WsOpts>, h2_opts: Option<H2Opts>, http_opts: Option<HttpOpts>,
@@ -228,6 +229,19 @@ impl ListenerConfig {
             .map(str::trim)
             .find(|s| !s.is_empty())
             .map(str::to_string)
+    }
+    pub fn effective_block_private_egress(&self) -> bool {
+        if let Some(v) = self.block_private_egress {
+            return v;
+        }
+        let bare = self
+            .listen
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        !bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
     }
 }
 
@@ -845,37 +859,16 @@ fn validate_listeners(ls: &[ListenerConfig], known: &HashSet<&str>) -> Result<()
                 }
             }
             "vless" => {
-                let mut cnt = 0usize;
-                if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    uuid::Uuid::parse_str(u).map_err(|e| {
-                        anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name)
-                    })?;
-                    cnt += 1;
-                }
-                for u in &l.users {
-                    let raw = if u.uuid.trim().is_empty() {
-                        u.password.trim()
-                    } else {
-                        u.uuid.trim()
-                    };
-                    uuid::Uuid::parse_str(raw).map_err(|e| {
-                        anyhow::anyhow!(
-                            "listener '{}' user '{}' invalid uuid '{raw}': {e}",
-                            l.name,
-                            u.username
-                        )
-                    })?;
-                    cnt += 1;
-                }
-                if cnt == 0 {
-                    bail!("listener '{}' (VLESS) requires uuid or users", l.name);
-                }
+                validate_listener_uuids(l, "VLESS", false, false)?;
                 check_net(l.effective_network())?;
                 let check_flow = |f: Option<&str>| -> Result<bool> {
-                    match f.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                        None | Some("") => Ok(false),
-                        Some("xtls-rprx-vision" | "xtls-rprx-vision-udp443") => Ok(true),
-                        Some(o) => bail!("listener '{}' unsupported VLESS flow '{o}'", l.name),
+                    match crate::proxy::outbound::vless::parse_vless_flow(f) {
+                        Some(v) => Ok(v >= crate::proxy::outbound::vless::FLOW_VISION),
+                        None => bail!(
+                            "listener '{}' unsupported VLESS flow '{}'",
+                            l.name,
+                            f.unwrap_or("")
+                        ),
                     }
                 };
                 let mut any_vision = check_flow(l.flow.as_deref())?;
@@ -905,37 +898,7 @@ fn validate_listeners(ls: &[ListenerConfig], known: &HashSet<&str>) -> Result<()
                 }
             }
             "vmess" => {
-                let mut cnt = 0usize;
-                if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    uuid::Uuid::parse_str(u).map_err(|e| {
-                        anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name)
-                    })?;
-                    cnt += 1;
-                }
-                for u in &l.users {
-                    if u.alter_id.unwrap_or(0) != 0 {
-                        bail!(
-                            "listener '{}' VMess only supports AEAD (alterId: 0)",
-                            l.name
-                        );
-                    }
-                    let raw = if u.uuid.trim().is_empty() {
-                        u.password.trim()
-                    } else {
-                        u.uuid.trim()
-                    };
-                    uuid::Uuid::parse_str(raw).map_err(|e| {
-                        anyhow::anyhow!(
-                            "listener '{}' user '{}' invalid uuid '{raw}': {e}",
-                            l.name,
-                            u.username
-                        )
-                    })?;
-                    cnt += 1;
-                }
-                if cnt == 0 {
-                    bail!("listener '{}' (VMess) requires uuid or users", l.name);
-                }
+                validate_listener_uuids(l, "VMess", false, true)?;
                 check_net(l.effective_network())?;
                 if l.tls == Some(true) {
                     req_tls("VMess")?;
@@ -976,35 +939,52 @@ fn validate_listeners(ls: &[ListenerConfig], known: &HashSet<&str>) -> Result<()
                 req_tls("Hysteria2")?;
             }
             "tuic" => {
-                let mut cnt = 0usize;
-                if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    uuid::Uuid::parse_str(u).map_err(|e| {
-                        anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name)
-                    })?;
-                    cnt += 1;
-                }
-                for u in &l.users {
-                    let raw = if u.uuid.trim().is_empty() {
-                        u.username.trim()
-                    } else {
-                        u.uuid.trim()
-                    };
-                    uuid::Uuid::parse_str(raw).map_err(|e| {
-                        anyhow::anyhow!(
-                            "listener '{}' user '{}' invalid TUIC uuid '{raw}': {e}",
-                            l.name,
-                            u.username
-                        )
-                    })?;
-                    cnt += 1;
-                }
-                if cnt == 0 {
-                    bail!("listener '{}' (TUIC) requires uuid or users", l.name);
-                }
+                validate_listener_uuids(l, "TUIC", true, false)?;
                 req_tls("TUIC")?;
             }
             other => bail!("listener '{}' unsupported type '{other}'", l.name),
         }
+    }
+    Ok(())
+}
+
+fn validate_listener_uuids(
+    l: &ListenerConfig,
+    proto: &str,
+    fallback_username: bool,
+    check_alter_id: bool,
+) -> Result<()> {
+    let mut cnt = 0usize;
+    if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        uuid::Uuid::parse_str(u)
+            .map_err(|e| anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name))?;
+        cnt += 1;
+    }
+    for u in &l.users {
+        if check_alter_id && u.alter_id.unwrap_or(0) != 0 {
+            bail!(
+                "listener '{}' {proto} only supports AEAD (alterId: 0)",
+                l.name
+            );
+        }
+        let raw = if !u.uuid.trim().is_empty() {
+            u.uuid.trim()
+        } else if fallback_username {
+            u.username.trim()
+        } else {
+            u.password.trim()
+        };
+        uuid::Uuid::parse_str(raw).map_err(|e| {
+            anyhow::anyhow!(
+                "listener '{}' user '{}' invalid uuid '{raw}': {e}",
+                l.name,
+                u.username
+            )
+        })?;
+        cnt += 1;
+    }
+    if cnt == 0 {
+        bail!("listener '{}' ({proto}) requires uuid or users", l.name);
     }
     Ok(())
 }

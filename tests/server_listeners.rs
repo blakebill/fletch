@@ -4389,7 +4389,7 @@ listeners:
     allow-cdn: true
     sni: localhost
 rules:
-  - MATCH,DIRECT
+  - IP-CIDR,192.0.2.0/24,REJECT,no-resolve
 "#
     );
     let h = ServerTestHarness::start(&srv_yaml).await;
@@ -4712,8 +4712,6 @@ listeners:
     self-signed: true
     password: "{secret_pw}"
     sni: localhost
-rules:
-  - MATCH,DIRECT
 "#
         );
         let bad_cfg = parse_and_validate_yaml(&bad_yaml).unwrap();
@@ -4738,6 +4736,175 @@ rules:
             b"alive-after-rollback",
         )
         .await;
+    }
+
+    // ==================== Part G: Server No-DIRECT Logs & No-MATCH Rules ====================
+    {
+        use fletch::log_store::{LogHub, LogLevel};
+
+        // 1. Server config with only SSRF REJECT rule (no MATCH,DIRECT) rejects 192.0.2.1:80
+        //    and forwards unmatched targets directly without needing MATCH,DIRECT.
+        let mut rej_meta = Metadata::from_target(
+            Network::Tcp,
+            "HALO",
+            None,
+            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80)),
+        );
+        rej_meta.inbound_name = "halo-m1m7".into();
+        let (ob_rej, _, _) = h.tun.resolve_route(&mut rej_meta).await;
+        assert_eq!(ob_rej.name(), "REJECT");
+
+        // 2. Under INFO level, server listener traffic emits zero "using DIRECT" access logs,
+        //    while client inbound (empty inbound_name) still emits its INFO route log.
+        let hub = LogHub::global();
+        let prev_lvl = hub.level();
+        hub.set_level(LogLevel::Info);
+        let mut rx = hub.subscribe();
+        h.assert_tcp(
+            &format!(
+                "name: silent-srv-log\ntype: halo\nserver: 127.0.0.1\nport: {halo_port}\npassword: \"{secret_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\n"
+            ),
+            tcp_echo,
+            b"server-no-info-log",
+        )
+        .await;
+        let mut srv_info_logs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            srv_info_logs.push(ev.payload);
+        }
+        assert!(
+            !srv_info_logs.iter().any(|p| p.contains("using DIRECT") || p.contains(&tcp_echo.to_string())),
+            "server listener INFO must not log 'using DIRECT' or target access logs: {srv_info_logs:?}"
+        );
+
+        // Client inbound (inbound_name empty) must still emit INFO route log
+        let (mut cli_end, tun_end) = tokio::io::duplex(1024);
+        let tun_c = h.tun.clone();
+        let cli_task = tokio::spawn(async move {
+            let meta = Metadata::from_target(Network::Tcp, "Mixed", None, TargetAddr::Ip(tcp_echo));
+            let _ = tun_c.handle_tcp_stream(Box::new(tun_end), meta).await;
+        });
+        cli_end.write_all(b"cli-log-ok").await.unwrap();
+        let mut cb = [0u8; 10];
+        cli_end.read_exact(&mut cb).await.unwrap();
+        assert_eq!(&cb, b"cli-log-ok");
+        drop(cli_end);
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+
+        let mut cli_info_logs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            cli_info_logs.push(ev.payload);
+        }
+        assert!(
+            cli_info_logs
+                .iter()
+                .any(|p| p.contains("Mixed") && p.contains("using DIRECT")),
+            "client inbound INFO must keep normal route log: {cli_info_logs:?}"
+        );
+
+        // 3. Under DEBUG level, server listener logs concise trace without "using DIRECT"
+        hub.set_level(LogLevel::Debug);
+        h.assert_tcp(
+            &format!(
+                "name: debug-srv-log\ntype: halo\nserver: 127.0.0.1\nport: {halo_port}\npassword: \"{secret_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\n"
+            ),
+            tcp_echo,
+            b"server-debug-trace",
+        )
+        .await;
+        let mut srv_dbg_logs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            srv_dbg_logs.push(ev.payload);
+        }
+        assert!(
+            srv_dbg_logs
+                .iter()
+                .any(|p| p.contains("[halo-m1m7]") && p.contains(&tcp_echo.to_string())),
+            "server listener DEBUG must log concise trace: {srv_dbg_logs:?}"
+        );
+        assert!(
+            !srv_dbg_logs.iter().any(|p| p.contains("using DIRECT")),
+            "server listener DEBUG must not print 'using DIRECT': {srv_dbg_logs:?}"
+        );
+        hub.set_level(prev_lvl);
+
+        // 4. Post-DNS private-egress SSRF / DNS-rebinding guard defaults & enforcement
+        let pub_cfg = parse_and_validate_yaml(
+            "listeners:\n  - name: p1\n    type: socks5\n    listen: \"*\"\n    port: 1080\n  - name: p2\n    type: socks5\n    listen: 127.0.0.1\n    port: 1081\n  - name: p3\n    type: socks5\n    listen: \"*\"\n    port: 1082\n    block-private-egress: false\n  - name: p4\n    type: socks5\n    listen: 127.0.0.1\n    port: 1083\n    block-private-egress: true\n",
+        )
+        .unwrap();
+        assert!(pub_cfg.listeners[0].effective_block_private_egress());
+        assert!(!pub_cfg.listeners[1].effective_block_private_egress());
+        assert!(!pub_cfg.listeners[2].effective_block_private_egress());
+        assert!(pub_cfg.listeners[3].effective_block_private_egress());
+
+        let ssrf_yaml = format!(
+            r#"mixed-port: 0
+log-level: warning
+hosts:
+  rebind-loopback.test: 127.0.0.1
+  rebind-imds.test: 169.254.169.254
+listeners:
+  - name: halo-ssrf
+    type: halo
+    listen: 127.0.0.1
+    port: {halo_port}
+    self-signed: true
+    password: "{secret_pw}"
+    block-private-egress: true
+    sni: localhost
+"#
+        );
+        h.tun
+            .reload_config(parse_and_validate_yaml(&ssrf_yaml).unwrap())
+            .await
+            .unwrap();
+        let ob_ssrf = h.outbound(&format!(
+            "name: ssrf-cli\ntype: halo\nserver: 127.0.0.1\nport: {halo_port}\npassword: \"{secret_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        for (dom, port) in [
+            ("rebind-loopback.test", tcp_echo.port()),
+            ("rebind-imds.test", 80),
+        ] {
+            let meta = Metadata::from_target(
+                Network::Tcp,
+                "Test",
+                None,
+                TargetAddr::Domain(dom.into(), port),
+            );
+            if let Ok(mut d) = ob_ssrf.dial_tcp(&meta).await {
+                let _ = d.stream.write_all(b"probe").await;
+                let _ = d.stream.flush().await;
+                let mut buf = [0u8; 16];
+                let res =
+                    tokio::time::timeout(Duration::from_millis(800), d.stream.read(&mut buf)).await;
+                assert!(
+                    matches!(res, Ok(Ok(0)) | Ok(Err(_))),
+                    "DNS-rebinding TCP to {dom}:{port} must be blocked post-DNS, got {res:?}"
+                );
+            }
+        }
+        // UDP DNS-rebinding to 127.0.0.1 must also be blocked post-DNS
+        let udp_meta = Metadata::from_target(
+            Network::Udp,
+            "Test",
+            None,
+            TargetAddr::Domain("rebind-loopback.test".into(), udp_echo.port()),
+        );
+        let udp_conn = ob_ssrf.dial_udp(&udp_meta).await.unwrap().conn;
+        let _ = udp_conn
+            .send_to(
+                b"rebind-udp",
+                &TargetAddr::Domain("rebind-loopback.test".into(), udp_echo.port()),
+            )
+            .await;
+        let mut ub = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), udp_conn.recv_from(&mut ub))
+                .await
+                .is_err(),
+            "DNS-rebinding UDP to 127.0.0.1 must not receive echo when block-private-egress is true"
+        );
     }
 
     h.shutdown().await;

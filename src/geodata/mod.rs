@@ -210,8 +210,8 @@ impl GeoDatabase {
             g
         }
     }
-    fn replace_and_mount_fgd(&self, stage: &Path, bytes: Vec<u8>) -> Result<Arc<FgdFile>> {
-        let mem = Arc::new(FgdFile::from_bytes(bytes)?.with_generation(self.alloc_gen()));
+    fn replace_and_mount_fgd(&self, stage: &Path, mem_file: FgdFile) -> Result<Arc<FgdFile>> {
+        let mem = Arc::new(mem_file.with_generation(self.alloc_gen()));
         if let Some(old) = self.fgd.swap(Some(mem.clone())) {
             drain_arc(old);
         }
@@ -242,9 +242,8 @@ impl GeoDatabase {
         }
         let stage = out.with_extension("fgd.stage");
         let mut stats = compile_fgd_from_dat(&self.geoip_path, &self.geosite_path, &stage)?;
-        let staged = std::fs::read(&stage)?;
-        let _ = FgdFile::from_bytes(staged.clone())?;
-        let mapped = self.replace_and_mount_fgd(&stage, staged)?;
+        let staged_file = FgdFile::from_bytes(std::fs::read(&stage)?)?;
+        let mapped = self.replace_and_mount_fgd(&stage, staged_file)?;
         self.clear_caches(mapped.geoip_count() > 0);
         stats.output_path = out.to_string_lossy().into_owned();
         Ok(stats)
@@ -262,9 +261,9 @@ impl GeoDatabase {
             let _ = std::fs::remove_file(&zst_s);
         }
         let staged = if fgd_s.exists() {
-            let b = std::fs::read(&fgd_s)?;
-            FgdFile::from_bytes(b.clone())?.verify_checksum()?;
-            Some(b)
+            let f = FgdFile::from_bytes(std::fs::read(&fgd_s)?)?;
+            f.verify_checksum()?;
+            Some(f)
         } else {
             None
         };
@@ -290,8 +289,8 @@ impl GeoDatabase {
             }
             crate::common::atomic_replace_file(&asn_s, &w.join("ASN.mmdb"))?;
         }
-        let rep = if let Some(bytes) = staged {
-            self.replace_and_mount_fgd(&fgd_s, bytes)?.inspect()
+        let rep = if let Some(staged_file) = staged {
+            self.replace_and_mount_fgd(&fgd_s, staged_file)?.inspect()
         } else if let Some(file) = pre {
             let arc = Arc::new(file.with_generation(self.alloc_gen()));
             let r = arc.inspect();
@@ -431,15 +430,12 @@ impl GeoDatabase {
         if key.is_empty() {
             return false;
         }
-        if self.geoip_path.exists() {
-            if let Some(res) =
-                Self::load_dat_cached(&self.geoip_cache, &self.geoip_path, &key, |raw| {
-                    Ok(compile_fgd_v2_bytes(&[], &[(key.clone(), decode_geoip(raw)?)]).0)
-                })
-                .and_then(|f| f.match_geoip(&key, ip))
-            {
-                return res;
-            }
+        if let Some(res) = Self::load_dat_cached(&self.geoip_cache, &self.geoip_path, &key, |raw| {
+            Ok(compile_fgd_v2_bytes(&[], &[(key.clone(), decode_geoip(raw)?)]).0)
+        })
+        .and_then(|f| f.match_geoip(&key, ip))
+        {
+            return res;
         }
         self.get_mmdb(
             &self.country_mmdb,
@@ -516,17 +512,16 @@ pub fn compile_fgd_from_dat(gi_p: &Path, gs_p: &Path, out_p: &Path) -> Result<Fg
         bail!("no geodata .dat inputs found");
     }
     let (bytes, total_domain_rules, total_ip_ranges) = compile_fgd_v2_bytes(&gs, &gi);
-    crate::common::write_bytes_atomic(out_p, &bytes)?;
-    Ok(FgdCompileStats {
-        output_path: out_p.to_string_lossy().into_owned(),
-        file_size: bytes.len() as u64,
-        geosite_categories: gs.len(),
-        geoip_categories: gi.len(),
+    FgdCompileStats::write_and_finish(
+        out_p,
+        &bytes,
+        gs.len(),
+        gi.len(),
         total_domain_rules,
         total_ip_ranges,
-        asn_ranges: 0,
-        compile_ms: start.elapsed().as_millis() as u64,
-    })
+        0,
+        start,
+    )
 }
 fn rd_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
     let (mut val, mut sh) = (0u64, 0u32);

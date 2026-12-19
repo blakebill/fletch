@@ -1455,8 +1455,6 @@ listeners:
     password: "{halo_pw}"
     congestion-controller: cubic
     sni: localhost
-rules:
-  - MATCH,DIRECT
 "#
     );
 

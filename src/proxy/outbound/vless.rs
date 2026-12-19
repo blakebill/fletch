@@ -16,9 +16,71 @@ use {
     uuid::Uuid,
 };
 pub type VlessStream = LazyHeaderStream<BoxS>;
-const FLOW_NONE: u8 = 0;
-const FLOW_VISION: u8 = 1;
-const FLOW_VISION_443: u8 = 2;
+pub(crate) const FLOW_NONE: u8 = 0;
+pub(crate) const FLOW_VISION: u8 = 1;
+pub(crate) const FLOW_VISION_443: u8 = 2;
+pub(crate) fn parse_vless_flow(raw: Option<&str>) -> Option<u8> {
+    let s = raw.map(str::trim).unwrap_or("");
+    if s.is_empty() {
+        Some(FLOW_NONE)
+    } else if s.eq_ignore_ascii_case("xtls-rprx-vision") {
+        Some(FLOW_VISION)
+    } else if s.eq_ignore_ascii_case("xtls-rprx-vision-udp443") {
+        Some(FLOW_VISION_443)
+    } else {
+        None
+    }
+}
+pub(crate) struct XudpFrame {
+    pub sid: u16,
+    pub status: u8,
+    pub addr: Option<Result<TargetAddr>>,
+    pub payload_range: Option<(usize, usize)>,
+    pub frame_end: usize,
+}
+pub(crate) enum XudpParse {
+    Incomplete,
+    InvalidMeta(usize),
+    Ready(XudpFrame),
+}
+pub(crate) fn parse_xudp_frame(buf: &[u8]) -> XudpParse {
+    if buf.len() < 2 {
+        return XudpParse::Incomplete;
+    }
+    let ml = be16(buf) as usize;
+    if ml < 4 {
+        return XudpParse::InvalidMeta(ml);
+    }
+    if buf.len() < 2 + ml {
+        return XudpParse::Incomplete;
+    }
+    let has_data = (buf[5] & 1) != 0;
+    let (payload_range, frame_end) = if !has_data {
+        (None, 2 + ml)
+    } else if buf.len() >= 4 + ml {
+        let pl = be16(&buf[2 + ml..]) as usize;
+        if buf.len() >= 4 + ml + pl {
+            (Some((4 + ml, pl)), 4 + ml + pl)
+        } else {
+            return XudpParse::Incomplete;
+        }
+    } else {
+        return XudpParse::Incomplete;
+    };
+    let (sid, status) = (be16(&buf[2..4]), buf[4]);
+    let addr = if matches!(status, 1 | 2) && ml > 5 && buf[6] == 2 {
+        Some(TargetAddr::parse_vless_slice(&buf[7..2 + ml]).map(|(a, _)| a))
+    } else {
+        None
+    };
+    XudpParse::Ready(XudpFrame {
+        sid,
+        status,
+        addr,
+        payload_range,
+        frame_end,
+    })
+}
 struct VlessDial {
     core: OutboundCore,
     uuid: [u8; 16],
@@ -156,50 +218,35 @@ impl PacketRelay for XudpStreamRelay {
     async fn recv_from(&self, out: &mut [u8]) -> Result<(usize, TargetAddr)> {
         let (r, buf, last_addr) = &mut *self.rx.lock().await;
         loop {
-            if buf.len() >= 2 {
-                let ml = be16(buf) as usize;
-                if ml < 4 {
-                    bail!("XUDP meta {ml} < 4");
-                }
-                if buf.len() >= 2 + ml {
-                    let has_data = (buf[5] & 1) != 0;
-                    let done = if !has_data {
-                        Some((0, 0, 2 + ml))
-                    } else if buf.len() >= 4 + ml {
-                        let pl = be16(&buf[2 + ml..]) as usize;
-                        (buf.len() >= 4 + ml + pl).then_some((4 + ml, pl, 4 + ml + pl))
-                    } else {
-                        None
-                    };
-                    if let Some((po, pl, fend)) = done {
-                        let status = buf[4];
-                        if status == 3 {
-                            buf.advance(fend);
-                            bail!("VLESS XUDP closed");
+            match parse_xudp_frame(buf) {
+                XudpParse::InvalidMeta(ml) => bail!("XUDP meta {ml} < 4"),
+                XudpParse::Ready(f) => {
+                    if f.status == 3 {
+                        buf.advance(f.frame_end);
+                        bail!("VLESS XUDP closed");
+                    }
+                    let addr = match f.addr {
+                        Some(Ok(a)) => {
+                            *last_addr = a.clone();
+                            a
                         }
-                        let addr = if matches!(status, 1 | 2) && ml > 5 && buf[6] == 2 {
-                            match TargetAddr::parse_vless_slice(&buf[7..2 + ml]) {
-                                Ok((a, _)) => {
-                                    *last_addr = a.clone();
-                                    a
-                                }
-                                Err(e) => {
-                                    buf.advance(fend);
-                                    return Err(e);
-                                }
-                            }
-                        } else {
-                            last_addr.clone()
-                        };
-                        if matches!(status, 1 | 2) && has_data {
+                        Some(Err(e)) => {
+                            buf.advance(f.frame_end);
+                            return Err(e);
+                        }
+                        None => last_addr.clone(),
+                    };
+                    if matches!(f.status, 1 | 2) {
+                        if let Some((po, pl)) = f.payload_range {
                             let n = copy_out(&buf[po..po + pl], out);
-                            buf.advance(fend);
+                            buf.advance(f.frame_end);
                             return Ok((n, addr));
                         }
-                        buf.advance(fend);
-                        continue;
                     }
+                    buf.advance(f.frame_end);
+                    continue;
                 }
+                XudpParse::Incomplete => {}
             }
             buf.reserve(8192);
             if r.read_buf(buf).await? == 0 {
@@ -220,17 +267,13 @@ impl VlessOutbound {
         let u = cfg.uuid.as_deref().unwrap_or("");
         let parsed =
             Uuid::parse_str(u.trim()).map_err(|e| anyhow!("invalid VLESS UUID '{u}': {e}"))?;
-        let flow = match cfg
-            .flow
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            None | Some("") => FLOW_NONE,
-            Some("xtls-rprx-vision") => FLOW_VISION,
-            Some("xtls-rprx-vision-udp443") => FLOW_VISION_443,
-            Some(o) => bail!("VLESS '{}' unsupported flow '{o}'", cfg.name),
-        };
+        let flow = parse_vless_flow(cfg.flow.as_deref()).ok_or_else(|| {
+            anyhow!(
+                "VLESS '{}' unsupported flow '{}'",
+                cfg.name,
+                cfg.flow.as_deref().unwrap_or("")
+            )
+        })?;
         let tr = StreamTransportOptions::from_proxy_with_concurrency(
             cfg,
             cfg.reality_opts.is_some(),

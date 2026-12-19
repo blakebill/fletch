@@ -1,6 +1,7 @@
 use super::prelude::*;
 use crate::{
     dns::create_udp_socket_for_ip as mk_udp,
+    geodata::fgd::normalize_ip,
     transport::{dial_ips_tcp, parse_ip_literal},
     tunnel::Tunnel,
 };
@@ -14,17 +15,33 @@ use {
     },
 };
 type PortSet = Option<Arc<RwLock<HashSet<u16>>>>;
-fn norm_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
-    }
-}
 fn is_unroutable(dns: &DnsResolver, ip: IpAddr, bc: bool) -> bool {
     ip.is_multicast()
         || ip.is_unspecified()
         || dns.fakeip.is_fake_ip(ip)
         || (bc && matches!(ip, IpAddr::V4(v) if v.is_broadcast()))
+}
+fn is_private_or_local(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
+        }
+    }
 }
 fn is_self_loop(p: &PortSet, ip: IpAddr, port: u16) -> bool {
     p.as_ref()
@@ -65,6 +82,7 @@ struct DirectUdpRelay {
     sock_added: Notify,
     dns: Arc<DnsResolver>,
     local_ports: PortSet,
+    block_private: bool,
 }
 impl DirectUdpRelay {
     fn get_or_open(&self, v6: bool, lp: bool) -> Result<Arc<UdpSocket>> {
@@ -94,9 +112,9 @@ impl DirectUdpRelay {
 impl PacketRelay for DirectUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
         let sa = match target {
-            TargetAddr::Ip(sa) => SocketAddr::new(norm_ip(sa.ip()), sa.port()),
+            TargetAddr::Ip(sa) => SocketAddr::new(normalize_ip(sa.ip()), sa.port()),
             TargetAddr::Domain(h, p) => SocketAddr::new(
-                norm_ip(
+                normalize_ip(
                     *self
                         .dns
                         .resolve_direct(h)
@@ -109,6 +127,9 @@ impl PacketRelay for DirectUdpRelay {
         };
         if is_self_loop(&self.local_ports, sa.ip(), sa.port()) {
             bail!("direct UDP self-loop {sa}");
+        }
+        if self.block_private && is_private_or_local(sa.ip()) {
+            bail!("blocked private/local UDP egress to {sa}");
         }
         if is_unroutable(&self.dns, sa.ip(), true) {
             bail!("direct UDP unroutable/fake {sa}");
@@ -165,11 +186,14 @@ impl OutboundHandler for DirectOutbound {
         let mut safe = Vec::with_capacity(ips.len());
         for ip in ips
             .into_iter()
-            .map(norm_ip)
+            .map(normalize_ip)
             .filter(|&ip| !is_unroutable(&self.dns, ip, false))
         {
             if is_self_loop(&self.local_ports, ip, meta.dst_port) {
                 bail!("direct self-loop {ip}:{}", meta.dst_port);
+            }
+            if meta.block_private_egress && is_private_or_local(ip) {
+                bail!("blocked private/local egress to {ip}:{}", meta.dst_port);
             }
             safe.push(ip);
         }
@@ -202,6 +226,7 @@ impl OutboundHandler for DirectOutbound {
             sock_added: Notify::new(),
             dns: self.dns.clone(),
             local_ports: self.local_ports.clone(),
+            block_private: meta.block_private_egress,
         };
         Ok(DialedUdp::simple(Arc::new(r), &self.core.name))
     }

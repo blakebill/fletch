@@ -14,19 +14,19 @@ concurrency:
 
 jobs:
   test-windows:
-    runs-on: windows-2025
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - win_arch: amd64
+            runner: windows-2025
             target: x86_64-pc-windows-msvc
             pe_machine: 34404
-            run_tests: true
           - win_arch: arm64
+            runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             pe_machine: 43620
-            run_tests: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -53,6 +53,7 @@ jobs:
             if (Test-Path $vsw) {
               $vsPath = (& $vsw -latest -products * -property installationPath | Select-Object -First 1)
               if ($vsPath) {
+                $llvmDirs += (Join-Path $vsPath "VC\Tools\Llvm\ARM64\bin")
                 $llvmDirs += (Join-Path $vsPath "VC\Tools\Llvm\x64\bin")
               }
             }
@@ -75,7 +76,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           PE_MACHINE: ${{ matrix.pe_machine }}
-          RUN_TESTS: ${{ matrix.run_tests }}
         run: |
           if (Test-Path "Cargo.lock") {
             cargo build --release --locked --target $env:TARGET
@@ -98,19 +98,16 @@ jobs:
           if ($machine -ne [int]$env:PE_MACHINE) {
             throw "Unexpected PE machine type: got $machine, expected $env:PE_MACHINE"
           }
-          if ($env:RUN_TESTS -eq "true") {
-            & $exe --version
-            if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
-            & $exe geodata --help
-            if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
-            & $exe keygen --help
-            if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
-          }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
+          & $exe geodata --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
+          & $exe keygen --help
+          if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
           exit 0
 
-      - name: Run full release test suite
-        if: matrix.run_tests
+      - name: Run full release test suite (Windows ${{ matrix.win_arch }})
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
@@ -121,9 +118,25 @@ jobs:
             cargo test --release --target $env:TARGET -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
 
   test-linux:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+            musl_target: x86_64-unknown-linux-musl
+            gnu_target: x86_64-unknown-linux-gnu
+            run_lints: true
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+            gnu_target: aarch64-unknown-linux-gnu
+            run_lints: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -142,43 +155,49 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
+          targets: ${{ matrix.gnu_target }},${{ matrix.musl_target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-amd64
+          key: linux-${{ matrix.deb_arch }}
 
       - name: Format and Clippy static checks
+        if: matrix.run_lints
         run: |
           cargo fmt --check -- --config newline_style=Unix
           cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
 
-      - name: Check client, server, and Linux arm64 feature gates
+      - name: Check client and server feature gates
+        if: matrix.run_lints
         run: |
           cargo check --locked --no-default-features --features client
           cargo check --locked --no-default-features --features server
-          cargo check --locked --target aarch64-unknown-linux-gnu
 
-      - name: Build static Linux binary and verify Debian package
+      - name: Build static Linux binary and verify Debian package (${{ matrix.deb_arch }})
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          MUSL_TARGET: ${{ matrix.musl_target }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl
-          BIN="target/x86_64-unknown-linux-musl/release/fletch"
+          cargo build --release --locked --target "$MUSL_TARGET"
+          BIN="target/${MUSL_TARGET}/release/fletch"
           "$BIN" --version
           "$BIN" geodata --help
           "$BIN" keygen reality
           "$BIN" keygen halo
           VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' Cargo.toml | head -n 1)"
-          bash scripts/package-deb.sh "$VER" amd64 "$BIN" dist/ci
-          sha256sum "$BIN" "dist/ci/fletch_${VER}_amd64.deb"
-          dpkg-deb --info "dist/ci/fletch_${VER}_amd64.deb"
-          sudo dpkg -i "dist/ci/fletch_${VER}_amd64.deb"
+          bash scripts/package-deb.sh "$VER" "$DEB_ARCH" "$BIN" dist/ci
+          sha256sum "$BIN" "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
+          dpkg-deb --info "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
+          sudo dpkg -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
           fletch --version
-          sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+          sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
           sudo dpkg -P fletch
 
-      - name: Run full release test suite (Linux)
-        run: cargo test --release --locked --target x86_64-unknown-linux-gnu -- --test-threads=1
+      - name: Run full release test suite (Linux ${{ matrix.deb_arch }})
+        run: cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
 
   test-macos:
     runs-on: macos-latest

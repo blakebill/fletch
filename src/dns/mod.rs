@@ -4,12 +4,7 @@ pub use fakeip::FakeIpPool;
 pub use resolver::*;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::{
-    io::ErrorKind::{ConnectionReset, UnexpectedEof},
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::ErrorKind::UnexpectedEof, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -55,7 +50,7 @@ pub async fn start_dns_listener(
                         tokio::spawn(async move { let _p = p;
                             if let Ok(b) = d.handle_dns_packet(&q).await { let _ = u.send_to(&b, a).await; }
                         }); }
-                    Err(e) if e.kind() != ConnectionReset && !matches!(e.raw_os_error(), Some(10054|10040))
+                    Err(e) if !crate::common::is_transient_udp_err(&e)
                         => { klog_warn!("[DNS] UDP: {e}"); sleep(Duration::from_millis(20)).await; }
                     _ => {} },
                 v = tcp.accept() => match v {

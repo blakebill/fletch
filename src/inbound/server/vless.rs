@@ -7,8 +7,8 @@ use crate::{
     common::{stream::BoxedStream as BoxS, Network, TargetAddr},
     config::ListenerConfig,
     klog_debug,
+    proxy::outbound::vless::{parse_vless_flow, parse_xudp_frame, XudpParse, FLOW_VISION},
     transport::{
-        be16,
         reality::{
             accept_reality, parse_reality_key, parse_reality_short_id, RealityAcceptOutcome,
             RealityServerOptions, RealityServerState,
@@ -28,10 +28,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const FLOW_NONE: u8 = 0;
-const FLOW_VISION: u8 = 1;
-const FLOW_VISION_443: u8 = 2;
-
 #[derive(Clone)]
 struct VlessUser {
     name: String,
@@ -39,12 +35,7 @@ struct VlessUser {
 }
 
 fn parse_flow(raw: Option<&str>) -> Result<u8> {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") => Ok(FLOW_NONE),
-        Some("xtls-rprx-vision") => Ok(FLOW_VISION),
-        Some("xtls-rprx-vision-udp443") => Ok(FLOW_VISION_443),
-        Some(o) => bail!("unsupported VLESS flow '{o}'"),
-    }
+    parse_vless_flow(raw).ok_or_else(|| anyhow!("unsupported VLESS flow '{}'", raw.unwrap_or("")))
 }
 
 struct VlessAuth {
@@ -241,45 +232,13 @@ async fn handle_vless_xudp(
         let mut subs: HashMap<u16, (ServerUdpDispatcher<u16>, Option<TargetAddr>)> = HashMap::new();
         let mut buf = BytesMut::with_capacity(16 * 1024);
         loop {
-            while buf.len() >= 2 {
-                let ml = be16(&buf) as usize;
-                if ml < 4 || buf.len() < 2 + ml {
-                    break;
-                }
-                let has_data = (buf[5] & 1) != 0;
-                let total = if !has_data {
-                    2 + ml
-                } else if buf.len() >= 4 + ml {
-                    let pl = be16(&buf[2 + ml..]) as usize;
-                    if buf.len() >= 4 + ml + pl {
-                        4 + ml + pl
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                };
-                let sid = be16(&buf[2..4]);
-                let status = buf[4];
-                let parsed_addr = if matches!(status, 1 | 2) && ml > 5 && buf[6] == 2 {
-                    TargetAddr::parse_vless_slice(&buf[7..2 + ml])
-                        .ok()
-                        .map(|(a, _)| a)
-                } else {
-                    None
-                };
-                let payload = has_data.then(|| {
-                    let pl = be16(&buf[2 + ml..]) as usize;
-                    buf[4 + ml..4 + ml + pl].to_vec()
-                });
-                buf.advance(total);
-
-                match status {
+            while let XudpParse::Ready(f) = parse_xudp_frame(&buf) {
+                match f.status {
                     3 => {
-                        subs.remove(&sid);
+                        subs.remove(&f.sid);
                     }
                     1 | 2 => {
-                        let (disp, last_target) = subs.entry(sid).or_insert_with(|| {
+                        let (disp, last_target) = subs.entry(f.sid).or_insert_with(|| {
                             (
                                 ServerUdpDispatcher::with_tx(
                                     tun.clone(),
@@ -287,24 +246,27 @@ async fn handle_vless_xudp(
                                     "Vless",
                                     peer,
                                     Some(user.clone()),
-                                    sid,
+                                    f.sid,
                                     resp_tx.clone(),
                                     child_cancel.child_token(),
                                 ),
                                 None,
                             )
                         });
-                        if let Some(a) = parsed_addr {
+                        if let Some(Ok(a)) = f.addr {
                             *last_target = Some(a);
                         }
-                        if let (Some(target), Some(data)) = (last_target.clone(), payload) {
+                        if let (Some(target), Some((po, pl))) =
+                            (last_target.clone(), f.payload_range)
+                        {
                             if !(block_443 && target.port() == 443) {
-                                let _ = disp.send(target, &data).await;
+                                let _ = disp.send(target, &buf[po..po + pl]).await;
                             }
                         }
                     }
                     _ => {}
                 }
+                buf.advance(f.frame_end);
             }
             buf.reserve(8192);
             if matches!(rd.read_buf(&mut buf).await, Ok(0) | Err(_)) {

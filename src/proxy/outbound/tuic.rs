@@ -11,12 +11,87 @@ use {
     tokio::sync::{mpsc, Mutex, Semaphore},
     uuid::Uuid,
 };
-const TUIC_V5: u8 = 0x05;
-const CMD_AUTH: u8 = 0x00;
-const CMD_CONNECT: u8 = 0x01;
-const CMD_PACKET: u8 = 0x02;
-const CMD_DISSOCIATE: u8 = 0x03;
-const CMD_HEARTBEAT: u8 = 0x04;
+pub(crate) const TUIC_V5: u8 = 0x05;
+pub(crate) const CMD_AUTH: u8 = 0x00;
+pub(crate) const CMD_CONNECT: u8 = 0x01;
+pub(crate) const CMD_PACKET: u8 = 0x02;
+pub(crate) const CMD_DISSOCIATE: u8 = 0x03;
+pub(crate) const CMD_HEARTBEAT: u8 = 0x04;
+pub(crate) struct TuicUdpPacket<'a> {
+    pub assoc_id: u16,
+    pub pid: u16,
+    pub ft: u8,
+    pub fid: usize,
+    pub addr: Option<TargetAddr>,
+    pub payload: &'a [u8],
+}
+pub(crate) fn parse_tuic_udp_packet(raw: &[u8]) -> Option<TuicUdpPacket<'_>> {
+    if raw.len() < 11 || raw[0] != TUIC_V5 || raw[1] != CMD_PACKET {
+        return None;
+    }
+    let (assoc_id, pid, ft, fid, sz) = (
+        be16(&raw[2..]),
+        be16(&raw[4..]),
+        raw[6],
+        raw[7] as usize,
+        be16(&raw[8..]) as usize,
+    );
+    let (addr, c) = TargetAddr::parse_tuic_slice(&raw[10..]).ok()?;
+    let st = 10 + c;
+    (st + sz <= raw.len()).then_some(TuicUdpPacket {
+        assoc_id,
+        pid,
+        ft,
+        fid,
+        addr,
+        payload: &raw[st..st + sz],
+    })
+}
+pub(crate) async fn send_tuic_udp_packet(
+    conn: &quinn::Connection,
+    native: bool,
+    assoc_id: u16,
+    pid: u16,
+    target: &TargetAddr,
+    data: &[u8],
+) -> Result<()> {
+    let mut ab = BytesMut::with_capacity(64);
+    target.write_tuic(&mut ab)?;
+    let max_c = if native {
+        conn.max_datagram_size()
+            .unwrap_or(1200)
+            .saturating_sub(10 + ab.len())
+            .max(64)
+    } else {
+        data.len().min(u16::MAX as usize).max(1)
+    };
+    let chunks = quic_chunks(data, max_c, "TUIC v5")?;
+    let ft = chunks.len() as u8;
+    for (fid, ch) in chunks.into_iter().enumerate() {
+        let mut pkt = BytesMut::with_capacity(10 + ab.len() + ch.len());
+        pkt.put_slice(&[TUIC_V5, CMD_PACKET]);
+        pkt.put_u16(assoc_id);
+        pkt.put_u16(pid);
+        pkt.put_u8(ft);
+        pkt.put_u8(fid as u8);
+        pkt.put_u16(ch.len() as u16);
+        if fid == 0 {
+            pkt.put_slice(&ab);
+        } else {
+            pkt.put_u8(0xff);
+        }
+        pkt.put_slice(ch);
+        if native {
+            conn.send_datagram(pkt.freeze())
+                .map_err(|e| anyhow!("TUIC dgram: {e}"))?;
+        } else {
+            let mut u = conn.open_uni().await?;
+            u.write_all(&pkt).await?;
+            u.finish()?;
+        }
+    }
+    Ok(())
+}
 type AssocMap = Arc<DashMap<u16, (mpsc::Sender<Bytes>, Arc<()>)>>;
 fn dispatch_tuic_udp(ds: &AssocMap, d: Bytes) {
     if d.len() >= 11 && d[0] == TUIC_V5 && d[1] == CMD_PACKET {
@@ -57,43 +132,7 @@ impl PacketRelay for TuicUdpRelay {
             bail!("TUIC v5 stream UDP > 65535B");
         }
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        let mut ab = BytesMut::with_capacity(64);
-        target.write_tuic(&mut ab)?;
-        let max_c = if self.native {
-            self.conn
-                .max_datagram_size()
-                .unwrap_or(1200)
-                .saturating_sub(10 + ab.len())
-                .max(64)
-        } else {
-            data.len().max(1)
-        };
-        let chunks = quic_chunks(data, max_c, "TUIC v5")?;
-        let ft = chunks.len() as u8;
-        for (fid, ch) in chunks.into_iter().enumerate() {
-            let mut pkt = BytesMut::with_capacity(10 + ab.len() + ch.len());
-            pkt.put_slice(&[TUIC_V5, CMD_PACKET]);
-            pkt.put_u16(self.assoc_id);
-            pkt.put_u16(pid);
-            pkt.put_u8(ft);
-            pkt.put_u8(fid as u8);
-            pkt.put_u16(ch.len() as u16);
-            if fid == 0 {
-                pkt.put_slice(&ab);
-            } else {
-                pkt.put_u8(0xff);
-            }
-            pkt.put_slice(ch);
-            if self.native {
-                self.conn
-                    .send_datagram(pkt.freeze())
-                    .map_err(|e| anyhow!("TUIC dgram: {e}"))?;
-            } else {
-                let mut u = self.conn.open_uni().await?;
-                u.write_all(&pkt).await?;
-                u.finish()?;
-            }
-        }
+        send_tuic_udp_packet(&self.conn, self.native, self.assoc_id, pid, target, data).await?;
         Ok(data.len())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
@@ -102,29 +141,18 @@ impl PacketRelay for TuicUdpRelay {
             let Some(raw) = rx.recv().await else {
                 bail!("TUIC UDP assoc {} closed", self.assoc_id)
             };
-            if raw.len() < 11 || raw[0] != TUIC_V5 || raw[1] != CMD_PACKET {
-                continue;
-            }
-            let (pid, ft, fid, sz) = (
-                be16(&raw[4..]),
-                raw[6],
-                raw[7] as usize,
-                be16(&raw[8..]) as usize,
-            );
-            let Ok((maddr, c)) = TargetAddr::parse_tuic_slice(&raw[10..]) else {
+            let Some(p) = parse_tuic_udp_packet(&raw) else {
                 continue;
             };
-            let st = 10 + c;
-            if st + sz > raw.len() {
-                continue;
+            if p.ft <= 1 {
+                let Some(addr) = p.addr else { continue };
+                return Ok((copy_out(p.payload, buf), addr));
             }
-            let pl = &raw[st..st + sz];
-            if ft <= 1 {
-                let Some(addr) = maddr else { continue };
-                return Ok((copy_out(pl, buf), addr));
-            }
-            if let Some((full, Some(addr))) =
-                self.reasm.lock().await.insert(pid, fid, ft, maddr, pl)
+            if let Some((full, Some(addr))) = self
+                .reasm
+                .lock()
+                .await
+                .insert(p.pid, p.fid, p.ft, p.addr, p.payload)
             {
                 return Ok((copy_out(&full, buf), addr));
             }

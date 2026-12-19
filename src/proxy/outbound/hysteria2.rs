@@ -211,12 +211,128 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         true
     }
 }
-fn encode_auth_h3(pw: &str, cc_rx: u64) -> Bytes {
+pub(crate) fn make_hy2_padding() -> String {
     const AL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::thread_rng();
-    let pad: String = (0..rng.gen_range(32usize..=96))
+    (0..rng.gen_range(32usize..=96))
         .map(|_| AL[rng.gen_range(0..AL.len())] as char)
-        .collect();
+        .collect()
+}
+pub(crate) fn build_hy2_transport(up_bps: u64, down_bps: u64) -> quinn::TransportConfig {
+    let mut tr = base_quic_transport(128);
+    if down_bps > 0 {
+        let sw = (down_bps / 2).clamp(2 << 20, 64 << 20) as u32;
+        tr.stream_receive_window(sw.into());
+        tr.receive_window(sw.saturating_mul(2).min(64 << 20).into());
+    }
+    if up_bps > 0 {
+        tr.send_window(up_bps.clamp(8 << 20, 64 << 20));
+        tr.congestion_controller_factory(Arc::new(BrutalConfig {
+            bytes_per_sec: up_bps,
+        }));
+    }
+    tr
+}
+pub(crate) async fn skip_hy2_padding(recv: &mut quinn::RecvStream) -> Result<()> {
+    let mut rem = read_quic_varint_async(recv).await? as usize;
+    if rem > 65536 {
+        bail!("Hy2 pad > 64KiB");
+    }
+    let mut sc = [0u8; 1024];
+    while rem > 0 {
+        let t = rem.min(1024);
+        recv.read_exact(&mut sc[..t]).await?;
+        rem -= t;
+    }
+    Ok(())
+}
+fn fmt_target_host_port<'a>(
+    target: &TargetAddr,
+    stack: &'a mut [u8; 64],
+    heap: &'a mut String,
+) -> &'a [u8] {
+    use std::io::Write;
+    let mut cur = &mut stack[..];
+    let ok = match target {
+        TargetAddr::Ip(sa) => write!(cur, "{sa}").is_ok(),
+        TargetAddr::Domain(h, p) => write!(cur, "{h}:{p}").is_ok(),
+    };
+    if ok {
+        let len = 64 - cur.len();
+        &stack[..len]
+    } else {
+        *heap = target.host_port_string();
+        heap.as_bytes()
+    }
+}
+pub(crate) struct Hy2UdpPacket<'a> {
+    pub sid: u32,
+    pub pid: u16,
+    pub fid: usize,
+    pub fc: u8,
+    pub addr: TargetAddr,
+    pub payload: &'a [u8],
+}
+pub(crate) fn parse_hy2_udp_packet(raw: &[u8]) -> Option<Hy2UdpPacket<'_>> {
+    if raw.len() < 9 {
+        return None;
+    }
+    let (sid, pid, fid, fc) = (
+        u32::from_be_bytes(arr(&raw[..4])),
+        be16(&raw[4..]),
+        raw[6] as usize,
+        raw[7],
+    );
+    let (al, vl) = read_quic_varint_slice(&raw[8..])?;
+    let off = 8 + vl;
+    let end = usize::try_from(al)
+        .ok()
+        .and_then(|a| off.checked_add(a))
+        .filter(|&e| e <= raw.len())?;
+    let s = std::str::from_utf8(&raw[off..end]).ok()?;
+    let addr = TargetAddr::parse_host_port(s).ok()?;
+    Some(Hy2UdpPacket {
+        sid,
+        pid,
+        fid,
+        fc,
+        addr,
+        payload: &raw[end..],
+    })
+}
+pub(crate) fn send_hy2_udp_packet(
+    conn: &quinn::Connection,
+    sid: u32,
+    pid: u16,
+    target: &TargetAddr,
+    data: &[u8],
+) -> Result<()> {
+    let (mut stack, mut heap) = ([0u8; 64], String::new());
+    let ab = fmt_target_host_port(target, &mut stack, &mut heap);
+    let ov = 12 + ab.len();
+    let max_p = conn
+        .max_datagram_size()
+        .unwrap_or(1200)
+        .max(256)
+        .saturating_sub(ov)
+        .max(64);
+    let chs = quic_chunks(data, max_p, "Hy2")?;
+    let fc = chs.len() as u8;
+    for (i, ch) in chs.into_iter().enumerate() {
+        let mut pkt = BytesMut::with_capacity(ov + ch.len());
+        pkt.put_u32(sid);
+        pkt.put_u16(pid);
+        pkt.put_slice(&[i as u8, fc]);
+        write_quic_varint(ab.len() as u64, &mut pkt);
+        pkt.put_slice(ab);
+        pkt.put_slice(ch);
+        conn.send_datagram(pkt.freeze())
+            .map_err(|e| anyhow!("Hy2 dgram: {e}"))?;
+    }
+    Ok(())
+}
+fn encode_auth_h3(pw: &str, cc_rx: u64) -> Bytes {
+    let pad = make_hy2_padding();
     let cc = cc_rx.to_string();
     encode_h3_headers_frame(
         &[0, 0, 0xc0 | 20, 0xc0 | 23],
@@ -268,32 +384,8 @@ impl Drop for Hy2UdpRelay {
 #[async_trait]
 impl PacketRelay for Hy2UdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        let addr = target.host_port_string();
-        let (ab, ov) = (addr.as_bytes(), 12 + addr.len());
-        let max_p = self
-            .conn
-            .max_datagram_size()
-            .unwrap_or(1200)
-            .max(256)
-            .saturating_sub(ov)
-            .max(64);
-        let (pid, chs) = (
-            self.next_pid.fetch_add(1, Ordering::Relaxed),
-            quic_chunks(data, max_p, "Hy2")?,
-        );
-        let fc = chs.len() as u8;
-        for (i, ch) in chs.into_iter().enumerate() {
-            let mut pkt = BytesMut::with_capacity(ov + ch.len());
-            pkt.put_u32(self.sid);
-            pkt.put_u16(pid);
-            pkt.put_slice(&[i as u8, fc]);
-            write_quic_varint(ab.len() as u64, &mut pkt);
-            pkt.put_slice(ab);
-            pkt.put_slice(ch);
-            self.conn
-                .send_datagram(pkt.freeze())
-                .map_err(|e| anyhow!("Hy2 dgram: {e}"))?;
-        }
+        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        send_hy2_udp_packet(&self.conn, self.sid, pid, target, data)?;
         Ok(data.len())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
@@ -302,37 +394,19 @@ impl PacketRelay for Hy2UdpRelay {
             let Some(d) = rx.recv().await else {
                 bail!("Hy2 UDP {} closed", self.sid)
             };
-            if d.len() < 9 {
-                continue;
-            }
-            let (pid, fid, fc) = (be16(&d[4..]), d[6] as usize, d[7]);
-            let Some((al, vl)) = read_quic_varint_slice(&d[8..]) else {
+            let Some(p) = parse_hy2_udp_packet(&d) else {
                 continue;
             };
-            let off = 8 + vl;
-            let Some(end) = usize::try_from(al)
-                .ok()
-                .and_then(|a| off.checked_add(a))
-                .filter(|&e| e <= d.len())
-            else {
-                continue;
-            };
-            let Ok(s) = std::str::from_utf8(&d[off..end]) else {
-                continue;
-            };
-            let Ok(addr) = TargetAddr::parse_host_port(s) else {
-                continue;
-            };
-            if fc <= 1 {
-                return Ok((copy_out(&d[end..], buf), addr));
+            if p.fc <= 1 {
+                return Ok((copy_out(p.payload, buf), p.addr));
             }
             if let Some((full, ca)) =
                 self.reasm
                     .lock()
                     .await
-                    .insert(pid, fid, fc, Some(addr.clone()), &d[end..])
+                    .insert(p.pid, p.fid, p.fc, Some(p.addr.clone()), p.payload)
             {
-                return Ok((copy_out(&full, buf), ca.unwrap_or(addr)));
+                return Ok((copy_out(&full, buf), ca.unwrap_or(p.addr)));
             }
         }
     }
@@ -360,18 +434,7 @@ impl Hysteria2Outbound {
             parse_bandwidth_bps(cfg.up.as_deref()),
             parse_bandwidth_bps(cfg.down.as_deref()),
         );
-        let mut tr = base_quic_transport(128);
-        if down_bps > 0 {
-            let sw = (down_bps / 2).clamp(2 << 20, 64 << 20) as u32;
-            tr.stream_receive_window(sw.into());
-            tr.receive_window(sw.saturating_mul(2).min(64 << 20).into());
-        }
-        if up_bps > 0 {
-            tr.send_window(up_bps.clamp(8 << 20, 64 << 20));
-            tr.congestion_controller_factory(Arc::new(BrutalConfig {
-                bytes_per_sec: up_bps,
-            }));
-        }
+        let tr = build_hy2_transport(up_bps, down_bps);
         let client_cfg =
             build_quic_client_config(&sni, &alpn, cfg.skip_cert_verify.unwrap_or(false), tr)
                 .expect("Hy2");
@@ -469,16 +532,7 @@ impl OutboundHandler for Hysteria2Outbound {
                                 if ml > 0 {
                                     recv.read_exact(&mut msg).await?;
                                 }
-                                let mut rem = read_quic_varint_async(&mut recv).await? as usize;
-                                if rem > 65536 {
-                                    bail!("Hy2 pad > 64KiB");
-                                }
-                                let mut sc = [0u8; 1024];
-                                while rem > 0 {
-                                    let t = rem.min(1024);
-                                    recv.read_exact(&mut sc[..t]).await?;
-                                    rem -= t;
-                                }
+                                skip_hy2_padding(&mut recv).await?;
                                 if st != 0 {
                                     bail!("Hy2 TCP ({st}): {}", String::from_utf8_lossy(&msg));
                                 }

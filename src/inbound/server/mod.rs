@@ -42,12 +42,14 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const HS_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SERVER_TCP_CONNS: usize = 4096;
+const MAX_SERVER_QUIC_CONNS: usize = 2048;
 
 pub(crate) fn resolve_listener_bind_ips(listen: &str, ipv6: bool) -> Vec<(IpAddr, bool)> {
     let t = listen.trim();
@@ -153,6 +155,7 @@ pub(crate) fn make_server_meta(
     m.inbound_port = l.port;
     m.inbound_user = user;
     m.special_proxy = l.proxy.clone();
+    m.block_private_egress = l.effective_block_private_egress();
     m
 }
 
@@ -444,6 +447,7 @@ pub(crate) fn spawn_tcp_accept_loop<F, Fut>(
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
     let on_conn = Arc::new(on_conn);
+    let sem = Arc::new(Semaphore::new(MAX_SERVER_TCP_CONNS));
     tokio::spawn(async move {
         loop {
             let res = tokio::select! {
@@ -455,9 +459,14 @@ pub(crate) fn spawn_tcp_accept_loop<F, Fut>(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                klog_debug!("[{label}] {peer} dropped: server connection limit reached");
+                continue;
+            };
             tune_tcp_stream(&s);
             let cb = on_conn.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = cb(s, peer).await {
                     klog_debug!("[{label}] {peer} closed: {e:#}");
                 }
@@ -524,25 +533,24 @@ where
 
     let udp = bind_server_udp(bind, true)?;
     let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
-    let sal_pw = cfg
-        .obfs
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("salamander"))
-        .then(|| {
-            cfg.obfs_password
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.as_bytes().to_vec())
-        })
-        .flatten();
+    let sal_pw = crate::proxy::outbound::parse_salamander_pw_opt(
+        cfg.obfs.as_deref(),
+        cfg.obfs_password.as_deref(),
+    );
     let ep = if let Some(pw) = sal_pw {
         let obf = Arc::new(SalamanderUdpSocket::new(rt.wrap_udp_socket(udp)?, pw));
-        Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(srv_cfg), obf, rt)?
+        Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(srv_cfg),
+            obf,
+            rt.clone(),
+        )?
     } else {
-        Endpoint::new(EndpointConfig::default(), Some(srv_cfg), udp, rt)?
+        Endpoint::new(EndpointConfig::default(), Some(srv_cfg), udp, rt.clone())?
     };
 
     let on_conn = Arc::new(on_conn);
+    let sem = Arc::new(Semaphore::new(MAX_SERVER_QUIC_CONNS));
     tokio::spawn(async move {
         loop {
             let incoming = tokio::select! {
@@ -552,14 +560,31 @@ where
                     None => break,
                 }
             };
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                klog_debug!("[{label}] QUIC conn dropped: server connection limit reached");
+                continue;
+            };
             let cb = on_conn.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = cb(incoming).await {
                     klog_debug!("[{label}] conn closed: {e:#}");
                 }
             });
         }
         ep.close(0u32.into(), b"shutdown");
+        tokio::task::yield_now().await;
+        // `quinn::Endpoint::rebind_abstract` retains the previous socket in `prev_socket`
+        // until a packet arrives on the new socket or another rebind occurs. Rebinding twice
+        // to one ephemeral socket drops the listening UDP socket immediately and notifies
+        // draining connections to swap out their socket Arc so same-port reloads don't EADDRINUSE.
+        if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+            let _ = sock.set_nonblocking(true);
+            if let Ok(dummy) = rt.wrap_udp_socket(sock) {
+                let _ = ep.rebind_abstract(dummy.clone());
+                let _ = ep.rebind_abstract(dummy);
+            }
+        }
     });
     Ok(())
 }
@@ -828,6 +853,7 @@ pub async fn start_configured_listeners(
                         allow_http: matches!(proto.as_str(), "mixed" | "http"),
                         allow_socks: matches!(proto.as_str(), "mixed" | "socks" | "socks5"),
                         allow_udp: l.udp.unwrap_or(proto != "http"),
+                        block_private_egress: l.effective_block_private_egress(),
                         users: Arc::new(users),
                         tls,
                     };

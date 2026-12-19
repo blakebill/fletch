@@ -1,15 +1,16 @@
 use crate::common::{
+    is_transient_udp_err,
     stream::{self as cs, BoxedStream},
     Metadata, Network, TargetAddr,
 };
 use crate::{
     config::{DnsConfig, StringOrVec},
-    geodata::GeoDatabase,
+    geodata::{CachedGeoIpBinding, CachedGeoSiteBinding, GeoDatabase},
     proxy::PacketRelay,
 };
 use crate::{
-    dns::fakeip::{wildcard_domain_match, FakeIpPool},
-    rules::RuleSetLookup,
+    dns::fakeip::{rhash_step, wildcard_domain_match, FakeIpPool, H_SEED},
+    rules::{HostLower, RuleSetLookup},
 };
 use hickory_proto::op::{
     Message, MessageType, OpCode, Query,
@@ -330,7 +331,7 @@ struct History {
 }
 #[derive(Clone)]
 struct CacheEnt {
-    ips: Vec<IpAddr>,
+    ips: Arc<[IpAddr]>,
     rc: RC,
     exp: Instant,
     stale: Instant,
@@ -350,7 +351,7 @@ struct PooledDoh {
 }
 #[derive(Clone)]
 struct FOut {
-    ips: Vec<IpAddr>,
+    ips: Arc<[IpAddr]>,
     src: &'static str,
     up: String,
     rc: RC,
@@ -384,7 +385,7 @@ enum Sc {
 type CnameVia = Option<(&'static str, String)>;
 type QOut = (Vec<IpAddr>, RC, Option<u32>, CnameVia);
 enum Mat {
-    Geo(String),
+    Geo(String, CachedGeoSiteBinding),
     Rule(String),
     Dom(String),
 }
@@ -413,6 +414,8 @@ struct Cfg {
     fb: Vec<Spec>,
     pol: Vec<Pol>,
     fb_code: String,
+    fb_geoip_priv: bool,
+    fb_geoip_bind: CachedGeoIpBinding,
     fb_cidrs: Vec<IpNet>,
     fb_doms: Vec<String>,
 }
@@ -436,31 +439,42 @@ fn wc_key(p: &str) -> (u8, Reverse<usize>, String) {
         p.into(),
     )
 }
-fn host_chain<'a>(c: &'a Cfg, dom: &str) -> (String, Option<&'a [IpAddr]>) {
-    let mut cur = norm_dom(dom);
-    if cur.is_empty() || !has_hosts(c) {
-        return (cur, None);
+fn host_chain_norm<'a>(c: &'a Cfg, dom_norm: &str) -> (Option<String>, Option<&'a [IpAddr]>) {
+    if dom_norm.is_empty() || !has_hosts(c) {
+        return (None, None);
     }
-    let mut seen = Vec::with_capacity(6);
-    for hops in 0..=6 {
-        let hit = c.hosts.get(&cur).or_else(|| {
+    let lookup = |key: &str| {
+        c.hosts.get(key).or_else(|| {
             c.whosts
                 .iter()
-                .find(|(p, _)| wildcard_domain_match(p, &cur))
+                .find(|(p, _)| wildcard_domain_match(p, key))
                 .map(|(_, v)| v)
-        });
-        match hit {
-            Some(Hv::Ips(ips)) => return (cur, Some(ips)),
+        })
+    };
+    let mut cur = match lookup(dom_norm) {
+        Some(Hv::Ips(ips)) => return (None, Some(ips)),
+        Some(Hv::Alias(n)) if n != dom_norm => n.clone(),
+        _ => return (None, None),
+    };
+    let mut seen: Vec<String> = Vec::with_capacity(6);
+    seen.push(dom_norm.into());
+    for hops in 1..=6 {
+        match lookup(&cur) {
+            Some(Hv::Ips(ips)) => return (Some(cur), Some(ips)),
             Some(Hv::Alias(n)) if hops < 6 && n != &cur && !seen.contains(n) => {
                 seen.push(cur);
                 cur = n.clone();
             }
-            _ => return (cur, None),
+            _ => return (Some(cur), None),
         }
     }
-    (cur, None)
+    (Some(cur), None)
 }
-fn build_cfg(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<Cfg> {
+fn build_cfg(
+    cfg: &DnsConfig,
+    raw_hosts: &HashMap<String, StringOrVec>,
+    geo: &GeoDatabase,
+) -> Arc<Cfg> {
     let (mut hosts, mut whosts) = (HashMap::new(), Vec::new());
     if cfg.use_hosts && cfg.use_system_hosts {
         #[cfg(windows)]
@@ -558,7 +572,10 @@ fn build_cfg(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<C
                         }
                         Some(false) => {
                             if !r.is_empty() {
-                                ms.push(Mat::Geo(r.to_ascii_lowercase()));
+                                let g = r.to_ascii_lowercase();
+                                let b = CachedGeoSiteBinding::new(g.contains('@'));
+                                geo.bind_geosite_into(&g, &b);
+                                ms.push(Mat::Geo(g, b));
                             }
                         }
                         None => {
@@ -585,7 +602,7 @@ fn build_cfg(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<C
                     p.ms.iter()
                         .map(|m| match m {
                             Mat::Dom(d) => d.len(),
-                            Mat::Geo(s) => s.len() + 8,
+                            Mat::Geo(s, _) => s.len() + 8,
                             Mat::Rule(s) => s.len() + 9,
                         })
                         .max()
@@ -596,6 +613,16 @@ fn build_cfg(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<C
         out
     };
     let exp_proxy_ns = !exp.is_empty();
+    let fb_code = if ff.geoip_code.is_empty() {
+        "CN".into()
+    } else {
+        ff.geoip_code.clone()
+    };
+    let fb_geoip_priv = fb_code.eq_ignore_ascii_case("PRIVATE");
+    let fb_geoip_bind = CachedGeoIpBinding::default();
+    if ff.geoip && !fb_geoip_priv {
+        geo.bind_geoip_into(&fb_code, &fb_geoip_bind);
+    }
     Arc::new(Cfg {
         ipv6: cfg.ipv6,
         respect_rules: cfg.respect_rules,
@@ -611,11 +638,9 @@ fn build_cfg(cfg: &DnsConfig, raw_hosts: &HashMap<String, StringOrVec>) -> Arc<C
         fb: pl(&cfg.fallback),
         proxy_pol: pp(&cfg.proxy_server_nameserver_policy),
         pol: pp(&cfg.nameserver_policy),
-        fb_code: if ff.geoip_code.is_empty() {
-            "CN".into()
-        } else {
-            ff.geoip_code.clone()
-        },
+        fb_code,
+        fb_geoip_priv,
+        fb_geoip_bind,
         fb_cidrs: ff
             .ipcidr
             .iter()
@@ -737,7 +762,7 @@ impl DnsResolver {
             cfg.fake_ip_filter.clone(),
             st.then(|| self.geo.workdir().join("fake-ip-cache.json")),
         );
-        let c = build_cfg(cfg, hosts);
+        let c = build_cfg(cfg, hosts, &self.geo);
         self.has_hosts.store(has_hosts(&c), Release);
         self.ipv6_on.store(c.ipv6, Release);
         *self.cfg.write() = c;
@@ -762,7 +787,7 @@ impl DnsResolver {
         let (now, mut c) = (Instant::now(), self.cache.lock());
         for k in [h.clone(), format!("direct:{h}"), format!("proxy:{h}")] {
             if let Some(e) = c.get(&k).filter(|e| e.exp > now) {
-                for &ip in &e.ips {
+                for &ip in e.ips.iter() {
                     if !out.contains(&ip) {
                         out.push(ip);
                     }
@@ -802,10 +827,14 @@ impl DnsResolver {
     }
     fn note_health(&self, raw: &str, rtt: Option<u32>, failed: bool) {
         let (now, mut h) = (Instant::now(), self.health.lock());
-        if h.len() >= 128 && !h.contains_key(raw) {
-            h.retain(|_, v| v.cd.is_some_and(|t| t > now));
-        }
-        let e = h.entry(raw.into()).or_default();
+        let e = if let Some(e) = h.get_mut(raw) {
+            e
+        } else {
+            if h.len() >= 128 {
+                h.retain(|_, v| v.cd.is_some_and(|t| t > now));
+            }
+            h.entry(raw.into()).or_default()
+        };
         if let Some(ms) = rtt {
             let c = ms.clamp(1, 10_000);
             e.fails = 0;
@@ -962,27 +991,36 @@ impl DnsResolver {
         );
     }
     pub fn lookup_hosts(&self, d: &str) -> Option<Vec<IpAddr>> {
-        host_chain(&self.cfg.read(), &norm_dom(d))
+        let hl = HostLower::from_raw(d);
+        host_chain_norm(&self.cfg.read(), hl.as_str())
             .1
             .map(<[IpAddr]>::to_vec)
     }
     fn match_pol<'a>(&self, list: &'a [Pol], d: &str, geo: bool) -> Option<&'a [Spec]> {
+        let mut rs_loaded: Option<Option<(Arc<dyn RuleSetLookup>, Metadata)>> = None;
         list.iter()
             .find(|p| {
                 p.ms.iter().any(|m| match m {
-                    Mat::Geo(g) => geo && self.geo.match_geosite(g, d),
+                    Mat::Geo(g, b) => geo && self.geo.match_geosite_bound(g, d, b),
                     Mat::Rule(r) => {
-                        geo && self.rule_sets.read().as_ref().is_some_and(|lk| {
-                            lk.matches_rule_set_pre_dns(
-                                r,
-                                &Metadata::from_target(
-                                    Network::Tcp,
-                                    "DNS",
-                                    None,
-                                    TargetAddr::Domain(d.into(), 0),
-                                ),
-                            ) == Some(true)
-                        })
+                        geo && rs_loaded
+                            .get_or_insert_with(|| {
+                                self.rule_sets.read().clone().map(|lk| {
+                                    (
+                                        lk,
+                                        Metadata::from_target(
+                                            Network::Tcp,
+                                            "DNS",
+                                            None,
+                                            TargetAddr::Domain(d.into(), 0),
+                                        ),
+                                    )
+                                })
+                            })
+                            .as_ref()
+                            .is_some_and(|(lk, meta)| {
+                                lk.matches_rule_set_pre_dns(r, meta) == Some(true)
+                            })
                     }
                     Mat::Dom(x) => {
                         (geo || !matches!(x.as_str(), "*" | "+.*" | ".*"))
@@ -1016,7 +1054,7 @@ impl DnsResolver {
                     .map(|v| ("policy", v))
             })
     }
-    fn cache_raw(&self, k: &str) -> Option<(Vec<IpAddr>, RC, u32, bool)> {
+    fn cache_raw(&self, k: &str) -> Option<(Arc<[IpAddr]>, RC, u32, bool)> {
         let (mut c, now) = (self.cache.lock(), Instant::now());
         let e = c.get(k)?;
         if e.exp > now {
@@ -1033,12 +1071,12 @@ impl DnsResolver {
         c.pop(k);
         None
     }
-    fn get_cached(&self, k: &str) -> Option<(Vec<IpAddr>, RC, u32)> {
+    fn get_cached(&self, k: &str) -> Option<(Arc<[IpAddr]>, RC, u32)> {
         self.cache_raw(k)
             .filter(|x| !x.3)
             .map(|(i, r, t, _)| (i, r, t))
     }
-    fn put_cached(&self, k: String, ips: Vec<IpAddr>, rc: RC, ttl_s: Option<u32>) {
+    fn put_cached(&self, k: String, ips: Arc<[IpAddr]>, rc: RC, ttl_s: Option<u32>) {
         if ttl_s == Some(0) {
             return;
         }
@@ -1133,7 +1171,7 @@ impl DnsResolver {
         };
         if !skip_fake && self.has_hosts.load(Acquire) {
             let cfg = self.cfg.read();
-            let (res, hips) = host_chain(&cfg, qn);
+            let (res, hips) = host_chain_norm(&cfg, qn);
             if let Some(ips) = hips {
                 if !matches!(qt, 1 | 28) {
                     return None;
@@ -1142,9 +1180,7 @@ impl DnsResolver {
                 self.rec_ips(qn, qt, "hosts", ips, "hosts", 0, false);
                 return Some(n);
             }
-            if res != qn {
-                aliased = Some(res);
-            }
+            aliased = res;
         }
         if !skip_fake {
             let ok = self.fakeip.should_fake_norm(qn, has_colon)
@@ -1202,7 +1238,7 @@ impl DnsResolver {
         let rep = |rc, ttl, ips: &[IpAddr]| reply_msg(&req, Some(q), rc, ttl, ips);
         let (qn, qt) = (q.name().to_utf8(), u16::from(q.query_type()));
         let (dom, nd) = (qn.trim_end_matches('.'), norm_dom(&qn));
-        let (a, hips) = host_chain(&cfg, &nd);
+        let (a, hips) = host_chain_norm(&cfg, &nd);
         if let Some(ips) = hips {
             if matches!(qt, 1 | 28) {
                 self.rec_ips(dom, qt, "hosts", ips, "hosts", 0, false);
@@ -1210,7 +1246,7 @@ impl DnsResolver {
             }
         } else if matches!(qt, 1 | 28 | 64 | 65)
             && self.fakeip.should_fake(dom)
-            && (a == nd || self.fakeip.should_fake(&a))
+            && a.as_deref().is_none_or(|al| self.fakeip.should_fake(al))
         {
             let (ip, src) = self.fakeip_ans(&nd, qt, cfg.ipv6);
             let sl = ip.as_slice();
@@ -1247,11 +1283,7 @@ impl DnsResolver {
             srvs,
             |srv| {
                 let (c, f) = (&cfg, &fwd);
-                async move {
-                    let r = wire_one(self, c, &srv, f, Sc::Std).await?;
-                    let m = validate_resp(f, &r)?;
-                    Ok((r, m))
-                }
+                async move { wire_one(self, c, &srv, f, Sc::Std).await }
             },
             Some,
         )
@@ -1281,20 +1313,16 @@ impl DnsResolver {
     pub async fn exchange_wire_for_test(&self, url: &str, dom: &str) -> Result<Vec<u8>> {
         let (c, req) = (self.cfg.read().clone(), build_query(dom, RT::A)?);
         let srv = Spec::parse(url).ok_or_else(|| anyhow!("invalid test server: {url}"))?;
-        wire_one(self, &c, &srv, &req, Sc::Std).await
+        wire_one(self, &c, &srv, &req, Sc::Std)
+            .await
+            .map(|(b, _)| b)
     }
 }
 async fn resolve_scope(r: &DnsResolver, cfg: &Cfg, h: &str, sc: Sc) -> Result<(FOut, u8)> {
-    let (ck, clbl, fk) = match sc {
-        Sc::Std => (h.to_string(), "cache", format!("s:{h}")),
-        Sc::Proxy => {
-            let k = format!("proxy:{h}");
-            (k.clone(), "proxy-server-cache", k)
-        }
-        _ => {
-            let k = format!("direct:{h}");
-            (k.clone(), "direct-cache", k)
-        }
+    let (ck, clbl): (Cow<'_, str>, &'static str) = match sc {
+        Sc::Std => (Cow::Borrowed(h), "cache"),
+        Sc::Proxy => (Cow::Owned(format!("proxy:{h}")), "proxy-server-cache"),
+        _ => (Cow::Owned(format!("direct:{h}")), "direct-cache"),
     };
     let check = || match r.get_cached(&ck) {
         Some((ips, rc, ttl)) if sc == Sc::Std || !ips.is_empty() => Ok(Some(FOut {
@@ -1310,6 +1338,11 @@ async fn resolve_scope(r: &DnsResolver, cfg: &Cfg, h: &str, sc: Sc) -> Result<(F
     if let Some(o) = check()? {
         return Ok((o, 1));
     }
+    let fk = if sc == Sc::Std {
+        format!("s:{h}")
+    } else {
+        ck.as_ref().to_string()
+    };
     for _ in 0..2 {
         let mut g = match {
             let mut m = r.inflight.lock();
@@ -1349,14 +1382,16 @@ async fn resolve_scope(r: &DnsResolver, cfg: &Cfg, h: &str, sc: Sc) -> Result<(F
     bail!("DNS lookup interrupted for {ck}")
 }
 async fn compute_scope(r: &DnsResolver, c: &Cfg, h: &str, ck: &str, sc: Sc) -> Result<FOut> {
-    let qh = host_chain(c, h).0;
+    let alias = host_chain_norm(c, h).0;
+    let qh = alias.as_deref().unwrap_or(h);
     let done = |ips: Vec<IpAddr>, rc, ttl, via: CnameVia, ds, ss: &[Spec]| {
         let (src, up) = via.unwrap_or_else(|| (ds, srv_lbl(ss)));
         let e = ips.is_empty();
+        let ips: Arc<[IpAddr]> = Arc::from(ips);
         if !e {
             r.put_cached(ck.into(), ips.clone(), rc, ttl);
         } else if rc == NXDomain {
-            r.put_cached(ck.into(), vec![], rc, Some(10));
+            r.put_cached(ck.into(), Arc::from([]), rc, Some(10));
         }
         Ok(FOut {
             ips,
@@ -1367,11 +1402,11 @@ async fn compute_scope(r: &DnsResolver, c: &Cfg, h: &str, ck: &str, sc: Sc) -> R
         })
     };
     if sc != Sc::Std {
-        let (srvs, src) = r.pick_scoped(c, h, &qh, sc);
-        return match query_group(r, c, &qh, &srvs, sc).await {
+        let (srvs, src) = r.pick_scoped(c, h, qh, sc);
+        return match query_group(r, c, qh, &srvs, sc).await {
             Ok((v, _, t, via)) if !v.is_empty() => done(v, NoError, t, via, src, &srvs),
             _ => done(
-                system_lookup(&qh, c.ipv6).await?,
+                system_lookup(qh, c.ipv6).await?,
                 NoError,
                 Some(120),
                 None,
@@ -1380,28 +1415,34 @@ async fn compute_scope(r: &DnsResolver, c: &Cfg, h: &str, ck: &str, sc: Sc) -> R
             ),
         };
     }
-    if let Some(pol) = r.pol_alias(&c.pol, h, &qh, true) {
-        if let Ok((ips, rc, ttl, via)) = query_group(r, c, &qh, pol, sc).await {
+    if let Some(pol) = r.pol_alias(&c.pol, h, qh, true) {
+        if let Ok((ips, rc, ttl, via)) = query_group(r, c, qh, pol, sc).await {
             if !ips.is_empty() || auth_rc(rc) {
                 return done(ips, rc, ttl, via, "policy", pol);
             }
         }
     }
-    let prim = query_group(r, c, &qh, &c.ns, sc).await.ok();
+    let prim = query_group(r, c, qh, &c.ns, sc).await.ok();
     let need_fb = !c.fb.is_empty()
         && match &prim {
             Some((ips, _, _, None)) if !ips.is_empty() => {
-                c.fb_doms.iter().any(|p| wildcard_domain_match(p, &qh))
+                c.fb_doms.iter().any(|p| wildcard_domain_match(p, qh))
                     || ips.iter().any(|&ip| {
                         c.fb_cidrs.iter().any(|x| x.contains(&ip))
-                            || (c.fb_geoip && !r.geo.match_geoip(&c.fb_code, ip))
+                            || (c.fb_geoip
+                                && !r.geo.match_geoip_bound(
+                                    &c.fb_code,
+                                    c.fb_geoip_priv,
+                                    ip,
+                                    &c.fb_geoip_bind,
+                                ))
                     })
             }
             Some((ips, _, _, Some(_))) if !ips.is_empty() => false,
             _ => true,
         };
     if need_fb {
-        if let Ok((fb, frc, ft, fv)) = query_group(r, c, &qh, &c.fb, sc).await {
+        if let Ok((fb, frc, ft, fv)) = query_group(r, c, qh, &c.fb, sc).await {
             if !fb.is_empty() || (prim.as_ref().is_none_or(|x| x.0.is_empty()) && auth_rc(frc)) {
                 return done(fb, frc, ft, fv, "fallback", &c.fb);
             }
@@ -1416,7 +1457,7 @@ async fn compute_scope(r: &DnsResolver, c: &Cfg, h: &str, ck: &str, sc: Sc) -> R
         return done(ips, rc, t, via, "nameserver", &c.ns);
     }
     done(
-        system_lookup(&qh, c.ipv6).await?,
+        system_lookup(qh, c.ipv6).await?,
         NoError,
         Some(60),
         None,
@@ -1444,7 +1485,7 @@ async fn resolve_pub(r: &DnsResolver, dom: &str, hl: &str, sc: Sc) -> Result<Vec
                     let _ = resolve_scope(&me, &cfg, &h, Sc::Proxy).await;
                 });
             }
-            return Ok(ips);
+            return Ok(ips.to_vec());
         }
     }
     let (cfg, t0) = (r.cfg.read().clone(), Instant::now());
@@ -1464,14 +1505,15 @@ async fn resolve_pub(r: &DnsResolver, dom: &str, hl: &str, sc: Sc) -> Result<Vec
             if sc == Sc::Std && o.ips.is_empty() {
                 bail!("no IP answers for {dom} ({})", o.rc);
             }
-            Ok(o.ips)
+            Ok(o.ips.to_vec())
         }
         Err(e) => {
             let srvs = if sc == Sc::Std {
                 cfg.ns.clone()
             } else {
-                let qh = host_chain(&cfg, hl).0;
-                r.pick_scoped(&cfg, hl, &qh, sc).0
+                let alias = host_chain_norm(&cfg, hl).0;
+                let qh = alias.as_deref().unwrap_or(hl);
+                r.pick_scoped(&cfg, hl, qh, sc).0
             };
             r.rec_err(dom, 0, &srvs, t0);
             Err(e)
@@ -1578,11 +1620,8 @@ async fn query_cname(
                 }
                 continue;
             }
-            match wire_one(r, c, s, &req, sc)
-                .await
-                .and_then(|b| validate_resp(&req, &b))
-            {
-                Ok(m) => {
+            match wire_one(r, c, s, &req, sc).await {
+                Ok((_, m)) => {
                     let ok = auth_rc(m.response_code()) || !m.answers().is_empty();
                     hop = Some((m, s.raw.clone()));
                     if ok {
@@ -1598,7 +1637,8 @@ async fn query_cname(
         let (rc, mut ips) = (msg.response_code(), Vec::new());
         ttl = min_ttl(ttl, extract_ips(&msg, Some(rt), &mut ips));
         if let Some((tgt, ct)) = extract_cname(&msg, &cur).filter(|(t, _)| !vis.contains(t)) {
-            let (al, hips) = host_chain(c, &tgt);
+            let (al_opt, hips) = host_chain_norm(c, &tgt);
+            let al_str = al_opt.as_deref().unwrap_or(&tgt);
             if let Some(hi) = hips {
                 return Ok((
                     hi.iter().copied().filter(keep).collect(),
@@ -1610,25 +1650,26 @@ async fn query_cname(
             let rf = |g| match sc {
                 Sc::Boot(_) => None,
                 Sc::Dir if !c.direct_follow => None,
-                Sc::Proxy => r.proxy_pol(c, &tgt, &al),
+                Sc::Proxy => r.proxy_pol(c, &tgt, al_str),
                 _ => r
-                    .pol_alias(&c.pol, &tgt, &al, g)
+                    .pol_alias(&c.pol, &tgt, al_str, g)
                     .map(|v| ("policy", v.to_vec())),
             };
             let rd = rf(false)
                 .or_else(|| ips.is_empty().then(|| rf(true)).flatten())
                 .filter(|(_, srvs)| !srvs.iter().any(|s| s.raw == act));
-            if rd.is_some() || (ips.is_empty() && (al != tgt || rc == NoError)) {
+            if rd.is_some() || (ips.is_empty() && (al_opt.is_some() || rc == NoError)) {
+                let next_cur = al_opt.unwrap_or_else(|| tgt.clone());
                 ttl = min_ttl(ttl, ct);
                 vis.push(tgt);
-                if !vis.contains(&al) {
-                    vis.push(al.clone());
+                if !vis.contains(&next_cur) {
+                    vis.push(next_cur.clone());
                 }
                 if let Some((ps, s)) = rd {
                     via = Some((ps, srv_lbl(&s)));
                     grp = r.order_srvs(&s);
                 }
-                cur = al;
+                cur = next_cur;
                 continue;
             }
         }
@@ -1704,18 +1745,23 @@ async fn tls_conn<S: DnsStream>(
     )
     .await
 }
-async fn stream_one<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Result<S>>>(
+async fn stream_one<
+    S: DnsStream,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<S>>,
+    K: FnOnce() -> String,
+>(
     r: &DnsResolver,
     srv: &Spec,
     req: &[u8],
-    key: String,
-    tr: Option<Vec<u8>>,
+    mk_key: K,
+    tr: Option<(Vec<u8>, Message)>,
     dial: F,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Message)> {
     let res = match &srv.kind {
         UK::Doh {
             host, port, path, ..
-        } => doh_pooled(r, key, host, *port, path, req, dial).await,
+        } => doh_pooled(r, mk_key(), host, *port, path, req, dial).await,
         UK::Tls { sni, .. } => {
             framed(tls_conn(&r.tls_cfg, sni, dial().await?).await?, req, "DoT").await
         }
@@ -1735,10 +1781,11 @@ async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -> Result<Ip
         bail!("DNS bootstrap depth exceeded for {host}");
     }
     let norm = norm_dom(clean);
-    let (qh, hips) = host_chain(c, &norm);
+    let (al_opt, hips) = host_chain_norm(c, &norm);
+    let qh = al_opt.as_deref().unwrap_or(&norm);
     if let Some(ip) = hips
         .and_then(|v| v.first().copied())
-        .or_else(|| strip_b(&qh).parse().ok())
+        .or_else(|| strip_b(qh).parse().ok())
     {
         return Ok(ip);
     }
@@ -1751,7 +1798,7 @@ async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -> Result<Ip
         for s in l {
             if !matches!(s.kind, UK::System)
                 && (!d || is_dir(s))
-                && !srv_eq(s, &norm, &qh)
+                && !srv_eq(s, &norm, qh)
                 && !cands.iter().any(|x: &Spec| x.raw == s.raw)
             {
                 cands.push(s.clone());
@@ -1759,25 +1806,25 @@ async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -> Result<Ip
         }
     };
     if depth < 2 {
-        if let Some(p) = r.pol_alias(&c.proxy_pol, &norm, &qh, false) {
+        if let Some(p) = r.pol_alias(&c.proxy_pol, &norm, qh, false) {
             add(p, false);
         }
-        if let Some(p) = r.pol_alias(&c.pol, &norm, &qh, false) {
+        if let Some(p) = r.pol_alias(&c.pol, &norm, qh, false) {
             add(p, true);
         }
     }
     add(&c.def_ns, false);
     for srv in &cands {
-        if let Ok((ips, _, ttl, _)) = Box::pin(query_one(r, c, &qh, srv, Sc::Boot(depth))).await {
+        if let Ok((ips, _, ttl, _)) = Box::pin(query_one(r, c, qh, srv, Sc::Boot(depth))).await {
             if let Some(&first) = ips.first() {
-                r.put_cached(key, ips, NoError, ttl.or(Some(300)));
+                r.put_cached(key, Arc::from(ips), NoError, ttl.or(Some(300)));
                 return Ok(first);
             }
         }
     }
-    let ips = system_lookup(&qh, c.ipv6).await?;
+    let ips = system_lookup(qh, c.ipv6).await?;
     let f = *ips.first().ok_or_else(|| anyhow!("empty"))?;
-    r.put_cached(key, ips, NoError, Some(120));
+    r.put_cached(key, Arc::from(ips), NoError, Some(120));
     Ok(f)
 }
 async fn doh_pooled<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Result<S>>>(
@@ -1788,7 +1835,7 @@ async fn doh_pooled<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Resul
     path: &str,
     req: &[u8],
     dial: F,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Message)> {
     let (bare, gen, now) = (strip_b(h), current_egress_generation(), Instant::now());
     let fresh = |e: &PooledDoh, n| !e.s.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
     let hh = match (bare.contains(':'), p == 443) {
@@ -1847,7 +1894,13 @@ async fn doh_pooled<S: DnsStream, F: FnOnce() -> Fut, Fut: Future<Output = Resul
     }
     Ok(resp)
 }
-async fn wire_one(r: &DnsResolver, c: &Cfg, srv: &Spec, req: &[u8], sc: Sc) -> Result<Vec<u8>> {
+async fn wire_one(
+    r: &DnsResolver,
+    c: &Cfg,
+    srv: &Spec,
+    req: &[u8],
+    sc: Sc,
+) -> Result<(Vec<u8>, Message)> {
     let Some((net, h, p)) = srv.upstream_endpoint() else {
         bail!("no endpoint for system");
     };
@@ -1864,7 +1917,7 @@ async fn wire_one(r: &DnsResolver, c: &Cfg, srv: &Spec, req: &[u8], sc: Sc) -> R
     if let (Some(nm), Some(dl)) = (det, dl) {
         return IN_DNS_DETOUR
             .scope(true, async move {
-                let (key, mut tr) = (format!("detour:{nm}|{h}:{p}"), None);
+                let mut tr = None;
                 if is_udp {
                     if let Ok(rel) = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await {
                         let tgt = strip_b(h).parse().map_or_else(
@@ -1872,15 +1925,20 @@ async fn wire_one(r: &DnsResolver, c: &Cfg, srv: &Spec, req: &[u8], sc: Sc) -> R
                             |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
                         );
                         let v = udp_exch(UdpSrc::Det(&*rel, &tgt), req, &[400, 900, 1500]).await?;
-                        if !is_trunc(&v) {
+                        if !is_trunc(&v.0) {
                             return Ok(v);
                         }
                         tr = Some(v);
                     }
                 }
-                stream_one(r, srv, req, key, tr, || {
-                    timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p))
-                })
+                stream_one(
+                    r,
+                    srv,
+                    req,
+                    || format!("detour:{nm}|{h}:{p}"),
+                    tr,
+                    || timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p)),
+                )
                 .await
             })
             .await;
@@ -1898,18 +1956,23 @@ async fn wire_one(r: &DnsResolver, c: &Cfg, srv: &Spec, req: &[u8], sc: Sc) -> R
         .await?,
         p,
     );
-    let (key, mut tr) = (format!("direct|{sa}|{h}"), None);
+    let mut tr = None;
     if is_udp {
         let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
         let v = udp_exch(UdpSrc::Dir(&sock, sa), req, &[250, 750, 1500]).await?;
-        if !is_trunc(&v) {
+        if !is_trunc(&v.0) {
             return Ok(v);
         }
         tr = Some(v);
     }
-    stream_one(r, srv, req, key, tr, || {
-        dial_physical_tcp(sa, Duration::from_millis(2500))
-    })
+    stream_one(
+        r,
+        srv,
+        req,
+        || format!("direct|{sa}|{h}"),
+        tr,
+        || dial_physical_tcp(sa, Duration::from_millis(2500)),
+    )
     .await
 }
 fn is_dir(s: &Spec) -> bool {
@@ -1962,7 +2025,7 @@ fn parse_wire_q1<'b>(
         return None;
     }
     let (mut nlen, mut pos, mut ascii_or, mut has_colon, mut h) =
-        (0usize, 12usize, 0u8, false, 0x517C_C1B7_2722_0A95u64);
+        (0usize, 12usize, 0u8, false, H_SEED);
     loop {
         let len = *req.get(pos)? as usize;
         pos += 1;
@@ -1978,7 +2041,7 @@ fn parse_wire_q1<'b>(
         }
         if add != 0 {
             nb[nlen].write(b'.');
-            h = (h ^ b'.' as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h = rhash_step(h, b'.');
             nlen += 1;
         }
         for (&b, slot) in req[pos..pos + len].iter().zip(&mut nb[nlen..nlen + len]) {
@@ -1988,7 +2051,7 @@ fn parse_wire_q1<'b>(
             let lo = b.to_ascii_lowercase();
             ascii_or |= lo;
             has_colon |= b == b':';
-            h = (h ^ lo as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h = rhash_step(h, lo);
             slot.write(lo);
         }
         nlen += len;
@@ -2136,10 +2199,81 @@ fn build_query(host: &str, rt: RT) -> Result<Vec<u8>> {
     m.add_query(Query::query(Name::from_str(&fqdn)?, rt));
     Ok(m.to_vec()?)
 }
+fn parse_wire_req_head(req_b: &[u8]) -> Option<(u16, Option<(&[u8], RT)>)> {
+    if req_b.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([req_b[0], req_b[1]]);
+    let qd = u16::from_be_bytes([req_b[4], req_b[5]]);
+    if qd == 0 {
+        return Some((id, None));
+    }
+    let mut pos = 12usize;
+    loop {
+        let len = *req_b.get(pos)? as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || pos + len > req_b.len() {
+            return None;
+        }
+        pos += len;
+    }
+    if pos + 4 > req_b.len() {
+        return None;
+    }
+    let qt = RT::from(u16::from_be_bytes([req_b[pos], req_b[pos + 1]]));
+    Some((id, Some((&req_b[12..pos], qt))))
+}
+fn wire_qname_eq(mut wire: &[u8], name: &Name) -> bool {
+    let mut it = name.iter();
+    loop {
+        let Some(&len_b) = wire.first() else {
+            return false;
+        };
+        let len = len_b as usize;
+        wire = &wire[1..];
+        if len == 0 {
+            return it.next().is_none();
+        }
+        if wire.len() < len {
+            return false;
+        }
+        let Some(lbl) = it.next() else {
+            return false;
+        };
+        if !wire[..len].eq_ignore_ascii_case(lbl) {
+            return false;
+        }
+        wire = &wire[len..];
+    }
+}
 fn validate_resp(req_b: &[u8], resp_b: &[u8]) -> Result<Message> {
     let resp = Message::from_vec(resp_b)?;
     if resp.message_type() != MessageType::Response {
         bail!("DNS upstream QR=0");
+    }
+    if let Some((req_id, q_opt)) = parse_wire_req_head(req_b) {
+        if resp.id() != req_id {
+            bail!("DNS ID mismatch");
+        }
+        let Some((wire_qname, req_qt)) = q_opt else {
+            return Ok(resp);
+        };
+        let Some(aq) = resp.queries().first() else {
+            if resp.response_code() == NoError && !resp.answers().is_empty() {
+                bail!("DNS no question");
+            }
+            return Ok(resp);
+        };
+        if aq.query_type() != req_qt {
+            bail!("DNS qtype mismatch");
+        }
+        if !wire_qname_eq(wire_qname, aq.name()) {
+            bail!("DNS qname mismatch");
+        }
+        return Ok(resp);
     }
     let Ok(req) = Message::from_vec(req_b) else {
         return Ok(resp);
@@ -2184,6 +2318,13 @@ fn extract_ips(msg: &Message, flt: Option<RT>, out: &mut Vec<IpAddr>) -> Option<
     t
 }
 fn extract_cname(msg: &Message, host: &str) -> Option<(String, Option<u32>)> {
+    if !msg
+        .answers()
+        .iter()
+        .any(|rec| matches!(rec.data(), Some(RData::CNAME(_))))
+    {
+        return None;
+    }
     let (mut cur, mut seen, mut t, mut ok) = (norm_dom(host), vec![norm_dom(host)], None, false);
     for _ in 0..8 {
         let Some((tgt, ttl)) = msg.answers().iter().find_map(|rec| match rec.data() {
@@ -2321,7 +2462,7 @@ enum UdpSrc<'a> {
     Dir(&'a UdpSocket, SocketAddr),
     Det(&'a dyn PacketRelay, &'a TargetAddr),
 }
-async fn udp_exch(src: UdpSrc<'_>, q: &[u8], waits: &[u64]) -> Result<Vec<u8>> {
+async fn udp_exch(src: UdpSrc<'_>, q: &[u8], waits: &[u64]) -> Result<(Vec<u8>, Message)> {
     use UdpSrc::*;
     let mut buf = vec![0u8; 4096];
     for &ms in waits {
@@ -2343,12 +2484,7 @@ async fn udp_exch(src: UdpSrc<'_>, q: &[u8], waits: &[u64]) -> Result<Vec<u8>> {
                     Det(r, _) => r.recv_from(&mut buf).await.map(|(n, _)| Some(n)),
                     Dir(s, a) => match s.recv_from(&mut buf).await {
                         Ok((n, f)) => Ok((f == a).then_some(n)),
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::ConnectionReset
-                                || matches!(e.raw_os_error(), Some(10040 | 10054)) =>
-                        {
-                            Ok(None)
-                        }
+                        Err(e) if is_transient_udp_err(&e) => Ok(None),
                         Err(e) => Err(e.into()),
                     },
                 }
@@ -2357,15 +2493,17 @@ async fn udp_exch(src: UdpSrc<'_>, q: &[u8], waits: &[u64]) -> Result<Vec<u8>> {
             else {
                 break;
             };
-            if let Some(n) = r?.filter(|&n| validate_resp(q, &buf[..n]).is_ok()) {
-                buf.truncate(n);
-                return Ok(buf);
+            if let Some(n) = r? {
+                if let Ok(msg) = validate_resp(q, &buf[..n]) {
+                    buf.truncate(n);
+                    return Ok((buf, msg));
+                }
             }
         }
     }
     bail!("UDP DNS timeout")
 }
-async fn framed<S: DnsStream>(mut s: S, req: &[u8], lbl: &str) -> Result<Vec<u8>> {
+async fn framed<S: DnsStream>(mut s: S, req: &[u8], lbl: &str) -> Result<(Vec<u8>, Message)> {
     let n = u16::try_from(req.len()).map_err(|_| anyhow!("{lbl} >64KiB"))?;
     let mut f = Vec::with_capacity(2 + req.len());
     f.extend_from_slice(&n.to_be_bytes());
@@ -2377,8 +2515,8 @@ async fn framed<S: DnsStream>(mut s: S, req: &[u8], lbl: &str) -> Result<Vec<u8>
     .await?;
     let mut buf = vec![0u8; timed(3000, lbl, s.read_u16()).await? as usize];
     timed(3000, lbl, s.read_exact(&mut buf)).await?;
-    validate_resp(req, &buf)?;
-    Ok(buf)
+    let msg = validate_resp(req, &buf)?;
+    Ok((buf, msg))
 }
 fn doh_req(uri: &str, hh: Option<&str>, req: &[u8]) -> Result<Request<Full<Bytes>>> {
     let mut b = Request::builder()
@@ -2391,7 +2529,10 @@ fn doh_req(uri: &str, hh: Option<&str>, req: &[u8]) -> Result<Request<Full<Bytes
     }
     Ok(b.body(Full::new(req.to_vec().into()))?)
 }
-async fn doh_resp(resp: hyper::Response<hyper::body::Incoming>, req: &[u8]) -> Result<Vec<u8>> {
+async fn doh_resp(
+    resp: hyper::Response<hyper::body::Incoming>,
+    req: &[u8],
+) -> Result<(Vec<u8>, Message)> {
     if !resp.status().is_success() {
         bail!("DoH status {}", resp.status());
     }
@@ -2413,10 +2554,10 @@ async fn doh_resp(resp: hyper::Response<hyper::body::Incoming>, req: &[u8]) -> R
     })
     .await?
     .to_bytes();
-    validate_resp(req, &b)?;
-    Ok(b.to_vec())
+    let msg = validate_resp(req, &b)?;
+    Ok((b.to_vec(), msg))
 }
-async fn doh_h2(s: &mut DohH2, hh: &str, path: &str, req: &[u8]) -> Result<Vec<u8>> {
+async fn doh_h2(s: &mut DohH2, hh: &str, path: &str, req: &[u8]) -> Result<(Vec<u8>, Message)> {
     timed(2000, "DoH H2 ready", s.ready()).await?;
     let r = doh_req(&format!("https://{hh}{path}"), None, req)?;
     doh_resp(timed(3000, "DoH H2", s.send_request(r)).await?, req).await

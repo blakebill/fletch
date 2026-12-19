@@ -3,6 +3,8 @@ pub mod process_win;
 pub mod stream;
 pub use metadata::{Metadata, Network, TargetAddr};
 use std::{
+    collections::HashMap,
+    hash::{BuildHasher, Hasher},
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -12,6 +14,122 @@ pub use stream::{
     ConnCounters, FirstByteObserveStream, PrefixedStream, StreamObserveHooks, TrackedStream,
     TrafficCounters,
 };
+
+pub(crate) struct FastHasher(u64);
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (mut h, mut i) = (self.0, 0);
+        while i + 8 <= bytes.len() {
+            let v = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517C_C1B7_2722_0A95);
+            i += 8;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ bytes[i] as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+            i += 1;
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct FastBuildHasher;
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+pub(crate) struct IdentityHasher(u64);
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 ^= u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        } else {
+            for &b in bytes {
+                self.0 = self.0.rotate_left(8) ^ b as u64;
+            }
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 ^= i;
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.0 ^= (i as u64) ^ ((i >> 64) as u64);
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct IdentityBuildHasher;
+impl BuildHasher for IdentityBuildHasher {
+    type Hasher = IdentityHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
+#[inline]
+pub(crate) fn is_transient_udp_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+    ) || matches!(e.raw_os_error(), Some(10040 | 10054))
+}
+
+pub(crate) fn decode_base64_flex(raw: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::{
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+        Engine,
+    };
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() {
+        anyhow::bail!("empty base64 input");
+    }
+    [&URL_SAFE_NO_PAD, &URL_SAFE, &STANDARD_NO_PAD, &STANDARD]
+        .into_iter()
+        .find_map(|e| e.decode(clean.as_bytes()).ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid base64 encoding"))
+}
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

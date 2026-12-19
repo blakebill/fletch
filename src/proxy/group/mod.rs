@@ -60,6 +60,11 @@ pub async fn run_with_group_depth<F: std::future::Future<Output = Result<T>>, T>
 pub trait DynamicProviderLookup: Send + Sync {
     fn provider_proxies(&self, name: &str) -> Vec<Handler>;
     fn all_provider_proxies(&self) -> Vec<Handler>;
+    fn find_proxy(&self, name: &str) -> Option<Handler> {
+        self.all_provider_proxies()
+            .into_iter()
+            .find(|h| h.name() == name)
+    }
     fn generation(&self) -> u64 {
         0
     }

@@ -1,12 +1,12 @@
 use super::{rebuild_registry, ProviderMeta};
 pub use super::{resolve_provider_path, resolve_provider_path_checked};
+use crate::common::decode_base64_flex;
 use crate::config::{
     GrpcOpts, H2Opts, HttpOpts, ProxyConfig, ProxyProviderConfig, StringOrVec, WsOpts,
 };
 use crate::dns::DnsResolver;
 use crate::proxy::{group::DynamicProviderLookup, outbound::build_outbound, OutboundHandler};
 use anyhow::{anyhow, bail, Context, Result};
-use base64::Engine;
 use parking_lot::RwLock;
 use regex::Regex;
 use serde_json::{json, Value as Jv};
@@ -24,6 +24,7 @@ pub struct ProxyProviderEntry {
     pub exclude_filter: Option<Regex>,
     pub exclude_types: Vec<String>,
     pub proxies: RwLock<Vec<Arc<dyn OutboundHandler>>>,
+    by_name: RwLock<HashMap<String, Arc<dyn OutboundHandler>>>,
     generation: Option<Arc<AtomicU64>>,
 }
 impl Deref for ProxyProviderEntry {
@@ -67,6 +68,7 @@ impl ProxyProviderEntry {
             exclude_filter,
             exclude_types,
             proxies: RwLock::default(),
+            by_name: RwLock::default(),
             generation: None,
         }
     }
@@ -126,6 +128,11 @@ impl ProxyProviderEntry {
             bail!("proxy-provider '{}' yielded 0 usable proxies", self.name);
         }
         let count = built.len();
+        let mut idx = HashMap::with_capacity(count);
+        for h in &built {
+            idx.entry(h.name().to_string()).or_insert_with(|| h.clone());
+        }
+        *self.by_name.write() = idx;
         *self.proxies.write() = built;
         if let Some(ref g) = self.generation {
             g.fetch_add(1, Ordering::AcqRel);
@@ -217,6 +224,14 @@ impl DynamicProviderLookup for ProxyProviderRegistry {
             .flat_map(|e| e.proxies.read().clone())
             .collect()
     }
+    fn find_proxy(&self, name: &str) -> Option<Arc<dyn OutboundHandler>> {
+        for e in self.providers.read().values() {
+            if let Some(h) = e.by_name.read().get(name) {
+                return Some(h.clone());
+            }
+        }
+        None
+    }
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -286,18 +301,9 @@ pub fn parse_proxy_provider_payload(raw: &str) -> Result<Vec<ProxyConfig>> {
         .unwrap_or_default())
 }
 fn decode_b64(s: &str) -> Option<String> {
-    let c: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if c.is_empty() {
-        return None;
-    }
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-    [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD]
-        .into_iter()
-        .find_map(|e| {
-            e.decode(c.as_bytes())
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-        })
+    decode_base64_flex(s)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
 }
 fn pct(s: &str) -> String {
     percent_encoding::percent_decode_str(s)

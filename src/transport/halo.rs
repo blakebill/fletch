@@ -6,7 +6,7 @@ use super::{
     ReadFlushTimer,
 };
 use crate::{
-    common::{stream::BoxedStream, TargetAddr},
+    common::{decode_base64_flex, stream::BoxedStream, IdentityBuildHasher, TargetAddr},
     proxy::outbound::quic_chunks,
 };
 use anyhow::{bail, Result};
@@ -110,7 +110,11 @@ pub struct LatencyHist {
 impl LatencyHist {
     #[inline]
     pub fn record_us(&self, us: u64) {
-        let idx = HIST_BOUNDS_US.iter().position(|&b| us <= b).unwrap_or(15);
+        let idx = if us <= 500 {
+            0
+        } else {
+            (64 - ((us - 1) / 500).leading_zeros() as usize).min(15)
+        };
         self.buckets[idx].fetch_add(1, Relaxed);
         self.count.fetch_add(1, Relaxed);
         self.sum_us.fetch_add(us, Relaxed);
@@ -237,6 +241,7 @@ pub trait HaloPoolInspect: Send + Sync {
     }
 }
 
+#[derive(Default)]
 pub struct HaloTelemetry {
     pub carriers: [CarrierMetrics; 3],
     pub framed_streams: AtomicU64,
@@ -273,43 +278,11 @@ pub struct HaloTelemetry {
     pools: Mutex<Vec<Weak<dyn HaloPoolInspect>>>,
 }
 
-impl Default for HaloTelemetry {
-    fn default() -> Self {
-        Self {
-            carriers: std::array::from_fn(|_| CarrierMetrics::default()),
-            framed_streams: AtomicU64::new(0),
-            passthrough_switches: AtomicU64::new(0),
-            raw_splice_switches: AtomicU64::new(0),
-            fast_streams: AtomicU64::new(0),
-            window_update_frames: AtomicU64::new(0),
-            illegal_frame_rejects: AtomicU64::new(0),
-            bytes_framed: AtomicU64::new(0),
-            bytes_passthrough: AtomicU64::new(0),
-            bytes_raw_splice: AtomicU64::new(0),
-            bytes_fast_stream: AtomicU64::new(0),
-            wire_overhead_bytes: AtomicU64::new(0),
-            udp_sessions_opened: AtomicU64::new(0),
-            udp_sessions_active: AtomicU64::new(0),
-            udp_dgrams_tx: AtomicU64::new(0),
-            udp_dgrams_rx: AtomicU64::new(0),
-            udp_frags_reassembled: AtomicU64::new(0),
-            udp_queue_drops: AtomicU64::new(0),
-            udp_oversize_drops: AtomicU64::new(0),
-            udp_queued_bytes: AtomicU64::new(0),
-            hs_overload_rejects: AtomicU64::new(0),
-            decoy_responses: AtomicU64::new(0),
-            auth_ok_ekm: AtomicU64::new(0),
-            auth_ok_cdn: AtomicU64::new(0),
-            auth_fail_malformed: AtomicU64::new(0),
-            auth_fail_mac: AtomicU64::new(0),
-            auth_fail_skew: AtomicU64::new(0),
-            auth_fail_replay: AtomicU64::new(0),
-            auth_fail_cap: AtomicU64::new(0),
-            auth_active_tasks: AtomicU64::new(0),
-            auth_hist: LatencyHist::default(),
-            auths: Mutex::new(Vec::new()),
-            pools: Mutex::new(Vec::new()),
-        }
+fn push_weak<T: ?Sized>(slot: &Mutex<Vec<Weak<T>>>, item: Weak<T>) {
+    let mut g = slot.lock();
+    g.retain(|w| w.strong_count() > 0);
+    if g.len() < 64 {
+        g.push(item);
     }
 }
 
@@ -320,19 +293,11 @@ impl HaloTelemetry {
     }
 
     pub fn register_auth(&self, auth: Weak<HaloServerAuth>) {
-        let mut g = self.auths.lock();
-        g.retain(|w| w.strong_count() > 0);
-        if g.len() < 64 {
-            g.push(auth);
-        }
+        push_weak(&self.auths, auth);
     }
 
     pub fn register_pool(&self, pool: Weak<dyn HaloPoolInspect>) {
-        let mut g = self.pools.lock();
-        g.retain(|w| w.strong_count() > 0);
-        if g.len() < 64 {
-            g.push(pool);
-        }
+        push_weak(&self.pools, pool);
     }
 
     fn replay_summary(&self) -> (usize, usize, usize) {
@@ -519,21 +484,14 @@ const DECOY_404_HTML: &[u8] = concat!(
 
 pub fn derive_master_key(secret: &str) -> [u8; 32] {
     let trimmed = secret.trim();
-    let decoded = [
-        &b64::URL_SAFE_NO_PAD,
-        &b64::URL_SAFE,
-        &b64::STANDARD_NO_PAD,
-        &b64::STANDARD,
-    ]
-    .into_iter()
-    .find_map(|eng| eng.decode(trimmed).ok().filter(|v| v.len() == 32));
+    let decoded = decode_base64_flex(trimmed).ok().filter(|v| v.len() == 32);
     let ikm: &[u8] = decoded.as_deref().unwrap_or(trimmed.as_bytes());
     blake3::derive_key("halo-v1 master key 2026", ikm)
 }
 
 #[derive(Debug, Clone)]
 pub struct HaloProfile {
-    pub default_path: String,
+    pub default_path: Arc<str>,
     pub buckets: [u16; 4],
     pub morph_budget: usize,
     pub rot_max_age: Duration,
@@ -553,11 +511,12 @@ impl HaloProfile {
             "/media/segment",
         ];
         let seed = *blake3::keyed_hash(master_key, b"halo-v1 polymorphic profile").as_bytes();
-        let default_path = format!(
+        let default_path: Arc<str> = format!(
             "{}/{}",
             PREFIXES[(seed[0] as usize) & 7],
             hex::encode(&seed[1..5])
-        );
+        )
+        .into();
         let b0 = 160 + (u16::from_le_bytes([seed[8], seed[9]]) % 96);
         let b1 = 528 + (u16::from_le_bytes([seed[10], seed[11]]) % 224);
         let b2 = 1280 + (u16::from_le_bytes([seed[12], seed[13]]) % 512);
@@ -587,20 +546,39 @@ impl HaloProfile {
     }
 }
 
-fn compute_auth_mac(
+#[inline]
+fn build_auth_msg(mode: u8, bind_ekm: &[u8; 32], ts_be: &[u8; 8], nonce: &[u8; 8]) -> [u8; 61] {
+    let mut msg = [0u8; 61];
+    msg[..12].copy_from_slice(b"halo-v1-auth");
+    msg[12] = mode;
+    msg[13..45].copy_from_slice(bind_ekm);
+    msg[45..53].copy_from_slice(ts_be);
+    msg[53..61].copy_from_slice(nonce);
+    msg
+}
+
+#[inline]
+fn encode_auth_token_raw(
     master_key: &[u8; 32],
-    mode: u8,
-    bind_ekm: &[u8; 32],
-    ts_be: &[u8; 8],
-    nonce: &[u8; 8],
-) -> blake3::Hash {
-    let mut h = blake3::Hasher::new_keyed(master_key);
-    h.update(b"halo-v1-auth");
-    h.update(&[mode]);
-    h.update(bind_ekm);
-    h.update(ts_be);
-    h.update(nonce);
-    h.finalize()
+    conn_ekm: &[u8; 32],
+    cdn_mode: bool,
+    ts_secs: u64,
+    nonce: [u8; 8],
+) -> [u8; 49] {
+    let (mode, bind_ekm) = if cdn_mode {
+        (AUTH_MODE_CDN, &[0u8; 32])
+    } else {
+        (AUTH_MODE_EKM, conn_ekm)
+    };
+    let ts_be = ts_secs.to_be_bytes();
+    let msg = build_auth_msg(mode, bind_ekm, &ts_be, &nonce);
+    let mac = blake3::keyed_hash(master_key, &msg);
+    let mut raw = [0u8; 49];
+    raw[0] = mode;
+    raw[1..9].copy_from_slice(&ts_be);
+    raw[9..17].copy_from_slice(&nonce);
+    raw[17..49].copy_from_slice(mac.as_bytes());
+    raw
 }
 
 pub fn encode_auth_token_at(
@@ -610,19 +588,26 @@ pub fn encode_auth_token_at(
     ts_secs: u64,
     nonce: [u8; 8],
 ) -> String {
-    let (mode, bind_ekm) = if cdn_mode {
-        (AUTH_MODE_CDN, &[0u8; 32])
-    } else {
-        (AUTH_MODE_EKM, conn_ekm)
-    };
-    let ts_be = ts_secs.to_be_bytes();
-    let mac = compute_auth_mac(master_key, mode, bind_ekm, &ts_be, &nonce);
-    let mut raw = [0u8; 49];
-    raw[0] = mode;
-    raw[1..9].copy_from_slice(&ts_be);
-    raw[9..17].copy_from_slice(&nonce);
-    raw[17..49].copy_from_slice(mac.as_bytes());
-    b64::URL_SAFE_NO_PAD.encode(raw)
+    b64::URL_SAFE_NO_PAD.encode(encode_auth_token_raw(
+        master_key, conn_ekm, cdn_mode, ts_secs, nonce,
+    ))
+}
+
+pub(crate) fn encode_bearer_token_stack(
+    master_key: &[u8; 32],
+    conn_ekm: &[u8; 32],
+    cdn_mode: bool,
+) -> [u8; 73] {
+    let mut nonce = [0u8; 8];
+    rand_bytes(&mut nonce);
+    let raw = encode_auth_token_raw(master_key, conn_ekm, cdn_mode, unix_secs(), nonce);
+    let mut out = [0u8; 73];
+    out[..7].copy_from_slice(b"Bearer ");
+    let n = b64::URL_SAFE_NO_PAD
+        .encode_slice(raw, &mut out[7..])
+        .expect("49B base64url == 66B");
+    debug_assert_eq!(n, 66);
+    out
 }
 
 pub fn encode_auth_token(master_key: &[u8; 32], conn_ekm: &[u8; 32], cdn_mode: bool) -> String {
@@ -680,16 +665,16 @@ enum ReplayCheck {
 
 struct ReplayShard {
     epoch: u64,
-    curr: HashSet<u128>,
-    prev: HashSet<u128>,
+    curr: HashSet<u128, IdentityBuildHasher>,
+    prev: HashSet<u128, IdentityBuildHasher>,
 }
 
 impl ReplayShard {
     fn new(epoch: u64) -> Self {
         Self {
             epoch,
-            curr: HashSet::with_capacity(256),
-            prev: HashSet::new(),
+            curr: HashSet::with_capacity_and_hasher(256, IdentityBuildHasher),
+            prev: HashSet::with_hasher(IdentityBuildHasher),
         }
     }
 
@@ -811,10 +796,10 @@ impl HaloServerAuth {
         let ts_be: [u8; 8] = arr(&raw[1..9]);
         let nonce: [u8; 8] = arr(&raw[9..17]);
         let got_mac = blake3::Hash::from_bytes(arr(&raw[17..49]));
+        let msg = build_auth_msg(mode, bind_ekm, &ts_be, &nonce);
         let mut matched_idx: Option<usize> = None;
         for (idx, (_, key, _)) in self.users.iter().enumerate() {
-            let exp = compute_auth_mac(key, mode, bind_ekm, &ts_be, &nonce);
-            if exp == got_mac {
+            if blake3::keyed_hash(key, &msg) == got_mac {
                 matched_idx = Some(idx);
             }
         }
@@ -1024,6 +1009,78 @@ pub fn unpad_payload(flags: u8, payload: &[u8]) -> IoRes<&[u8]> {
     Ok(&payload[2..payload.len() - pad_len])
 }
 
+pub(crate) fn write_socks5_stack(a: &TargetAddr, buf: &mut [u8]) -> Result<usize> {
+    match a {
+        TargetAddr::Ip(std::net::SocketAddr::V4(v4)) => {
+            buf[0] = 1;
+            buf[1..5].copy_from_slice(&v4.ip().octets());
+            buf[5..7].copy_from_slice(&v4.port().to_be_bytes());
+            Ok(7)
+        }
+        TargetAddr::Ip(std::net::SocketAddr::V6(v6)) => {
+            buf[0] = 4;
+            buf[1..17].copy_from_slice(&v6.ip().octets());
+            buf[17..19].copy_from_slice(&v6.port().to_be_bytes());
+            Ok(19)
+        }
+        TargetAddr::Domain(h, p) => {
+            let hb = h.as_bytes();
+            if hb.len() > 255 {
+                bail!("domain > 255B");
+            }
+            buf[0] = 3;
+            buf[1] = hb.len() as u8;
+            buf[2..2 + hb.len()].copy_from_slice(hb);
+            buf[2 + hb.len()..4 + hb.len()].copy_from_slice(&p.to_be_bytes());
+            Ok(4 + hb.len())
+        }
+    }
+}
+
+pub(crate) fn for_each_halo_quic_dgram(
+    data: &[u8],
+    assoc_id: u16,
+    pid: u16,
+    addr: Option<&TargetAddr>,
+    max_dgram: usize,
+    mut emit: impl FnMut(Bytes) -> Result<()>,
+) -> Result<()> {
+    let mut addr_buf = [0u8; 262];
+    let alen = match addr {
+        Some(a) => write_socks5_stack(a, &mut addr_buf)?,
+        None => 0,
+    };
+    let ov = 7 + alen;
+    let max_p = max_dgram.max(256).saturating_sub(ov).max(64);
+    let flags = if alen > 0 {
+        DGRAM_WITH_ADDR
+    } else {
+        DGRAM_COMPACT
+    };
+    let build = |i: u8, fc: u8, ch: &[u8]| {
+        let mut pkt = BytesMut::with_capacity(ov + ch.len());
+        pkt.put_u8(flags);
+        pkt.put_u16(assoc_id);
+        pkt.put_u16(pid);
+        pkt.put_u8(i);
+        pkt.put_u8(fc);
+        if alen > 0 {
+            pkt.put_slice(&addr_buf[..alen]);
+        }
+        pkt.put_slice(ch);
+        pkt.freeze()
+    };
+    if data.len() <= max_p {
+        return emit(build(0, 1, data));
+    }
+    let chunks = quic_chunks(data, max_p, "HALO")?;
+    let fc = chunks.len() as u8;
+    for (i, ch) in chunks.into_iter().enumerate() {
+        emit(build(i as u8, fc, ch))?;
+    }
+    Ok(())
+}
+
 pub fn encode_halo_quic_dgrams(
     data: &[u8],
     assoc_id: u16,
@@ -1031,35 +1088,11 @@ pub fn encode_halo_quic_dgrams(
     addr: Option<&TargetAddr>,
     max_dgram: usize,
 ) -> Result<Vec<Bytes>> {
-    let mut addr_buf = BytesMut::new();
-    if let Some(a) = addr {
-        a.write_socks5(&mut addr_buf)?;
-    }
-    let ov = 7 + addr_buf.len();
-    let max_p = max_dgram.max(256).saturating_sub(ov).max(64);
-    let chunks = quic_chunks(data, max_p, "HALO")?;
-    let (fc, flags) = (
-        chunks.len() as u8,
-        if addr.is_some() {
-            DGRAM_WITH_ADDR
-        } else {
-            DGRAM_COMPACT
-        },
-    );
-    let mut out = Vec::with_capacity(chunks.len());
-    for (i, ch) in chunks.into_iter().enumerate() {
-        let mut pkt = BytesMut::with_capacity(ov + ch.len());
-        pkt.put_u8(flags);
-        pkt.put_u16(assoc_id);
-        pkt.put_u16(pid);
-        pkt.put_u8(i as u8);
-        pkt.put_u8(fc);
-        if !addr_buf.is_empty() {
-            pkt.put_slice(&addr_buf);
-        }
-        pkt.put_slice(ch);
-        out.push(pkt.freeze());
-    }
+    let mut out = Vec::with_capacity(1);
+    for_each_halo_quic_dgram(data, assoc_id, pid, addr, max_dgram, |pkt| {
+        out.push(pkt);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -1096,10 +1129,14 @@ pub fn encode_halo_stream_udp(
         bail!("HALO stream UDP > {MAX_STREAM_UDP_PAYLOAD}B");
     }
     if let Some(a) = addr {
-        let mut body = BytesMut::with_capacity(32 + data.len());
-        a.write_socks5(&mut body)?;
-        body.put_slice(data);
-        encode_plain_frame(out, 0, FRAME_UDP_DGRAM, assoc_id as u32, &body);
+        let mut abuf = [0u8; 262];
+        let alen = write_socks5_stack(a, &mut abuf)?;
+        let plen = alen + data.len();
+        debug_assert!(plen <= MAX_FRAME_PAYLOAD);
+        out.reserve(FRAME_HDR_LEN + plen);
+        write_frame_header(out, 0, FRAME_UDP_DGRAM, plen as u16, assoc_id as u32);
+        out.put_slice(&abuf[..alen]);
+        out.put_slice(data);
     } else {
         encode_plain_frame(
             out,
@@ -1110,6 +1147,52 @@ pub fn encode_halo_stream_udp(
         );
     }
     Ok(())
+}
+
+pub(crate) enum StreamUdpFrame {
+    Fin {
+        total: usize,
+    },
+    Other {
+        total: usize,
+    },
+    Dgram {
+        aid: u16,
+        addr: Option<TargetAddr>,
+        payload_range: (usize, usize),
+        total: usize,
+    },
+}
+
+pub(crate) fn parse_halo_stream_udp_frame(buf: &[u8]) -> IoRes<Option<StreamUdpFrame>> {
+    let Some((flags, ftype, sid, total)) = peek_frame_header(buf)? else {
+        return Ok(None);
+    };
+    if ftype == FRAME_FIN {
+        return Ok(Some(StreamUdpFrame::Fin { total }));
+    }
+    if ftype == FRAME_UDP_DGRAM {
+        let raw_body = &buf[FRAME_HDR_LEN..total];
+        if let Ok(unpadded) = unpad_payload(flags, raw_body) {
+            let base = FRAME_HDR_LEN + usize::from((flags & FLAG_PADDED) != 0) * 2;
+            let parsed = if (flags & FLAG_UDP_COMPACT) == 0 {
+                TargetAddr::parse_socks5_slice(unpadded)
+                    .ok()
+                    .map(|(a, alen)| (Some(a), (base + alen, base + unpadded.len())))
+            } else {
+                Some((None, (base, base + unpadded.len())))
+            };
+            if let Some((addr, payload_range)) = parsed {
+                return Ok(Some(StreamUdpFrame::Dgram {
+                    aid: sid as u16,
+                    addr,
+                    payload_range,
+                    total,
+                }));
+            }
+        }
+    }
+    Ok(Some(StreamUdpFrame::Other { total }))
 }
 
 pub fn decode_halo_stream_udp(flags: u8, body: &[u8]) -> Option<(Option<TargetAddr>, &[u8])> {
@@ -1143,21 +1226,40 @@ pub fn peek_frame_header(buf: &[u8]) -> IoRes<Option<(u8, u8, u32, usize)>> {
     )))
 }
 
-pub async fn read_initial_frame<S: AsyncRead + Unpin>(
+pub(crate) async fn read_initial_frame_buf<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
-) -> Result<(u8, u8, u32, Vec<u8>)> {
+) -> Result<(u8, u8, u32, BytesMut)> {
     loop {
         if let Some((flags, ftype, sid, total)) = peek_frame_header(buf)? {
-            let unpadded = unpad_payload(flags, &buf[FRAME_HDR_LEN..total])?.to_vec();
-            buf.advance(total);
-            return Ok((flags, ftype, sid, unpadded));
+            let mut frame = buf.split_to(total);
+            frame.advance(FRAME_HDR_LEN);
+            if (flags & FLAG_PADDED) != 0 {
+                if frame.len() < 2 {
+                    return Err(inv_err("truncated HALO padded frame").into());
+                }
+                let pad_len = be16(&frame) as usize;
+                if 2 + pad_len > frame.len() {
+                    return Err(inv_err("invalid HALO pad length").into());
+                }
+                frame.advance(2);
+                frame.truncate(frame.len() - pad_len);
+            }
+            return Ok((flags, ftype, sid, frame));
         }
         buf.reserve(4096);
         if stream.read_buf(buf).await? == 0 {
             bail!("EOF before initial HALO frame");
         }
     }
+}
+
+pub async fn read_initial_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut BytesMut,
+) -> Result<(u8, u8, u32, Vec<u8>)> {
+    let (flags, ftype, sid, frame) = read_initial_frame_buf(stream, buf).await?;
+    Ok((flags, ftype, sid, frame.to_vec()))
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1394,7 +1496,7 @@ impl InnerTlsScanner {
             }
             if rtype != 0x16 || self.sh_buf[1] != 0x03 {
                 self.not_tls13 = true;
-                self.sh_buf.clear();
+                self.sh_buf = Vec::new();
                 break;
             }
             if self.sh_buf.len() >= 43
@@ -1410,18 +1512,18 @@ impl InnerTlsScanner {
             match detect_tls13_server_hello(&self.sh_buf) {
                 Some(true) => {
                     self.is_tls13 = true;
-                    self.sh_buf.clear();
+                    self.sh_buf = Vec::new();
                     break;
                 }
                 Some(false) => {
                     self.not_tls13 = true;
-                    self.sh_buf.clear();
+                    self.sh_buf = Vec::new();
                     break;
                 }
                 None => {
                     if self.sh_chunks == 0 {
                         self.not_tls13 = true;
-                        self.sh_buf.clear();
+                        self.sh_buf = Vec::new();
                     }
                     break;
                 }
@@ -1579,20 +1681,15 @@ impl HaloStream {
         self
     }
 
-    pub fn new_server(
+    pub(crate) fn new_server_buf(
         outer: HaloOuter,
         stream_id: u32,
         profile: HaloProfile,
         initial_rx_raw: BytesMut,
-        initial_plain: Vec<u8>,
+        plain_out: BytesMut,
         splice_negotiated: bool,
         passthrough_negotiated: bool,
     ) -> Self {
-        let plain_out = if initial_plain.is_empty() {
-            BytesMut::new()
-        } else {
-            BytesMut::from(&initial_plain[..])
-        };
         Self::new_inner(
             outer,
             false,
@@ -1608,25 +1705,73 @@ impl HaloStream {
         )
     }
 
-    fn emit_morphed_frame(&mut self, flags: u8, ftype: u8, body: &[u8]) {
+    pub fn new_server(
+        outer: HaloOuter,
+        stream_id: u32,
+        profile: HaloProfile,
+        initial_rx_raw: BytesMut,
+        initial_plain: Vec<u8>,
+        splice_negotiated: bool,
+        passthrough_negotiated: bool,
+    ) -> Self {
+        let plain_out = if initial_plain.is_empty() {
+            BytesMut::new()
+        } else {
+            BytesMut::from(&initial_plain[..])
+        };
+        Self::new_server_buf(
+            outer,
+            stream_id,
+            profile,
+            initial_rx_raw,
+            plain_out,
+            splice_negotiated,
+            passthrough_negotiated,
+        )
+    }
+
+    fn emit_morphed_parts(&mut self, flags: u8, ftype: u8, head: &[u8], tail: &[u8]) {
         let tel = HaloTelemetry::global();
-        if self.tx_morph_frames > 0 && self.tx_morph_rem > 0 && body.len() + 2 <= MAX_FRAME_PAYLOAD
-        {
-            let pad = self.profile.bucket_pad_len(body.len(), &mut self.prng);
-            encode_padded_frame(&mut self.tx_buf, flags, ftype, self.stream_id, body, pad);
+        let body_len = head.len() + tail.len();
+        if self.tx_morph_frames > 0 && self.tx_morph_rem > 0 && body_len + 2 <= MAX_FRAME_PAYLOAD {
+            let pad = self.profile.bucket_pad_len(body_len, &mut self.prng);
+            let total = 2 + body_len + pad;
+            self.tx_buf.reserve(FRAME_HDR_LEN + total);
+            write_frame_header(
+                &mut self.tx_buf,
+                flags | FLAG_PADDED,
+                ftype,
+                total as u16,
+                self.stream_id,
+            );
+            self.tx_buf.put_u16(pad as u16);
+            self.tx_buf.put_slice(head);
+            self.tx_buf.put_slice(tail);
+            if pad > 0 {
+                self.tx_buf.put_bytes(0, pad);
+            }
             tel.wire_overhead_bytes
                 .fetch_add((FRAME_HDR_LEN + 2 + pad) as u64, Relaxed);
             self.tx_morph_frames = self.tx_morph_frames.saturating_sub(1);
-            self.tx_morph_rem = self.tx_morph_rem.saturating_sub(2 + body.len() + pad);
+            self.tx_morph_rem = self.tx_morph_rem.saturating_sub(total);
             if self.tx_morph_frames == 0 {
                 self.tx_morph_rem = 0;
             }
         } else {
-            encode_plain_frame(&mut self.tx_buf, flags, ftype, self.stream_id, body);
+            self.tx_buf.reserve(FRAME_HDR_LEN + body_len);
+            write_frame_header(
+                &mut self.tx_buf,
+                flags,
+                ftype,
+                body_len as u16,
+                self.stream_id,
+            );
+            self.tx_buf.put_slice(head);
+            self.tx_buf.put_slice(tail);
             tel.wire_overhead_bytes
                 .fetch_add(FRAME_HDR_LEN as u64, Relaxed);
         }
-        tel.bytes_framed.fetch_add(body.len() as u64, Relaxed);
+        tel.bytes_framed.fetch_add(body_len as u64, Relaxed);
     }
 
     fn emit_data_slice(&mut self, data: &[u8]) {
@@ -1635,7 +1780,7 @@ impl HaloStream {
         }
         if self.tx_morph_frames > 0 && self.tx_morph_rem > 0 && data.len() + 2 <= MAX_FRAME_PAYLOAD
         {
-            self.emit_morphed_frame(0, FRAME_DATA, data);
+            self.emit_morphed_parts(0, FRAME_DATA, data, &[]);
         } else {
             let chunks = data.len().div_ceil(MAX_FRAME_PAYLOAD);
             self.tx_buf.reserve(data.len() + chunks * FRAME_HDR_LEN);
@@ -1660,11 +1805,10 @@ impl HaloStream {
         let Some((open_flags, hint_flags, target)) = self.pending_open.take() else {
             return Ok(());
         };
-        let mut body = BytesMut::with_capacity(32 + initial_data.len());
-        body.put_u8(hint_flags);
-        target.write_socks5(&mut body).map_err(inv_err)?;
-        body.put_slice(initial_data);
-        self.emit_morphed_frame(open_flags, FRAME_OPEN_TCP, &body);
+        let mut head = [0u8; 263];
+        head[0] = hint_flags;
+        let alen = write_socks5_stack(&target, &mut head[1..]).map_err(inv_err)?;
+        self.emit_morphed_parts(open_flags, FRAME_OPEN_TCP, &head[..1 + alen], initial_data);
         Ok(())
     }
 
@@ -1723,6 +1867,52 @@ impl HaloStream {
         }
     }
 
+    #[inline]
+    fn reject_illegal(msg: impl Into<String>) -> std::io::Error {
+        HaloTelemetry::global()
+            .illegal_frame_rejects
+            .fetch_add(1, Relaxed);
+        inv_err(msg.into())
+    }
+
+    #[inline]
+    fn record_unframed_bytes(mode: StreamMode, n: u64) {
+        if n > 0 {
+            let tel = HaloTelemetry::global();
+            if mode == StreamMode::RawSplice {
+                tel.bytes_raw_splice.fetch_add(n, Relaxed);
+            } else {
+                tel.bytes_passthrough.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn poll_write_unframed(&mut self, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
+        let res = Pn::new(&mut self.outer).poll_write(cx, buf);
+        if let Ready(Ok(n)) = res {
+            Self::record_unframed_bytes(self.tx_mode, n as u64);
+        }
+        res
+    }
+
+    fn emit_and_drain(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        data: &[u8],
+        switch: Option<(u8, PendingSwitch)>,
+        maybe_pt: bool,
+    ) -> P<usize> {
+        self.emit_data_slice(data);
+        if let Some((ft, sw)) = switch {
+            self.queue_switch(ft, sw);
+        } else if maybe_pt {
+            self.maybe_queue_passthrough();
+        }
+        let _ = self.drain_tx(cx)?;
+        Ready(Ok(data.len()))
+    }
+
     fn drain_tx(&mut self, cx: &mut Ctx<'_>) -> P<()> {
         ready!(poll_drain_tx(&mut self.outer, &mut self.tx_buf, cx))?;
         if let Some(kind) = self.tx_switch_pending {
@@ -1732,6 +1922,8 @@ impl HaloStream {
                     self.outer.switch_tx_to_raw();
                     self.tx_mode = StreamMode::RawSplice;
                     self.tx_switch_pending = None;
+                    self.tx_buf = BytesMut::new();
+                    self.tls_scan.sh_buf = Vec::new();
                     HaloTelemetry::global()
                         .raw_splice_switches
                         .fetch_add(1, Relaxed);
@@ -1740,6 +1932,8 @@ impl HaloStream {
                 PendingSwitch::Passthrough => {
                     self.tx_mode = StreamMode::Passthrough;
                     self.tx_switch_pending = None;
+                    self.tx_buf = BytesMut::new();
+                    self.tls_scan.sh_buf = Vec::new();
                     HaloTelemetry::global()
                         .passthrough_switches
                         .fetch_add(1, Relaxed);
@@ -1815,7 +2009,7 @@ impl HaloStream {
     }
 
     fn process_rx_frames(&mut self, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
-        let mut switched = false;
+        let (mut switched, mut bytes_acc, mut ov_acc) = (false, 0u64, 0u64);
         while let Some((flags, ftype, _, total)) = peek_frame_header(&self.rx_buf)? {
             let plen = total - FRAME_HDR_LEN;
             match ftype {
@@ -1834,10 +2028,8 @@ impl HaloStream {
                     if !data.is_empty() {
                         put_or_spill(data, &mut self.plain_out, dst);
                     }
-                    let tel = HaloTelemetry::global();
-                    tel.bytes_framed.fetch_add(data.len() as u64, Relaxed);
-                    tel.wire_overhead_bytes
-                        .fetch_add(total.saturating_sub(data.len()) as u64, Relaxed);
+                    bytes_acc += data.len() as u64;
+                    ov_acc += total.saturating_sub(data.len()) as u64;
                     self.rx_buf.advance(total);
                     if (flags & FLAG_FIN) != 0 {
                         self.rx_eof = true;
@@ -1850,10 +2042,7 @@ impl HaloStream {
                 FRAME_FIN => {
                     let body = unpad_payload(flags, &self.rx_buf[FRAME_HDR_LEN..total])?;
                     if !body.is_empty() {
-                        HaloTelemetry::global()
-                            .illegal_frame_rejects
-                            .fetch_add(1, Relaxed);
-                        return Err(inv_err("HALO FIN payload != 0"));
+                        return Err(Self::reject_illegal("HALO FIN payload != 0"));
                     }
                     self.rx_buf.advance(total);
                     self.rx_eof = true;
@@ -1861,10 +2050,7 @@ impl HaloStream {
                 }
                 FRAME_WINDOW_UPDATE => {
                     if plen != 4 || (flags & FLAG_PADDED) != 0 {
-                        HaloTelemetry::global()
-                            .illegal_frame_rejects
-                            .fetch_add(1, Relaxed);
-                        return Err(inv_err("HALO WINDOW_UPDATE invalid"));
+                        return Err(Self::reject_illegal("HALO WINDOW_UPDATE invalid"));
                     }
                     HaloTelemetry::global()
                         .window_update_frames
@@ -1877,10 +2063,7 @@ impl HaloStream {
                         || !self.splice_capable
                         || self.rx_mode != StreamMode::Framed
                     {
-                        HaloTelemetry::global()
-                            .illegal_frame_rejects
-                            .fetch_add(1, Relaxed);
-                        return Err(inv_err("HALO unexpected SWITCH_DIRECT"));
+                        return Err(Self::reject_illegal("HALO unexpected SWITCH_DIRECT"));
                     }
                     self.rx_buf.advance(total);
                     self.outer.switch_rx_to_raw();
@@ -1904,10 +2087,7 @@ impl HaloStream {
                         || self.rx_mode != StreamMode::Framed
                         || (!self.is_client && !self.passthrough_capable)
                     {
-                        HaloTelemetry::global()
-                            .illegal_frame_rejects
-                            .fetch_add(1, Relaxed);
-                        return Err(inv_err("HALO illegal SWITCH_PASSTHROUGH"));
+                        return Err(Self::reject_illegal("HALO illegal SWITCH_PASSTHROUGH"));
                     }
                     self.rx_buf.advance(total);
                     self.passthrough_capable = true;
@@ -1924,11 +2104,19 @@ impl HaloStream {
                     break;
                 }
                 other => {
-                    HaloTelemetry::global()
-                        .illegal_frame_rejects
-                        .fetch_add(1, Relaxed);
-                    return Err(inv_err(format!("HALO unexpected frame 0x{other:02x}")));
+                    return Err(Self::reject_illegal(format!(
+                        "HALO unexpected frame 0x{other:02x}"
+                    )));
                 }
+            }
+        }
+        if bytes_acc > 0 || ov_acc > 0 {
+            let tel = HaloTelemetry::global();
+            if bytes_acc > 0 {
+                tel.bytes_framed.fetch_add(bytes_acc, Relaxed);
+            }
+            if ov_acc > 0 {
+                tel.wire_overhead_bytes.fetch_add(ov_acc, Relaxed);
             }
         }
         if self.rx_buf.is_empty()
@@ -1953,15 +2141,7 @@ impl AsyncRead for HaloStream {
             let before = dst.filled().len();
             let res = Pn::new(&mut t.outer).poll_read(cx, dst);
             if matches!(res, Ready(Ok(()))) {
-                let d = (dst.filled().len() - before) as u64;
-                if d > 0 {
-                    let tel = HaloTelemetry::global();
-                    if t.rx_mode == StreamMode::RawSplice {
-                        tel.bytes_raw_splice.fetch_add(d, Relaxed);
-                    } else {
-                        tel.bytes_passthrough.fetch_add(d, Relaxed);
-                    }
-                }
+                Self::record_unframed_bytes(t.rx_mode, (dst.filled().len() - before) as u64);
             }
             return res;
         }
@@ -1980,6 +2160,11 @@ impl AsyncRead for HaloStream {
             t.need_flush = false;
         }
         if copy_buf(&mut t.plain_out, dst) {
+            if t.plain_out.is_empty()
+                && (t.rx_mode != StreamMode::Framed || t.plain_out.capacity() > 16 * 1024)
+            {
+                t.plain_out = BytesMut::new();
+            }
             return Ready(Ok(()));
         }
         if t.rx_mode != StreamMode::Framed {
@@ -2024,35 +2209,13 @@ impl AsyncWrite for HaloStream {
     fn poll_write(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
         let t = self.get_mut();
         if t.tx_mode != StreamMode::Framed {
-            let res = Pn::new(&mut t.outer).poll_write(cx, buf);
-            if let Ready(Ok(n)) = res {
-                if n > 0 {
-                    let tel = HaloTelemetry::global();
-                    if t.tx_mode == StreamMode::RawSplice {
-                        tel.bytes_raw_splice.fetch_add(n as u64, Relaxed);
-                    } else {
-                        tel.bytes_passthrough.fetch_add(n as u64, Relaxed);
-                    }
-                }
-            }
-            return res;
+            return t.poll_write_unframed(cx, buf);
         }
         t.read_timer.disarm();
         t.need_flush = false;
         ready!(t.drain_tx(cx))?;
         if t.tx_mode != StreamMode::Framed {
-            let res = Pn::new(&mut t.outer).poll_write(cx, buf);
-            if let Ready(Ok(n)) = res {
-                if n > 0 {
-                    let tel = HaloTelemetry::global();
-                    if t.tx_mode == StreamMode::RawSplice {
-                        tel.bytes_raw_splice.fetch_add(n as u64, Relaxed);
-                    } else {
-                        tel.bytes_passthrough.fetch_add(n as u64, Relaxed);
-                    }
-                }
-            }
-            return res;
+            return t.poll_write_unframed(cx, buf);
         }
         if buf.is_empty() {
             return Ready(Ok(0));
@@ -2064,16 +2227,16 @@ impl AsyncWrite for HaloStream {
                 if end == 0 {
                     t.queue_switch(FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice);
                     ready!(t.drain_tx(cx))?;
-                    return Pn::new(&mut t.outer).poll_write(cx, buf);
+                    return t.poll_write_unframed(cx, buf);
                 }
-                t.emit_data_slice(&buf[..end]);
-                t.queue_switch(FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice);
-                let _ = t.drain_tx(cx)?;
-                return Ready(Ok(end));
+                return t.emit_and_drain(
+                    cx,
+                    &buf[..end],
+                    Some((FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice)),
+                    false,
+                );
             }
-            t.emit_data_slice(&buf[..max_w]);
-            let _ = t.drain_tx(cx)?;
-            return Ready(Ok(max_w));
+            return t.emit_and_drain(cx, &buf[..max_w], None, false);
         }
         if t.pending_open.is_some() {
             let n = buf.len().min((MAX_FRAME_PAYLOAD - 320).min(8192));
@@ -2087,15 +2250,14 @@ impl AsyncWrite for HaloStream {
         if t.is_client && t.splice_capable && t.tls_scan.is_tls13 && !t.tls_scan.not_tls13 {
             let max_w = buf.len().min(HALO_TX_BATCH);
             if let Some(dend) = t.tls_scan.scan_client_tx_splice(&buf[..max_w]) {
-                t.emit_data_slice(&buf[..dend]);
-                t.queue_switch(FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice);
-                let _ = t.drain_tx(cx)?;
-                return Ready(Ok(dend));
+                return t.emit_and_drain(
+                    cx,
+                    &buf[..dend],
+                    Some((FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice)),
+                    false,
+                );
             }
-            t.emit_data_slice(&buf[..max_w]);
-            t.maybe_queue_passthrough();
-            let _ = t.drain_tx(cx)?;
-            return Ready(Ok(max_w));
+            return t.emit_and_drain(cx, &buf[..max_w], None, true);
         }
         let max_chunk = if t.tx_morph_frames > 0 && t.tx_morph_rem > 0 {
             MAX_FRAME_PAYLOAD - 66
@@ -2114,10 +2276,7 @@ impl AsyncWrite for HaloStream {
                 }
             }
         }
-        t.emit_data_slice(slice);
-        t.maybe_queue_passthrough();
-        let _ = t.drain_tx(cx)?;
-        Ready(Ok(n))
+        t.emit_and_drain(cx, slice, None, true)
     }
 
     fn poll_flush(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {

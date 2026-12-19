@@ -1,11 +1,11 @@
 //! Native OS TCP stack redirection ("system" TUN TCP) for Windows Wintun.
 use {
     crate::{
-        common::{stream::tune_tcp_stream, Metadata, Network, TargetAddr},
+        common::{stream::tune_tcp_stream, FastMap, Metadata, Network, TargetAddr},
         dns::serve_dns_tcp_stream,
         inbound::tun::stack::{
             be16, internet_checksum, ip4, ip6, is_multicast_or_broadcast, is_unroutable_tun_src,
-            parse_ip_packet, pseudo_sum, put16, DnsHijackMatcher, FastMap,
+            ms, parse_ip_packet, parse_tcp_l4, pseudo_sum, put16, secs, DnsHijackMatcher,
         },
         klog_debug, klog_warn,
         tunnel::Tunnel,
@@ -40,14 +40,6 @@ const NAT_PORT_MAX: u16 = 60_000;
 const MAX_SESSIONS: usize = 16_384;
 const LOOPBACK_SOCK_BUF: usize = 1024 * 1024;
 pub const SYSTEM_TCP_PROBE_REPLY: &[u8] = b"FLETCH-SYS-OK";
-#[inline]
-fn ms(n: u64) -> Duration {
-    Duration::from_millis(n)
-}
-#[inline]
-fn secs(n: u64) -> Duration {
-    Duration::from_secs(n)
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemTcpAction {
     Inject,
@@ -85,16 +77,16 @@ struct NatSession {
     gen: u64,
     src: SocketAddr,
     dst: SocketAddr,
-    created: Instant,
-    active: Instant,
+    created: u32,
+    active: u32,
     accepted: bool,
     rst: bool,
     cli_fin: bool,
     srv_fin: bool,
-    closed_at: Option<Instant>,
+    closed_at: u32,
 }
 impl NatSession {
-    fn new(gen: u64, src: SocketAddr, dst: SocketAddr, now: Instant) -> Self {
+    fn new(gen: u64, src: SocketAddr, dst: SocketAddr, now: u32) -> Self {
         Self {
             gen,
             src,
@@ -105,27 +97,28 @@ impl NatSession {
             rst: false,
             cli_fin: false,
             srv_fin: false,
-            closed_at: None,
+            closed_at: 0,
         }
     }
     #[inline]
     fn closing(&self) -> bool {
-        self.closed_at.is_some() || self.rst || (self.cli_fin && self.srv_fin)
+        self.closed_at != 0 || self.rst || (self.cli_fin && self.srv_fin)
     }
     #[inline]
-    fn expired(&self, now: Instant) -> bool {
-        let d = |t: Instant| now.saturating_duration_since(t);
-        (self.rst && d(self.active) > secs(3))
-            || self.closed_at.is_some_and(|c| d(c) > secs(15))
-            || (!self.accepted && d(self.created) > secs(20))
-            || d(self.active) > secs(3600)
+    fn expired(&self, now: u32) -> bool {
+        (self.rst && now.saturating_sub(self.active) > 3)
+            || (self.closed_at != 0 && now.saturating_sub(self.closed_at) > 15)
+            || (!self.accepted && now.saturating_sub(self.created) > 20)
+            || now.saturating_sub(self.active) > 3600
     }
     #[inline]
-    fn apply_flags(&mut self, flags: u8, from_cli: bool, now: Instant) {
+    fn apply_flags(&mut self, flags: u8, from_cli: bool, now: u32) {
         self.active = now;
         if (flags & 0x04) != 0 {
             self.rst = true;
-            self.closed_at.get_or_insert(now);
+            if self.closed_at == 0 {
+                self.closed_at = now;
+            }
         }
         if (flags & 0x01) != 0 {
             if from_cli {
@@ -133,8 +126,8 @@ impl NatSession {
             } else {
                 self.srv_fin = true;
             }
-            if self.cli_fin && self.srv_fin {
-                self.closed_at.get_or_insert(now);
+            if self.cli_fin && self.srv_fin && self.closed_at == 0 {
+                self.closed_at = now;
             }
         }
     }
@@ -177,7 +170,7 @@ impl NatInner {
             }
         }
     }
-    fn gc(&mut self, now: Instant) {
+    fn gc(&mut self, now: u32) {
         let exp: Vec<u16> = self
             .by_port
             .iter()
@@ -188,17 +181,23 @@ impl NatInner {
             self.remove_port(p);
         }
     }
-    fn forward(&mut self, src: SocketAddr, dst: SocketAddr, flags: u8) -> Option<u16> {
-        let (now, is_syn, key) = (Instant::now(), (flags & 0x17) == 0x02, (src, dst));
+    fn forward(&mut self, src: SocketAddr, dst: SocketAddr, flags: u8, now: u32) -> Option<u16> {
+        let (is_syn, key) = ((flags & 0x17) == 0x02, (src, dst));
         if let Some(&old) = self.by_tuple.get(&key) {
-            if self.by_port.get(&old).is_none_or(|s| is_syn && s.closing()) {
-                self.by_tuple.remove(&key);
-                if let Some(s) = self.by_port.get_mut(&old) {
-                    s.closed_at.get_or_insert(now);
+            match self.by_port.get_mut(&old) {
+                Some(s) if !(is_syn && s.closing()) => {
+                    s.apply_flags(flags, true, now);
+                    return Some(old);
                 }
-            } else if let Some(s) = self.by_port.get_mut(&old) {
-                s.apply_flags(flags, true, now);
-                return Some(old);
+                Some(s) => {
+                    if s.closed_at == 0 {
+                        s.closed_at = now;
+                    }
+                    self.by_tuple.remove(&key);
+                }
+                None => {
+                    self.by_tuple.remove(&key);
+                }
             }
         }
         if !is_syn {
@@ -232,6 +231,9 @@ pub struct SystemTcpNat {
     pub nat_v6: Option<Ipv6Addr>,
     pub listen_v6_port: Option<u16>,
     hijack: DnsHijackMatcher,
+    epoch: Instant,
+    cached_sec: AtomicU32,
+    pkt_ticks: AtomicU32,
     t4: Mutex<NatInner>,
     t6: Mutex<NatInner>,
     probe_armed: AtomicBool,
@@ -259,6 +261,9 @@ impl SystemTcpNat {
             nat_v6,
             listen_v6_port,
             hijack,
+            epoch: Instant::now(),
+            cached_sec: AtomicU32::new(1),
+            pkt_ticks: AtomicU32::new(0),
             t4: Mutex::new(NatInner::new(listen_v4_port)),
             t6: Mutex::new(NatInner::new(listen_v6_port.unwrap_or(0))),
             probe_armed: AtomicBool::new(false),
@@ -266,6 +271,20 @@ impl SystemTcpNat {
             probe_cnt: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             probe_csum_ok: AtomicBool::new(true),
         })
+    }
+    #[inline]
+    fn refresh_now_s(&self) -> u32 {
+        let s = (self.epoch.elapsed().as_secs().min(u32::MAX as u64 - 1) as u32) + 1;
+        self.cached_sec.store(s, Relaxed);
+        s
+    }
+    #[inline]
+    fn fast_now_s(&self, flags: u8) -> u32 {
+        if (flags & 0x07) != 0 || (self.pkt_ticks.fetch_add(1, Relaxed) & 1023) == 0 {
+            self.refresh_now_s()
+        } else {
+            self.cached_sec.load(Relaxed)
+        }
     }
     pub fn set_probe_armed(&self, armed: bool) {
         if armed {
@@ -290,12 +309,12 @@ impl SystemTcpNat {
         self.probe_armed.load(Acquire) && dst == SocketAddr::V4(self.probe_dst_v4)
     }
     pub fn insert_test_session_v4_port(&self, port: u16, src: SocketAddr, dst: SocketAddr) -> u64 {
+        let now = self.refresh_now_s();
         let mut t = self.t4.lock();
         let gen = t.next_gen;
         t.next_gen = t.next_gen.wrapping_add(1).max(1);
         t.by_tuple.insert((src, dst), port);
-        t.by_port
-            .insert(port, NatSession::new(gen, src, dst, Instant::now()));
+        t.by_port.insert(port, NatSession::new(gen, src, dst, now));
         gen
     }
     fn table(&self, is_v6: bool) -> &Mutex<NatInner> {
@@ -310,21 +329,23 @@ impl SystemTcpNat {
         is_v6: bool,
         port: u16,
     ) -> Option<(u64, SocketAddr, SocketAddr)> {
+        let now = self.refresh_now_s();
         let mut t = self.table(is_v6).lock();
         let s = t.by_port.get_mut(&port)?;
         s.accepted = true;
-        s.active = Instant::now();
+        s.active = now;
         Some((s.gen, s.src, s.dst))
     }
     pub fn mark_closed(&self, is_v6: bool, port: u16, gen: u64) {
+        let now = self.refresh_now_s();
         if let Some(s) = self.table(is_v6).lock().by_port.get_mut(&port) {
-            if s.gen == gen {
-                s.closed_at.get_or_insert_with(Instant::now);
+            if s.gen == gen && s.closed_at == 0 {
+                s.closed_at = now;
             }
         }
     }
     pub fn gc(&self) {
-        let now = Instant::now();
+        let now = self.refresh_now_s();
         self.t4.lock().gc(now);
         self.t6.lock().gc(now);
     }
@@ -342,10 +363,11 @@ impl SystemTcpNat {
     ) -> Option<(SocketAddr, SocketAddr)> {
         let probe = !is_v6 && self.probe_armed.load(Relaxed);
         let pdst = SocketAddr::V4(self.probe_dst_v4);
+        let now = self.fast_now_s(flags);
         if src.ip() == tun_ip && src.port() == lport && dst.ip() == nat_ip {
             let mut t = self.table(is_v6).lock();
             let s = t.by_port.get_mut(&dst.port())?;
-            s.apply_flags(flags, false, Instant::now());
+            s.apply_flags(flags, false, now);
             let (os, od) = (s.src, s.dst);
             if probe && od == pdst {
                 self.probe_cnt[1].fetch_add(1, Relaxed);
@@ -364,7 +386,7 @@ impl SystemTcpNat {
                 self.probe_csum_ok.store(false, Relaxed);
             }
         }
-        let port = self.table(is_v6).lock().forward(src, dst, flags)?;
+        let port = self.table(is_v6).lock().forward(src, dst, flags, now)?;
         Some(((nat_ip, port).into(), (tun_ip, lport).into()))
     }
     pub fn process_packet(&self, pkt: &mut [u8]) -> SystemTcpAction {
@@ -418,20 +440,10 @@ impl SystemTcpNat {
             }
             _ => return PassThrough,
         };
-        let (doff, sp, dp) = (
-            ((pkt[ihl + 12] >> 4) as usize) * 4,
-            be16(pkt, ihl),
-            be16(pkt, ihl + 2),
-        );
-        let fl = pkt[ihl + 13];
-        if doff < 20
-            || ihl + doff > total
-            || sp == 0
-            || dp == 0
-            || is_unroutable_tun_src(sip)
-            || is_multicast_or_broadcast(dip)
-            || dip.is_loopback()
-        {
+        let Some((sp, dp, fl)) = parse_tcp_l4(&pkt[ihl..total]) else {
+            return Drop;
+        };
+        if is_unroutable_tun_src(sip) || is_multicast_or_broadcast(dip) || dip.is_loopback() {
             return Drop;
         }
         let (src, dst) = ((sip, sp).into(), (dip, dp).into());
@@ -505,8 +517,11 @@ pub fn rewrite_ipv4_tcp_in_place(
     ];
     pkt[12..16].copy_from_slice(&ns.octets());
     pkt[16..20].copy_from_slice(&nd.octets());
-    put16(pkt, 10, 0);
-    put16(pkt, 10, internet_checksum(0, &pkt[..ihl]));
+    put16(
+        pkt,
+        10,
+        update_checksum_words(be16(pkt, 10), &ow[..4], &nw[..4]),
+    );
     put16(pkt, ihl, nsp);
     put16(pkt, ihl + 2, ndp);
     put16(
@@ -532,9 +547,18 @@ pub fn rewrite_ipv6_tcp_in_place(
     pkt[24..40].copy_from_slice(&nd.octets());
     put16(pkt, 40, nsp);
     put16(pkt, 42, ndp);
-    let c = update_checksum_words(be16(pkt, 56), &os.segments(), &ns.segments());
-    let c = update_checksum_words(c, &od.segments(), &nd.segments());
-    put16(pkt, 56, update_checksum_words(c, &[osp, odp], &[nsp, ndp]));
+    let mut sum = !be16(pkt, 56) as u32;
+    for (&o, &n) in os.segments().iter().zip(ns.segments().iter()) {
+        sum += (!o as u32) + (n as u32);
+    }
+    for (&o, &n) in od.segments().iter().zip(nd.segments().iter()) {
+        sum += (!o as u32) + (n as u32);
+    }
+    sum += (!osp as u32) + (nsp as u32) + (!odp as u32) + (ndp as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    put16(pkt, 56, !(sum as u16));
 }
 pub fn compute_full_tcp_checksum(pkt: &[u8]) -> Option<u16> {
     let p = parse_ip_packet(pkt)?;

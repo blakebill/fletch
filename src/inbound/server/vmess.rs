@@ -7,33 +7,22 @@ use crate::{
     config::ListenerConfig,
     proxy::outbound::{
         vmess::{
-            kdf_mid, make_aead, sha256_soft, vmess_kdf, vmess_nonce, VmessSecurity, CHUNK_SIZE,
-            MIDS, SALTS, SHA256_IV, VMESS_MAGIC,
+            fnv1a_32, kdf_mid, sha256_soft, vmess_cmd_key_and_aes, vmess_kdf, VmessSecurity,
+            VmessState, MIDS, SALTS, SHA256_IV,
         },
-        AeadChunkCore, AeadCodec, AeadStream, RingAead, AEAD_TAG_LEN, WRITE_BATCH_SIZE,
+        AeadStream, RingAead, AEAD_TAG_LEN,
     },
-    transport::{arr, be16, eof_err, inv_err, oth_err, put_or_spill, rand_bytes, timed, unix_secs},
+    transport::{arr, be16, timed, unix_secs},
     tunnel::Tunnel,
 };
-use aes::{
-    cipher::{BlockDecrypt, KeyInit},
-    Aes128,
-};
+use aes::{cipher::BlockDecrypt, Aes128};
 use anyhow::{anyhow, bail, Result};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use lru::LruCache;
-use md5::{Digest, Md5};
 use parking_lot::Mutex;
 use ring::aead::AES_128_GCM;
-use sha3::{
-    digest::{ExtendableOutput, Update, XofReader},
-    Shake128, Shake128Reader,
-};
-use std::{
-    collections::VecDeque, io::Result as IoRes, net::SocketAddr, num::NonZeroUsize, path::Path,
-    sync::Arc,
-};
-use tokio::io::{AsyncReadExt, ReadBuf};
+use std::{net::SocketAddr, num::NonZeroUsize, path::Path, sync::Arc};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 struct VmessUser {
@@ -52,12 +41,7 @@ impl VmessAuth {
     fn from_listener(cfg: &ListenerConfig) -> Result<Self> {
         let mut users = Vec::new();
         for e in collect_listener_uuids(cfg, "VMess", false)? {
-            let mut h = Md5::new();
-            Digest::update(&mut h, &e.uuid);
-            Digest::update(&mut h, VMESS_MAGIC);
-            let cmd_key: [u8; 16] = h.finalize().into();
-            let auth_dec = Aes128::new_from_slice(&kdf_mid(&MIDS[0].0, &MIDS[0].1, &cmd_key)[..16])
-                .expect("16B");
+            let (cmd_key, auth_dec) = vmess_cmd_key_and_aes(&e.uuid);
             users.push(VmessUser {
                 name: e.name,
                 cmd_key,
@@ -95,12 +79,6 @@ impl VmessAuth {
     }
 }
 
-fn fnv1a_32(data: &[u8]) -> u32 {
-    data.iter().fold(0x811c_9dc5u32, |h, &b| {
-        (h ^ b as u32).wrapping_mul(0x0100_0193)
-    })
-}
-
 fn build_vmess_resp_header(
     skey: &[u8; 16],
     siv: &[u8; 16],
@@ -120,218 +98,6 @@ fn build_vmess_resp_header(
         RingAead::new(&AES_128_GCM, &k[..16])?.seal_in_place_append(arr(&iv), &[], &mut out, o)?;
     }
     Ok(out.to_vec())
-}
-
-#[inline]
-fn next_shake_u16(sh: &mut Shake128Reader) -> u16 {
-    let mut b = [0u8; 2];
-    sh.read(&mut b);
-    u16::from_be_bytes(b)
-}
-
-struct VmessServerState {
-    enc: Option<RingAead>,
-    dec: Option<RingAead>,
-    riv: [u8; 16],
-    siv: [u8; 16],
-    ec: u16,
-    dc: u16,
-    resp_hdr: Option<Vec<u8>>,
-    rx_mask: Option<Shake128Reader>,
-    tx_mask: Option<Shake128Reader>,
-    global_pad: bool,
-    pend_pad: usize,
-    udp: VecDeque<Vec<u8>>,
-    dgram: bool,
-    zero: bool,
-    eof: bool,
-    es: bool,
-}
-
-impl VmessServerState {
-    fn flush_resp_hdr(&mut self, wb: &mut BytesMut) {
-        if let Some(h) = self.resp_hdr.take() {
-            wb.extend_from_slice(&h);
-        }
-    }
-
-    fn seal_server_chunk(&mut self, plain: &[u8], out: &mut BytesMut) -> IoRes<()> {
-        let ov = self.enc.is_some() as usize * AEAD_TAG_LEN;
-        let pad_len = if self.global_pad {
-            self.tx_mask
-                .as_mut()
-                .map(|m| (next_shake_u16(m) % 64) as usize)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let wire_len = (plain.len() + ov + pad_len) as u16;
-        let enc_len = match &mut self.tx_mask {
-            Some(m) => wire_len ^ next_shake_u16(m),
-            None => wire_len,
-        };
-        out.reserve(2 + plain.len() + ov + pad_len);
-        out.put_u16(enc_len);
-        let off = out.len();
-        out.put_slice(plain);
-        if let Some(k) = &self.enc {
-            k.seal_in_place_append(vmess_nonce(self.ec, &self.siv), &[], out, off)
-                .map_err(oth_err)?;
-        }
-        self.ec = self.ec.wrapping_add(1);
-        if pad_len > 0 {
-            let st = out.len();
-            out.resize(st + pad_len, 0);
-            rand_bytes(&mut out[st..]);
-        }
-        Ok(())
-    }
-}
-
-impl AeadCodec for VmessServerState {
-    const TAG_EXTRA: usize = 0;
-    fn is_udp(&self) -> bool {
-        self.dgram
-    }
-    fn is_eof(&self) -> bool {
-        self.eof
-    }
-    fn pop_udp(&mut self, buf: &mut ReadBuf<'_>) -> bool {
-        let Some(p) = self.udp.pop_front() else {
-            return false;
-        };
-        buf.put_slice(&p[..p.len().min(buf.remaining())]);
-        true
-    }
-    fn process_incoming(
-        &mut self,
-        core: &mut AeadChunkCore,
-        dst: &mut ReadBuf<'_>,
-        init: usize,
-    ) -> IoRes<()> {
-        let ri = &mut core.raw_in;
-        if self.zero {
-            let n = ri.len().min(dst.remaining());
-            if n > 0 {
-                dst.put_slice(&ri[..n]);
-                ri.advance(n);
-            }
-            return Ok(());
-        }
-        let ov = self.dec.is_some() as usize * AEAD_TAG_LEN;
-        while self.dgram || dst.remaining() > 0 {
-            if let Some(clen) = core.pend_len {
-                let data_len = clen.saturating_sub(self.pend_pad);
-                let rem = dst.remaining();
-                if (!self.dgram && data_len.saturating_sub(ov) > rem && dst.filled().len() > init)
-                    || ri.len() < clen
-                {
-                    break;
-                }
-                let plain = match &self.dec {
-                    None => &ri[..data_len],
-                    Some(k) => k
-                        .open_in_place(vmess_nonce(self.dc, &self.riv), &[], &mut ri[..data_len])
-                        .map_err(inv_err)?,
-                };
-                self.dc = self.dc.wrapping_add(1);
-                core.pend_len = None;
-                self.pend_pad = 0;
-                let done = plain.is_empty() || self.dgram;
-                if plain.is_empty() {
-                    self.eof = true;
-                } else if self.dgram {
-                    self.udp.push_back(plain.to_vec());
-                } else {
-                    put_or_spill(plain, &mut core.plain_in, dst);
-                }
-                ri.advance(clen);
-                if done {
-                    break;
-                }
-            } else {
-                if ri.len() < 2 {
-                    break;
-                }
-                let mut raw = be16(ri);
-                ri.advance(2);
-                let pad_len = if self.global_pad {
-                    self.rx_mask
-                        .as_mut()
-                        .map(|m| (next_shake_u16(m) % 64) as usize)
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                if let Some(ref mut m) = self.rx_mask {
-                    raw ^= next_shake_u16(m);
-                }
-                let clen = raw as usize;
-                if clen == pad_len && ov == 0 {
-                    if pad_len > 0 {
-                        core.pend_len = Some(clen);
-                        self.pend_pad = pad_len;
-                        continue;
-                    }
-                    self.eof = true;
-                    break;
-                }
-                if clen < ov + pad_len {
-                    return Err(inv_err(format!("VMess server short chunk: {clen}")));
-                }
-                core.pend_len = Some(clen);
-                self.pend_pad = pad_len;
-            }
-        }
-        Ok(())
-    }
-
-    fn on_raw_eof(&mut self, core: &AeadChunkCore) -> IoRes<()> {
-        if !self.zero && (!core.raw_in.is_empty() || core.pend_len.is_some()) {
-            return Err(eof_err("VMess server stream truncated"));
-        }
-        self.eof = true;
-        Ok(())
-    }
-
-    fn encode_write(&mut self, buf: &[u8], wb: &mut BytesMut) -> IoRes<usize> {
-        self.flush_resp_hdr(wb);
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.zero {
-            let t = buf.len().min(WRITE_BATCH_SIZE);
-            wb.put_slice(&buf[..t]);
-            return Ok(t);
-        }
-        let ov = self.enc.is_some() as usize * AEAD_TAG_LEN;
-        let max_p = CHUNK_SIZE - ov - if self.global_pad { 64 } else { 0 };
-        let t = buf
-            .len()
-            .min(if self.dgram { max_p } else { WRITE_BATCH_SIZE });
-        let (nc, tc) = AeadChunkCore::balanced_chunk_size(t, max_p);
-        wb.reserve(t + nc * (2 + ov + 64));
-        for c in buf[..t].chunks(tc) {
-            self.seal_server_chunk(c, wb)?;
-        }
-        Ok(t)
-    }
-
-    fn on_before_flush(&mut self, wb: &mut BytesMut) -> IoRes<()> {
-        self.flush_resp_hdr(wb);
-        Ok(())
-    }
-
-    fn on_before_shutdown(&mut self, wb: &mut BytesMut) -> IoRes<()> {
-        self.flush_resp_hdr(wb);
-        if !self.es {
-            self.es = true;
-            if !self.zero {
-                self.seal_server_chunk(&[], wb)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 async fn handle_vmess_stream(
@@ -417,29 +183,9 @@ async fn handle_vmess_stream(
             let global_pad = use_mask && (opt & 0x08) != 0;
             let resp_opt = if zero { 0 } else { opt & 0x0d };
             let resp_hdr = build_vmess_resp_header(&skey, &siv, rv, resp_opt)?;
-            let mk_shake = |iv: &[u8; 16]| {
-                let mut sh = Shake128::default();
-                Update::update(&mut sh, iv);
-                sh.finalize_xof()
-            };
-            let st = VmessServerState {
-                enc: make_aead(sec, &skey)?,
-                dec: make_aead(sec, &rkey)?,
-                riv,
-                siv,
-                ec: 0,
-                dc: 0,
-                resp_hdr: Some(resp_hdr),
-                rx_mask: use_mask.then(|| mk_shake(&riv)),
-                tx_mask: use_mask.then(|| mk_shake(&siv)),
-                global_pad,
-                pend_pad: 0,
-                udp: VecDeque::new(),
-                dgram,
-                zero,
-                eof: false,
-                es: false,
-            };
+            let st = VmessState::new_server(
+                sec, &rkey, riv, skey, siv, resp_hdr, use_mask, global_pad, dgram, zero,
+            )?;
             Ok::<_, anyhow::Error>((user, cmd, target, st))
         },
         "VMess server handshake timeout",

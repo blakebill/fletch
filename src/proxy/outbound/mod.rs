@@ -197,13 +197,7 @@ pub fn build_outbound(
         ),
     }
 }
-#[inline]
-pub(crate) fn is_transient_udp_err(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        K::ConnectionReset | K::WouldBlock | K::Interrupted
-    ) || matches!(e.raw_os_error(), Some(10040 | 10054))
-}
+pub(crate) use crate::common::is_transient_udp_err;
 pub(crate) const AEAD_TAG_LEN: usize = 16;
 pub(crate) const WRITE_BATCH_SIZE: usize = 128 * 1024;
 #[inline]
@@ -664,8 +658,7 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 pub(crate) struct PriorityQuicBiStream {
-    send: SendStream,
-    recv: RecvStream,
+    inner: QuicBiStream,
     counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     transferred: u64,
     low_lat: bool,
@@ -687,8 +680,7 @@ impl PriorityQuicBiStream {
             active.fetch_add(1, AcqRel);
         }
         Self {
-            send,
-            recv,
+            inner: QuicBiStream { send, recv },
             counters,
             transferred: 0,
             low_lat,
@@ -698,7 +690,7 @@ impl PriorityQuicBiStream {
     pub(crate) fn with_immediate_bulk(mut self) -> Self {
         if !self.low_lat && !self.demoted {
             self.demoted = true;
-            let _ = self.send.set_priority(PRIORITY_BULK);
+            let _ = self.inner.send.set_priority(PRIORITY_BULK);
             if let Some((_, bulk)) = &self.counters {
                 bulk.fetch_add(1, AcqRel);
             }
@@ -713,7 +705,7 @@ impl PriorityQuicBiStream {
         self.transferred = self.transferred.saturating_add(n as u64);
         if self.transferred >= BULK_DEMOTE_BYTES {
             self.demoted = true;
-            let _ = self.send.set_priority(PRIORITY_BULK);
+            let _ = self.inner.send.set_priority(PRIORITY_BULK);
             if let Some((_, bulk)) = &self.counters {
                 bulk.fetch_add(1, AcqRel);
             }
@@ -722,7 +714,6 @@ impl PriorityQuicBiStream {
 }
 impl Drop for PriorityQuicBiStream {
     fn drop(&mut self) {
-        let _ = self.recv.stop(0u32.into());
         if let Some((active, bulk)) = &self.counters {
             active.fetch_sub(1, AcqRel);
             if self.demoted {
@@ -734,7 +725,7 @@ impl Drop for PriorityQuicBiStream {
 impl AsyncRead for PriorityQuicBiStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>, b: &mut ReadBuf<'_>) -> P<()> {
         let before = b.filled().len();
-        let res = Pin::new(&mut self.recv).poll_read(cx, b);
+        let res = Pin::new(&mut self.inner).poll_read(cx, b);
         if matches!(res, Ready(Ok(()))) {
             let n = b.filled().len().saturating_sub(before);
             self.account_bytes(n);
@@ -744,17 +735,17 @@ impl AsyncRead for PriorityQuicBiStream {
 }
 impl AsyncWrite for PriorityQuicBiStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>, b: &[u8]) -> P<usize> {
-        let res = Pin::new(&mut self.send).poll_write(cx, b).map_err(oth_err);
+        let res = Pin::new(&mut self.inner).poll_write(cx, b);
         if let Ready(Ok(n)) = res {
             self.account_bytes(n);
         }
         res
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
-        Pin::new(&mut self.send).poll_flush(cx)
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
-        Pin::new(&mut self.send).poll_shutdown(cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 pub(crate) struct QuicBbrFactory(pub(crate) Arc<BbrConfig>);
@@ -830,12 +821,22 @@ struct FragEntry {
 pub(crate) struct FragAssembler {
     map: HashMap<u16, FragEntry>,
     total: usize,
+    inserts: u32,
 }
 impl FragAssembler {
     fn drop_id(&mut self, k: u16) {
         if let Some(e) = self.map.remove(&k) {
             self.total = self.total.saturating_sub(e.bytes);
         }
+    }
+    fn sweep_expired(&mut self, now: Instant) {
+        self.map.retain(|_, e| {
+            let ok = now.saturating_duration_since(e.ts) <= secs(5);
+            if !ok {
+                self.total = self.total.saturating_sub(e.bytes);
+            }
+            ok
+        });
     }
     fn evict(&mut self, keep: Option<u16>) -> bool {
         let Some(k) = self
@@ -862,18 +863,25 @@ impl FragAssembler {
         if fid >= ft as usize || pl.len() > MAX_B {
             return None;
         }
-        let now = Instant::now();
-        self.map.retain(|_, e| {
-            let ok = now.saturating_duration_since(e.ts) <= secs(5);
-            if !ok {
-                self.total = self.total.saturating_sub(e.bytes);
+        self.inserts = self.inserts.wrapping_add(1);
+        let mut now_opt = None;
+        let get_now = |slot: &mut Option<Instant>| *slot.get_or_insert_with(Instant::now);
+        if !self.map.is_empty() && (self.map.len() > 16 || (self.inserts & 31) == 0) {
+            let now = get_now(&mut now_opt);
+            self.sweep_expired(now);
+        }
+        if let Some(e) = self.map.get(&pid) {
+            let stale =
+                e.ft != ft || get_now(&mut now_opt).saturating_duration_since(e.ts) > secs(5);
+            if stale {
+                self.drop_id(pid);
             }
-            ok
-        });
-        if self.map.get(&pid).is_some_and(|e| e.ft != ft) {
-            self.drop_id(pid);
         }
         if !self.map.contains_key(&pid) {
+            if self.map.len() >= 64 {
+                let now = get_now(&mut now_opt);
+                self.sweep_expired(now);
+            }
             while self.map.len() >= 64 && self.evict(None) {}
         }
         let prev = self
@@ -882,16 +890,20 @@ impl FragAssembler {
             .and_then(|e| e.frags.get(fid)?.as_ref().map(Vec::len))
             .unwrap_or(0);
         let add = pl.len().saturating_sub(prev);
-        while self.total.saturating_add(add) > MAX_B {
-            if !self.evict(Some(pid)) {
-                return None;
+        if self.total.saturating_add(add) > MAX_B {
+            let now = get_now(&mut now_opt);
+            self.sweep_expired(now);
+            while self.total.saturating_add(add) > MAX_B {
+                if !self.evict(Some(pid)) {
+                    return None;
+                }
             }
         }
         let e = self.map.entry(pid).or_insert_with(|| FragEntry {
             ft,
             frags: vec![None; ft as usize],
             addr: None,
-            ts: now,
+            ts: get_now(&mut now_opt),
             bytes: 0,
         });
         if addr.is_some() {
@@ -905,7 +917,11 @@ impl FragAssembler {
         }
         let e = self.map.remove(&pid)?;
         self.total = self.total.saturating_sub(e.bytes);
-        Some((e.frags.into_iter().flatten().flatten().collect(), e.addr))
+        let mut out = Vec::with_capacity(e.bytes);
+        for f in e.frags.into_iter().flatten() {
+            out.extend_from_slice(&f);
+        }
+        Some((out, e.addr))
     }
 }
 pub(crate) fn quic_chunks<'a>(data: &'a [u8], max_p: usize, label: &str) -> Result<Vec<&'a [u8]>> {
@@ -988,17 +1004,13 @@ impl<S> QuicEndpointPool<S> {
         }
     }
 }
-pub(crate) fn parse_salamander_pw(cfg: &ProxyConfig) -> Option<Vec<u8>> {
-    cfg.obfs
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("salamander"))
-        .then(|| {
-            cfg.obfs_password
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.as_bytes().to_vec())
-        })
+pub(crate) fn parse_salamander_pw_opt(obfs: Option<&str>, pw: Option<&str>) -> Option<Vec<u8>> {
+    obfs.is_some_and(|s| s.eq_ignore_ascii_case("salamander"))
+        .then(|| pw.filter(|s| !s.is_empty()).map(|s| s.as_bytes().to_vec()))
         .flatten()
+}
+pub(crate) fn parse_salamander_pw(cfg: &ProxyConfig) -> Option<Vec<u8>> {
+    parse_salamander_pw_opt(cfg.obfs.as_deref(), cfg.obfs_password.as_deref())
 }
 fn quic_transport(
     max_uni: u32,

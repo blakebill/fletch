@@ -1,6 +1,6 @@
 use {
     crate::{
-        common::{Metadata, Network, TargetAddr},
+        common::{is_transient_udp_err, FastBuildHasher, FastMap, Metadata, Network, TargetAddr},
         config::{normalize_tun_mtu, TunConfig},
         dns::serve_dns_stream,
         klog_warn,
@@ -19,11 +19,11 @@ use {
         wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address},
     },
     std::{
-        collections::{HashMap, VecDeque},
-        hash::{BuildHasherDefault, Hasher},
+        collections::VecDeque,
+        hash::{BuildHasher, Hasher},
         io::{
             self,
-            ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, TimedOut},
+            ErrorKind::{BrokenPipe, ConnectionAborted, TimedOut},
         },
         net::{
             IpAddr::{self, V4, V6},
@@ -59,11 +59,11 @@ const MAX_TCP_CONNS: usize = 2048;
 const UDP_MAX_BYTES: usize = 256 * 1024;
 const STREAM_CHUNK: usize = 64 * 1024;
 #[inline]
-fn ms(n: u64) -> Duration {
+pub(crate) fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 #[inline]
-fn secs(n: u64) -> Duration {
+pub(crate) fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 #[inline]
@@ -87,47 +87,6 @@ pub(crate) fn stack_mono_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
-#[derive(Default)]
-pub(crate) struct FastHasher(u64);
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, mut b: &[u8]) {
-        while b.len() >= 8 {
-            self.mix(u64::from_ne_bytes(b[..8].try_into().unwrap()));
-            b = &b[8..];
-        }
-        if b.len() >= 4 {
-            self.mix(u32::from_ne_bytes(b[..4].try_into().unwrap()) as u64);
-            b = &b[4..];
-        }
-        for &x in b {
-            self.mix(x as u64);
-        }
-    }
-    #[inline]
-    fn write_u16(&mut self, v: u16) {
-        self.mix(v as u64);
-    }
-    #[inline]
-    fn write_u32(&mut self, v: u32) {
-        self.mix(v as u64);
-    }
-    #[inline]
-    fn write_u64(&mut self, v: u64) {
-        self.mix(v);
-    }
-}
-pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 #[derive(Debug, Clone)]
 pub struct DnsHijackMatcher {
@@ -305,20 +264,46 @@ pub(crate) fn write_ip_header(
         _ => None,
     }
 }
+#[inline]
+pub(crate) fn parse_tcp_l4(payload: &[u8]) -> Option<(u16, u16, u8)> {
+    if payload.len() < 20 {
+        return None;
+    }
+    let (doff, sp, dp) = (
+        ((payload[12] >> 4) as usize) * 4,
+        be16(payload, 0),
+        be16(payload, 2),
+    );
+    (doff >= 20 && doff <= payload.len() && sp != 0 && dp != 0).then_some((sp, dp, payload[13]))
+}
+pub(crate) fn write_udp_ip_packet_into(
+    buf: &mut [u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+) -> Option<usize> {
+    let (ulen, hdr) = (8 + payload.len(), if src.is_ipv4() { 20 } else { 40 });
+    let total = hdr + ulen;
+    if src.is_ipv4() != dst.is_ipv4() || ulen > 65535 || buf.len() < total {
+        return None;
+    }
+    let off = write_ip_header(buf, src.ip(), dst.ip(), 17, ulen, true)?;
+    put16(buf, off, src.port());
+    put16(buf, off + 2, dst.port());
+    put16(buf, off + 4, ulen as u16);
+    put16(buf, off + 6, 0);
+    buf[off + 8..total].copy_from_slice(payload);
+    let uck = internet_checksum(pseudo_sum(src.ip(), dst.ip(), 17, ulen), &buf[off..total]);
+    put16(buf, off + 6, if uck == 0 { 0xffff } else { uck });
+    Some(total)
+}
 pub fn build_udp_ip_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
     let (ulen, hdr) = (8 + payload.len(), if src.is_ipv4() { 20 } else { 40 });
     if src.is_ipv4() != dst.is_ipv4() || ulen > 65535 {
         return None;
     }
-    let mut pkt = Vec::with_capacity(hdr + ulen);
-    pkt.resize(hdr + 8, 0);
-    let off = write_ip_header(&mut pkt, src.ip(), dst.ip(), 17, ulen, true)?;
-    put16(&mut pkt, off, src.port());
-    put16(&mut pkt, off + 2, dst.port());
-    put16(&mut pkt, off + 4, ulen as u16);
-    pkt.extend_from_slice(payload);
-    let uck = internet_checksum(pseudo_sum(src.ip(), dst.ip(), 17, ulen), &pkt[off..]);
-    put16(&mut pkt, off + 6, if uck == 0 { 0xffff } else { uck });
+    let mut pkt = vec![0u8; hdr + ulen];
+    write_udp_ip_packet_into(&mut pkt, src, dst, payload)?;
     Some(pkt)
 }
 pub fn build_icmp_port_unreachable_packet(orig: &[u8]) -> Option<Vec<u8>> {
@@ -471,6 +456,58 @@ impl TunTxSink {
             }
         }
     }
+    pub fn send_udp_inline(&self, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+        match self {
+            Self::Channel(_) => {
+                if let Some(r) = build_udp_ip_packet(src, dst, payload) {
+                    self.send_inline_or_spawn(r);
+                }
+            }
+            #[cfg(windows)]
+            _ => {
+                let need = (if src.is_ipv4() { 20 } else { 40 }) + 8 + payload.len();
+                if need <= 600 {
+                    let mut stack = [0u8; 600];
+                    if let Some(n) = write_udp_ip_packet_into(&mut stack, src, dst, payload) {
+                        self.with_wt(|s| {
+                            let _ = s.send_udp_packet(&stack[..n]);
+                        });
+                    }
+                } else if let Some(r) = build_udp_ip_packet(src, dst, payload) {
+                    self.with_wt(|s| {
+                        let _ = s.send_udp_packet(&r);
+                    });
+                }
+            }
+        }
+    }
+    pub async fn send_udp_one(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+        #[cfg_attr(not(windows), allow(unused_variables))] scratch: &mut Vec<u8>,
+    ) -> bool {
+        match self {
+            Self::Channel(tx) => match build_udp_ip_packet(src, dst, payload) {
+                Some(r) => tx.send(r).await.is_ok(),
+                None => true,
+            },
+            #[cfg(windows)]
+            _ => {
+                let need = (if src.is_ipv4() { 20 } else { 40 }) + 8 + payload.len();
+                if scratch.len() < need {
+                    scratch.resize(need, 0);
+                }
+                match write_udp_ip_packet_into(scratch, src, dst, payload) {
+                    Some(n) => self
+                        .with_wt(|s| s.send_udp_packet(&scratch[..n]).is_ok())
+                        .unwrap_or(false),
+                    None => true,
+                }
+            }
+        }
+    }
     pub async fn send_one(&self, pkt: Vec<u8>) -> bool {
         match self {
             Self::Channel(tx) => tx.send(pkt).await.is_ok(),
@@ -496,20 +533,18 @@ pub fn classify_tun_packet(pkt: &[u8], num_shards: usize) -> TunPacketRoute {
     }
     match p.proto {
         6 if p.payload.len() >= 4 => {
-            let mut h = FastHasher(0x9e37_79b9_7f4a_7c15);
+            let mut h = FastBuildHasher.build_hasher();
             match (p.src_ip, p.dst_ip) {
-                (V4(s), V4(d)) => h.mix(((u32::from(s) as u64) << 32) | u32::from(d) as u64),
+                (V4(s), V4(d)) => h.write_u64(((u32::from(s) as u64) << 32) | u32::from(d) as u64),
                 (V6(s), V6(d)) => {
-                    let (a, b) = (u128::from(s), u128::from(d));
-                    h.mix(a as u64);
-                    h.mix((a >> 64) as u64);
-                    h.mix(b as u64);
-                    h.mix((b >> 64) as u64);
+                    h.write_u128(u128::from(s));
+                    h.write_u128(u128::from(d));
                 }
                 _ => return TunPacketRoute::Drop,
             }
-            h.mix(u32::from_ne_bytes(p.payload[..4].try_into().unwrap()) as u64);
-            TunPacketRoute::Tcp(((h.0 ^ (h.0 >> 32)) as usize) % num_shards.max(1))
+            h.write_u32(u32::from_ne_bytes(p.payload[..4].try_into().unwrap()));
+            let v = h.finish();
+            TunPacketRoute::Tcp(((v ^ (v >> 32)) as usize) % num_shards.max(1))
         }
         17 => TunPacketRoute::Udp,
         _ => TunPacketRoute::Drop,
@@ -889,9 +924,7 @@ impl UdpContext {
         if self.hj.matches_udp(dst) {
             let mut out = [0u8; 512];
             if let Some(n) = self.tun.dns.try_handle_dns_wire_fast(payload, &mut out) {
-                if let Some(r) = build_udp_ip_packet(dst, src, &out[..n]) {
-                    self.sink.send_inline_or_spawn(r);
-                }
+                self.sink.send_udp_inline(dst, src, &out[..n]);
                 return;
             }
             let Ok(permit) = self.sem.clone().try_acquire_owned() else {
@@ -1000,7 +1033,8 @@ async fn run_udp_nat_session(
     state.queued_bytes.fetch_sub(first.0.len().max(256), AcqRel);
     touch(first.0.len() as u64, 0);
     drop(first);
-    let (cancel, mut rbuf) = (active.stats.cancel.clone(), vec![0u8; 65535]);
+    let (cancel, mut rbuf, mut tx_scratch) =
+        (active.stats.cancel.clone(), vec![0u8; 65535], Vec::new());
     let idle = sleep_until(TInstant::now() + secs(60));
     tokio::pin!(idle);
     loop {
@@ -1011,11 +1045,8 @@ async fn run_udp_nat_session(
             touch(pkt.0.len() as u64, 0); }
         res = sock.recv_from(&mut rbuf) => match res {
             Ok((n, _)) => { touch(0, n as u64);
-                if let Some(r) = build_udp_ip_packet(dst, src, &rbuf[..n]) {
-                    if !sink.send_one(r).await { break; } } }
-            Err(err) => if !err.downcast_ref::<io::Error>().is_some_and(|e| {
-                e.kind() == ConnectionReset || matches!(e.raw_os_error(), Some(10054 | 10040))
-            }) { break; } },
+                if !sink.send_udp_one(dst, src, &rbuf[..n], &mut tx_scratch).await { break; } }
+            Err(err) => if !err.downcast_ref::<io::Error>().is_some_and(is_transient_udp_err) { break; } },
         _ = &mut idle => {
             let elapsed = stack_mono_ms().saturating_sub(state.last_active_ms.load(Relaxed));
             if elapsed >= 60_000 { break; }
@@ -1062,21 +1093,25 @@ fn parse_tun_self_ips(cfg: &TunConfig) -> (Option<Ipv4Addr>, Option<Ipv4Addr>, O
     });
     (v4, bc, v6)
 }
+enum InboundItem {
+    One(Vec<u8>),
+    Many(Vec<Vec<u8>>),
+}
 enum InboundRx {
     Single(mpsc::Receiver<Vec<u8>>),
     Batched(mpsc::Receiver<Vec<Vec<u8>>>),
 }
 impl InboundRx {
-    async fn recv(&mut self) -> Option<Vec<Vec<u8>>> {
+    async fn recv(&mut self) -> Option<InboundItem> {
         match self {
-            Self::Single(r) => r.recv().await.map(|p| vec![p]),
-            Self::Batched(r) => r.recv().await,
+            Self::Single(r) => r.recv().await.map(InboundItem::One),
+            Self::Batched(r) => r.recv().await.map(InboundItem::Many),
         }
     }
-    fn try_recv(&mut self) -> Option<Vec<Vec<u8>>> {
+    fn try_recv(&mut self) -> Option<InboundItem> {
         match self {
-            Self::Single(r) => r.try_recv().ok().map(|p| vec![p]),
-            Self::Batched(r) => r.try_recv().ok(),
+            Self::Single(r) => r.try_recv().ok().map(InboundItem::One),
+            Self::Batched(r) => r.try_recv().ok().map(InboundItem::Many),
         }
     }
 }
@@ -1183,15 +1218,20 @@ impl SmolShard<'_> {
             self.iface = build_smoltcp_iface(&mut self.dev, now);
         }
     }
+    fn remove_bridge_at(&mut self, pos: usize) {
+        let br = self.brs.swap_remove(pos);
+        if let Some(w) = br.tx_waker.lock().take() {
+            w.wake();
+        }
+        self.keys.remove(&br.key);
+        self.socks.remove(br.h);
+    }
     fn remove_bridge(&mut self, h: SocketHandle) {
         if let Some(pos) = self.brs.iter().position(|b| b.h == h) {
-            let br = self.brs.swap_remove(pos);
-            if let Some(w) = br.tx_waker.lock().take() {
-                w.wake();
-            }
-            self.keys.remove(&br.key);
+            self.remove_bridge_at(pos);
+        } else {
+            self.socks.remove(h);
         }
-        self.socks.remove(h);
     }
     fn drain_tx(&mut self) {
         match &self.udp.sink {
@@ -1220,22 +1260,17 @@ impl SmolShard<'_> {
             self.udp.handle_parsed(&pkt, p);
             return Some(pkt);
         }
-        if p.proto != 6 || p.payload.len() < 20 {
+        if p.proto != 6 {
             return Some(pkt);
         }
-        let (doff, sp, dp) = (
-            ((p.payload[12] >> 4) as usize) * 4,
-            be16(p.payload, 0),
-            be16(p.payload, 2),
-        );
-        if doff < 20 || doff > p.payload.len() || sp == 0 || dp == 0 {
+        let Some((sp, dp, flags)) = parse_tcp_l4(p.payload) else {
             return Some(pkt);
-        }
+        };
         let (src, dst) = ((p.src_ip, sp).into(), (p.dst_ip, dp).into());
         if is_self_ip(p.dst_ip, self.udp.v4, self.udp.v6) && !self.udp.hj.matches_tcp(dst) {
             return Some(pkt);
         }
-        let (is_syn, key) = ((p.payload[13] & 0x17) == 0x02, (src, dst));
+        let (is_syn, key) = ((flags & 0x17) == 0x02, (src, dst));
         if is_syn {
             if let Some(&old) = self.keys.get(&key) {
                 if matches!(
@@ -1368,7 +1403,7 @@ impl SmolShard<'_> {
             512 * 1024
         };
         for _ in 0..max_passes {
-            let (now_i, mut prog) = (Instant::now(), false);
+            let (now_i, mut prog, mut maybe_reap) = (Instant::now(), false, false);
             let (now, dur) = (self.smol_at(now_i), |t: Instant| {
                 now_i.saturating_duration_since(t)
             });
@@ -1391,6 +1426,7 @@ impl SmolShard<'_> {
                     br.pend = Bytes::new();
                     br.to_app = None;
                     br.closed = true;
+                    maybe_reap = true;
                     if sock.state() != Closed {
                         sock.abort();
                         prog = true;
@@ -1401,6 +1437,7 @@ impl SmolShard<'_> {
                     br.to_app = None;
                     br.closed = true;
                     br.closing.get_or_insert(now_i);
+                    maybe_reap = true;
                 }
                 while sock.can_recv() {
                     let Some(ref tx) = br.to_app else { break };
@@ -1511,22 +1548,28 @@ impl SmolShard<'_> {
                     sock.abort();
                     prog = true;
                 }
+                if !matches!(st, Established | SynSent) || br.closed || br.closing.is_some() {
+                    maybe_reap = true;
+                }
             }
             let _ = self.iface.poll_egress(now, &mut self.dev, &mut self.socks);
             self.drain_tx();
-            let mut i = 0;
-            while i < self.brs.len() {
-                let (h, sock) = (self.brs[i].h, self.socks.get::<TcpSocket>(self.brs[i].h));
-                let st = sock.state();
-                let tw = st == TimeWait && self.brs[i].closing.is_some_and(|t| dur(t) > secs(2));
-                if st == Listen || tw || (st == Closed && sock.remote_endpoint().is_none()) {
-                    self.remove_bridge(h);
-                    prog = true;
-                } else {
-                    if st == Closed {
+            if maybe_reap {
+                let mut i = 0;
+                while i < self.brs.len() {
+                    let sock = self.socks.get::<TcpSocket>(self.brs[i].h);
+                    let st = sock.state();
+                    let tw =
+                        st == TimeWait && self.brs[i].closing.is_some_and(|t| dur(t) > secs(2));
+                    if st == Listen || tw || (st == Closed && sock.remote_endpoint().is_none()) {
+                        self.remove_bridge_at(i);
                         prog = true;
+                    } else {
+                        if st == Closed {
+                            prog = true;
+                        }
+                        i += 1;
                     }
-                    i += 1;
                 }
             }
             if self.dev.rx_q.is_empty() && !prog {
@@ -1600,10 +1643,17 @@ async fn run_stack_loop(
             tokio::select! { biased;
             _ = sd.cancelled() => break,
             batch = rx.recv() => { let Some(first) = batch else { break }; shard.refresh_mtu();
-                let mut n = 0usize; for p in first { shard.handle_inbound(p); n += 1; }
+                let mut n = 0usize;
+                match first {
+                    InboundItem::One(p) => { shard.handle_inbound(p); n += 1; }
+                    InboundItem::Many(v) => for p in v { shard.handle_inbound(p); n += 1; }
+                }
                 let max_d = if shard.udp.sink.is_udp_active() { 12 } else { 128 };
                 while n < max_d { let Some(b) = rx.try_recv() else { break };
-                    for p in b { shard.handle_inbound(p); n += 1; } } }
+                    match b {
+                        InboundItem::One(p) => { shard.handle_inbound(p); n += 1; }
+                        InboundItem::Many(v) => for p in v { shard.handle_inbound(p); n += 1; }
+                    } } }
             _ = notify.notified() => {}
             Some(_) = wrx.recv() => { while wrx.try_recv().is_ok() {} }
             _ = &mut poll_sleep => { dl = TInstant::now(); woke_idle = true; }

@@ -225,6 +225,20 @@ install_from_tarball() {
   if [ ! -f /etc/fletch/config.yaml ] && [ -f "${ext_dir}/config.example.yaml" ]; then
     install -m 0640 "${ext_dir}/config.example.yaml" /etc/fletch/config.yaml
   fi
+  if ! id -u fletch >/dev/null 2>&1; then
+    if command -v useradd >/dev/null 2>&1; then
+      useradd --system --no-create-home --home-dir /var/lib/fletch --shell /usr/sbin/nologin fletch || true
+    elif command -v adduser >/dev/null 2>&1; then
+      adduser --system --group --no-create-home --home /var/lib/fletch fletch || true
+    fi
+  fi
+  if id -u fletch >/dev/null 2>&1; then
+    chown -R fletch:fletch /var/lib/fletch
+    if [ -f /etc/fletch/config.yaml ]; then
+      chown root:fletch /etc/fletch/config.yaml
+      chmod 0640 /etc/fletch/config.yaml
+    fi
+  fi
   chmod 0750 /var/lib/fletch
   if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true

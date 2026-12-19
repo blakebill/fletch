@@ -334,36 +334,48 @@ pub(crate) fn vmess_nonce(c: u16, iv: &[u8; 16]) -> [u8; 12] {
     n
 }
 #[inline]
-fn seal_chunk(
-    aead: &Option<RingAead>,
-    c: u16,
-    iv: &[u8; 16],
-    plain: &[u8],
-    out: &mut BytesMut,
-) -> IoRes<()> {
-    let ov = aead.is_some() as usize * AEAD_TAG_LEN;
-    out.reserve(2 + plain.len() + ov);
-    out.put_u16((plain.len() + ov) as u16);
-    let off = out.len();
-    out.put_slice(plain);
-    if let Some(k) = aead {
-        k.seal_in_place_append(vmess_nonce(c, iv), &[], out, off)
-            .map_err(oth_err)?;
-    }
-    Ok(())
+pub(crate) fn fnv1a_32(data: &[u8]) -> u32 {
+    data.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    })
+}
+pub(crate) fn vmess_cmd_key_and_aes(uuid: &[u8; 16]) -> ([u8; 16], Aes128) {
+    let mut h = Md5::new();
+    Digest::update(&mut h, uuid);
+    Digest::update(&mut h, VMESS_MAGIC);
+    let cmd_key: [u8; 16] = h.finalize().into();
+    let auth_c =
+        Aes128::new_from_slice(&kdf_mid(&MIDS[0].0, &MIDS[0].1, &cmd_key)[..16]).expect("16B");
+    (cmd_key, auth_c)
+}
+#[inline]
+fn next_shake_u16(sh: &mut Shake128Reader) -> u16 {
+    let mut b = [0u8; 2];
+    sh.read(&mut b);
+    u16::from_be_bytes(b)
+}
+#[inline]
+fn make_shake(iv: &[u8; 16]) -> Shake128Reader {
+    let mut sh = Shake128::default();
+    Update::update(&mut sh, iv);
+    sh.finalize_xof()
 }
 pub struct VmessState {
     enc: Option<RingAead>,
     dec: Option<RingAead>,
-    riv: [u8; 16],
-    siv: [u8; 16],
+    tx_iv: [u8; 16],
+    rx_iv: [u8; 16],
     skey: [u8; 16],
     rv: u8,
     ec: u16,
     dc: u16,
     rdone: bool,
     rhl: Option<usize>,
-    mask: Option<Shake128Reader>,
+    resp_hdr: Option<Vec<u8>>,
+    rx_mask: Option<Shake128Reader>,
+    tx_mask: Option<Shake128Reader>,
+    global_pad: bool,
+    pend_pad: usize,
     udp: VecDeque<Vec<u8>>,
     dgram: bool,
     zero: bool,
@@ -371,6 +383,79 @@ pub struct VmessState {
     es: bool,
 }
 impl VmessState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_server(
+        sec: VmessSecurity,
+        rkey: &[u8; 16],
+        riv: [u8; 16],
+        skey: [u8; 16],
+        siv: [u8; 16],
+        resp_hdr: Vec<u8>,
+        use_mask: bool,
+        global_pad: bool,
+        dgram: bool,
+        zero: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            enc: make_aead(sec, &skey)?,
+            dec: make_aead(sec, rkey)?,
+            tx_iv: siv,
+            rx_iv: riv,
+            skey,
+            rv: 0,
+            ec: 0,
+            dc: 0,
+            rdone: true,
+            rhl: None,
+            resp_hdr: Some(resp_hdr),
+            rx_mask: use_mask.then(|| make_shake(&riv)),
+            tx_mask: use_mask.then(|| make_shake(&siv)),
+            global_pad,
+            pend_pad: 0,
+            udp: VecDeque::new(),
+            dgram,
+            zero,
+            eof: false,
+            es: false,
+        })
+    }
+    fn flush_resp_hdr(&mut self, wb: &mut BytesMut) {
+        if let Some(h) = self.resp_hdr.take() {
+            wb.extend_from_slice(&h);
+        }
+    }
+    #[inline]
+    fn seal_chunk(&mut self, plain: &[u8], out: &mut BytesMut) -> IoRes<()> {
+        let ov = self.enc.is_some() as usize * AEAD_TAG_LEN;
+        let pad_len = if self.global_pad {
+            self.tx_mask
+                .as_mut()
+                .map(|m| (next_shake_u16(m) % 64) as usize)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let wire_len = (plain.len() + ov + pad_len) as u16;
+        let enc_len = match &mut self.tx_mask {
+            Some(m) => wire_len ^ next_shake_u16(m),
+            None => wire_len,
+        };
+        out.reserve(2 + plain.len() + ov + pad_len);
+        out.put_u16(enc_len);
+        let off = out.len();
+        out.put_slice(plain);
+        if let Some(k) = &self.enc {
+            k.seal_in_place_append(vmess_nonce(self.ec, &self.tx_iv), &[], out, off)
+                .map_err(oth_err)?;
+        }
+        self.ec = self.ec.wrapping_add(1);
+        if pad_len > 0 {
+            let st = out.len();
+            out.resize(st + pad_len, 0);
+            rand_bytes(&mut out[st..]);
+        }
+        Ok(())
+    }
     fn open_hdr<'a>(
         rk: &[u8; 16],
         ri: &[u8; 16],
@@ -392,7 +477,7 @@ impl VmessState {
             if ri.len() < 18 {
                 return Ok(false);
             }
-            let p = Self::open_hdr(&self.skey, &self.siv, 5, 6, &mut ri[..18])?;
+            let p = Self::open_hdr(&self.skey, &self.rx_iv, 5, 6, &mut ri[..18])?;
             if p.len() < 2 {
                 return Err(inv_err("short VMess resp len"));
             }
@@ -403,7 +488,7 @@ impl VmessState {
         if ri.len() < need {
             return Ok(false);
         }
-        let p = Self::open_hdr(&self.skey, &self.siv, 7, 8, &mut ri[..need])?;
+        let p = Self::open_hdr(&self.skey, &self.rx_iv, 7, 8, &mut ri[..need])?;
         let (ok, opt) = (
             p.len() >= 4 && p[0] == self.rv,
             p.get(1).copied().unwrap_or(0),
@@ -413,9 +498,7 @@ impl VmessState {
             return Err(inv_err("VMess resp auth mismatch"));
         }
         if !self.zero && (opt & 0x04) != 0 {
-            let mut sh = Shake128::default();
-            Update::update(&mut sh, &self.siv);
-            self.mask = Some(sh.finalize_xof());
+            self.rx_mask = Some(make_shake(&self.rx_iv));
         }
         self.rdone = true;
         Ok(true)
@@ -457,20 +540,22 @@ impl AeadCodec for VmessState {
         let ov = self.dec.is_some() as usize * AEAD_TAG_LEN;
         while self.dgram || dst.remaining() > 0 {
             if let Some(clen) = core.pend_len {
+                let data_len = clen.saturating_sub(self.pend_pad);
                 let rem = dst.remaining();
-                if (!self.dgram && clen.saturating_sub(ov) > rem && dst.filled().len() > init)
+                if (!self.dgram && data_len.saturating_sub(ov) > rem && dst.filled().len() > init)
                     || ri.len() < clen
                 {
                     break;
                 }
                 let plain = match &self.dec {
-                    None => &ri[..clen],
+                    None => &ri[..data_len],
                     Some(k) => k
-                        .open_in_place(vmess_nonce(self.dc, &self.siv), &[], &mut ri[..clen])
+                        .open_in_place(vmess_nonce(self.dc, &self.rx_iv), &[], &mut ri[..data_len])
                         .map_err(inv_err)?,
                 };
                 self.dc = self.dc.wrapping_add(1);
                 core.pend_len = None;
+                self.pend_pad = 0;
                 let done = plain.is_empty() || self.dgram;
                 if plain.is_empty() {
                     self.eof = true;
@@ -489,19 +574,32 @@ impl AeadCodec for VmessState {
                 }
                 let mut raw = be16(ri);
                 ri.advance(2);
-                if let Some(ref mut m) = self.mask {
-                    let mut b = [0u8; 2];
-                    m.read(&mut b);
-                    raw ^= be16(&b);
+                let pad_len = if self.global_pad {
+                    self.rx_mask
+                        .as_mut()
+                        .map(|m| (next_shake_u16(m) % 64) as usize)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(ref mut m) = self.rx_mask {
+                    raw ^= next_shake_u16(m);
                 }
-                if raw == 0 {
+                let clen = raw as usize;
+                if clen == pad_len && ov == 0 {
+                    if pad_len > 0 {
+                        core.pend_len = Some(clen);
+                        self.pend_pad = pad_len;
+                        continue;
+                    }
                     self.eof = true;
                     break;
                 }
-                if (raw as usize) < ov {
-                    return Err(inv_err(format!("VMess short chunk: {raw}")));
+                if clen < ov + pad_len {
+                    return Err(inv_err(format!("VMess short chunk: {clen}")));
                 }
-                core.pend_len = Some(raw as usize);
+                core.pend_len = Some(clen);
+                self.pend_pad = pad_len;
             }
         }
         Ok(())
@@ -514,6 +612,7 @@ impl AeadCodec for VmessState {
         Ok(())
     }
     fn encode_write(&mut self, buf: &[u8], wb: &mut BytesMut) -> IoRes<usize> {
+        self.flush_resp_hdr(wb);
         if buf.is_empty() {
             return Ok(0);
         }
@@ -523,24 +622,28 @@ impl AeadCodec for VmessState {
             return Ok(t);
         }
         let ov = self.enc.is_some() as usize * AEAD_TAG_LEN;
-        let max_p = CHUNK_SIZE - ov;
+        let max_pad = if self.global_pad { 64 } else { 0 };
+        let max_p = CHUNK_SIZE - ov - max_pad;
         let t = buf
             .len()
             .min(if self.dgram { max_p } else { WRITE_BATCH_SIZE });
         let (nc, tc) = AeadChunkCore::balanced_chunk_size(t, max_p);
-        wb.reserve(t + nc * (2 + ov));
+        wb.reserve(t + nc * (2 + ov + max_pad));
         for c in buf[..t].chunks(tc) {
-            seal_chunk(&self.enc, self.ec, &self.riv, c, wb)?;
-            self.ec = self.ec.wrapping_add(1);
+            self.seal_chunk(c, wb)?;
         }
         Ok(t)
     }
+    fn on_before_flush(&mut self, wb: &mut BytesMut) -> IoRes<()> {
+        self.flush_resp_hdr(wb);
+        Ok(())
+    }
     fn on_before_shutdown(&mut self, wb: &mut BytesMut) -> IoRes<()> {
+        self.flush_resp_hdr(wb);
         if !self.es {
             self.es = true;
             if !self.zero {
-                seal_chunk(&self.enc, self.ec, &self.riv, &[], wb)?;
-                self.ec = self.ec.wrapping_add(1);
+                self.seal_chunk(&[], wb)?;
             }
         }
         Ok(())
@@ -606,9 +709,7 @@ impl VmessStream {
             rand_bytes(&mut pad[..pad_len]);
             hdr.put_slice(&pad[..pad_len]);
         }
-        hdr.put_u32(hdr.iter().fold(0x811c_9dc5u32, |h, &b| {
-            (h ^ b as u32).wrapping_mul(0x0100_0193)
-        }));
+        hdr.put_u32(fnv1a_32(&hdr));
         let mut p = [0u8; 16];
         p[..8].copy_from_slice(&(unix_secs() as i64).to_be_bytes());
         rand_bytes(&mut p[8..12]);
@@ -644,15 +745,19 @@ impl VmessStream {
             VmessState {
                 enc: make_aead(sec, &rkey)?,
                 dec: make_aead(sec, &skey)?,
-                riv,
-                siv,
+                tx_iv: riv,
+                rx_iv: siv,
                 skey,
                 rv,
                 ec: 0,
                 dc: 0,
                 rdone: false,
                 rhl: None,
-                mask: None,
+                resp_hdr: None,
+                rx_mask: None,
+                tx_mask: None,
+                global_pad: false,
+                pend_pad: 0,
                 udp: VecDeque::new(),
                 dgram,
                 zero,
@@ -687,17 +792,12 @@ impl VmessOutbound {
     ) -> Result<Arc<Self>> {
         let u = cfg.uuid.as_deref().unwrap_or("");
         let id = Uuid::parse_str(u.trim()).map_err(|e| anyhow!("invalid VMess UUID '{u}': {e}"))?;
-        let mut h = Md5::new();
-        Digest::update(&mut h, id.as_bytes());
-        Digest::update(&mut h, VMESS_MAGIC);
-        let cmd_key: [u8; 16] = h.finalize().into();
+        let (cmd_key, auth_c) = vmess_cmd_key_and_aes(id.as_bytes());
         let (tr, sec) = (
             StreamTransportOptions::from_proxy_with_concurrency(cfg, false, conc),
             VmessSecurity::parse(cfg.cipher.as_deref().unwrap_or("auto"))?,
         );
         tr.validate_network()?;
-        let auth_c =
-            Aes128::new_from_slice(&kdf_mid(&MIDS[0].0, &MIDS[0].1, &cmd_key)[..16]).expect("16B");
         Ok(Arc::new(Self {
             p: Arc::new(VmessDial {
                 core: OutboundCore::from_config(cfg, true),

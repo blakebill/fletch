@@ -21,11 +21,14 @@ use crate::proxy::{
 use crate::{
     config::{normalize_tun_mtu, ProxyGroupConfig, RawConfig},
     dns::{resolver::DnsDetourDialer, DnsResolver},
-    geodata::GeoDatabase,
+    geodata::{fgd::normalize_ip, GeoDatabase},
     log_store::{LogHub, LogLevel},
     rules::{RuleEngine, RuleSetLookup, RuleSummary},
     sniffer::Sniffer,
-    transport::tls::{connect_tls, TlsOptions},
+    transport::{
+        http_status,
+        tls::{connect_tls, TlsOptions},
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -34,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{
-            AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         Arc, Weak,
@@ -112,14 +115,23 @@ impl OutboundHandler for LazyNamedFallback {
         run_with_group_depth(&self.name, async { self.res().dial_udp(m).await }).await
     }
 }
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TunnelMode {
     #[default]
-    Rule,
-    Global,
-    Direct,
+    Rule = 0,
+    Global = 1,
+    Direct = 2,
 }
 impl TunnelMode {
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Global,
+            2 => Self::Direct,
+            _ => Self::Rule,
+        }
+    }
     pub fn parse(s: &str) -> Self {
         let t = s.trim();
         if t.eq_ignore_ascii_case("global") {
@@ -180,20 +192,41 @@ pub struct ActiveConnection {
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
-    start: String,
-    metadata: ConnectionMetadataJson,
+    start: SystemTime,
+    host: String,
+    dst_ip: Option<IpAddr>,
+    dst_port: u16,
+    network: Network,
+    inbound_type: String,
+    src_addr: Option<SocketAddr>,
+    process: Option<String>,
+    process_path: Option<String>,
 }
 impl ActiveConnection {
     pub fn to_json(&self) -> ConnectionItemJson {
+        let (source_ip, source_port) = self
+            .src_addr
+            .map(|s| (s.ip().to_string(), s.port().to_string()))
+            .unwrap_or_default();
         ConnectionItemJson {
             id: self.id.to_string(),
-            start: self.start.clone(),
+            start: chrono::DateTime::<chrono::Utc>::from(self.start).to_rfc3339(),
             upload: self.stats.upload.load(Relaxed),
             download: self.stats.download.load(Relaxed),
             rule: self.rule.clone(),
             rule_payload: self.rule_payload.clone(),
             chains: self.chains.clone(),
-            metadata: self.metadata.clone(),
+            metadata: ConnectionMetadataJson {
+                host: self.host.clone(),
+                destination_ip: self.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                destination_port: self.dst_port.to_string(),
+                network: self.network.as_str().into(),
+                inbound_type: self.inbound_type.clone(),
+                source_ip,
+                source_port,
+                process: self.process.clone().unwrap_or_default(),
+                process_path: self.process_path.clone().unwrap_or_default(),
+            },
         }
     }
 }
@@ -215,30 +248,22 @@ impl ConnectionManager {
         rp: String,
         chains: Vec<String>,
     ) -> Arc<ActiveConnection> {
-        let (id, (sip, sp)) = (
-            NEXT_CONN_ID.fetch_add(1, Relaxed),
-            m.src_addr
-                .map(|s| (s.ip().to_string(), s.port().to_string()))
-                .unwrap_or_default(),
-        );
+        let id = NEXT_CONN_ID.fetch_add(1, Relaxed);
         let conn = Arc::new(ActiveConnection {
             id,
             stats: Arc::new(ConnCounters::new()),
             rule,
             rule_payload: rp,
             chains,
-            start: chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339(),
-            metadata: ConnectionMetadataJson {
-                host: m.effective_host().into(),
-                destination_ip: m.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                destination_port: m.dst_port.to_string(),
-                network: m.network.as_str().into(),
-                inbound_type: m.inbound_type.clone(),
-                source_ip: sip,
-                source_port: sp,
-                process: m.process_name.clone().unwrap_or_default(),
-                process_path: m.process_path.clone().unwrap_or_default(),
-            },
+            start: SystemTime::now(),
+            host: m.effective_host().into(),
+            dst_ip: m.dst_ip,
+            dst_port: m.dst_port,
+            network: m.network,
+            inbound_type: m.inbound_type.clone(),
+            src_addr: m.src_addr,
+            process: m.process_name.clone(),
+            process_path: m.process_path.clone(),
         });
         self.conns.insert(id, conn.clone());
         conn
@@ -270,7 +295,7 @@ impl ConnectionManager {
 }
 pub struct Tunnel {
     pub config: RwLock<RawConfig>,
-    pub mode: RwLock<TunnelMode>,
+    mode: AtomicU8,
     pub geo: Arc<GeoDatabase>,
     pub dns: Arc<DnsResolver>,
     pub sniffer: ArcSwap<Sniffer>,
@@ -549,7 +574,7 @@ impl Tunnel {
             *self.tun_stack.write() = stack;
         }
         *self.config.write() = cfg;
-        *self.mode.write() = mode;
+        self.mode.store(mode as u8, Release);
         if apply_mtu {
             self.set_tun_mtu(mtu);
         }
@@ -563,7 +588,8 @@ impl Tunnel {
             Arc::new(GeoDatabase::open(workdir)),
         );
         cfg.tun.mtu = mtu;
-        let dns = DnsResolver::new(&cfg.dns, &cfg.hosts, geo.clone(), cfg.profile.store_fake_ip);
+        let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
+        let dns = DnsResolver::new(&cfg.dns, &cfg.hosts, geo.clone(), store_fake);
         let (sniffer, rules) = (
             ArcSwap::from_pointee(Sniffer::from_config(&cfg.sniffer)),
             ArcSwap::from_pointee(RuleEngine::compile(&cfg.rules, geo.clone())),
@@ -571,7 +597,7 @@ impl Tunnel {
         cfg.rules.clear();
         let tun = Arc::new(Self {
             config: RwLock::default(),
-            mode: RwLock::default(),
+            mode: AtomicU8::new(TunnelMode::Rule as u8),
             geo,
             dns,
             sniffer,
@@ -659,12 +685,13 @@ impl Tunnel {
     pub fn get_tun_mtu(&self) -> u32 {
         self.tun_mtu.load(Relaxed)
     }
+    #[inline]
     pub fn get_mode(&self) -> TunnelMode {
-        *self.mode.read()
+        TunnelMode::from_u8(self.mode.load(Acquire))
     }
     pub fn set_mode(&self, m: TunnelMode) {
         self.config.write().mode = m.as_str().into();
-        *self.mode.write() = m;
+        self.mode.store(m as u8, Release);
     }
     pub fn rules_summary(&self) -> Vec<RuleSummary> {
         self.rules.load().summaries()
@@ -726,8 +753,9 @@ impl Tunnel {
             }
         }
         *self.local_ports.write() = np;
+        let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
         self.dns
-            .reload_from_config(&cfg.dns, &cfg.hosts, cfg.profile.store_fake_ip);
+            .reload_from_config(&cfg.dns, &cfg.hosts, store_fake);
         self.sniffer.store(sn);
         self.rules.store(rl);
         LogHub::global().set_level(log);
@@ -749,11 +777,10 @@ impl Tunnel {
     }
     pub fn get_proxy(&self, name: &str) -> Option<Handler> {
         self.proxies.read().get(name).cloned().or_else(|| {
-            self.dynamic_providers.read().as_ref().and_then(|p| {
-                p.all_provider_proxies()
-                    .into_iter()
-                    .find(|h| h.name() == name)
-            })
+            self.dynamic_providers
+                .read()
+                .as_ref()
+                .and_then(|p| p.find_proxy(name))
         })
     }
     pub fn all_proxies_json(&self) -> HashMap<String, ProxyInfoJson> {
@@ -825,10 +852,7 @@ impl Tunnel {
         }
     }
     pub fn is_self_loop_ip(ports: &HashSet<u16>, ip: IpAddr, port: u16) -> bool {
-        let c = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-            v4 => v4,
-        };
+        let c = normalize_ip(ip);
         ports.contains(&port) && (c.is_loopback() || c.is_unspecified())
     }
     pub fn is_self_loop_target(&self, m: &Metadata) -> bool {
@@ -900,6 +924,18 @@ impl Tunnel {
         ob: &str,
         res: Result<&[String], &anyhow::Error>,
     ) {
+        let is_srv = !m.inbound_name.is_empty();
+        let is_dir = ob.eq_ignore_ascii_case("DIRECT");
+        let is_rej = ob.eq_ignore_ascii_case("REJECT") || ob.eq_ignore_ascii_case("REJECT-DROP");
+        let lvl = LogHub::global().level();
+        if is_srv {
+            if lvl < LogLevel::Debug && (res.is_ok() || is_dir || is_rej) || lvl < LogLevel::Warning
+            {
+                return;
+            }
+        } else if (res.is_ok() || is_rej) && lvl < LogLevel::Info || lvl < LogLevel::Warning {
+            return;
+        }
         let (src, ip) = (
             m.src_addr
                 .map(|s| s.to_string())
@@ -915,15 +951,43 @@ impl Tunnel {
             },
             m.dst_port
         );
+        if is_srv {
+            let tag = &m.inbound_name;
+            match res {
+                Err(_) if is_rej => {
+                    crate::klog_debug!("[{proto}] [{tag}] {src} --> {dst} blocked ({ob})");
+                }
+                Err(e) if is_dir => {
+                    crate::klog_debug!("[{proto}] [{tag}] dial {dst} failed: {e:#}");
+                }
+                Err(e) => {
+                    crate::klog_warn!("[{proto}] [{tag}] relay via {ob} failed: {e:#}");
+                }
+                Ok(_) if is_dir => {
+                    crate::klog_debug!("[{proto}] [{tag}] {src} --> {dst}");
+                }
+                Ok(c) => {
+                    let via = if c.is_empty() {
+                        ob.to_string()
+                    } else {
+                        c.iter()
+                            .rev()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" --> ")
+                    };
+                    crate::klog_debug!("[{proto}] [{tag}] {src} --> {dst} via {via}");
+                }
+            }
+            return;
+        }
         let rule = if rp.is_empty() {
             rt.to_string()
         } else {
             format!("{rt}({rp})")
         };
         match res {
-            Err(_)
-                if ob.eq_ignore_ascii_case("REJECT") || ob.eq_ignore_ascii_case("REJECT-DROP") =>
-            {
+            Err(_) if is_rej => {
                 crate::klog_info!("[{proto}] {src} --> {dst} match {rule} using {ob}")
             }
             Err(e) => crate::klog_warn!("[{proto}] dial {dst} match {rule} via {ob} failed: {e:#}"),
@@ -1150,12 +1214,9 @@ impl Tunnel {
                             bail!("HTTP probe status line exceeded 1024 bytes");
                         }
                     };
-                    let st = std::str::from_utf8(&resp[..end]).unwrap_or("").trim();
-                    let code: u16 = st
-                        .strip_prefix("HTTP/")
-                        .and_then(|_| st.split_whitespace().nth(1))
-                        .and_then(|x| x.parse().ok())
-                        .ok_or_else(|| anyhow!("malformed HTTP probe response: '{st}'"))?;
+                    let (code_opt, st) = http_status(&resp[..end]);
+                    let code =
+                        code_opt.ok_or_else(|| anyhow!("malformed HTTP probe response: '{st}'"))?;
                     if !(100..400).contains(&code) {
                         bail!("HTTP probe status {code}");
                     }

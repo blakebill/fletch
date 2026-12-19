@@ -16,7 +16,6 @@ use tokio::{
 };
 use {
     anyhow::{anyhow, bail, Result},
-    base64::{engine::general_purpose as b64, Engine},
     lru::LruCache,
     parking_lot::Mutex,
 };
@@ -86,15 +85,26 @@ fn fe_mul(a: &Fe5, b: &Fe5) -> Fe5 {
         t4 as u64 & M51,
     ]
 }
-fn fe_inv(z: &Fe5) -> Fe5 {
-    let mut c = *z;
-    for bit in (0..=253).rev() {
-        c = fe_mul(&c, &c);
-        if bit != 2 && bit != 4 {
-            c = fe_mul(&c, z);
-        }
+#[inline]
+fn fe_sqn(mut x: Fe5, n: u32) -> Fe5 {
+    for _ in 0..n {
+        x = fe_mul(&x, &x);
     }
-    c
+    x
+}
+fn fe_inv(z: &Fe5) -> Fe5 {
+    let t0 = fe_mul(z, z);
+    let t1 = fe_mul(&fe_sqn(t0, 2), z);
+    let t0 = fe_mul(&t0, &t1);
+    let t1 = fe_mul(&t1, &fe_mul(&t0, &t0));
+    let t1 = fe_mul(&fe_sqn(t1, 5), &t1);
+    let t2 = fe_mul(&fe_sqn(t1, 10), &t1);
+    let t2 = fe_mul(&fe_sqn(t2, 20), &t2);
+    let t1 = fe_mul(&fe_sqn(t2, 10), &t1);
+    let t2 = fe_mul(&fe_sqn(t1, 50), &t1);
+    let t2 = fe_mul(&fe_sqn(t2, 100), &t2);
+    let t1 = fe_mul(&fe_sqn(t2, 50), &t1);
+    fe_mul(&fe_sqn(t1, 5), &t0)
 }
 fn fe_unpack(b: &[u8; 32]) -> Fe5 {
     let (w0, w1, w2, w3) = (
@@ -231,16 +241,9 @@ pub fn parse_reality_key(raw: &str) -> Result<[u8; 32]> {
             }
         }
     }
-    for eng in [
-        &b64::URL_SAFE_NO_PAD,
-        &b64::URL_SAFE,
-        &b64::STANDARD_NO_PAD,
-        &b64::STANDARD,
-    ] {
-        if let Ok(b) = eng.decode(s) {
-            if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
-                return Ok(k);
-            }
+    if let Ok(b) = crate::common::decode_base64_flex(s) {
+        if let Ok(k) = <[u8; 32]>::try_from(b.as_slice()) {
+            return Ok(k);
         }
     }
     bail!("invalid REALITY key '{s}'")
@@ -850,9 +853,15 @@ impl TlsRecordEngine for RealityEngine {
         }
     }
     fn write_app(&mut self, buf: &[u8], out: &mut BytesMut) -> IoRes<usize> {
-        let n = buf.len().min(16384);
-        self.tx.seal(0x17, &buf[..n], out)?;
-        Ok(n)
+        let total = buf.len().min(65536);
+        out.reserve(total + ((total + 16383) / 16384) * 22);
+        let mut off = 0;
+        while off < total {
+            let chunk = (total - off).min(16384);
+            self.tx.seal(0x17, &buf[off..off + chunk], out)?;
+            off += chunk;
+        }
+        Ok(total)
     }
     fn close_notify(&mut self, out: &mut BytesMut) -> IoRes<()> {
         self.tx.seal(0x15, &[0x01, 0x00], out)
@@ -1173,66 +1182,67 @@ fn parse_client_hello_for_reality(ch: &[u8]) -> Option<ParsedRealityCh> {
     })
 }
 
-fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + body.len());
+fn der_wrap(out: &mut Vec<u8>, tag: u8, body: impl FnOnce(&mut Vec<u8>)) {
+    let hdr_pos = out.len();
     out.push(tag);
-    if body.len() < 0x80 {
-        out.push(body.len() as u8);
-    } else if body.len() <= 0xff {
-        out.push(0x81);
-        out.push(body.len() as u8);
+    out.push(0);
+    let start = out.len();
+    body(out);
+    let len = out.len() - start;
+    if len < 0x80 {
+        out[hdr_pos + 1] = len as u8;
+    } else if len <= 0xff {
+        out[hdr_pos + 1] = 0x81;
+        out.insert(start, len as u8);
     } else {
-        out.push(0x82);
-        out.push((body.len() >> 8) as u8);
-        out.push((body.len() & 0xff) as u8);
+        out[hdr_pos + 1] = 0x82;
+        out.splice(start..start, [(len >> 8) as u8, (len & 0xff) as u8]);
     }
-    out.extend_from_slice(body);
-    out
 }
 
 fn build_reality_ed25519_cert(cn_host: &str, ed_pub: &[u8; 32], sig64: &[u8; 64]) -> Vec<u8> {
-    let ver = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
-    let serial = der_tlv(0x02, &[0x01]);
-    let alg_ed = der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70]));
+    const VER_SERIAL_ALG: &[u8] = &[
+        0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70,
+    ];
+    const ALG_ED: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+    const VALIDITY: &[u8] = &[
+        0x30, 0x1e, 0x17, 0x0d, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+        b'0', b'Z', 0x17, 0x0d, b'3', b'5', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+        b'0', b'Z',
+    ];
     let host = if cn_host.is_empty() || cn_host.len() > 64 {
         "www.example.com"
     } else {
         cn_host
     };
-    let cn = der_tlv(
-        0x30,
-        &der_tlv(
-            0x31,
-            &der_tlv(
-                0x30,
-                &[
-                    der_tlv(0x06, &[0x55, 0x04, 0x03]),
-                    der_tlv(0x0c, host.as_bytes()),
-                ]
-                .concat(),
-            ),
-        ),
-    );
-    let validity = der_tlv(
-        0x30,
-        &[
-            der_tlv(0x17, b"240101000000Z"),
-            der_tlv(0x17, b"350101000000Z"),
-        ]
-        .concat(),
-    );
-    let mut pk_bits = Vec::with_capacity(33);
-    pk_bits.push(0x00);
-    pk_bits.extend_from_slice(ed_pub);
-    let spki = der_tlv(0x30, &[alg_ed.clone(), der_tlv(0x03, &pk_bits)].concat());
-    let tbs = der_tlv(
-        0x30,
-        &[ver, serial, alg_ed.clone(), cn.clone(), validity, cn, spki].concat(),
-    );
-    let mut sig_bits = Vec::with_capacity(65);
-    sig_bits.push(0x00);
-    sig_bits.extend_from_slice(sig64);
-    der_tlv(0x30, &[tbs, alg_ed, der_tlv(0x03, &sig_bits)].concat())
+    let push_cn = |out: &mut Vec<u8>| {
+        der_wrap(out, 0x30, |o| {
+            der_wrap(o, 0x31, |o| {
+                der_wrap(o, 0x30, |o| {
+                    o.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, host.len() as u8]);
+                    o.extend_from_slice(host.as_bytes());
+                });
+            });
+        });
+    };
+    let mut out = Vec::with_capacity(280 + host.len() * 2);
+    der_wrap(&mut out, 0x30, |o| {
+        der_wrap(o, 0x30, |o| {
+            o.extend_from_slice(VER_SERIAL_ALG);
+            push_cn(o);
+            o.extend_from_slice(VALIDITY);
+            push_cn(o);
+            der_wrap(o, 0x30, |o| {
+                o.extend_from_slice(ALG_ED);
+                o.extend_from_slice(&[0x03, 33, 0x00]);
+                o.extend_from_slice(ed_pub);
+            });
+        });
+        o.extend_from_slice(ALG_ED);
+        o.extend_from_slice(&[0x03, 65, 0x00]);
+        o.extend_from_slice(sig64);
+    });
+    out
 }
 
 async fn fallback_to_dest(

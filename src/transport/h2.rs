@@ -80,6 +80,7 @@ pub struct H2Stream {
     raw: BytesMut,
     out: BytesMut,
     tx: BytesMut,
+    tx_slab_cap: usize,
     grpc: bool,
     srv_grpc: bool,
     acct: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
@@ -105,6 +106,7 @@ impl H2Stream {
             raw: BytesMut::new(),
             out: BytesMut::with_capacity(8192),
             tx: BytesMut::new(),
+            tx_slab_cap: 16 * 1024,
             grpc: false,
             srv_grpc: false,
             acct: Some((bytes, active)),
@@ -131,6 +133,7 @@ impl H2Stream {
             raw: BytesMut::with_capacity(if grpc { 8192 } else { 0 }),
             out: BytesMut::with_capacity(8192),
             tx: BytesMut::new(),
+            tx_slab_cap: 16 * 1024,
             grpc,
             srv_grpc: grpc,
             acct: None,
@@ -160,6 +163,7 @@ impl H2Stream {
             raw: BytesMut::with_capacity(if grpc { 8192 } else { 0 }),
             out: BytesMut::with_capacity(8192),
             tx: BytesMut::new(),
+            tx_slab_cap: 16 * 1024,
             grpc,
             srv_grpc: false,
             acct: None,
@@ -359,7 +363,8 @@ impl AsyncWrite for H2Stream {
         if !t.grpc {
             let n = want.min(cap);
             if t.tx.capacity() < n {
-                t.tx.reserve(n.max(256 * 1024));
+                t.tx.reserve(t.tx_slab_cap.max(n));
+                t.tx_slab_cap = (t.tx_slab_cap * 4).min(256 * 1024);
             }
             t.tx.put_slice(&buf[..n]);
             let chunk = t.tx.split_to(n).freeze();

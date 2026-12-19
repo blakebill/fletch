@@ -81,13 +81,13 @@ pub trait RuleSetLookup: Send + Sync {
     }
 }
 thread_local! { static RULE_SET_DEPTH: Cell<u8> = const { Cell::new(0) }; }
-struct DepthGuard;
+pub(crate) struct DepthGuard;
 impl Drop for DepthGuard {
     fn drop(&mut self) {
         RULE_SET_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
-fn enter_depth() -> Option<DepthGuard> {
+pub(crate) fn enter_depth() -> Option<DepthGuard> {
     RULE_SET_DEPTH.with(|d| {
         (d.get() < 8).then(|| {
             d.set(d.get() + 1);
@@ -1229,20 +1229,23 @@ impl RuleEngine {
     }
     async fn resolve_into(
         &self,
-        host: &str,
         trig: usize,
         best: &mut usize,
         meta: &mut Metadata,
         dns: &crate::dns::DnsResolver,
     ) {
-        if host.is_empty() {
-            return;
-        }
-        let Ok(ips) = dns.resolve(host).await else {
-            return;
-        };
-        let Some(&ip) = ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip)) else {
-            return;
+        let ip = {
+            let host = meta.effective_host().trim().trim_end_matches('.');
+            if host.is_empty() {
+                return;
+            }
+            let Ok(ips) = dns.resolve(host).await else {
+                return;
+            };
+            let Some(&ip) = ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip)) else {
+                return;
+            };
+            ip
         };
         meta.dst_ip = Some(ip);
         let (hit, need_nr) = self.find_ip(ip, Some(trig));
@@ -1281,40 +1284,50 @@ impl RuleEngine {
             }
             meta.dst_ip = None;
         }
-        let (mut best, host_owned) = {
+        let mut best = {
             let hl = HostLower::from_raw(meta.effective_host());
             let b = self.find_pre(hl.as_str(), meta).unwrap_or(usize::MAX);
             if self.others.is_empty() && (meta.dst_ip.is_some() || self.first_idx_res >= b) {
                 return self.owned(b);
             }
-            (b, hl.as_str().to_owned())
+            b
         };
-        let (host, mut resolved) = (host_owned.as_str(), meta.dst_ip.is_some());
-        for &id in &self.others {
-            let idx = id as usize;
-            if !resolved && self.first_idx_res < idx.min(best) {
-                resolved = true;
-                self.resolve_into(host, self.first_idx_res, &mut best, meta, dns)
-                    .await;
+        let mut resolved = meta.dst_ip.is_some();
+        let mut oi = 0usize;
+        loop {
+            let mut need_res: Option<usize> = None;
+            {
+                let hl = HostLower::from_raw(meta.effective_host());
+                let host = hl.as_str();
+                while oi < self.others.len() {
+                    let idx = self.others[oi] as usize;
+                    if !resolved && self.first_idx_res < idx.min(best) {
+                        need_res = Some(self.first_idx_res);
+                        break;
+                    }
+                    if idx >= best {
+                        break;
+                    }
+                    match self.eval_i(idx, host, meta, &self.geo, rs, resolved) {
+                        Some(true) => return self.owned(idx),
+                        Some(false) => oi += 1,
+                        None => {
+                            need_res = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if need_res.is_none() && !resolved && self.first_idx_res < best {
+                    need_res = Some(self.first_idx_res);
+                    oi = self.others.len();
+                }
             }
-            if idx >= best {
+            if let Some(trig) = need_res {
+                resolved = true;
+                self.resolve_into(trig, &mut best, meta, dns).await;
+            } else {
                 break;
             }
-            let hit = match self.eval_i(idx, host, meta, &self.geo, rs, resolved) {
-                Some(v) => v,
-                None => {
-                    resolved = true;
-                    self.resolve_into(host, idx, &mut best, meta, dns).await;
-                    self.eval_i(idx, host, meta, &self.geo, rs, true) == Some(true)
-                }
-            };
-            if hit {
-                return self.owned(idx);
-            }
-        }
-        if !resolved && self.first_idx_res < best {
-            self.resolve_into(host, self.first_idx_res, &mut best, meta, dns)
-                .await;
         }
         self.owned(best)
     }

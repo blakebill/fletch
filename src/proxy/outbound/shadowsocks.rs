@@ -515,19 +515,46 @@ impl SsUdpRelay {
             replay: parking_lot::Mutex::new((0, 0, 0)),
         })
     }
+}
+pub(crate) fn encrypt_classic_ss_udp(
+    key: &SsAeadKey,
+    target: &TargetAddr,
+    payload: &[u8],
+) -> Result<BytesMut> {
+    let sl = key.kind.key_len();
+    let mut pkt = BytesMut::with_capacity(sl + 64 + payload.len() + AEAD_TAG_LEN);
+    pkt.resize(sl, 0);
+    rand_bytes(&mut pkt[..sl]);
+    let c = key.aead(&pkt[..sl])?;
+    target.write_socks5(&mut pkt)?;
+    pkt.extend_from_slice(payload);
+    c.seal_in_place_append([0; 12], &[], &mut pkt, sl)?;
+    Ok(pkt)
+}
+#[inline]
+pub(crate) fn check_udp_replay_window(state: &mut (u64, u64), pid: u64) -> bool {
+    if state.1 == 0 {
+        *state = (pid, 1);
+        return true;
+    }
+    if pid > state.0 {
+        let s = pid - state.0;
+        state.1 = if s >= 64 { 1 } else { (state.1 << s) | 1 };
+        state.0 = pid;
+        true
+    } else {
+        let d = state.0 - pid;
+        if d >= 64 || (state.1 & (1u64 << d)) != 0 {
+            return false;
+        }
+        state.1 |= 1u64 << d;
+        true
+    }
+}
+impl SsUdpRelay {
     fn encrypt(&self, target: &TargetAddr, payload: &[u8]) -> Result<BytesMut> {
         match &self.crypto {
-            SsUdpCrypto::Classic => {
-                let sl = self.key.kind.key_len();
-                let mut pkt = BytesMut::with_capacity(sl + 64 + payload.len() + AEAD_TAG_LEN);
-                pkt.resize(sl, 0);
-                rand_bytes(&mut pkt[..sl]);
-                let c = self.key.aead(&pkt[..sl])?;
-                target.write_socks5(&mut pkt)?;
-                pkt.extend_from_slice(payload);
-                c.seal_in_place_append([0; 12], &[], &mut pkt, sl)?;
-                Ok(pkt)
-            }
+            SsUdpCrypto::Classic => encrypt_classic_ss_udp(&self.key, target, payload),
             SsUdpCrypto::XChaCha { sid, cipher } => {
                 let mut pkt = BytesMut::with_capacity(104 + payload.len() + AEAD_TAG_LEN);
                 pkt.resize(24, 0);
@@ -641,18 +668,14 @@ impl SsUdpRelay {
         }
         let (addr, c) = TargetAddr::parse_socks5_slice(&body[aoff..])?;
         let mut rw = self.replay.lock();
-        if rw.0 != srv_sid || rw.2 == 0 {
+        if rw.0 != srv_sid {
             *rw = (srv_sid, pid, 1);
-        } else if pid > rw.1 {
-            let s = pid - rw.1;
-            rw.2 = if s >= 64 { 1 } else { (rw.2 << s) | 1 };
-            rw.1 = pid;
         } else {
-            let d = rw.1 - pid;
-            if d >= 64 || (rw.2 & (1u64 << d)) != 0 {
+            let mut st = (rw.1, rw.2);
+            if !check_udp_replay_window(&mut st, pid) {
                 bail!("SS2022 UDP replay");
             }
-            rw.2 |= 1u64 << d;
+            (rw.1, rw.2) = st;
         }
         Ok((copy_out(&body[aoff + c..], out), addr))
     }

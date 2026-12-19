@@ -50,13 +50,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=fletch
+Group=fletch
 ExecStartPre=/usr/bin/fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
 ExecStart=/usr/bin/fletch -c /etc/fletch/config.yaml -d /var/lib/fletch
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+# Add CAP_NET_ADMIN only if enabling Linux TUN mode on this host.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -72,6 +76,9 @@ cat > "${PKG_ROOT}/usr/lib/sysctl.d/99-fletch.conf" <<'EOF'
 # Allow Fletch QUIC (HALO / Hysteria2 / TUIC) listeners to allocate 4 MiB UDP socket buffers.
 net.core.rmem_max = 8388608
 net.core.wmem_max = 8388608
+# Enable Linux kernel TCP BBR for higher throughput on TCP/H2 server egress.
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
 EOF
 chmod 0644 "${PKG_ROOT}/usr/lib/sysctl.d/99-fletch.conf"
 
@@ -84,8 +91,12 @@ cat > "${PKG_ROOT}/etc/fletch/config.yaml" <<'EOF'
 #   fletch keygen ss2022-128
 # Validate after editing:
 #   sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
-# Apply changes:
+# Apply changes (zero-downtime SIGHUP reload, or restart):
+#   sudo systemctl reload fletch
 #   sudo systemctl restart fletch
+# Note: Public server listeners (listen: "*") enable post-DNS `block-private-egress: true`
+# by default to block SSRF / DNS rebinding. Set `block-private-egress: false` per listener
+# if internal VPC/LAN access is explicitly required.
 
 log-level: info
 ipv6: true
@@ -144,12 +155,13 @@ listeners: []
 #       alice: "replace-with-strong-password"
 
 rules:
-  # Block private/loopback egress from server listeners (SSRF protection)
+  # Block private/loopback/link-local egress from server listeners (SSRF protection).
+  # Unmatched server traffic egresses directly by default (no MATCH,DIRECT needed; rules is optional).
   - IP-CIDR,127.0.0.0/8,REJECT,no-resolve
   - IP-CIDR,10.0.0.0/8,REJECT,no-resolve
   - IP-CIDR,172.16.0.0/12,REJECT,no-resolve
   - IP-CIDR,192.168.0.0/16,REJECT,no-resolve
-  - MATCH,DIRECT
+  - IP-CIDR,169.254.0.0/16,REJECT,no-resolve
 EOF
 chmod 0640 "${PKG_ROOT}/etc/fletch/config.yaml"
 
@@ -181,6 +193,20 @@ cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
 set -e
 
 mkdir -p /var/lib/fletch /etc/fletch
+if ! id -u fletch >/dev/null 2>&1; then
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir /var/lib/fletch --shell /usr/sbin/nologin fletch || true
+  elif command -v adduser >/dev/null 2>&1; then
+    adduser --system --group --no-create-home --home /var/lib/fletch fletch || true
+  fi
+fi
+if id -u fletch >/dev/null 2>&1; then
+  chown -R fletch:fletch /var/lib/fletch
+  if [ -f /etc/fletch/config.yaml ]; then
+    chown root:fletch /etc/fletch/config.yaml
+    chmod 0640 /etc/fletch/config.yaml
+  fi
+fi
 chmod 0750 /var/lib/fletch
 
 if command -v sysctl >/dev/null 2>&1; then

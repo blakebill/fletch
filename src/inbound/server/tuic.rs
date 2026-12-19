@@ -5,13 +5,20 @@ use crate::{
     common::{Network, TargetAddr},
     config::ListenerConfig,
     klog_debug,
-    proxy::outbound::{base_quic_transport, hysteria2::QuicBiStream, quic_chunks, FragAssembler},
-    transport::{be16, timed},
+    proxy::outbound::{
+        apply_quic_congestion, base_quic_transport,
+        hysteria2::QuicBiStream,
+        tuic::{
+            parse_tuic_udp_packet, send_tuic_udp_packet, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE,
+            CMD_HEARTBEAT, CMD_PACKET, TUIC_V5,
+        },
+        FragAssembler,
+    },
+    transport::timed,
     tunnel::Tunnel,
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use quinn_proto::congestion::{CubicConfig, NewRenoConfig};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -21,13 +28,6 @@ use std::{
 };
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
-
-const TUIC_V5: u8 = 0x05;
-const CMD_AUTH: u8 = 0x00;
-const CMD_CONNECT: u8 = 0x01;
-const CMD_PACKET: u8 = 0x02;
-const CMD_DISSOCIATE: u8 = 0x03;
-const CMD_HEARTBEAT: u8 = 0x04;
 
 struct TuicAuth {
     users: HashMap<[u8; 16], (String, String)>,
@@ -164,43 +164,7 @@ async fn handle_tuic_connection(
                         };
                         let pid = next_pid;
                         next_pid = next_pid.wrapping_add(1);
-                        let mut ab = BytesMut::with_capacity(64);
-                        if src.write_tuic(&mut ab).is_err() {
-                            continue;
-                        }
-                        let max_c = if reply_native {
-                            dc.max_datagram_size()
-                                .unwrap_or(1200)
-                                .saturating_sub(10 + ab.len())
-                                .max(64)
-                        } else {
-                            data.len().min(u16::MAX as usize).max(1)
-                        };
-                        let Ok(chunks) = quic_chunks(&data, max_c, "TUIC v5") else {
-                            continue;
-                        };
-                        let ft = chunks.len() as u8;
-                        for (fid, ch) in chunks.into_iter().enumerate() {
-                            let mut pkt = BytesMut::with_capacity(10 + ab.len() + ch.len());
-                            pkt.put_slice(&[TUIC_V5, CMD_PACKET]);
-                            pkt.put_u16(assoc_id);
-                            pkt.put_u16(pid);
-                            pkt.put_u8(ft);
-                            pkt.put_u8(fid as u8);
-                            pkt.put_u16(ch.len() as u16);
-                            if fid == 0 {
-                                pkt.put_slice(&ab);
-                            } else {
-                                pkt.put_u8(0xff);
-                            }
-                            pkt.put_slice(ch);
-                            if reply_native {
-                                let _ = dc.send_datagram(pkt.freeze());
-                            } else if let Ok(mut u) = dc.open_uni().await {
-                                let _ = u.write_all(&pkt).await;
-                                let _ = u.finish();
-                            }
-                        }
+                        let _ = send_tuic_udp_packet(&dc, reply_native, assoc_id, pid, &src, &data).await;
                     }
                     ev = rx.recv() => match ev {
                         None => break,
@@ -208,23 +172,10 @@ async fn handle_tuic_connection(
                             sessions.remove(&id);
                         }
                         Some(TuicUdpEvent::Packet(pkt, is_nat)) => {
-                            if pkt.len() < 11 || pkt[0] != TUIC_V5 || pkt[1] != CMD_PACKET {
-                                continue;
-                            }
-                            let assoc_id = be16(&pkt[2..4]);
-                            let (pid, ft, fid, sz) = (
-                                be16(&pkt[4..]),
-                                pkt[6],
-                                pkt[7] as usize,
-                                be16(&pkt[8..]) as usize,
-                            );
-                            let Ok((maddr, c)) = TargetAddr::parse_tuic_slice(&pkt[10..]) else {
+                            let Some(p) = parse_tuic_udp_packet(&pkt) else {
                                 continue;
                             };
-                            let st = 10 + c;
-                            if st + sz > pkt.len() {
-                                continue;
-                            }
+                            let assoc_id = p.assoc_id;
                             if !sessions.contains_key(&assoc_id) && sessions.len() >= 256 {
                                 continue;
                             }
@@ -245,13 +196,12 @@ async fn handle_tuic_connection(
                             });
                             s.reply_native = is_nat;
                             s.last_active = Instant::now();
-                            let pl = &pkt[st..st + sz];
-                            if ft <= 1 {
-                                if let Some(addr) = maddr {
-                                    let _ = s.disp.send(addr, pl).await;
+                            if p.ft <= 1 {
+                                if let Some(addr) = p.addr {
+                                    let _ = s.disp.send(addr, p.payload).await;
                                 }
                             } else if let Some((full, Some(addr))) =
-                                s.reasm.insert(pid, fid, ft, maddr, pl)
+                                s.reasm.insert(p.pid, p.fid, p.ft, p.addr, p.payload)
                             {
                                 let _ = s.disp.send(addr, &full).await;
                             }
@@ -431,22 +381,7 @@ pub async fn start_tuic_listener(
 ) -> Result<()> {
     let auth = Arc::new(TuicAuth::from_listener(&cfg)?);
     let mut tr = base_quic_transport(512);
-    match cfg
-        .congestion_controller
-        .as_deref()
-        .unwrap_or("bbr")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "cubic" => {
-            tr.congestion_controller_factory(Arc::new(CubicConfig::default()));
-        }
-        "new_reno" | "newreno" => {
-            tr.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
-        }
-        _ => {}
-    }
+    apply_quic_congestion(&mut tr, cfg.congestion_controller.as_deref());
     let (cf, sd) = (cfg.clone(), cancel.clone());
     spawn_quic_server(bind, &cfg, workdir, tr, "TUIC", cancel, move |inc| {
         handle_tuic_connection(inc, auth.clone(), cf.clone(), tun.clone(), sd.clone())

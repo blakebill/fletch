@@ -9,7 +9,7 @@ use crate::geodata::fgd::{
 };
 use crate::geodata::GeoDatabase;
 use crate::provider::mrs::{parse_mrs_raw, MrsBehavior, ParsedMrsRaw};
-use crate::rules::{HostLower, RuleEngine, RuleSetLookup};
+use crate::rules::{enter_depth, HostLower, RuleEngine, RuleSetLookup};
 use anyhow::{anyhow, bail, Context, Result};
 use arc_swap::{ArcSwap, Guard};
 use ipnet::IpNet;
@@ -18,7 +18,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Jv};
 use std::{
-    cell::Cell,
     collections::HashMap,
     net::IpAddr,
     ops::Deref,
@@ -27,13 +26,6 @@ use std::{
 };
 const IP_NR: &str = "__provider_ip_nores__";
 const IP_R: &str = "__provider_ip_res__";
-thread_local! { static RULE_SET_DEPTH: Cell<usize> = const { Cell::new(0) }; }
-struct DepthGuard;
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        RULE_SET_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
 fn parse_cidr(s: &str) -> Option<IpNet> {
     s.parse()
         .ok()
@@ -764,15 +756,12 @@ impl RuleProviderRegistry {
     .map(|(n, e)| (n.clone(), e.to_json())).collect::<serde_json::Map<_, _>>() })
     }
     fn with_entry<R>(&self, name: &str, def: R, f: impl FnOnce(&CompiledRuleSetData) -> R) -> R {
-        let d = RULE_SET_DEPTH.with(Cell::get);
-        if d >= 8 {
+        let Some(_g) = enter_depth() else {
             return def;
-        }
+        };
         let Some(entry) = self.providers.get(name) else {
             return def;
         };
-        RULE_SET_DEPTH.with(|c| c.set(d + 1));
-        let _g = DepthGuard;
         f(&**entry.data.load())
     }
 }

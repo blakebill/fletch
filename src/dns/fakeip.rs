@@ -1,6 +1,6 @@
 use crate::{
-    common::{write_bytes_atomic, Metadata, Network, TargetAddr},
-    geodata::GeoDatabase,
+    common::{write_bytes_atomic, FastMap, Metadata, Network, TargetAddr},
+    geodata::{CachedGeoSiteBinding, GeoDatabase},
 };
 use std::sync::{
     atomic::{
@@ -10,14 +10,14 @@ use std::sync::{
     Arc,
 };
 use std::{
-    hash::{BuildHasherDefault, Hash, Hasher},
+    hash::Hash,
     net::{
         IpAddr::{self, V4, V6},
         Ipv4Addr, Ipv6Addr,
     },
 };
 use {
-    crate::rules::RuleSetLookup,
+    crate::rules::{HostLower, RuleSetLookup},
     arc_swap::ArcSwap,
     ipnet::{Ipv4Net, Ipv6Net},
     lru::LruCache,
@@ -25,7 +25,7 @@ use {
 use {
     parking_lot::RwLock,
     serde::{Deserialize, Serialize},
-    std::{collections::HashMap, path::PathBuf},
+    std::path::PathBuf,
 };
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeIpFilterMode {
@@ -41,14 +41,14 @@ struct PersistedFakeIp {
     #[serde(default)]
     v6_cursor: Option<Ipv6Addr>,
 }
-const H_SEED: u64 = 0x517C_C1B7_2722_0A95;
-const H_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const H_SEED: u64 = 0x517C_C1B7_2722_0A95;
+pub(crate) const H_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 const EX: u8 = 1;
 const PL: u8 = 2;
 const DT: u8 = 4;
 const ST: u8 = 8;
 #[inline(always)]
-fn rhash_step(h: u64, b: u8) -> u64 {
+pub(crate) fn rhash_step(h: u64, b: u8) -> u64 {
     (h ^ b as u64).wrapping_mul(H_MUL)
 }
 #[inline(always)]
@@ -66,34 +66,6 @@ fn bloom_bit(fh: u64) -> (usize, u64) {
 fn slot_is(a: &[u8], s: u64, k: &[u8]) -> bool {
     let (l, o) = (((s >> 4) & 0xFFFF) as usize, (s >> 20) as usize);
     l == k.len() && &a[o..o + l] == k
-}
-#[derive(Default)]
-struct FastHasher(u64);
-impl Hasher for FastHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline(always)]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = rhash_step(self.0, i);
-    }
-    #[inline(always)]
-    fn write(&mut self, b: &[u8]) {
-        let mut h = self.0 ^ H_SEED ^ b.len() as u64;
-        let w = |s: &[u8]| u64::from_ne_bytes(s.try_into().unwrap());
-        if b.len() >= 8 {
-            for k in b.chunks_exact(8) {
-                h = (h ^ w(k)).wrapping_mul(H_MUL);
-            }
-            h = (h ^ w(&b[b.len() - 8..])).wrapping_mul(H_MUL);
-        } else {
-            for &x in b {
-                h = rhash_step(h, x);
-            }
-        }
-        self.0 = h ^ (h >> 32);
-    }
 }
 trait IpOrd: Copy + Eq + Hash + Ord + Into<u128> {
     fn inc(self) -> Self;
@@ -116,8 +88,8 @@ struct BiLruPool<U: IpOrd> {
     hi: U,
     cap: usize,
     mru: Option<U>,
-    h2i: HashMap<String, U, BuildHasherDefault<FastHasher>>,
-    i2h: LruCache<U, String>,
+    h2i: FastMap<Arc<str>, U>,
+    i2h: LruCache<U, Arc<str>>,
 }
 impl<U: IpOrd> BiLruPool<U> {
     fn new(lo: U, hi: U) -> Self {
@@ -136,7 +108,7 @@ impl<U: IpOrd> BiLruPool<U> {
             i2h: LruCache::unbounded(),
         }
     }
-    fn bind(&mut self, h: String, ip: U) {
+    fn bind(&mut self, h: Arc<str>, ip: U) {
         self.mru = Some(ip);
         if let Some(ph) = self.i2h.put(ip, h.clone()).filter(|x| x != &h) {
             if self.h2i.get(&ph) == Some(&ip) {
@@ -149,12 +121,10 @@ impl<U: IpOrd> BiLruPool<U> {
     }
     fn load<A: Into<U>>(&mut self, es: Vec<(String, A)>, cu: Option<A>) {
         for (k, a) in es {
-            let (h, v) = (
-                k.trim().trim_end_matches('.').to_ascii_lowercase(),
-                a.into(),
-            );
+            let hl = HostLower::from_raw(&k);
+            let (h, v) = (hl.as_str(), a.into());
             if !h.is_empty() && (self.lo..=self.hi).contains(&v) {
-                self.bind(h, v);
+                self.bind(Arc::from(h), v);
                 self.c = self.c.max(if v >= self.hi { self.lo } else { v.inc() });
             }
         }
@@ -193,7 +163,7 @@ impl<U: IpOrd> BiLruPool<U> {
                 false,
             )
         };
-        self.bind(h.into(), ip);
+        self.bind(Arc::from(h), ip);
         (ip, ev)
     }
     fn clear(&mut self) {
@@ -207,7 +177,7 @@ impl<U: IpOrd> BiLruPool<U> {
             self.i2h
                 .iter()
                 .rev()
-                .map(|(&i, h)| (h.clone(), A::from(i)))
+                .map(|(&i, h)| (h.to_string(), A::from(i)))
                 .collect(),
             Some(A::from(self.c)),
         )
@@ -287,11 +257,11 @@ struct FilterIndex {
     table: FilterTable,
     globs: Vec<(usize, Box<[u8]>)>,
     glob_mask: [u64; 4],
-    geosites: Vec<String>,
+    geosites: Vec<(String, CachedGeoSiteBinding)>,
     rulesets: Vec<String>,
 }
 impl FilterIndex {
-    fn build(pats: Vec<String>) -> Self {
+    fn build(pats: Vec<String>, geo: &GeoDatabase) -> Self {
         let (mut idx, mut es) = (Self::default(), Vec::new());
         let csv = |v: &mut Vec<String>, s: &str| {
             v.extend(
@@ -312,7 +282,11 @@ impl FilterIndex {
             }
             let t = rt.trim_end_matches('.').to_ascii_lowercase();
             if let Some(s) = t.strip_prefix("geosite:") {
-                csv(&mut idx.geosites, s);
+                for g in s.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    let b = CachedGeoSiteBinding::new(g.contains('@'));
+                    geo.bind_geosite_into(g, &b);
+                    idx.geosites.push((g.into(), b));
+                }
                 continue;
             }
             let (k, r) = if let Some(r) = t.strip_prefix("+.") {
@@ -368,7 +342,9 @@ impl FilterIndex {
         {
             return true;
         }
-        self.geosites.iter().any(|g| geo.match_geosite(g, d))
+        self.geosites
+            .iter()
+            .any(|(g, b)| geo.match_geosite_bound(g, d, b))
             || (!self.rulesets.is_empty()
                 && rs.read().as_ref().is_some_and(|lk| {
                     let m = Metadata::from_target(
@@ -397,7 +373,7 @@ fn alloc<U: IpOrd>(p: &RwLock<BiLruPool<U>>, ep: &AtomicU64, h: &str) -> U {
     {
         let r = p.read();
         if let Some(&ip) = r.h2i.get(h) {
-            if r.mru == Some(ip) {
+            if r.mru == Some(ip) || (r.cap >= 1024 && r.i2h.len() * 2 < r.cap) {
                 return ip;
             }
         }
@@ -411,12 +387,12 @@ fn alloc<U: IpOrd>(p: &RwLock<BiLruPool<U>>, ep: &AtomicU64, h: &str) -> U {
 fn lookup_p<U: IpOrd>(p: &RwLock<BiLruPool<U>>, k: U) -> Option<String> {
     {
         let r = p.read();
-        if r.mru == Some(k) || !r.i2h.contains(&k) {
-            return r.i2h.peek(&k).cloned();
+        if r.mru == Some(k) || (r.cap >= 1024 && r.i2h.len() * 2 < r.cap) || !r.i2h.contains(&k) {
+            return r.i2h.peek(&k).map(|s| s.to_string());
         }
     }
     let mut g = p.write();
-    let v = g.i2h.get(&k).cloned();
+    let v = g.i2h.get(&k).map(|s| s.to_string());
     if v.is_some() {
         g.mru = Some(k);
     }
@@ -500,7 +476,7 @@ impl FakeIpPool {
         let v6: Option<Ipv6Net> = v6_c.and_then(|s| s.trim().parse().ok());
         let (wl, filters, prev) = (
             mode.eq_ignore_ascii_case("whitelist"),
-            FilterIndex::build(pats),
+            FilterIndex::build(pats, &self.geo),
             self.cfg.load_full(),
         );
         let next = (!on || !prev.on || prev.v4 != v4 || prev.v6 != v6).then(|| {
@@ -700,16 +676,13 @@ impl FakeIpPool {
 }
 #[inline]
 fn norm<R>(r: &str, f: impl FnOnce(&str) -> R) -> R {
-    let s = r.trim().trim_end_matches('.');
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        f(&s.to_ascii_lowercase())
-    } else {
-        f(s)
-    }
+    let hl = HostLower::from_raw(r);
+    f(hl.as_str())
 }
 pub fn wildcard_domain_match(pat: &str, dom: &str) -> bool {
     norm(pat, |p| norm(dom, |d| wc_bytes(p.as_bytes(), d.as_bytes())))
 }
+#[inline]
 fn wc_bytes(p: &[u8], d: &[u8]) -> bool {
     if p.is_empty() || d.is_empty() {
         return false;
@@ -719,7 +692,20 @@ fn wc_bytes(p: &[u8], d: &[u8]) -> bool {
         .map(|r| (false, r))
         .or_else(|| p.strip_prefix(b".").map(|r| (true, r)))
     {
-        return !r.is_empty() && ((!sub && labels_wc(false, r, d)) || labels_wc(true, r, d));
+        if r.is_empty() {
+            return false;
+        }
+        if !r.iter().any(|&c| c == b'*' || c == b'?') {
+            let (dl, rl) = (d.len(), r.len());
+            return if dl < rl {
+                false
+            } else if dl == rl {
+                !sub && d == r
+            } else {
+                d[dl - rl - 1] == b'.' && &d[dl - rl..] == r
+            };
+        }
+        return (!sub && labels_wc(false, r, d)) || labels_wc(true, r, d);
     }
     if p.iter().any(|&c| c == b'*' || c == b'?') {
         labels_wc(false, p, d)
@@ -727,9 +713,8 @@ fn wc_bytes(p: &[u8], d: &[u8]) -> bool {
         p == d
     }
 }
-fn labels_wc(pre: bool, p: &[u8], d: &[u8]) -> bool {
-    let dl: Vec<_> = d.split(|&c| c == b'.').collect();
-    let (n, mut dp) = (dl.len(), vec![false; dl.len() + 1]);
+fn labels_wc_slices(pre: bool, p: &[u8], dl: &[&[u8]], dp: &mut [bool]) -> bool {
+    let n = dl.len();
     dp[0] = true;
     for pl in pre
         .then_some(&b"**"[..])
@@ -738,7 +723,7 @@ fn labels_wc(pre: bool, p: &[u8], d: &[u8]) -> bool {
     {
         if pl == b"**" {
             let mut s = false;
-            for x in &mut dp {
+            for x in &mut dp[..=n] {
                 s |= std::mem::replace(x, s);
             }
         } else {
@@ -749,6 +734,27 @@ fn labels_wc(pre: bool, p: &[u8], d: &[u8]) -> bool {
         }
     }
     dp[n]
+}
+fn labels_wc(pre: bool, p: &[u8], d: &[u8]) -> bool {
+    let mut stack = [&[][..]; 128];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for seg in d.split(|&c| c == b'.') {
+        if n < stack.len() {
+            stack[n] = seg;
+            n += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        let mut dp = [false; 129];
+        return labels_wc_slices(pre, p, &stack[..n], &mut dp[..=n]);
+    }
+    let dl: Vec<_> = d.split(|&c| c == b'.').collect();
+    let mut dp = vec![false; dl.len() + 1];
+    labels_wc_slices(pre, p, &dl, &mut dp)
 }
 fn label_glob(p: &[u8], t: &[u8]) -> bool {
     let (mut pi, mut ti, mut sp, mut st) = (0, 0, None, 0);

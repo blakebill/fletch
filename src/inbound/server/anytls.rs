@@ -6,15 +6,15 @@ use crate::{
     common::{Network, TargetAddr},
     config::ListenerConfig,
     proxy::outbound::anytls::{
-        encode_frame, PaddingScheme, CMD_ALERT, CMD_FIN, CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH,
-        CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD, CMD_WASTE, DEFAULT_PAD, MAX_Q,
-        READ_SLAB_CAP, SMALL_CAP,
+        dispatch_psh_frame, encode_frame, pop_anytls_frame, send_fin_on_drop, spawn_anytls_writer,
+        AnyTlsChan, PaddingScheme, CMD_ALERT, CMD_FIN, CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH,
+        CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD, DEFAULT_PAD, READ_SLAB_CAP,
     },
-    transport::{arr, be16, copy_buf, io_err, put_or_spill, timed, tls::accept_tls},
+    transport::{copy_buf, io_err, put_or_spill, timed, tls::accept_tls},
     tunnel::Tunnel,
 };
 use anyhow::{anyhow, bail, Result};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use md5::Md5;
 use sha2::{Digest, Sha256};
@@ -34,7 +34,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::mpsc,
 };
@@ -72,15 +72,10 @@ impl AnyTlsAuth {
     }
 }
 
-struct ServerStreamChan {
-    tx: mpsc::UnboundedSender<Bytes>,
-    queued: Arc<AtomicUsize>,
-}
-
 struct AnyTlsServerSession {
     write_tx: mpsc::Sender<Bytes>,
     ctrl_tx: mpsc::UnboundedSender<Bytes>,
-    streams: DashMap<u32, ServerStreamChan>,
+    streams: DashMap<u32, AnyTlsChan<Bytes>>,
     is_v2: AtomicBool,
     cancel: CancellationToken,
 }
@@ -100,14 +95,7 @@ impl Drop for AnyTlsServerStream {
     fn drop(&mut self) {
         self.sess.streams.remove(&self.sid);
         if !self.fin {
-            let f = encode_frame(CMD_FIN, self.sid, &[]);
-            if self
-                .wtx
-                .get_ref()
-                .is_none_or(|tx| tx.try_send(f.clone()).is_err())
-            {
-                let _ = self.sess.ctrl_tx.send(f);
-            }
+            send_fin_on_drop(self.sid, &self.wtx, &self.sess.ctrl_tx);
         }
     }
 }
@@ -322,7 +310,7 @@ async fn handle_anytls_conn(
     )
     .await?;
 
-    let ((mut reader, mut writer), (write_tx, mut write_rx), (ctrl_tx, mut ctrl_rx)) = (
+    let ((mut reader, writer), (write_tx, write_rx), (ctrl_tx, ctrl_rx)) = (
         tokio::io::split(tls),
         mpsc::channel::<Bytes>(512),
         mpsc::unbounded_channel::<Bytes>(),
@@ -338,81 +326,28 @@ async fn handle_anytls_conn(
 
     let pad_scheme = Arc::new(PaddingScheme::parse(&auth.padding_spec));
     let (sw, ps) = (sess.clone(), pad_scheme);
-    let writer_task = tokio::spawn(async move {
-        let (mut wbuf, mut pidx) = (BytesMut::new(), 1u32);
-        loop {
-            let (frame, ctrl) = tokio::select! {
-                biased;
-                _ = sw.cancel.cancelled() => break,
-                c = ctrl_rx.recv() => match c { Some(f) => (f, true), None => break },
-                d = write_rx.recv() => match d { Some(f) => (f, false), None => break },
-            };
-            let pad_t = (!ctrl)
-                .then(|| {
-                    let t = ps.target_len(pidx);
-                    if pidx < ps.stop {
-                        pidx = pidx.saturating_add(1);
-                    }
-                    t
-                })
-                .flatten();
-            wbuf.clear();
-            wbuf.extend_from_slice(&frame);
-            while wbuf.len() < 64 * 1024 {
-                if let Ok(m) = ctrl_rx.try_recv() {
-                    wbuf.extend_from_slice(&m);
-                } else if let Ok(m) = write_rx.try_recv() {
-                    wbuf.extend_from_slice(&m);
-                } else {
-                    break;
-                }
-            }
-            if let Some(tlen) = pad_t.filter(|&t| wbuf.len() < t) {
-                let rem = tlen.saturating_sub(wbuf.len() + 7).min(65535);
-                wbuf.reserve(7 + rem);
-                wbuf.put_slice(&[CMD_WASTE, 0, 0, 0, 0]);
-                wbuf.put_u16(rem as u16);
-                wbuf.put_bytes(0, rem);
-            }
-            if writer.write_all(&wbuf).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
-        }
-        sw.cancel.cancel();
-        sw.streams.clear();
-        let _ = writer.shutdown().await;
-    });
+    let writer_task = spawn_anytls_writer(
+        writer,
+        sw.cancel.clone(),
+        write_rx,
+        ctrl_rx,
+        move |pidx| (ps.target_len(pidx), pidx < ps.stop),
+        move || {
+            sw.cancel.cancel();
+            sw.streams.clear();
+        },
+    );
 
     let mut slab = BytesMut::with_capacity(READ_SLAB_CAP);
     'read: loop {
-        while slab.len() >= 7 {
-            let (cmd, sid, len) = (
-                slab[0],
-                u32::from_be_bytes(arr(&slab[1..])),
-                be16(&slab[5..]) as usize,
-            );
-            if slab.len() < 7 + len {
-                break;
-            }
-            slab.advance(7);
-            // Invariant: detach frames < SMALL_CAP via copy so slow/idle streams never pin full 128 KiB slabs.
-            let payload = if len == 0 {
-                Bytes::new()
-            } else if len < SMALL_CAP {
-                let b = Bytes::copy_from_slice(&slab[..len]);
-                slab.advance(len);
-                b
-            } else {
-                slab.split_to(len).freeze()
-            };
-
+        while let Some((cmd, sid, payload)) = pop_anytls_frame(&mut slab) {
             match cmd {
                 CMD_SYN => {
                     let (rx_tx, rx) = mpsc::unbounded_channel();
                     let queued = Arc::new(AtomicUsize::new(0));
                     sess.streams.insert(
                         sid,
-                        ServerStreamChan {
+                        AnyTlsChan {
                             tx: rx_tx,
                             queued: queued.clone(),
                         },
@@ -441,21 +376,7 @@ async fn handle_anytls_conn(
                     });
                 }
                 CMD_PSH => {
-                    let entry = sess
-                        .streams
-                        .get(&sid)
-                        .map(|r| (r.tx.clone(), r.queued.clone()));
-                    if let Some((tx, qb)) = entry {
-                        let pl = payload.len();
-                        if qb.fetch_add(pl, AcqRel) + pl > MAX_Q {
-                            qb.fetch_sub(pl, AcqRel);
-                            sess.streams.remove(&sid);
-                            let _ = sess.ctrl_tx.send(encode_frame(CMD_FIN, sid, &[]));
-                        } else if tx.send(payload).is_err() {
-                            qb.fetch_sub(pl, AcqRel);
-                            sess.streams.remove(&sid);
-                        }
-                    }
+                    dispatch_psh_frame(&sess.streams, &sess.ctrl_tx, sid, payload, |b| b);
                 }
                 CMD_FIN => {
                     sess.streams.remove(&sid);
