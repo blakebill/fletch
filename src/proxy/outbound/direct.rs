@@ -262,3 +262,37 @@ impl OutboundHandler for RejectOutbound {
         Err(anyhow::Error::new(UdpRejectedActive))
     }
 }
+pub struct MissingOutbound {
+    core: OutboundCore,
+    reason: String,
+}
+impl MissingOutbound {
+    pub fn new(name: &str, reason: String) -> Arc<Self> {
+        Arc::new(Self {
+            core: OutboundCore::local(name, false),
+            reason,
+        })
+    }
+    pub fn not_found(name: &str) -> Arc<Self> {
+        Self::new(name, format!("outbound proxy '{name}' not found"))
+    }
+    pub fn empty_group(group: &str) -> Arc<Self> {
+        Self::new(
+            group,
+            format!("proxy group '{group}' has no available proxies"),
+        )
+    }
+}
+#[async_trait]
+impl OutboundHandler for MissingOutbound {
+    impl_outbound_core!(core, "Missing");
+    async fn dial_tcp(&self, _: &Metadata) -> Result<DialedTcp> {
+        bail!("{}", self.reason)
+    }
+    async fn dial_tcp_over(&self, _: BoxS, _: &Metadata) -> Result<DialedTcp> {
+        bail!("{}", self.reason)
+    }
+    async fn dial_udp(&self, _: &Metadata) -> Result<DialedUdp> {
+        bail!("{}", self.reason)
+    }
+}

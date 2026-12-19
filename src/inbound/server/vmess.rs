@@ -192,6 +192,7 @@ async fn handle_vmess_stream(
     )
     .await?;
 
+    let max_udp = st.max_udp_payload();
     let vstream = AeadStream::new_stream(stream, st);
     if cmd == 1 {
         let meta = make_server_meta(Network::Tcp, "Vmess", &cfg, peer, Some(user), target);
@@ -202,7 +203,7 @@ async fn handle_vmess_stream(
         }
         run_server_udp_stream(
             Box::new(vstream),
-            ServerUdpStreamMode::VmessRaw(target),
+            ServerUdpStreamMode::VmessRaw(target, max_udp),
             "Vmess",
             peer,
             Some(user),

@@ -169,6 +169,40 @@ impl CompiledRule {
         ) == Some(true)
     }
 }
+fn matcher_depends_on_host(m: &RuleMatcher) -> bool {
+    use RuleMatcher::*;
+    match m {
+        Domain(_)
+        | DomainSuffix(_)
+        | DomainKeyword(_)
+        | DomainWildcard(_)
+        | DomainRegex(_)
+        | GeoSite { .. }
+        | RuleSet(_) => true,
+        And(xs) | Or(xs) => xs.iter().any(matcher_depends_on_host),
+        Not(x) | NoResolve(x) => matcher_depends_on_host(x),
+        _ => false,
+    }
+}
+fn matcher_depends_on_sniff(m: &RuleMatcher, meta: &Metadata, in_fake: bool, nr: bool) -> bool {
+    use RuleMatcher::*;
+    match m {
+        Domain(_)
+        | DomainSuffix(_)
+        | DomainKeyword(_)
+        | DomainWildcard(_)
+        | DomainRegex(_)
+        | GeoSite { .. }
+        | RuleSet(_) => true,
+        IpCidr(_) | IpAsn(_) | GeoIp { .. } => !nr && (in_fake || meta.dst_ip.is_none()),
+        NoResolve(x) => matcher_depends_on_sniff(x, meta, in_fake, true),
+        And(xs) | Or(xs) => xs
+            .iter()
+            .any(|c| matcher_depends_on_sniff(c, meta, in_fake, nr)),
+        Not(x) => matcher_depends_on_sniff(x, meta, in_fake, nr),
+        _ => false,
+    }
+}
 fn matcher_needs_ip(m: &RuleMatcher, rs: Rs<'_>) -> bool {
     use RuleMatcher::*;
     match m {
@@ -916,6 +950,7 @@ pub struct RuleEngine {
     ports: [PortIndex; 2],
     asn: [HashMap<u32, u32>; 2],
     first_match_all_idx: usize,
+    first_host_dep: usize,
     first_idx_res: usize,
     max_nr_ip: usize,
     others: Vec<u32>,
@@ -930,7 +965,8 @@ impl RuleEngine {
             Default::default();
         let (mut pm, mut asn): ([HashMap<u16, u32>; 2], [HashMap<u32, u32>; 2]) =
             Default::default();
-        let (mut ma, mut min_ar, mut max_anr) = (usize::MAX, usize::MAX, 0usize);
+        let (mut ma, mut first_host_dep, mut min_ar, mut max_anr) =
+            (usize::MAX, usize::MAX, usize::MAX, 0usize);
         for line in raw_rules {
             let rule = match parse_rule_line(line) {
                 Ok(r) => {
@@ -946,6 +982,9 @@ impl RuleEngine {
                 }
             };
             let (idx, nr) = (rules.len() as u32, usize::from(rule.no_resolve));
+            if first_host_dep == usize::MAX && matcher_depends_on_host(&rule.matcher) {
+                first_host_dep = idx as usize;
+            }
             let ok = match &rule.matcher {
                 Domain(_) => {
                     s_ids[0].push(idx);
@@ -1009,6 +1048,7 @@ impl RuleEngine {
             ports: pm.map(PortIndex::from_map),
             asn,
             first_match_all_idx: ma,
+            first_host_dep,
             first_idx_res,
             max_nr_ip,
             others,
@@ -1257,6 +1297,156 @@ impl RuleEngine {
                 *best = (*best).min(nr);
             }
         }
+    }
+    pub fn try_match_host_independent(
+        &self,
+        meta: &Metadata,
+        in_fake: bool,
+        rs: Option<&dyn RuleSetLookup>,
+    ) -> Option<(&str, &str, &str)> {
+        let barrier = if in_fake || meta.dst_ip.is_none() {
+            self.first_host_dep.min(self.first_idx_res)
+        } else {
+            self.first_host_dep
+        };
+        let mut best = (self.first_match_all_idx < barrier)
+            .then_some(self.first_match_all_idx)
+            .unwrap_or(usize::MAX);
+        if let Some(i) = self.ports[0].get(meta.dst_port) {
+            best = best.min(i);
+        }
+        if let Some(sa) = meta.src_addr {
+            if let Some(i) = self.ports[1].get(sa.port()) {
+                best = best.min(i);
+            }
+        }
+        if !self.strs[2].is_empty() {
+            if let Some(ref p) = meta.process_name {
+                if let Some(i) = self.strs[2].get(&self.rules, HostLower::from_exact(p).as_str()) {
+                    best = best.min(i);
+                }
+            }
+        }
+        if !in_fake {
+            if let Some(ip) = meta.dst_ip {
+                if let Some(i) = self.find_ip(ip, None).0 {
+                    best = best.min(i);
+                }
+            }
+        }
+        let allow_ip = !in_fake && meta.dst_ip.is_some();
+        for &id in &self.others {
+            let i = id as usize;
+            if i >= best || i >= barrier {
+                break;
+            }
+            let r = &self.rules[i];
+            if matcher_depends_on_sniff(&r.matcher, meta, in_fake, r.no_resolve) {
+                return None;
+            }
+            match self.eval_i(i, "", meta, &self.geo, rs, allow_ip) {
+                Some(true) => return Some(self.tup(i)),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        if best < barrier && best < self.rules.len() {
+            Some(self.tup(best))
+        } else if barrier == usize::MAX {
+            Some(("DIRECT", "MATCH", ""))
+        } else {
+            None
+        }
+    }
+    pub fn try_match_rule_fast(
+        &self,
+        meta: &mut Metadata,
+        dns: &crate::dns::DnsResolver,
+        rs: Option<&dyn RuleSetLookup>,
+    ) -> Option<(String, String, String)> {
+        if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
+            if let Ok(ip) = meta
+                .dst_host
+                .trim()
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+            {
+                meta.dst_ip = Some(ip);
+                meta.dst_host.clear();
+            }
+        }
+        if let Some(ip) = meta.dst_ip.filter(|&ip| dns.fakeip.is_fake_ip(ip)) {
+            meta.is_fake_ip = true;
+            if meta.dst_host.is_empty() {
+                if let Some(h) = dns.fakeip.lookup(ip) {
+                    meta.dst_host = h;
+                }
+            }
+            meta.dst_ip = None;
+        }
+        let mut best = {
+            let hl = HostLower::from_raw(meta.effective_host());
+            let b = self.find_pre(hl.as_str(), meta).unwrap_or(usize::MAX);
+            if self.others.is_empty() && (meta.dst_ip.is_some() || self.first_idx_res >= b) {
+                return Some(self.owned(b));
+            }
+            b
+        };
+        let mut resolved = meta.dst_ip.is_some();
+        let mut oi = 0usize;
+        loop {
+            let mut need_res: Option<usize> = None;
+            {
+                let hl = HostLower::from_raw(meta.effective_host());
+                let host = hl.as_str();
+                while oi < self.others.len() {
+                    let idx = self.others[oi] as usize;
+                    if !resolved && self.first_idx_res < idx.min(best) {
+                        need_res = Some(self.first_idx_res);
+                        break;
+                    }
+                    if idx >= best {
+                        break;
+                    }
+                    match self.eval_i(idx, host, meta, &self.geo, rs, resolved) {
+                        Some(true) => return Some(self.owned(idx)),
+                        Some(false) => oi += 1,
+                        None => {
+                            need_res = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if need_res.is_none() && !resolved && self.first_idx_res < best {
+                    need_res = Some(self.first_idx_res);
+                    oi = self.others.len();
+                }
+            }
+            if let Some(trig) = need_res {
+                let host = meta.effective_host().trim().trim_end_matches('.');
+                if host.is_empty() {
+                    resolved = true;
+                    continue;
+                }
+                let ips = dns.try_resolve_cached(host)?;
+                resolved = true;
+                if let Some(&ip) = ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip)) {
+                    meta.dst_ip = Some(ip);
+                    let (hit, need_nr) = self.find_ip(ip, Some(trig));
+                    if let Some(i) = hit {
+                        best = best.min(i);
+                    }
+                    if need_nr {
+                        if let Some(nr) = self.find_nr_after(ip, trig, best) {
+                            best = best.min(nr);
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Some(self.owned(best))
     }
     pub async fn match_rule(
         &self,

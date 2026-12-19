@@ -1,6 +1,6 @@
 use super::{
     bind_server_tcp, bind_server_udp, make_server_meta, spawn_tcp_accept_loop, ServerUdpDispatcher,
-    HS_TIMEOUT,
+    HS_TIMEOUT, SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{
@@ -28,12 +28,8 @@ use chacha20poly1305::{
 use lru::LruCache;
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
-    io::Result as IoRes,
-    net::SocketAddr,
-    num::NonZeroUsize,
-    sync::Arc,
-    time::{Duration, Instant},
+    collections::HashMap, io::Result as IoRes, net::SocketAddr, num::NonZeroUsize, sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, ReadBuf},
@@ -376,7 +372,6 @@ struct SsUdpSession {
     crypto: SsUdpSessCrypto,
     srv_sid: u64,
     srv_pid: u64,
-    last_active: Instant,
     replay: (u64, u64),
 }
 
@@ -610,8 +605,7 @@ pub async fn start_shadowsocks_listener(
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = sweep.tick() => {
-                        let now = Instant::now();
-                        sessions.retain(|_, s| now.saturating_duration_since(s.last_active) < Duration::from_secs(60));
+                        sessions.retain(|_, s| s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS);
                     }
                     Some(((peer, csid), data, src)) = resp_rx.recv() => {
                         if let Some(s) = sessions.get_mut(&(peer, csid)) {
@@ -630,7 +624,6 @@ pub async fn start_shadowsocks_listener(
                             continue;
                         };
                         let skey = (peer, csid);
-                        let now = Instant::now();
                         let entry = match sessions.entry(skey) {
                             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                             std::collections::hash_map::Entry::Vacant(v) => {
@@ -673,7 +666,6 @@ pub async fn start_shadowsocks_listener(
                                     crypto,
                                     srv_sid,
                                     srv_pid: 0,
-                                    last_active: now,
                                     replay: (0, 0),
                                 })
                             }
@@ -681,7 +673,7 @@ pub async fn start_shadowsocks_listener(
                         if auth.kind.is_2022() && !check_udp_replay_window(&mut entry.replay, pid) {
                             continue;
                         }
-                        entry.last_active = now;
+                        entry.disp.touch();
                         let _ = entry.disp.send(target, &payload).await;
                     }
                 }

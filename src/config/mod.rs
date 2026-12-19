@@ -50,6 +50,14 @@ impl StringOrVec {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExplicitFlag(pub bool);
+impl PartialEq for ExplicitFlag {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 cfg_struct!(RawConfig {
     (port, socks_port, mixed_port): u16,
     #[serde(deserialize_with = "de_bool_lenient")] (allow_lan, ipv6, geo_auto_update): bool,
@@ -88,6 +96,7 @@ cfg_struct!(TunConfig {
     #[serde(deserialize_with = "de_bool_lenient")] enable: bool,
     #[serde(deserialize_with = "de_bool_lenient")] (auto_route, strict_route, auto_detect_interface): bool = true,
     device: String = "Dart TUN".into(), stack: String = "gvisor".into(), mtu: u32 = DEFAULT_TUN_MTU,
+    #[serde(skip)] mtu_explicit: ExplicitFlag,
     inet4_address: Vec<String> = vec!["198.18.0.1/30".into()], inet6_address: Vec<String>,
     dns_hijack: Vec<String> = vec!["any:53".into(), "tcp://any:53".into()] });
 cfg_struct!(WsOpts { (path, early_data_header_name): String, headers: HashMap<String, String>, max_early_data: usize });
@@ -556,7 +565,13 @@ pub fn parse_and_validate_yaml(yaml: &str) -> Result<RawConfig> {
     }
     val.apply_merge().context("invalid YAML merge key (<<)")?;
     strip_nulls(&mut val);
+    let mtu_explicit = val
+        .as_mapping()
+        .and_then(|m| m.get(Value::String("tun".into())))
+        .and_then(Value::as_mapping)
+        .is_some_and(|t| t.contains_key(Value::String("mtu".into())));
     let mut cfg: RawConfig = serde_yaml::from_value(val).context("invalid YAML configuration")?;
+    cfg.tun.mtu_explicit = ExplicitFlag(mtu_explicit);
     cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
     normalize_listeners(&mut cfg.listeners);
     validate_config(&cfg)?;

@@ -14,7 +14,7 @@ use crate::proxy::{
     },
     outbound::{
         build_outbound,
-        direct::{DirectOutbound, RejectOutbound},
+        direct::{DirectOutbound, MissingOutbound, RejectOutbound},
     },
     DialedTcp, DialedUdp, OutboundHandler, PacketRelay, ProxyInfoJson,
 };
@@ -71,20 +71,116 @@ pub trait InboundRebinder: Send + Sync {
     async fn sync_runtime_services(&self, _cfg: &RawConfig) -> Result<()> {
         Ok(())
     }
+    fn manages_tun(&self) -> bool {
+        false
+    }
+    fn sync_tun_mtu(&self, _mtu: u32) {}
+}
+fn canonical_builtin_proxy(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("DIRECT") {
+        Some("DIRECT")
+    } else if name.eq_ignore_ascii_case("REJECT") {
+        Some("REJECT")
+    } else if name.eq_ignore_ascii_case("REJECT-DROP") {
+        Some("REJECT-DROP")
+    } else if name.eq_ignore_ascii_case("PASS") {
+        Some("PASS")
+    } else if name.eq_ignore_ascii_case("COMPATIBLE") {
+        Some("COMPATIBLE")
+    } else if name.eq_ignore_ascii_case("GLOBAL") {
+        Some("GLOBAL")
+    } else {
+        None
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHandshake {
+    HttpConnect,
+    HttpPlain,
+    Socks4,
+    Socks5,
+}
+fn s5_rep(code: u8) -> [u8; 10] {
+    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+async fn write_proxy_ack(s: &mut BoxedStream, hs: ProxyHandshake) -> Result<()> {
+    match hs {
+        ProxyHandshake::HttpConnect => {
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            s.flush().await?;
+        }
+        ProxyHandshake::Socks4 => {
+            s.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
+            s.flush().await?;
+        }
+        ProxyHandshake::Socks5 => {
+            s.write_all(&s5_rep(0)).await?;
+            s.flush().await?;
+        }
+        ProxyHandshake::HttpPlain => {}
+    }
+    Ok(())
+}
+async fn write_proxy_err(s: &mut BoxedStream, hs: ProxyHandshake, ob_name: &str) {
+    if ob_name.eq_ignore_ascii_case("REJECT-DROP") {
+        return;
+    }
+    let is_rej = ob_name.eq_ignore_ascii_case("REJECT");
+    let bytes: &[u8] = match hs {
+        ProxyHandshake::HttpConnect | ProxyHandshake::HttpPlain => {
+            if is_rej {
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            }
+        }
+        ProxyHandshake::Socks4 => &[0, 0x5b, 0, 0, 0, 0, 0, 0],
+        ProxyHandshake::Socks5 => {
+            let rep = s5_rep(if is_rej { 0x02 } else { 0x05 });
+            let _ = s.write_all(&rep).await;
+            let _ = s.flush().await;
+            return;
+        }
+    };
+    let _ = s.write_all(bytes).await;
+    let _ = s.flush().await;
+}
+fn find_line_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(2)
+        .position(|w| w == b"\r\n")
+        .or_else(|| buf.iter().position(|&b| b == b'\n'))
+}
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 pub struct SharedRuleSets(pub Arc<dyn RuleSetLookup>);
 struct LazyNamedFallback {
     name: String,
     reg: Arc<RwLock<RegMap>>,
-    def: Handler,
+    dyn_p: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
 }
 impl LazyNamedFallback {
     fn res(&self) -> Handler {
-        self.reg
-            .read()
-            .get(&self.name)
-            .cloned()
-            .unwrap_or_else(|| self.def.clone())
+        let from_reg = {
+            let reg = self.reg.read();
+            reg.get(&self.name)
+                .or_else(|| canonical_builtin_proxy(&self.name).and_then(|c| reg.get(c)))
+                .cloned()
+        };
+        from_reg
+            .or_else(|| {
+                self.dyn_p
+                    .read()
+                    .as_ref()
+                    .and_then(|p| p.find_proxy(&self.name))
+            })
+            .unwrap_or_else(|| MissingOutbound::not_found(&self.name))
     }
 }
 #[async_trait]
@@ -323,7 +419,7 @@ pub struct Tunnel {
 fn strip_brackets(s: &str) -> &str {
     s.trim().trim_start_matches('[').trim_end_matches(']')
 }
-fn normalize_stack_name(raw: &str) -> String {
+pub(crate) fn normalize_stack_name(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
         "gvisor".into()
@@ -469,15 +565,19 @@ impl Tunnel {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(
-                    || dir.clone(),
+                    || MissingOutbound::empty_group(&g.name) as Handler,
                     |n| {
-                        staged.get(n).cloned().unwrap_or_else(|| {
-                            Arc::new(LazyNamedFallback {
-                                name: n.into(),
-                                reg: pm.clone(),
-                                def: dir.clone(),
+                        staged
+                            .get(n)
+                            .or_else(|| canonical_builtin_proxy(n).and_then(|c| staged.get(c)))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                Arc::new(LazyNamedFallback {
+                                    name: n.into(),
+                                    reg: pm.clone(),
+                                    dyn_p: dp.clone(),
+                                })
                             })
-                        })
                     },
                 );
             let (du, hid, icon) = (
@@ -663,6 +763,30 @@ impl Tunnel {
         self.config.write().tun.stack = s.clone();
         *self.tun_stack.write() = s;
     }
+    pub fn effective_tun_enabled(&self) -> bool {
+        let active = self.tun_active.load(Acquire);
+        let managed = self
+            .rebinder
+            .read()
+            .as_ref()
+            .is_some_and(|r| r.manages_tun());
+        if managed {
+            active
+        } else {
+            active || self.config.read().tun.enable
+        }
+    }
+    pub async fn apply_runtime_services_sync(&self) -> Result<()> {
+        let rb = self.rebinder.read().clone();
+        let cfg = self.config.read().clone();
+        if let Some(rb) = rb {
+            rb.sync_runtime_services(&cfg).await?;
+        }
+        if !self.tun_active.load(Acquire) {
+            *self.tun_stack.write() = normalize_stack_name(&cfg.tun.stack);
+        }
+        Ok(())
+    }
     pub fn register_tun_interface(&self, luid: u64, v6: bool) {
         *self.tun_iface.write() = Some((luid, v6));
     }
@@ -706,6 +830,10 @@ impl Tunnel {
             self.config.write().tun.mtu = mtu;
             self.tun_mtu.swap(mtu, AcqRel)
         };
+        let rb = self.rebinder.read().clone();
+        if let Some(rb) = rb {
+            rb.sync_tun_mtu(mtu);
+        }
         if let Some((luid, v6)) = *self.tun_iface.read() {
             crate::inbound::tun::win_route::update_interface_mtu(luid, mtu, v6);
         }
@@ -733,7 +861,11 @@ impl Tunnel {
         rb.rebind(lan, addr, v6, ps).await
     }
     pub async fn reload_config(&self, mut cfg: RawConfig) -> Result<()> {
-        cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
+        if !cfg.tun.mtu_explicit.0 && cfg.tun.mtu == crate::config::DEFAULT_TUN_MTU {
+            cfg.tun.mtu = self.get_tun_mtu();
+        } else {
+            cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
+        }
         let (sn, rl) = (
             Arc::new(Sniffer::from_config(&cfg.sniffer)),
             Arc::new(RuleEngine::compile(&cfg.rules, self.geo.clone())),
@@ -776,7 +908,13 @@ impl Tunnel {
         }
     }
     pub fn get_proxy(&self, name: &str) -> Option<Handler> {
-        self.proxies.read().get(name).cloned().or_else(|| {
+        let from_reg = {
+            let reg = self.proxies.read();
+            reg.get(name)
+                .or_else(|| canonical_builtin_proxy(name).and_then(|c| reg.get(c)))
+                .cloned()
+        };
+        from_reg.or_else(|| {
             self.dynamic_providers
                 .read()
                 .as_ref()
@@ -800,6 +938,35 @@ impl Tunnel {
         }
         map
     }
+    pub fn try_resolve_route_fast(&self, meta: &mut Metadata) -> Option<(Handler, String, String)> {
+        if let Some(sp) = meta
+            .special_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((
+                self.get_proxy(sp)
+                    .unwrap_or_else(|| MissingOutbound::not_found(sp)),
+                "LISTENER".into(),
+                meta.inbound_name.clone(),
+            ));
+        }
+        let (target, rt, rp) = match self.get_mode() {
+            TunnelMode::Direct => ("DIRECT".into(), "DIRECT".into(), String::new()),
+            TunnelMode::Global => ("GLOBAL".into(), "GLOBAL".into(), String::new()),
+            TunnelMode::Rule => {
+                let (rp, rules) = (self.rule_providers.load_full(), self.rules.load_full());
+                rules.try_match_rule_fast(meta, &self.dns, rp.as_ref().map(|s| s.0.as_ref()))?
+            }
+        };
+        Some((
+            self.get_proxy(&target)
+                .unwrap_or_else(|| MissingOutbound::not_found(&target)),
+            rt,
+            rp,
+        ))
+    }
     pub async fn resolve_route(&self, meta: &mut Metadata) -> (Handler, String, String) {
         if let Some(sp) = meta
             .special_proxy
@@ -809,8 +976,7 @@ impl Tunnel {
         {
             return (
                 self.get_proxy(sp)
-                    .or_else(|| self.get_proxy("DIRECT"))
-                    .expect("DIRECT present"),
+                    .unwrap_or_else(|| MissingOutbound::not_found(sp)),
                 "LISTENER".into(),
                 meta.inbound_name.clone(),
             );
@@ -827,8 +993,7 @@ impl Tunnel {
         };
         (
             self.get_proxy(&target)
-                .or_else(|| self.get_proxy("DIRECT"))
-                .expect("DIRECT present"),
+                .unwrap_or_else(|| MissingOutbound::not_found(&target)),
             rt,
             rp,
         )
@@ -916,7 +1081,7 @@ impl Tunnel {
             )
         }
     }
-    fn log_dial(
+    pub(crate) fn log_dial(
         proto: &str,
         m: &Metadata,
         rt: &str,
@@ -1022,6 +1187,182 @@ impl Tunnel {
         };
         self.handle_tcp_stream_with_abort(c, m, Some(&af)).await
     }
+    fn sniff_can_change_outcome(&self, meta: &Metadata, sn: &Sniffer, in_fake: bool) -> bool {
+        let is_terminal = |target: &str| {
+            target.eq_ignore_ascii_case("REJECT")
+                || target.eq_ignore_ascii_case("REJECT-DROP")
+                || self
+                    .get_proxy(target)
+                    .is_none_or(|h| h.proto_type() == "Missing")
+        };
+        if let Some(sp) = meta
+            .special_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if is_terminal(sp) {
+                return false;
+            }
+            return sn.override_destination || (in_fake && meta.dst_host.is_empty());
+        }
+        match self.get_mode() {
+            TunnelMode::Direct | TunnelMode::Global => {
+                sn.override_destination || (in_fake && meta.dst_host.is_empty())
+            }
+            TunnelMode::Rule => {
+                let (rp, rules) = (self.rule_providers.load_full(), self.rules.load_full());
+                match rules.try_match_host_independent(
+                    meta,
+                    in_fake,
+                    rp.as_ref().map(|s| s.0.as_ref()),
+                ) {
+                    Some((target, _, _)) => {
+                        if is_terminal(target) {
+                            false
+                        } else {
+                            sn.override_destination || (in_fake && meta.dst_host.is_empty())
+                        }
+                    }
+                    None => true,
+                }
+            }
+        }
+    }
+    pub async fn handle_proxy_tcp_stream(
+        &self,
+        mut client: BoxedStream,
+        left: Vec<u8>,
+        mut meta: Metadata,
+        hs: ProxyHandshake,
+        abort: Option<&AtomicBool>,
+        sd: &CancellationToken,
+    ) -> Result<()> {
+        let (sn, in_fake, can_sniff) = match self.pre_route(&mut meta, "TCP") {
+            Ok(v) => v,
+            Err(e) => {
+                write_proxy_err(&mut client, hs, "").await;
+                return Err(e);
+            }
+        };
+        let mut peek = left;
+        let mut sniff_done = false;
+        if can_sniff && sn.should_sniff_tcp_port(meta.dst_port) && !peek.is_empty() {
+            if let Some((h, o)) = sn.sniff_tcp(meta.dst_port, &peek) {
+                Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
+                sniff_done = true;
+            } else if !needs_more_sniff_bytes(&peek) {
+                sniff_done = true;
+            }
+        }
+        let need_pre_ack_sniff = hs != ProxyHandshake::HttpPlain
+            && can_sniff
+            && sn.should_sniff_tcp_port(meta.dst_port)
+            && !sniff_done
+            && self.sniff_can_change_outcome(&meta, &sn, in_fake);
+        let mut ack_sent = false;
+        if need_pre_ack_sniff {
+            if sd.is_cancelled() {
+                return Ok(());
+            }
+            write_proxy_ack(&mut client, hs).await?;
+            ack_sent = true;
+            let (mut chunk, dl) = (
+                [0u8; 2048],
+                tokio::time::Instant::now() + Duration::from_millis(80),
+            );
+            loop {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() || peek.len() >= 8192 {
+                    break;
+                }
+                let lim = (8192 - peek.len()).min(chunk.len());
+                match tokio::time::timeout(rem, client.read(&mut chunk[..lim])).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        peek.extend_from_slice(&chunk[..n]);
+                        if let Some((h, o)) = sn.sniff_tcp(meta.dst_port, &peek) {
+                            Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
+                            break;
+                        }
+                        if !needs_more_sniff_bytes(&peek) {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if let Err(e) = Self::finalize_fake_ip(&mut meta, in_fake, "TCP") {
+            if !ack_sent {
+                write_proxy_err(&mut client, hs, "").await;
+            }
+            return Err(e);
+        }
+        let (ob, rt, rp) = self.resolve_route(&mut meta).await;
+        let dialed = match ob.dial_tcp(&meta).await {
+            Ok(d) => d,
+            Err(e) => {
+                Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Err(&e));
+                if !ack_sent {
+                    write_proxy_err(&mut client, hs, ob.name()).await;
+                }
+                return Err(e);
+            }
+        };
+        Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Ok(&dialed.chain));
+        if !ack_sent {
+            if sd.is_cancelled() {
+                return Ok(());
+            }
+            write_proxy_ack(&mut client, hs).await?;
+        }
+        if !peek.is_empty() {
+            client = Box::new(PrefixedStream::new(peek, client));
+        }
+        self.relay_dialed_tcp(client, dialed, &meta, rt, rp, abort)
+            .await
+    }
+    async fn relay_dialed_tcp(
+        &self,
+        mut client: BoxedStream,
+        dialed: DialedTcp,
+        meta: &Metadata,
+        rt: String,
+        rp: String,
+        abort: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let (hc, active) = (
+            Duration::from_millis(self.hc_ms.load(Relaxed)),
+            self.connections.register(meta, rt, rp, dialed.chain),
+        );
+        struct Unreg<'a>(&'a ConnectionManager, u64);
+        impl Drop for Unreg<'_> {
+            fn drop(&mut self) {
+                self.0.unregister(self.1);
+            }
+        }
+        let _unreg = Unreg(&self.connections, active.id);
+        let mut tracked = TrackedStream::new(
+            dialed.stream,
+            active.stats.clone(),
+            self.connections.traffic.clone(),
+        );
+        let res =
+            relay_bidirectional_managed(&mut client, &mut tracked, active.stats.cancel.clone(), hc)
+                .await;
+        if res
+            .as_ref()
+            .is_err_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionAborted))
+        {
+            if let Some(f) = abort {
+                f.store(true, Release);
+            }
+        }
+        drop(client);
+        drop(tracked);
+        drop(_unreg);
+        res.map(|_| ()).map_err(Into::into)
+    }
     pub async fn handle_tcp_stream_with_abort(
         &self,
         mut client: BoxedStream,
@@ -1066,30 +1407,8 @@ impl Tunnel {
             .await
             .inspect_err(|e| Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Err(e)))?;
         Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Ok(&dialed.chain));
-        let (hc, active) = (
-            Duration::from_millis(self.hc_ms.load(Relaxed)),
-            self.connections.register(&meta, rt, rp, dialed.chain),
-        );
-        let mut tracked = TrackedStream::new(
-            dialed.stream,
-            active.stats.clone(),
-            self.connections.traffic.clone(),
-        );
-        let res =
-            relay_bidirectional_managed(&mut client, &mut tracked, active.stats.cancel.clone(), hc)
-                .await;
-        if res
-            .as_ref()
-            .is_err_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionAborted))
-        {
-            if let Some(f) = abort {
-                f.store(true, Release);
-            }
-        }
-        drop(client);
-        drop(tracked);
-        self.connections.unregister(active.id);
-        res.map(|_| ()).map_err(Into::into)
+        self.relay_dialed_tcp(client, dialed, &meta, rt, rp, abort)
+            .await
     }
     pub fn prepare_udp_meta(&self, meta: &mut Metadata, first_pkt: Option<&[u8]>) -> Result<()> {
         let (sn, in_fake, can) = self.pre_route(meta, "UDP")?;
@@ -1193,31 +1512,57 @@ impl Tunnel {
                     let rt0 = if unified { Instant::now() } else { start };
                     s.write_all(req.as_bytes()).await?;
                     s.flush().await?;
-                    let (mut resp, mut tmp) = (Vec::with_capacity(256), [0u8; 256]);
-                    let end = loop {
-                        let n = s.read(&mut tmp).await?;
-                        if n == 0 {
-                            if resp.is_empty() {
-                                bail!("EOF before HTTP probe response");
+                    let (mut resp, mut tmp) = (Vec::with_capacity(512), [0u8; 512]);
+                    let mut interim_seen = 0u8;
+                    let code = loop {
+                        let mut eof = false;
+                        let end = loop {
+                            if let Some(p) = find_line_end(&resp) {
+                                break p;
                             }
-                            break resp.len();
+                            if resp.len() >= 16 * 1024 {
+                                bail!("HTTP probe status line exceeded 16KiB");
+                            }
+                            let n = s.read(&mut tmp).await?;
+                            if n == 0 {
+                                if resp.is_empty() {
+                                    bail!("EOF before HTTP probe response");
+                                }
+                                eof = true;
+                                break resp.len();
+                            }
+                            resp.extend_from_slice(&tmp[..n]);
+                        };
+                        let (code_opt, st) = http_status(&resp[..end]);
+                        let code = code_opt
+                            .ok_or_else(|| anyhow!("malformed HTTP probe response: '{st}'"))?;
+                        if (100..200).contains(&code) && code != 101 {
+                            interim_seen += 1;
+                            if interim_seen > 4 {
+                                bail!("too many interim HTTP probe responses");
+                            }
+                            let hdr_end = loop {
+                                if let Some(p) = find_header_end(&resp) {
+                                    break p;
+                                }
+                                if eof {
+                                    bail!("EOF after interim HTTP probe status {code}");
+                                }
+                                if resp.len() >= 16 * 1024 {
+                                    bail!("HTTP probe interim headers exceeded 16KiB");
+                                }
+                                let n = s.read(&mut tmp).await?;
+                                if n == 0 {
+                                    bail!("EOF after interim HTTP probe status {code}");
+                                }
+                                resp.extend_from_slice(&tmp[..n]);
+                            };
+                            resp.drain(..hdr_end);
+                            continue;
                         }
-                        resp.extend_from_slice(&tmp[..n]);
-                        if let Some(p) = resp
-                            .windows(2)
-                            .position(|w| w == b"\r\n")
-                            .or_else(|| resp.iter().position(|&b| b == b'\n'))
-                        {
-                            break p;
-                        }
-                        if resp.len() >= 1024 {
-                            bail!("HTTP probe status line exceeded 1024 bytes");
-                        }
+                        break code;
                     };
-                    let (code_opt, st) = http_status(&resp[..end]);
-                    let code =
-                        code_opt.ok_or_else(|| anyhow!("malformed HTTP probe response: '{st}'"))?;
-                    if !(100..400).contains(&code) {
+                    if !(200..400).contains(&code) {
                         bail!("HTTP probe status {code}");
                     }
                     Ok::<u16, anyhow::Error>(

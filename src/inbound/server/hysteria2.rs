@@ -1,6 +1,6 @@
 use super::{
     collect_listener_passwords, make_server_meta, spawn_quic_server, ServerUdpDispatcher,
-    HS_TIMEOUT,
+    HS_TIMEOUT, SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{Network, TargetAddr},
@@ -22,13 +22,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use bytes::{BufMut, BytesMut};
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -167,7 +161,7 @@ async fn handle_hy2_connection(
         );
         tokio::spawn(async move {
             let (resp_tx, mut resp_rx) = mpsc::channel::<(u32, Vec<u8>, TargetAddr)>(256);
-            let mut sessions: HashMap<u32, (ServerUdpDispatcher<u32>, FragAssembler, Instant)> =
+            let mut sessions: HashMap<u32, (ServerUdpDispatcher<u32>, FragAssembler)> =
                 HashMap::new();
             let mut next_pid: u16 = 1;
             let mut sweep = tokio::time::interval(Duration::from_secs(30));
@@ -177,8 +171,7 @@ async fn handle_hy2_connection(
                     biased;
                     _ = d_cancel.cancelled() => break,
                     _ = sweep.tick() => {
-                        let now = Instant::now();
-                        sessions.retain(|_, (_, _, last)| now.saturating_duration_since(*last) < Duration::from_secs(60));
+                        sessions.retain(|_, (disp, _)| disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS);
                     }
                     Some((sid, data, src)) = resp_rx.recv() => {
                         let pid = next_pid;
@@ -194,7 +187,7 @@ async fn handle_hy2_connection(
                         if !sessions.contains_key(&sid) && sessions.len() >= 256 {
                             continue;
                         }
-                        let (disp, reasm, last) = sessions.entry(sid).or_insert_with(|| {
+                        let (disp, reasm) = sessions.entry(sid).or_insert_with(|| {
                             (
                                 ServerUdpDispatcher::with_tx(
                                     d_tun.clone(),
@@ -207,10 +200,9 @@ async fn handle_hy2_connection(
                                     d_cancel.child_token(),
                                 ),
                                 FragAssembler::default(),
-                                Instant::now(),
                             )
                         });
-                        *last = Instant::now();
+                        disp.touch();
                         if p.fc <= 1 {
                             let _ = disp.send(p.addr, p.payload).await;
                         } else if let Some((full, ca)) =

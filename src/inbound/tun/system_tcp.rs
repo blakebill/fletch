@@ -5,7 +5,8 @@ use {
         dns::serve_dns_tcp_stream,
         inbound::tun::stack::{
             be16, internet_checksum, ip4, ip6, is_multicast_or_broadcast, is_unroutable_tun_src,
-            ms, parse_ip_packet, parse_tcp_l4, pseudo_sum, put16, secs, DnsHijackMatcher,
+            ms, parse_ip_packet, parse_tcp_l4, pseudo_sum, put16, secs, skip_ipv6_ext_headers,
+            DnsHijackMatcher,
         },
         klog_debug, klog_warn,
         tunnel::Tunnel,
@@ -21,7 +22,7 @@ use {
             Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4,
         },
         sync::{
-            atomic::{AtomicBool, AtomicU32, Ordering::*},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
             Arc,
         },
         thread::sleep as tsleep,
@@ -231,6 +232,7 @@ pub struct SystemTcpNat {
     pub nat_v6: Option<Ipv6Addr>,
     pub listen_v6_port: Option<u16>,
     hijack: DnsHijackMatcher,
+    bc_v4: AtomicU64,
     epoch: Instant,
     cached_sec: AtomicU32,
     pkt_ticks: AtomicU32,
@@ -261,6 +263,7 @@ impl SystemTcpNat {
             nat_v6,
             listen_v6_port,
             hijack,
+            bc_v4: AtomicU64::new(0),
             epoch: Instant::now(),
             cached_sec: AtomicU32::new(1),
             pkt_ticks: AtomicU32::new(0),
@@ -285,6 +288,10 @@ impl SystemTcpNat {
         } else {
             self.cached_sec.load(Relaxed)
         }
+    }
+    pub fn set_broadcast_v4(&self, bc: Option<Ipv4Addr>) {
+        let v = bc.map_or(0, |ip| (1u64 << 32) | u32::from(ip) as u64);
+        self.bc_v4.store(v, Relaxed);
     }
     pub fn set_probe_armed(&self, armed: bool) {
         if armed {
@@ -376,7 +383,9 @@ impl SystemTcpNat {
         }
         if (src.ip() == tun_ip && src.port() == lport)
             || src.ip() == nat_ip
-            || (dst.ip() == tun_ip && !self.hijack.matches_tcp(dst))
+            || ((dst.ip() == tun_ip || dst.ip() == nat_ip)
+                && !self.hijack.matches_tcp(dst)
+                && !(probe && dst == pdst))
         {
             return None;
         }
@@ -403,19 +412,40 @@ impl SystemTcpNat {
                 if ihl < 20 || tot < ihl + 20 || tot > pkt.len() || (be16(pkt, 6) & 0x3FFF) != 0 {
                     return Drop;
                 }
+                let dip4 = ip4(pkt, 16);
+                let raw_bc = self.bc_v4.load(Relaxed);
+                if (raw_bc >> 32) != 0 && dip4 == Ipv4Addr::from(raw_bc as u32) {
+                    return Drop;
+                }
                 (
                     false,
                     ihl,
                     tot,
                     V4(ip4(pkt, 12)),
-                    V4(ip4(pkt, 16)),
+                    V4(dip4),
                     V4(self.tun_v4),
                     V4(self.nat_v4),
                     self.listen_v4_port,
                 )
             }
             6 => {
-                if pkt.len() < 60 || pkt[6] != 6 {
+                if pkt.len() < 60 {
+                    return PassThrough;
+                }
+                let plen = be16(pkt, 4) as usize;
+                let tot = 40 + plen;
+                if tot > pkt.len() {
+                    return if pkt[6] == 6 { Drop } else { PassThrough };
+                }
+                let (nh, l4_off) = if !matches!(pkt[6], 0 | 43 | 44 | 51 | 60) {
+                    (pkt[6], 40)
+                } else {
+                    match skip_ipv6_ext_headers(pkt, tot) {
+                        Some(v) => v,
+                        None => return PassThrough,
+                    }
+                };
+                if nh != 6 {
                     return PassThrough;
                 }
                 let (Some(t6), Some(n6), Some(l6)) =
@@ -423,14 +453,13 @@ impl SystemTcpNat {
                 else {
                     return PassThrough;
                 };
-                let plen = be16(pkt, 4) as usize;
-                if plen < 20 || 40 + plen > pkt.len() {
+                if tot < l4_off + 20 {
                     return Drop;
                 }
                 (
                     true,
-                    40,
-                    40 + plen,
+                    l4_off,
+                    tot,
                     V6(ip6(pkt, 8)),
                     V6(ip6(pkt, 24)),
                     V6(t6),
@@ -464,9 +493,18 @@ impl SystemTcpNat {
                 s.port(),
                 d.port(),
             ),
-            (V6(si), V6(di), SocketAddr::V6(s), SocketAddr::V6(d)) => {
-                rewrite_ipv6_tcp_in_place(pkt, si, di, sp, dp, *s.ip(), *d.ip(), s.port(), d.port())
-            }
+            (V6(si), V6(di), SocketAddr::V6(s), SocketAddr::V6(d)) => rewrite_ipv6_tcp_in_place_at(
+                pkt,
+                ihl,
+                si,
+                di,
+                sp,
+                dp,
+                *s.ip(),
+                *d.ip(),
+                s.port(),
+                d.port(),
+            ),
             _ => return Drop,
         }
         Inject
@@ -532,8 +570,9 @@ pub fn rewrite_ipv4_tcp_in_place(
 }
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub fn rewrite_ipv6_tcp_in_place(
+pub fn rewrite_ipv6_tcp_in_place_at(
     pkt: &mut [u8],
+    l4_off: usize,
     os: Ipv6Addr,
     od: Ipv6Addr,
     osp: u16,
@@ -545,9 +584,9 @@ pub fn rewrite_ipv6_tcp_in_place(
 ) {
     pkt[8..24].copy_from_slice(&ns.octets());
     pkt[24..40].copy_from_slice(&nd.octets());
-    put16(pkt, 40, nsp);
-    put16(pkt, 42, ndp);
-    let mut sum = !be16(pkt, 56) as u32;
+    put16(pkt, l4_off, nsp);
+    put16(pkt, l4_off + 2, ndp);
+    let mut sum = !be16(pkt, l4_off + 16) as u32;
     for (&o, &n) in os.segments().iter().zip(ns.segments().iter()) {
         sum += (!o as u32) + (n as u32);
     }
@@ -558,7 +597,22 @@ pub fn rewrite_ipv6_tcp_in_place(
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    put16(pkt, 56, !(sum as u16));
+    put16(pkt, l4_off + 16, !(sum as u16));
+}
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn rewrite_ipv6_tcp_in_place(
+    pkt: &mut [u8],
+    os: Ipv6Addr,
+    od: Ipv6Addr,
+    osp: u16,
+    odp: u16,
+    ns: Ipv6Addr,
+    nd: Ipv6Addr,
+    nsp: u16,
+    ndp: u16,
+) {
+    rewrite_ipv6_tcp_in_place_at(pkt, 40, os, od, osp, odp, ns, nd, nsp, ndp);
 }
 pub fn compute_full_tcp_checksum(pkt: &[u8]) -> Option<u16> {
     let p = parse_ip_packet(pkt)?;
@@ -735,8 +789,13 @@ fn spawn_accept_loop(
                 } else {
                     let m =
                         Metadata::from_target(Network::Tcp, "tun", Some(src), TargetAddr::Ip(dst));
-                    if let Err(e) = t.handle_inbound_tcp_socket(s, Vec::new(), m).await {
-                        klog_debug!("[TUN] system TCP ended ({dst}): {e:#}");
+                    tokio::select! {
+                        _ = c.cancelled() => {}
+                        res = t.handle_inbound_tcp_socket(s, Vec::new(), m) => {
+                            if let Err(e) = res {
+                                klog_debug!("[TUN] system TCP ended ({dst}): {e:#}");
+                            }
+                        }
                     }
                 }
             });

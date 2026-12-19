@@ -9,8 +9,8 @@ use {
     },
     ipnet::Ipv6Net,
     stack::{
-        classify_tun_packet, run_tcp_shard_batched, run_udp_worker, DnsHijackMatcher, PacketPool,
-        TunPacketRoute as R, TunTxSink,
+        classify_tun_packet, is_ip_fragment, run_tcp_shard_batched, run_udp_worker,
+        DnsHijackMatcher, IpFragReassembler, PacketPool, TunPacketRoute as R, TunTxSink,
     },
     std::{thread, time::Duration},
     system_tcp::{
@@ -18,7 +18,7 @@ use {
         SystemTcpHandle, SystemTcpNat,
     },
     tokio::{spawn, sync::mpsc, time::timeout},
-    win_route::{ensure_system_tcp_firewall_rule, TunRouteGuard},
+    win_route::{delete_system_tcp_firewall_rule, ensure_system_tcp_firewall_rule, TunRouteGuard},
     windows_sys::Win32::{Foundation::HANDLE, System::Threading::WaitForSingleObject},
     wintun_ffi::{ensure_wintun_dll, WintunAdapter, WintunLibrary, WintunSession},
 };
@@ -52,10 +52,14 @@ struct WinTun {
 pub struct TunHandle {
     #[cfg(windows)]
     win: Option<WinTun>,
+    eff_stack: &'static str,
     stop: Arc<AtomicBool>,
     tunnel: Arc<Tunnel>,
 }
 impl TunHandle {
+    pub fn effective_stack(&self) -> &'static str {
+        self.eff_stack
+    }
     fn mark_stopped(&self) {
         self.stop.store(true, SeqCst);
         clear_tun(&self.tunnel);
@@ -152,6 +156,7 @@ fn spawn_wintun_reader(
             const SB: usize = 24;
             let (wh, mut loc) = (wait_u as HANDLE, Vec::with_capacity(128));
             let mut bs = vec![Vec::with_capacity(SB); shards];
+            let mut reasm = IpFragReassembler::default();
             let rec = |b: Vec<u8>, l: &mut Vec<Vec<u8>>| {
                 if l.len() < 128 && b.capacity() <= 16_384 {
                     l.push(b);
@@ -185,6 +190,18 @@ fn spawn_wintun_reader(
                     match sess.try_receive_into(&mut pkt) {
                         Ok(true) => {
                             n += 1;
+                            if is_ip_fragment(&pkt) {
+                                match reasm.feed(&pkt) {
+                                    Some(full) => {
+                                        rec(pkt, &mut loc);
+                                        pkt = full;
+                                    }
+                                    None => {
+                                        rec(pkt, &mut loc);
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some((ref nat, ref en)) = sys {
                                 if en.load(Acquire) {
                                     match nat.process_packet(&mut pkt) {
@@ -291,8 +308,17 @@ pub async fn start_tun(
     } else {
         &[]
     };
-    let route =
-        TunRouteGuard::install(ad.luid(), &dev, v4, v6, mtu, cfg.auto_route, dns).map_err(te)?;
+    let route = TunRouteGuard::install_with_journal(
+        ad.luid(),
+        &dev,
+        v4,
+        v6,
+        mtu,
+        cfg.auto_route,
+        dns,
+        Some(workdir),
+    )
+    .map_err(te)?;
     struct Rb<'a>(&'a Tunnel, bool);
     impl Drop for Rb<'_> {
         fn drop(&mut self) {
@@ -315,13 +341,22 @@ pub async fn start_tun(
         if fw_ok {
             route.mark_firewall_rule_installed();
         }
-        let hj = DnsHijackMatcher::from_config(&cfg.dns_hijack);
+        let hj = DnsHijackMatcher::from_tun_config(&cfg, v6.is_some());
         match SystemTcpHandle::start(tv4, nv4, v6a, hj, tun.clone(), sd.clone()) {
             Ok(h) => {
+                h.nat
+                    .set_broadcast_v4((v4.prefix_len() <= 30).then(|| v4.broadcast()));
                 klog_info!("[TUN] SysTCP {tv4}:{} (nat={nv4})", h.nat.listen_v4_port);
                 sys = Some(h);
             }
-            Err(e) => klog_warn!("[TUN] System TCP failed ({e:#}); falling back to smoltcp"),
+            Err(e) => {
+                klog_warn!("[TUN] System TCP failed ({e:#}); falling back to smoltcp");
+                if fw_ok {
+                    delete_system_tcp_firewall_rule();
+                    route.clear_firewall_rule_installed();
+                    fw_ok = false;
+                }
+            }
         }
     }
     let shards = thread::available_parallelism()
@@ -390,6 +425,10 @@ pub async fn start_tun(
                 if let Some(s) = sys.take() {
                     s.disable_and_stop();
                 }
+                if fw_ok {
+                    delete_system_tcp_firewall_rule();
+                    route.clear_firewall_rule_installed();
+                }
                 "smoltcp"
             }
         }
@@ -414,6 +453,7 @@ pub async fn start_tun(
             rx: Some(rx),
             workers,
         }),
+        eff_stack: eff,
         stop,
         tunnel: tun,
     })

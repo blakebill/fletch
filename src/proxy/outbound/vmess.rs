@@ -456,6 +456,11 @@ impl VmessState {
         }
         Ok(())
     }
+    pub(crate) fn max_udp_payload(&self) -> usize {
+        CHUNK_SIZE
+            - self.enc.is_some() as usize * AEAD_TAG_LEN
+            - if self.global_pad { 64 } else { 0 }
+    }
     fn open_hdr<'a>(
         rk: &[u8; 16],
         ri: &[u8; 16],
@@ -623,10 +628,23 @@ impl AeadCodec for VmessState {
         }
         let ov = self.enc.is_some() as usize * AEAD_TAG_LEN;
         let max_pad = if self.global_pad { 64 } else { 0 };
-        let max_p = CHUNK_SIZE - ov - max_pad;
-        let t = buf
-            .len()
-            .min(if self.dgram { max_p } else { WRITE_BATCH_SIZE });
+        let max_p = self.max_udp_payload();
+        if self.dgram {
+            if buf.len() > max_p {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "VMess UDP payload {}B exceeds single-chunk limit {}B",
+                        buf.len(),
+                        max_p
+                    ),
+                ));
+            }
+            wb.reserve(buf.len() + 2 + ov + max_pad);
+            self.seal_chunk(buf, wb)?;
+            return Ok(buf.len());
+        }
+        let t = buf.len().min(WRITE_BATCH_SIZE);
         let (nc, tc) = AeadChunkCore::balanced_chunk_size(t, max_p);
         wb.reserve(t + nc * (2 + ov + max_pad));
         for c in buf[..t].chunks(tc) {
@@ -836,7 +854,7 @@ impl OutboundHandler for VmessOutbound {
         self.p.core.require_udp("VMess")?;
         let (target, p) = (m.target_addr(), self.p.clone());
         let init = self.p.open(&target, true).await?;
-        let max_p = CHUNK_SIZE - init.st.enc.is_some() as usize * AEAD_TAG_LEN;
+        let max_p = init.st.max_udp_payload();
         let d: SubstreamDialer<_> = Box::new(move |t| {
             let p = p.clone();
             Box::pin(async move { p.open(&t, true).await })

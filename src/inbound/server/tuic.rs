@@ -1,5 +1,6 @@
 use super::{
     collect_listener_uuids, make_server_meta, spawn_quic_server, ServerUdpDispatcher, HS_TIMEOUT,
+    SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{Network, TargetAddr},
@@ -24,7 +25,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
@@ -92,7 +93,6 @@ struct TuicUdpSession {
     disp: ServerUdpDispatcher<u16>,
     reasm: FragAssembler,
     reply_native: bool,
-    last_active: Instant,
 }
 
 async fn handle_tuic_connection(
@@ -155,8 +155,7 @@ async fn handle_tuic_connection(
                     biased;
                     _ = dcan.cancelled() => break,
                     _ = sweep.tick() => {
-                        let now = Instant::now();
-                        sessions.retain(|_, s| now.saturating_duration_since(s.last_active) < Duration::from_secs(60));
+                        sessions.retain(|_, s| s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS);
                     }
                     Some((assoc_id, data, src)) = resp_rx.recv() => {
                         let Some(reply_native) = sessions.get(&assoc_id).map(|s| s.reply_native) else {
@@ -192,10 +191,9 @@ async fn handle_tuic_connection(
                                 ),
                                 reasm: FragAssembler::default(),
                                 reply_native: is_nat,
-                                last_active: Instant::now(),
                             });
                             s.reply_native = is_nat;
-                            s.last_active = Instant::now();
+                            s.disp.touch();
                             if p.ft <= 1 {
                                 if let Some(addr) = p.addr {
                                     let _ = s.disp.send(addr, p.payload).await;

@@ -7,7 +7,7 @@ pub mod tuic;
 pub mod vless;
 pub mod vmess;
 
-use super::UdpRelayPool;
+use super::{inbound_mono_ms, UdpRelayPool};
 use crate::{
     common::{
         stream::{tune_quic_udp_socket, tune_tcp_stream, tune_udp_socket, BoxedStream},
@@ -36,7 +36,10 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -48,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const HS_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SERVER_UDP_IDLE_TIMEOUT_MS: u64 = 60_000;
 const MAX_SERVER_TCP_CONNS: usize = 4096;
 const MAX_SERVER_QUIC_CONNS: usize = 2048;
 
@@ -598,6 +602,7 @@ pub(crate) struct ServerUdpDispatcher<T: Copy + Send + 'static = ()> {
     user: Option<String>,
     tag: T,
     resp_tx: mpsc::Sender<(T, Vec<u8>, TargetAddr)>,
+    last_active_ms: Arc<AtomicU64>,
 }
 
 impl ServerUdpDispatcher<()> {
@@ -637,47 +642,92 @@ impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
             user,
             tag,
             resp_tx,
+            last_active_ms: Arc::new(AtomicU64::new(inbound_mono_ms())),
         }
     }
 
-    pub(crate) async fn send(&mut self, target: TargetAddr, data: &[u8]) -> Result<()> {
+    #[inline]
+    pub(crate) fn touch(&self) {
+        self.last_active_ms.store(inbound_mono_ms(), Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn idle_ms(&self) -> u64 {
+        inbound_mono_ms().saturating_sub(self.last_active_ms.load(Relaxed))
+    }
+
+    pub(crate) async fn send(&self, target: TargetAddr, data: &[u8]) -> Result<()> {
         if target.port() == 0 {
             return Ok(());
         }
+        self.touch();
         let mut meta = make_server_meta(
             Network::Udp,
             self.proto,
             &self.listener,
             self.peer,
             self.user.clone(),
-            target,
+            target.clone(),
         );
         if let Err(e) = self.pool.tun.prepare_udp_meta(&mut meta, Some(data)) {
             klog_debug!("[{}] UDP prepare_udp_meta failed: {e:#}", self.proto);
             return Err(e);
         }
-        let (ob, rt, rp) = self.pool.tun.resolve_route(&mut meta).await;
-        let ob_name = ob.name();
-        if ob_name.eq_ignore_ascii_case("REJECT") || ob_name.eq_ignore_ascii_case("REJECT-DROP") {
-            return Ok(());
+        if !self.pool.has_slow_queue(&target) {
+            if let Some((ob, _rt, _rp)) = self.pool.tun.try_resolve_route_fast(&mut meta) {
+                let ob_name = ob.name();
+                if ob_name.eq_ignore_ascii_case("REJECT")
+                    || ob_name.eq_ignore_ascii_case("REJECT-DROP")
+                {
+                    return Ok(());
+                }
+                let eff_target = meta.target_addr();
+                if self.pool.is_outbound_target_fast(&ob, &eff_target) {
+                    if let Some((relay, act)) = self.pool.try_get_warm(ob_name, &ob) {
+                        return self
+                            .pool
+                            .send_payload(ob_name, &relay, &act, &eff_target, data)
+                            .await;
+                    }
+                }
+            }
         }
-        let (rtx, tag) = (self.resp_tx.clone(), self.tag);
-        let Some((name, relay, act)) = self
-            .pool
-            .get_or_dial(ob, rt, rp, &meta, None, move |src, pkt| {
-                let rtx = rtx.clone();
-                async move { rtx.send((tag, pkt, src)).await.is_ok() }
-            })
-            .await?
-        else {
-            return Ok(());
-        };
-        self.pool
-            .send_payload(&name, &relay, &act, &meta.target_addr(), data)
-            .await
+        let ph = self.pool.handle();
+        let payload = data.to_vec();
+        let rtx = self.resp_tx.clone();
+        let tag = self.tag;
+        let active_ts = self.last_active_ms.clone();
+        self.pool.enqueue_slow(target, async move {
+            let (ob, rt, rp) = ph.tun().resolve_route(&mut meta).await;
+            let ob_name = ob.name().to_string();
+            if ob_name.eq_ignore_ascii_case("REJECT") || ob_name.eq_ignore_ascii_case("REJECT-DROP")
+            {
+                return;
+            }
+            let Ok(Some((name, relay, act))) = ph
+                .get_or_dial(ob_name, false, ob, rt, rp, &meta, None, move |src, pkt| {
+                    let rtx = rtx.clone();
+                    let active_ts = active_ts.clone();
+                    async move {
+                        let ok = rtx.send((tag, pkt, src)).await.is_ok();
+                        if ok {
+                            active_ts.store(inbound_mono_ms(), Relaxed);
+                        }
+                        ok
+                    }
+                })
+                .await
+            else {
+                return;
+            };
+            let _ = ph
+                .send_payload(&name, &relay, &act, &meta.target_addr(), &payload)
+                .await;
+        });
+        Ok(())
     }
 
-    pub(crate) fn teardown(&mut self) {
+    pub(crate) fn teardown(&self) {
         self.pool.teardown();
     }
 }
@@ -686,7 +736,7 @@ impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
 pub(crate) enum ServerUdpStreamMode {
     Trojan,
     VlessStd(TargetAddr),
-    VmessRaw(TargetAddr),
+    VmessRaw(TargetAddr, usize),
     AnyTlsUot(Option<TargetAddr>),
 }
 
@@ -703,11 +753,11 @@ pub(crate) async fn run_server_udp_stream(
 ) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(stream);
     let child_cancel = cancel.child_token();
-    let (mut disp, mut resp_rx) =
+    let (disp, mut resp_rx) =
         ServerUdpDispatcher::new(tun, cfg, proto, peer, user, child_cancel.clone());
     let read_mode = mode.clone();
     let read_fut = async {
-        let mut pbuf = if matches!(read_mode, ServerUdpStreamMode::VmessRaw(_)) {
+        let mut pbuf = if matches!(read_mode, ServerUdpStreamMode::VmessRaw(..)) {
             vec![0u8; 65535]
         } else {
             Vec::new()
@@ -740,7 +790,7 @@ pub(crate) async fn run_server_udp_stream(
                     }
                     (t.clone(), pbuf.len())
                 }
-                ServerUdpStreamMode::VmessRaw(t) => match rd.read(&mut pbuf).await {
+                ServerUdpStreamMode::VmessRaw(t, _) => match rd.read(&mut pbuf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => (t.clone(), n),
                 },
@@ -768,7 +818,15 @@ pub(crate) async fn run_server_udp_stream(
     let write_fut = async {
         let mut pkt = BytesMut::with_capacity(2048);
         while let Some(((), data, src)) = resp_rx.recv().await {
-            if let ServerUdpStreamMode::VmessRaw(_) = &mode {
+            if let ServerUdpStreamMode::VmessRaw(_, max_p) = &mode {
+                if data.len() > *max_p {
+                    klog_debug!(
+                        "[{proto}] dropping oversized VMess UDP reply ({}B > {}B)",
+                        data.len(),
+                        max_p
+                    );
+                    continue;
+                }
                 if wr.write_all(&data).await.is_err() || wr.flush().await.is_err() {
                     break;
                 }
@@ -795,7 +853,7 @@ pub(crate) async fn run_server_udp_stream(
                     }
                     pkt.put_u16(data.len() as u16);
                 }
-                ServerUdpStreamMode::VmessRaw(_) => unreachable!(),
+                ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
             }
             pkt.put_slice(&data);
             if wr.write_all(&pkt).await.is_err() || wr.flush().await.is_err() {

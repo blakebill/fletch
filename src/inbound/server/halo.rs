@@ -1,7 +1,7 @@
 use super::{
     bind_server_tcp, build_listener_tls, collect_listener_passwords, make_server_meta,
     parse_listener_fallback, spawn_quic_server, spawn_tcp_accept_loop, ServerUdpDispatcher,
-    HS_TIMEOUT,
+    HS_TIMEOUT, SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{
@@ -45,7 +45,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering::*},
         Arc, OnceLock,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -206,15 +206,7 @@ fn same_assoc_target(map: &DashMap<u16, Option<TargetAddr>>, aid: u16, src: &Tar
 }
 
 struct HaloUdpSessions {
-    sessions: FastMap<
-        u16,
-        (
-            ServerUdpDispatcher<u16>,
-            FragAssembler,
-            Instant,
-            Option<TargetAddr>,
-        ),
-    >,
+    sessions: FastMap<u16, (ServerUdpDispatcher<u16>, FragAssembler, Option<TargetAddr>)>,
     assoc_targets: Arc<DashMap<u16, Option<TargetAddr>>>,
     resp_tx: mpsc::Sender<(u16, Vec<u8>, TargetAddr)>,
     tun: Arc<Tunnel>,
@@ -265,58 +257,55 @@ impl HaloUdpSessions {
     ) {
         let tel = HaloTelemetry::global();
         tel.udp_dgrams_rx.fetch_add(1, Relaxed);
-        let now = Instant::now();
-        let (disp, reasm, addr) =
-            if let Some((disp, reasm, last, cached)) = self.sessions.get_mut(&aid) {
-                let addr = match opt_addr {
-                    Some(a) => {
-                        if cached.as_ref() != Some(&a) && cached.is_some() {
-                            *cached = None;
-                            self.assoc_targets.insert(aid, None);
-                        }
-                        a
+        let (disp, reasm, addr) = if let Some((disp, reasm, cached)) = self.sessions.get_mut(&aid) {
+            let addr = match opt_addr {
+                Some(a) => {
+                    if cached.as_ref() != Some(&a) && cached.is_some() {
+                        *cached = None;
+                        self.assoc_targets.insert(aid, None);
                     }
-                    None => match cached.clone() {
-                        Some(a) => a,
-                        None => {
-                            tel.udp_queue_drops.fetch_add(1, Relaxed);
-                            return;
-                        }
-                    },
-                };
-                *last = now;
-                (disp, reasm, addr)
-            } else {
-                let Some(addr) = opt_addr else {
-                    tel.udp_queue_drops.fetch_add(1, Relaxed);
-                    return;
-                };
-                if self.sessions.len() >= 512 {
-                    tel.udp_queue_drops.fetch_add(1, Relaxed);
-                    return;
+                    a
                 }
-                self.assoc_targets.insert(aid, Some(addr.clone()));
-                tel.udp_sessions_opened.fetch_add(1, Relaxed);
-                tel.udp_sessions_active.fetch_add(1, Relaxed);
-                let (disp, reasm, _, _) = self.sessions.entry(aid).or_insert_with(|| {
-                    (
-                        ServerUdpDispatcher::with_tx(
-                            self.tun.clone(),
-                            self.cfg.clone(),
-                            "Halo",
-                            self.peer,
-                            Some(self.user.clone()),
-                            aid,
-                            self.resp_tx.clone(),
-                            self.cancel.child_token(),
-                        ),
-                        FragAssembler::default(),
-                        now,
-                        Some(addr.clone()),
-                    )
-                });
-                (disp, reasm, addr)
+                None => match cached.clone() {
+                    Some(a) => a,
+                    None => {
+                        tel.udp_queue_drops.fetch_add(1, Relaxed);
+                        return;
+                    }
+                },
             };
+            disp.touch();
+            (disp, reasm, addr)
+        } else {
+            let Some(addr) = opt_addr else {
+                tel.udp_queue_drops.fetch_add(1, Relaxed);
+                return;
+            };
+            if self.sessions.len() >= 512 {
+                tel.udp_queue_drops.fetch_add(1, Relaxed);
+                return;
+            }
+            self.assoc_targets.insert(aid, Some(addr.clone()));
+            tel.udp_sessions_opened.fetch_add(1, Relaxed);
+            tel.udp_sessions_active.fetch_add(1, Relaxed);
+            let (disp, reasm, _) = self.sessions.entry(aid).or_insert_with(|| {
+                (
+                    ServerUdpDispatcher::with_tx(
+                        self.tun.clone(),
+                        self.cfg.clone(),
+                        "Halo",
+                        self.peer,
+                        Some(self.user.clone()),
+                        aid,
+                        self.resp_tx.clone(),
+                        self.cancel.child_token(),
+                    ),
+                    FragAssembler::default(),
+                    Some(addr.clone()),
+                )
+            });
+            (disp, reasm, addr)
+        };
         if fc <= 1 {
             let _ = disp.send(addr, payload).await;
         } else if let Some((full, ca)) = reasm.insert(pid, fid, fc, Some(addr.clone()), payload) {
@@ -326,16 +315,15 @@ impl HaloUdpSessions {
     }
 
     fn sweep_idle(&mut self) {
-        let now = Instant::now();
         let expired: Vec<u16> = self
             .sessions
             .iter()
-            .filter_map(|(&aid, (_, _, last, _))| {
-                (now.saturating_duration_since(*last) >= Duration::from_secs(60)).then_some(aid)
+            .filter_map(|(&aid, (disp, _, _))| {
+                (disp.idle_ms() >= SERVER_UDP_IDLE_TIMEOUT_MS).then_some(aid)
             })
             .collect();
         for aid in expired {
-            if let Some((mut d, _, _, _)) = self.sessions.remove(&aid) {
+            if let Some((d, _, _)) = self.sessions.remove(&aid) {
                 d.teardown();
                 HaloTelemetry::global()
                     .udp_sessions_active
@@ -347,7 +335,7 @@ impl HaloUdpSessions {
 
     fn teardown_all(self) {
         let n = self.sessions.len() as u64;
-        for (_, (mut d, _, _, _)) in self.sessions {
+        for (_, (d, _, _)) in self.sessions {
             d.teardown();
         }
         if n > 0 {

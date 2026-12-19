@@ -26,7 +26,11 @@ use {
     quinn_proto::{congestion::*, RttEstimator},
 };
 type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
-type Hy2Extra = (Option<SendStream>, Arc<DashMap<u32, mpsc::Sender<Bytes>>>);
+type Hy2Extra = (
+    Option<SendStream>,
+    Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
+    bool,
+);
 #[derive(Debug, Clone)]
 pub struct BrutalConfig {
     pub bytes_per_sec: u64,
@@ -346,11 +350,20 @@ fn encode_auth_h3(pw: &str, cc_rx: u64) -> Bytes {
     )
     .freeze()
 }
+pub fn parse_hy2_auth_response(qp: &[u8]) -> (bool, bool) {
+    if qp == b"\x00\x00233" {
+        return (true, true);
+    }
+    let hdrs = decode_h3_headers(qp);
+    let status_ok = hdrs.get(":status").is_some_and(|s| s.trim() == "233");
+    let peer_udp = hdrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("hysteria-udp"))
+        .is_some_and(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+    (status_ok, peer_udp)
+}
 pub fn check_h3_status_233(qp: &[u8]) -> bool {
-    qp == b"\x00\x00233"
-        || decode_h3_headers(qp)
-            .get(":status")
-            .is_some_and(|s| s == "233")
+    parse_hy2_auth_response(qp).0
 }
 pub fn parse_bandwidth_bps(spec: Option<&str>) -> u64 {
     let Some(s) = spec.map(|r| r.trim().to_ascii_lowercase()) else {
@@ -469,15 +482,16 @@ impl Hysteria2Outbound {
                     .await?;
                 s.finish()?;
                 let body = read_h3_headers_raw(&mut r, "Hy2 auth").await?;
-                if !check_h3_status_233(&body) {
+                let (auth_ok, peer_udp) = parse_hy2_auth_response(&body);
+                if !auth_ok {
                     bail!("Hy2 auth rejected");
                 }
-                Ok::<_, anyhow::Error>(h3)
+                Ok::<_, anyhow::Error>((h3, peer_udp))
             },
             "Hy2 auth timeout",
         )
         .await;
-        let h3 = auth.inspect_err(|_| conn.close(0x100u32.into(), b"auth failed"))?;
+        let (h3, peer_udp) = auth.inspect_err(|_| conn.close(0x100u32.into(), b"auth failed"))?;
         let (sess, dc): (Arc<DashMap<u32, mpsc::Sender<Bytes>>>, _) =
             (Arc::new(DashMap::new()), conn.clone());
         let ds = sess.clone();
@@ -494,7 +508,7 @@ impl Hysteria2Outbound {
         Ok(QuicConn {
             _ep: ep,
             conn,
-            extra: (h3, sess),
+            extra: (h3, sess, peer_udp),
         })
     }
 }
@@ -550,6 +564,12 @@ impl OutboundHandler for Hysteria2Outbound {
     async fn dial_udp(&self, _: &Metadata) -> Result<DialedUdp> {
         self.core.require_udp("Hysteria2")?;
         let st = self.pool.get_live(|| self.dial_conn()).await?;
+        if !st.extra.2 {
+            bail!(
+                "Hysteria2 server '{}' disabled UDP (hysteria-udp: false)",
+                self.core.name
+            );
+        }
         let (sid, (tx, rx)) = (
             self.next_sid.fetch_add(1, Ordering::Relaxed),
             mpsc::channel(256),

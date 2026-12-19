@@ -4977,3 +4977,599 @@ listeners:
 
     h.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_v0172_n5_vmess_udp_n7_halo_close_n9_hy2_udp_disabled_n11_server_udp() {
+    use async_trait::async_trait;
+    use fletch::proxy::{DialedTcp, DialedUdp, PacketRelay};
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode},
+        rr::{rdata::A, RData, Record, RecordType},
+    };
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+    use tokio::net::UdpSocket;
+
+    init_crypto_provider();
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+    let bg_sd = CancellationToken::new();
+
+    // ---- N5: VMess UDP 20,000B reply must NEVER split into 16,368 + 3,632; valid replies remain intact ----
+    {
+        struct InjectOversizeUdpRelay {
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+            tx: tokio::sync::mpsc::Sender<(Vec<u8>, TargetAddr)>,
+        }
+        #[async_trait]
+        impl PacketRelay for InjectOversizeUdpRelay {
+            async fn send_to(&self, data: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
+                if data == b"BIG20K" {
+                    let _ = self.tx.send((vec![0xAB; 20_000], target.clone())).await;
+                } else if data == b"OK12K" {
+                    let _ = self.tx.send((vec![0xCD; 12_000], target.clone())).await;
+                }
+                Ok(data.len())
+            }
+            async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+                let (pkt, src) = self
+                    .rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("closed"))?;
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok((n, src))
+            }
+        }
+        struct InjectOversizeOutbound;
+        #[async_trait]
+        impl OutboundHandler for InjectOversizeOutbound {
+            fn name(&self) -> &str {
+                "INJECT20K"
+            }
+            fn proto_type(&self) -> &str {
+                "Mock"
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<DialedTcp> {
+                anyhow::bail!("no tcp")
+            }
+            async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
+                Ok(DialedUdp::simple(
+                    Arc::new(InjectOversizeUdpRelay {
+                        rx: tokio::sync::Mutex::new(rx),
+                        tx,
+                    }),
+                    "INJECT20K",
+                ))
+            }
+        }
+
+        let p_vm = free_port();
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let yaml = format!(
+            r#"mode: rule
+rules:
+  - MATCH,INJECT20K
+listeners:
+  - name: vm-n5
+    type: vmess
+    listen: 127.0.0.1
+    port: {p_vm}
+    uuid: "{uuid}"
+    udp: true
+"#
+        );
+        let h = ServerTestHarness::start(&yaml).await;
+        h.tun
+            .proxies
+            .write()
+            .insert("INJECT20K".into(), Arc::new(InjectOversizeOutbound));
+
+        let ob = h.outbound(&format!(
+            "name: vm-n5-cli\ntype: vmess\nserver: 127.0.0.1\nport: {p_vm}\nuuid: \"{uuid}\"\ncipher: aes-128-gcm\nudp: true\n"
+        ));
+        let target = TargetAddr::Ip(udp_echo);
+        let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+        let relay = ob.dial_udp(&meta).await.unwrap().conn;
+
+        // Client-side send_to > max_udp_payload must also reject atomically instead of splitting
+        let oversize_tx = vec![0xEF; 20_000];
+        assert!(
+            relay.send_to(&oversize_tx, &target).await.is_err(),
+            "N5: VMess client send_to 20,000B must reject rather than split"
+        );
+
+        // Trigger server-side 20,000B reply followed by valid 12,000B reply
+        relay.send_to(b"BIG20K", &target).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        relay.send_to(b"OK12K", &target).await.unwrap();
+
+        let mut buf = vec![0u8; 65535];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+            .await
+            .expect("N5: valid 12,000B reply must arrive after dropped 20,000B reply")
+            .unwrap();
+        assert_ne!(
+            n, 16_368,
+            "N5: 20,000B reply must NOT be split into 16,368B"
+        );
+        assert_ne!(n, 3_632, "N5: 20,000B reply must NOT be split into 3,632B");
+        assert_eq!(
+            n, 12_000,
+            "N5: subsequent 12,000B datagram must stay intact"
+        );
+        assert!(buf[..n].iter().all(|&b| b == 0xCD));
+
+        h.shutdown().await;
+    }
+
+    // ---- N7: Halo QUIC connection close wakes blocked HaloQuicUdpRelay::recv_from ----
+    {
+        let p_halo = free_port();
+        let pw = generate_keygen_output(KeygenCommand::Halo)
+            .trim()
+            .to_string();
+        let yaml = format!(
+            r#"mode: direct
+listeners:
+  - name: halo-n7
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo}
+    password: "{pw}"
+    network: quic
+    self-signed: true
+    servername: localhost
+    udp: true
+"#
+        );
+        let h = ServerTestHarness::start(&yaml).await;
+        let ob = h.outbound(&format!(
+            "name: halo-n7-cli\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        ));
+        let target = TargetAddr::Ip(udp_echo);
+        let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+        let relay = ob.dial_udp(&meta).await.unwrap().conn;
+        relay.send_to(b"n7-warmup", &target).await.unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"n7-warmup");
+
+        let recv_task = tokio::spawn(async move {
+            let mut b = [0u8; 256];
+            relay.recv_from(&mut b).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t_close = Instant::now();
+        h.shutdown().await;
+        let res = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("N7: Halo QUIC recv_from must wake promptly after QUIC close")
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "N7: Halo QUIC recv_from must return Err on connection close, got {res:?}"
+        );
+        assert!(
+            t_close.elapsed() < Duration::from_secs(1),
+            "N7: wakeup took too long ({:?})",
+            t_close.elapsed()
+        );
+    }
+
+    // ---- N9: Hysteria2 server with udp: false causes client dial_udp to fail explicitly ----
+    {
+        let p_hy2 = free_port();
+        let yaml = format!(
+            r#"mode: direct
+listeners:
+  - name: hy2-no-udp
+    type: hysteria2
+    listen: 127.0.0.1
+    port: {p_hy2}
+    password: "hy2-n9-secret"
+    self-signed: true
+    servername: localhost
+    udp: false
+"#
+        );
+        let h = ServerTestHarness::start(&yaml).await;
+        let ob = h.outbound(&format!(
+            "name: hy2-n9-cli\ntype: hysteria2\nserver: 127.0.0.1\nport: {p_hy2}\npassword: \"hy2-n9-secret\"\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        ));
+        assert_tcp_echo(&ob, tcp_echo, b"hy2-tcp-ok").await;
+        let udp_meta = Metadata::from_target(Network::Udp, "Test", None, TargetAddr::Ip(udp_echo));
+        let err = match ob.dial_udp(&udp_meta).await {
+            Ok(_) => {
+                panic!("N9: Hysteria2 dial_udp must fail when server declares hysteria-udp: false")
+            }
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("disabled UDP"),
+            "N9: expected explicit disabled UDP error, got: {err:#}"
+        );
+        h.shutdown().await;
+    }
+
+    // ---- N11 (Server): slow target DNS on Halo & Shadowsocks must not block fast targets ----
+    {
+        let dns_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        {
+            let (sock, sd) = (dns_sock.clone(), bg_sd.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let (n, peer) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = sock.recv_from(&mut buf) => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let req = Message::from_vec(&buf[..n]).unwrap();
+                    let sock_r = sock.clone();
+                    tokio::spawn(async move {
+                        let qn = req
+                            .queries()
+                            .first()
+                            .map(|q| {
+                                q.name()
+                                    .to_utf8()
+                                    .trim_end_matches('.')
+                                    .to_ascii_lowercase()
+                            })
+                            .unwrap_or_default();
+                        if qn.starts_with("slow-srv") {
+                            tokio::time::sleep(Duration::from_millis(700)).await;
+                        }
+                        let mut resp = Message::new();
+                        resp.set_id(req.id());
+                        resp.set_message_type(MessageType::Response);
+                        resp.set_op_code(OpCode::Query);
+                        resp.set_recursion_desired(true);
+                        resp.set_recursion_available(true);
+                        if let Some(q) = req.queries().first().cloned() {
+                            resp.add_query(q.clone());
+                            if q.query_type() == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name().clone(),
+                                    60,
+                                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                                ));
+                            }
+                        }
+                        let _ = sock_r.send_to(&resp.to_vec().unwrap(), peer).await;
+                    });
+                }
+            });
+        }
+
+        let p_halo = free_port();
+        let p_ss = free_port();
+        let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+            .trim()
+            .to_string();
+        let ss_pw = b64::STANDARD.encode([0x42u8; 16]);
+        let yaml = format!(
+            r#"mode: direct
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: redir-host
+  nameserver:
+    - 127.0.0.1:{dns_port}
+  direct-nameserver:
+    - 127.0.0.1:{dns_port}
+listeners:
+  - name: halo-n11
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo}
+    password: "{halo_pw}"
+    network: quic
+    self-signed: true
+    servername: localhost
+    udp: true
+  - name: ss-n11
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: {p_ss}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{ss_pw}"
+    udp: true
+"#
+        );
+        let h = ServerTestHarness::start(&yaml).await;
+        let ob_halo = h.outbound(&format!(
+            "name: halo-n11-cli\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        ));
+        let ob_ss = h.outbound(&format!(
+            "name: ss-n11-cli\ntype: ss\nserver: 127.0.0.1\nport: {p_ss}\ncipher: 2022-blake3-aes-128-gcm\npassword: \"{ss_pw}\"\nudp: true\n"
+        ));
+
+        for (label, ob, slow_dom, fast_dom) in [
+            (
+                "HALO",
+                ob_halo,
+                "slow-srv-halo.n11.test",
+                "fast-srv-halo.n11.test",
+            ),
+            (
+                "SS2022",
+                ob_ss,
+                "slow-srv-ss.n11.test",
+                "fast-srv-ss.n11.test",
+            ),
+        ] {
+            let slow_t = TargetAddr::Domain(slow_dom.into(), udp_echo.port());
+            let fast_t = TargetAddr::Domain(fast_dom.into(), udp_echo.port());
+            let meta = Metadata::from_target(Network::Udp, "Test", None, slow_t.clone());
+            let relay = ob.dial_udp(&meta).await.unwrap().conn;
+            relay.send_to(b"SRV_SLOW", &slow_t).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let t0 = Instant::now();
+            relay.send_to(b"SRV_FAST", &fast_t).await.unwrap();
+            let mut buf = [0u8; 512];
+            let mut fast_dt = None;
+            let mut got_slow = false;
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl && (fast_dt.is_none() || !got_slow) {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, relay.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("N11 {label} recv timeout"))
+                    .unwrap();
+                if &buf[..n] == b"SRV_FAST" && fast_dt.is_none() {
+                    fast_dt = Some(t0.elapsed());
+                } else if &buf[..n] == b"SRV_SLOW" {
+                    got_slow = true;
+                }
+            }
+            let fdt = fast_dt.unwrap_or_else(|| panic!("N11 {label}: missing SRV_FAST"));
+            assert!(
+                fdt < Duration::from_millis(250),
+                "N11 {label}: fast target blocked by 700ms slow target DNS (took {:?})",
+                fdt
+            );
+            assert!(got_slow, "N11 {label}: slow target must still reply");
+        }
+        h.shutdown().await;
+    }
+
+    bg_sd.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_v0172_n6_100s_idle_and_n10_90s_downlink_longevity() {
+    use std::time::Instant;
+    use tokio::net::UdpSocket;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    // Two distinct UDP echo targets A and B for N6
+    let udp_echo_a = start_udp_echo_server().await;
+    let udp_echo_b = start_udp_echo_server().await;
+
+    // Helper: UDP downlink streamer that receives ONE uplink packet and then pushes 1 pkt/s for 98s
+    async fn spawn_downlink_streamer(sd: CancellationToken) -> SocketAddr {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let (_, peer) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let s2 = sock.clone();
+                let sd2 = sd.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(1));
+                    for seq in 1u32..=98 {
+                        tokio::select! {
+                            _ = sd2.cancelled() => break,
+                            _ = tick.tick() => {
+                                let msg = format!("DL:{seq:04}");
+                                let _ = s2.send_to(msg.as_bytes(), peer).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    let p_halo = free_port();
+    let p_tuic = free_port();
+    let p_hy2 = free_port();
+    let p_ss = free_port();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tuic_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let ss_pw = b64::STANDARD.encode([0x55u8; 16]);
+    let yaml = format!(
+        r#"mode: direct
+listeners:
+  - name: halo-long
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo}
+    password: "{halo_pw}"
+    network: auto
+    self-signed: true
+    servername: localhost
+    udp: true
+  - name: tuic-long
+    type: tuic
+    listen: 127.0.0.1
+    port: {p_tuic}
+    uuid: "{tuic_uuid}"
+    password: "tuic-long-pw"
+    self-signed: true
+    servername: localhost
+    udp: true
+  - name: hy2-long
+    type: hysteria2
+    listen: 127.0.0.1
+    port: {p_hy2}
+    password: "hy2-long-pw"
+    self-signed: true
+    servername: localhost
+    udp: true
+  - name: ss-long
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: {p_ss}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{ss_pw}"
+    udp: true
+"#
+    );
+    let h = ServerTestHarness::start(&yaml).await;
+
+    let ob_halo_quic_n6 = h.outbound(&format!(
+        "name: halo-quic-n6\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_halo_h2_n6 = h.outbound(&format!(
+        "name: halo-h2-n6\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_halo_quic_n10 = h.outbound(&format!(
+        "name: halo-quic-n10\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_halo_h2_n10 = h.outbound(&format!(
+        "name: halo-h2-n10\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_tuic_n10 = h.outbound(&format!(
+        "name: tuic-n10\ntype: tuic\nserver: 127.0.0.1\nport: {p_tuic}\nuuid: \"{tuic_uuid}\"\npassword: \"tuic-long-pw\"\nudp-relay-mode: native\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_hy2_n10 = h.outbound(&format!(
+        "name: hy2-n10\ntype: hysteria2\nserver: 127.0.0.1\nport: {p_hy2}\npassword: \"hy2-long-pw\"\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_ss_n10 = h.outbound(&format!(
+        "name: ss-n10\ntype: ss\nserver: 127.0.0.1\nport: {p_ss}\ncipher: 2022-blake3-aes-128-gcm\npassword: \"{ss_pw}\"\nudp: true\n"
+    ));
+
+    async fn run_n6_idle_target_check(
+        label: &'static str,
+        ob: Arc<dyn OutboundHandler>,
+        echo_a: SocketAddr,
+        echo_b: SocketAddr,
+    ) -> anyhow::Result<()> {
+        let ta = TargetAddr::Ip(echo_a);
+        let tb = TargetAddr::Ip(echo_b);
+        let meta = Metadata::from_target(Network::Udp, "Test", None, ta.clone());
+        let relay = ob.dial_udp(&meta).await?.conn;
+        let mut buf = [0u8; 256];
+
+        // Warm up Target A (5 packets so QUIC cnt>=4 & is_acked=true, and H2 compact mode active)
+        for i in 0..5u8 {
+            let msg = format!("A-init-{i}");
+            relay.send_to(msg.as_bytes(), &ta).await?;
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf)).await??;
+            anyhow::ensure!(&buf[..n] == msg.as_bytes(), "{label}: warmup A mismatch");
+        }
+        // Keep Target B active every 2s for 101s while Target A stays completely silent
+        let idle_start = Instant::now();
+        let mut seq = 0u32;
+        while idle_start.elapsed() < Duration::from_secs(101) {
+            seq += 1;
+            let msg = format!("B-keep-{seq}");
+            relay.send_to(msg.as_bytes(), &tb).await?;
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf)).await??;
+            anyhow::ensure!(&buf[..n] == msg.as_bytes(), "{label}: active B mismatch");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        // Resume Target A: BOTH consecutive probes must succeed on the very first attempt (0 timeouts)
+        for probe in [b"A-resume-1".as_slice(), b"A-resume-2".as_slice()] {
+            relay.send_to(probe, &ta).await?;
+            let (n, _) =
+                tokio::time::timeout(Duration::from_millis(1500), relay.recv_from(&mut buf))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "N6 {label}: Target A timed out after 101s idle on probe {:?}",
+                            String::from_utf8_lossy(probe)
+                        )
+                    })??;
+            anyhow::ensure!(
+                &buf[..n] == probe,
+                "N6 {label}: unexpected reply {:?} for {:?}",
+                String::from_utf8_lossy(&buf[..n]),
+                String::from_utf8_lossy(probe)
+            );
+        }
+        Ok(())
+    }
+
+    async fn run_n10_sustained_downlink_check(
+        label: &'static str,
+        ob: Arc<dyn OutboundHandler>,
+        streamer: SocketAddr,
+    ) -> anyhow::Result<()> {
+        let target = TargetAddr::Ip(streamer);
+        let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+        let relay = ob.dial_udp(&meta).await?.conn;
+        // Single uplink packet only; zero uplink traffic for the entire 92s+ downlink stream
+        relay.send_to(b"START", &target).await?;
+        let t0 = Instant::now();
+        let mut buf = [0u8; 256];
+        let mut count = 0u32;
+        while t0.elapsed() < Duration::from_secs(92) {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(6), relay.recv_from(&mut buf))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "N10 {label}: downlink stopped prematurely at {:?} (received {count} pkts)",
+                        t0.elapsed()
+                    )
+                })??;
+            if buf[..n].starts_with(b"DL:") {
+                count += 1;
+            }
+        }
+        anyhow::ensure!(
+            count >= 85,
+            "N10 {label}: expected >=85 continuous downlink packets over 92s, got {count}"
+        );
+        Ok(())
+    }
+
+    let dl_halo_q = spawn_downlink_streamer(bg_sd.clone()).await;
+    let dl_halo_h2 = spawn_downlink_streamer(bg_sd.clone()).await;
+    let dl_tuic = spawn_downlink_streamer(bg_sd.clone()).await;
+    let dl_hy2 = spawn_downlink_streamer(bg_sd.clone()).await;
+    let dl_ss = spawn_downlink_streamer(bg_sd.clone()).await;
+
+    let res = tokio::try_join!(
+        run_n6_idle_target_check("HALO-QUIC", ob_halo_quic_n6, udp_echo_a, udp_echo_b),
+        run_n6_idle_target_check("HALO-H2", ob_halo_h2_n6, udp_echo_a, udp_echo_b),
+        run_n10_sustained_downlink_check("HALO-QUIC", ob_halo_quic_n10, dl_halo_q),
+        run_n10_sustained_downlink_check("HALO-H2", ob_halo_h2_n10, dl_halo_h2),
+        run_n10_sustained_downlink_check("TUIC-v5", ob_tuic_n10, dl_tuic),
+        run_n10_sustained_downlink_check("Hysteria2", ob_hy2_n10, dl_hy2),
+        run_n10_sustained_downlink_check("Shadowsocks-2022", ob_ss_n10, dl_ss),
+    );
+    bg_sd.cancel();
+    h.shutdown().await;
+    res.expect("N6 100s idle and N10 >90s downlink longevity checks must all pass");
+}

@@ -421,10 +421,12 @@ impl HaloQuicPool {
     }
 }
 
+const UDP_TARGET_IDLE_RESEND_MS: u64 = 30_000;
+
 struct HaloQuicUdpRelay {
     conn: Arc<QuicConn<HaloQuicExtra>>,
     fallback_aid: u16,
-    targets: SyncMutex<HashMap<TargetAddr, (u16, u8)>>,
+    targets: SyncMutex<HashMap<TargetAddr, (u16, u8, u64)>>,
     assoc_targets: Arc<DashMap<u16, (TargetAddr, AtomicBool)>>,
     rx_tx: mpsc::Sender<Bytes>,
     rx: Mutex<(mpsc::Receiver<Bytes>, FragAssembler)>,
@@ -456,18 +458,29 @@ impl Drop for HaloQuicUdpRelay {
 #[async_trait]
 impl PacketRelay for HaloQuicUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        let now_ms = mono_ms();
         let (assoc_id, with_addr) = {
             let mut map = self.targets.lock();
-            if let Some((aid, cnt)) = map.get_mut(target) {
-                let is_acked = self
-                    .assoc_targets
-                    .get(aid)
-                    .is_some_and(|v| v.1.load(Relaxed));
-                let wa = !is_acked || *cnt < 4;
-                if *cnt < 4 {
-                    *cnt += 1;
+            if let Some((aid, cnt, last_ms)) = map.get_mut(target) {
+                let idle_resumed = now_ms.saturating_sub(*last_ms) >= UDP_TARGET_IDLE_RESEND_MS;
+                *last_ms = now_ms;
+                if idle_resumed {
+                    *cnt = 1;
+                    if let Some(v) = self.assoc_targets.get(aid) {
+                        v.1.store(false, Relaxed);
+                    }
+                    (*aid, true)
+                } else {
+                    let is_acked = self
+                        .assoc_targets
+                        .get(aid)
+                        .is_some_and(|v| v.1.load(Relaxed));
+                    let wa = !is_acked || *cnt < 4;
+                    if *cnt < 4 {
+                        *cnt += 1;
+                    }
+                    (*aid, wa)
                 }
-                (*aid, wa)
             } else if let Some(aid) = (map.len() < 128)
                 .then(|| self.conn.extra.alloc_assoc_id())
                 .flatten()
@@ -475,12 +488,11 @@ impl PacketRelay for HaloQuicUdpRelay {
                 self.conn.extra.udp_demux.insert(aid, self.rx_tx.clone());
                 self.assoc_targets
                     .insert(aid, (target.clone(), AtomicBool::new(false)));
-                map.insert(target.clone(), (aid, 1));
+                map.insert(target.clone(), (aid, 1, now_ms));
                 (aid, true)
             } else {
                 self.assoc_targets
-                    .entry(self.fallback_aid)
-                    .or_insert_with(|| (target.clone(), AtomicBool::new(false)));
+                    .insert(self.fallback_aid, (target.clone(), AtomicBool::new(false)));
                 (self.fallback_aid, true)
             }
         };
@@ -499,7 +511,7 @@ impl PacketRelay for HaloQuicUdpRelay {
                     .map_err(|e| anyhow!("HALO QUIC datagram: {e}"))
             },
         )?;
-        self.conn.extra.last_used_ms.store(mono_ms(), Relaxed);
+        self.conn.extra.last_used_ms.store(now_ms, Relaxed);
         HaloTelemetry::global().udp_dgrams_tx.fetch_add(1, Relaxed);
         Ok(data.len())
     }
@@ -507,8 +519,23 @@ impl PacketRelay for HaloQuicUdpRelay {
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
         let (rx, reasm) = &mut *self.rx.lock().await;
         loop {
-            let Some(raw) = rx.recv().await else {
-                bail!("HALO QUIC UDP closed");
+            let raw = match rx.try_recv() {
+                Ok(pkt) => pkt,
+                Err(_) => tokio::select! {
+                    biased;
+                    r = rx.recv() => match r {
+                        Some(pkt) => pkt,
+                        None => bail!("HALO QUIC UDP closed"),
+                    },
+                    _ = self.conn.extra.cancel.cancelled() => match rx.try_recv() {
+                        Ok(pkt) => pkt,
+                        Err(_) => bail!("HALO QUIC connection closed"),
+                    },
+                    _ = self.conn.conn.closed() => match rx.try_recv() {
+                        Ok(pkt) => pkt,
+                        Err(_) => bail!("HALO QUIC connection closed"),
+                    },
+                },
             };
             let rlen = raw.len();
             self.conn.extra.udp_queued_bytes.fetch_sub(rlen, Relaxed);
@@ -561,7 +588,7 @@ struct StreamUdpTx {
     w: tokio::io::WriteHalf<BoxS>,
     buf: BytesMut,
     opened: bool,
-    targets: HashMap<TargetAddr, u16>,
+    targets: HashMap<TargetAddr, (u16, u64)>,
     next_assoc: u16,
 }
 
@@ -627,18 +654,20 @@ impl PacketRelay for HaloStreamUdpRelay {
             *opened = true;
         }
         let compact_ok = self.peer_cap.load(Acquire) == PEER_CAP_FAST1;
-        let (assoc_id, with_addr) = if let Some(&aid) = targets.get(target) {
-            (aid, !compact_ok)
+        let now_ms = mono_ms();
+        let (assoc_id, with_addr) = if let Some((aid, last_ms)) = targets.get_mut(target) {
+            let idle_resumed = now_ms.saturating_sub(*last_ms) >= UDP_TARGET_IDLE_RESEND_MS;
+            *last_ms = now_ms;
+            (*aid, !compact_ok || idle_resumed)
         } else if targets.len() < 255 {
             let aid = (*next_assoc).max(UDP_FALLBACK_STREAM_AID + 1);
             *next_assoc = aid.wrapping_add(1).max(UDP_FALLBACK_STREAM_AID + 1);
-            targets.insert(target.clone(), aid);
+            targets.insert(target.clone(), (aid, now_ms));
             self.shared_assocs.insert(aid, target.clone());
             (aid, true)
         } else {
             self.shared_assocs
-                .entry(UDP_FALLBACK_STREAM_AID)
-                .or_insert_with(|| target.clone());
+                .insert(UDP_FALLBACK_STREAM_AID, target.clone());
             (UDP_FALLBACK_STREAM_AID, true)
         };
         let prev_len = buf.len();
@@ -1085,6 +1114,7 @@ impl HaloDial {
                         }
                     }
                 }
+                cc.cancel();
                 dm.clear();
             });
         }

@@ -120,7 +120,7 @@ Additional installer options (see [scripts/install.sh](scripts/install.sh)):
 
 ```bash
 # Pin a specific release tag
-curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.17.2
+curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.17.3
 
 # Private repository (with GitHub PAT)
 curl -fsSL -H "Authorization: Bearer <TOKEN>" https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo GITHUB_TOKEN=<TOKEN> bash

@@ -378,13 +378,17 @@ async fn get_configs(State(s): S) -> impl IntoResponse {
         json!({ "port": c.port, "socks-port": c.socks_port, "mixed-port": c.mixed_port, "allow-lan": c.allow_lan,
         "bind-address": c.bind_address, "mode": s.tunnel.get_mode().as_str(),
         "log-level": LogHub::global().level().as_str(), "ipv6": c.ipv6,
-        "tun": { "enable": s.tunnel.tun_active.load(Ordering::Relaxed) || c.tun.enable,
+        "tun": { "enable": s.tunnel.effective_tun_enabled(),
             "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu() } }),
     )
 }
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case", default)]
 struct PatchTun {
+    enable: Option<bool>,
+    stack: Option<String>,
+    device: Option<String>,
+    auto_route: Option<bool>,
     mtu: Option<u32>,
 }
 #[derive(Deserialize, Default)]
@@ -404,7 +408,9 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
     if let Some(m) = b.mode {
         s.tunnel.set_mode(TunnelMode::parse(&m));
     }
-    let (prev, rebind) = {
+    let prev_stack = s.tunnel.get_tun_stack();
+    let prev_mtu = s.tunnel.get_tun_mtu();
+    let (prev_bind, prev_tun, rebind, tun_svc_chg, stack_chg, mtu_opt) = {
         let mut c = s.tunnel.config.write();
         if let Some(l) = b.log_level {
             let p = LogLevel::parse(&l);
@@ -419,24 +425,70 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
                 c.keep_alive_interval,
             );
         }
-        let prev = (c.allow_lan, c.bind_address.clone());
+        let prev_bind = (c.allow_lan, c.bind_address.clone());
+        let prev_tun = c.tun.clone();
         if let Some(v) = b.allow_lan {
             c.allow_lan = v;
         }
         if let Some(v) = b.bind_address {
             c.bind_address = v;
         }
-        let chg = prev.0 != c.allow_lan || prev.1 != c.bind_address;
-        (prev, chg)
+        let mut mtu_opt = b.tun_mtu;
+        if let Some(pt) = b.tun {
+            if let Some(en) = pt.enable {
+                c.tun.enable = en;
+            }
+            if let Some(st) = pt.stack {
+                c.tun.stack = crate::tunnel::normalize_stack_name(&st);
+            }
+            if let Some(dev) = pt.device {
+                c.tun.device = dev;
+            }
+            if let Some(ar) = pt.auto_route {
+                c.tun.auto_route = ar;
+            }
+            if let Some(m) = pt.mtu {
+                mtu_opt = Some(m);
+            }
+        }
+        if let Some(m) = mtu_opt {
+            c.tun.mtu = crate::config::normalize_tun_mtu(m);
+        }
+        let rebind = prev_bind.0 != c.allow_lan || prev_bind.1 != c.bind_address;
+        let tun_svc_chg = prev_tun.enable != c.tun.enable
+            || prev_tun.device != c.tun.device
+            || prev_tun.auto_route != c.tun.auto_route
+            || crate::inbound::tun::should_use_system_tcp(&prev_tun.stack)
+                != crate::inbound::tun::should_use_system_tcp(&c.tun.stack);
+        let stack_chg = prev_tun.stack != c.tun.stack;
+        (prev_bind, prev_tun, rebind, tun_svc_chg, stack_chg, mtu_opt)
     };
-    if let Some(mtu) = b.tun.and_then(|t| t.mtu).or(b.tun_mtu) {
+    if let Some(mtu) = mtu_opt {
         s.tunnel.set_tun_mtu(mtu);
     }
-    if rebind {
+    if stack_chg && !s.tunnel.tun_active.load(Ordering::Acquire) {
+        let next_stack = s.tunnel.config.read().tun.stack.clone();
+        s.tunnel.set_tun_stack(next_stack);
+    }
+    if tun_svc_chg {
+        if let Err(e) = s.tunnel.apply_runtime_services_sync().await {
+            {
+                let mut c = s.tunnel.config.write();
+                (c.allow_lan, c.bind_address) = prev_bind;
+                c.tun = prev_tun;
+            }
+            s.tunnel.set_tun_stack(prev_stack);
+            s.tunnel.set_tun_mtu(prev_mtu);
+            return json_err(
+                SC::INTERNAL_SERVER_ERROR,
+                format!("Failed to update TUN runtime state: {e:#}"),
+            );
+        }
+    } else if rebind {
         if let Err(e) = s.tunnel.apply_inbound_rebind().await {
             {
                 let mut c = s.tunnel.config.write();
-                (c.allow_lan, c.bind_address) = prev;
+                (c.allow_lan, c.bind_address) = prev_bind;
             }
             return json_err(
                 SC::INTERNAL_SERVER_ERROR,
