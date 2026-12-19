@@ -2178,3 +2178,656 @@ listeners:
     bench_sd.cancel();
     rb.shutdown_all().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_v0171_three_kernel_comparison() {
+    use common::xorshift64;
+    use serde_json::{json, Value as JsonValue};
+    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use tokio::net::TcpStream;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fletch_bin = std::env::var_os("FLETCH_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fletch")));
+    let mihomo_bin = std::env::var_os("MIHOMO_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../mihomo/mihomo-windows-amd64-v3.exe"));
+    let singbox_bin = std::env::var_os("SINGBOX_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../sing-box/sing-box.exe"));
+
+    if !mihomo_bin.exists() || !singbox_bin.exists() {
+        eprintln!(
+            "skipping 3-kernel benchmark: missing mihomo ({}) or sing-box ({})",
+            mihomo_bin.display(),
+            singbox_bin.display()
+        );
+        return;
+    }
+
+    fn spawn_hidden(cmd: &mut Command) -> Child {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.spawn().expect("spawn benchmark kernel process")
+    }
+
+    #[cfg(windows)]
+    fn child_rss_mb(c: &Child) -> f64 {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        unsafe {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let ok = K32GetProcessMemoryInfo(
+                c.as_raw_handle() as _,
+                &mut pmc as *mut _ as *mut _,
+                pmc.cb,
+            );
+            if ok != 0 {
+                pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
+            } else {
+                0.0
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn child_rss_mb(_c: &Child) -> f64 {
+        0.0
+    }
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn free_tcp_port() -> u16 {
+        StdTcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn free_dual_port() -> u16 {
+        for _ in 0..256 {
+            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        panic!("failed to allocate dual TCP/UDP port");
+    }
+
+    fn yaml_path(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    async fn wait_tcp_ready(port: u16) -> bool {
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn socks5_connect(socks_port: u16, dst: SocketAddr) -> anyhow::Result<TcpStream> {
+        let mut s = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpStream::connect(("127.0.0.1", socks_port)),
+        )
+        .await??;
+        let _ = s.set_nodelay(true);
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut greeting = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut greeting)).await??;
+        anyhow::ensure!(greeting == [0x05, 0x00], "bad socks5 greeting {greeting:?}");
+        let IpAddr::V4(v4) = dst.ip() else {
+            anyhow::bail!("IPv4 target expected");
+        };
+        let oct = v4.octets();
+        let pb = dst.port().to_be_bytes();
+        s.write_all(&[
+            0x05, 0x01, 0x00, 0x01, oct[0], oct[1], oct[2], oct[3], pb[0], pb[1],
+        ])
+        .await?;
+        let mut hdr = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut hdr)).await??;
+        anyhow::ensure!(
+            hdr[0] == 0x05 && hdr[1] == 0x00,
+            "socks5 connect failed {hdr:?}"
+        );
+        let rem = match hdr[3] {
+            0x01 => 6usize,
+            0x04 => 18usize,
+            0x03 => {
+                let mut l = [0u8; 1];
+                tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut l)).await??;
+                l[0] as usize + 2
+            }
+            other => anyhow::bail!("unexpected socks5 atyp {other}"),
+        };
+        let mut discard = vec![0u8; rem];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut discard)).await??;
+        Ok(s)
+    }
+
+    async fn socks5_echo(socks_port: u16, dst: SocketAddr, payload: &[u8]) -> anyhow::Result<u64> {
+        let t0 = Instant::now();
+        let mut s = socks5_connect(socks_port, dst).await?;
+        s.write_all(payload).await?;
+        s.flush().await?;
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut got)).await??;
+        anyhow::ensure!(got == payload, "echo payload mismatch");
+        let _ = s.shutdown().await;
+        Ok(t0.elapsed().as_micros() as u64)
+    }
+
+    async fn socks5_download(socks_port: u16, dst: SocketAddr, bytes: usize) -> anyhow::Result<()> {
+        let mut s = socks5_connect(socks_port, dst).await?;
+        let mut req = [0u8; 5];
+        req[0] = b'S';
+        req[1..5].copy_from_slice(&(bytes as u32).to_be_bytes());
+        s.write_all(&req).await?;
+        s.flush().await?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        while got < bytes {
+            let n = tokio::time::timeout(Duration::from_secs(30), s.read(&mut buf)).await??;
+            anyhow::ensure!(n > 0, "unexpected EOF at {got}/{bytes}");
+            got += n;
+        }
+        Ok(())
+    }
+
+    // Shared dual-mode local TCP target server
+    let bench_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bench_tcp_addr = bench_ln.local_addr().unwrap();
+    let bench_sd = CancellationToken::new();
+    let srv_sd = bench_sd.clone();
+    tokio::spawn(async move {
+        let block = Arc::new(vec![0x5Au8; 64 * 1024]);
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = srv_sd.cancelled() => break,
+                r = bench_ln.accept() => match r {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            };
+            let (mut s, _) = acc;
+            let _ = s.set_nodelay(true);
+            let blk = block.clone();
+            tokio::spawn(async move {
+                let mut tag = [0u8; 1];
+                if s.read_exact(&mut tag).await.is_err() {
+                    return;
+                }
+                if tag[0] == b'S' {
+                    let mut lb = [0u8; 4];
+                    if s.read_exact(&mut lb).await.is_err() {
+                        return;
+                    }
+                    let mut rem = u32::from_be_bytes(lb) as usize;
+                    while rem > 0 {
+                        let n = rem.min(blk.len());
+                        if s.write_all(&blk[..n]).await.is_err() {
+                            return;
+                        }
+                        rem -= n;
+                    }
+                    let _ = s.flush().await;
+                    let _ = s.shutdown().await;
+                } else {
+                    let mut buf = [0u8; 4096];
+                    if s.write_all(&tag).await.is_err() {
+                        return;
+                    }
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Generate one shared self-signed TLS keypair for localhost (written inside each srv_dir for Mihomo SAFE_PATHS)
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    let key_pem = ck.key_pair.serialize_pem();
+
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let secret = "bench-secret-0123456789";
+    let halo_pw = "bench-halo-master-secret-0123456789";
+
+    let mut cases: Vec<(&str, &str)> = vec![
+        ("fletch", "vless-tls-vision"),
+        ("mihomo", "vless-tls-vision"),
+        ("sing-box", "vless-tls-vision"),
+        ("fletch", "anytls-v2"),
+        ("mihomo", "anytls-v2"),
+        ("sing-box", "anytls-v2"),
+        ("fletch", "hysteria2"),
+        ("mihomo", "hysteria2"),
+        ("sing-box", "hysteria2"),
+        ("fletch", "tuic-v5"),
+        ("mihomo", "tuic-v5"),
+        ("sing-box", "tuic-v5"),
+        ("fletch", "halo-tcp-splice"),
+        ("fletch", "halo-h2"),
+        ("fletch", "halo-quic-bbr"),
+    ];
+    let mut seed = 0x0017_0100_3333_0001u64;
+    for i in (1..cases.len()).rev() {
+        let j = (xorshift64(&mut seed) as usize) % (i + 1);
+        cases.swap(i, j);
+    }
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut results: Vec<JsonValue> = Vec::new();
+    let mut echo_64 = [0x42u8; 64];
+    echo_64[0] = b'E';
+
+    for &(kernel, proto) in &cases {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let cli_dir = tempfile::tempdir().unwrap();
+        let crt_path = srv_dir.path().join("srv.crt");
+        let key_path = srv_dir.path().join("srv.key");
+        std::fs::write(&crt_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+        let crt_str = yaml_path(&crt_path);
+        let key_str = yaml_path(&key_path);
+        let srv_port = free_dual_port();
+        let srv_health_port = free_tcp_port();
+        let socks_port = free_tcp_port();
+
+        let (srv_cfg_path, cli_cfg_path, bin_path, is_singbox, is_mihomo) = match kernel {
+            "fletch" | "mihomo" => {
+                let listener_yaml = match proto {
+                    "vless-tls-vision" => format!(
+                        "  - name: in-srv\n    type: vless\n    listen: 127.0.0.1\n    port: {srv_port}\n    users:\n      - username: alice\n        uuid: \"{uuid}\"\n        flow: xtls-rprx-vision\n    certificate: \"{crt_str}\"\n    private-key: \"{key_str}\"\n"
+                    ),
+                    "anytls-v2" => format!(
+                        "  - name: in-srv\n    type: anytls\n    listen: 127.0.0.1\n    port: {srv_port}\n    users:\n      alice: \"{secret}\"\n    certificate: \"{crt_str}\"\n    private-key: \"{key_str}\"\n"
+                    ),
+                    "hysteria2" => format!(
+                        "  - name: in-srv\n    type: hysteria2\n    listen: 127.0.0.1\n    port: {srv_port}\n    users:\n      alice: \"{secret}\"\n    certificate: \"{crt_str}\"\n    private-key: \"{key_str}\"\n"
+                    ),
+                    "tuic-v5" => format!(
+                        "  - name: in-srv\n    type: tuic\n    listen: 127.0.0.1\n    port: {srv_port}\n    users:\n      \"{uuid}\": \"{secret}\"\n    congestion-controller: bbr\n    certificate: \"{crt_str}\"\n    private-key: \"{key_str}\"\n"
+                    ),
+                    "halo-tcp-splice" | "halo-h2" | "halo-quic-bbr" => format!(
+                        "  - name: in-srv\n    type: halo\n    listen: 127.0.0.1\n    port: {srv_port}\n    password: \"{halo_pw}\"\n    certificate: \"{crt_str}\"\n    private-key: \"{key_str}\"\n"
+                    ),
+                    other => panic!("unexpected yaml proto {other}"),
+                };
+                let proxy_yaml = match proto {
+                    "vless-tls-vision" => format!(
+                        "  - name: p-out\n    type: vless\n    server: 127.0.0.1\n    port: {srv_port}\n    uuid: \"{uuid}\"\n    tls: true\n    servername: localhost\n    skip-cert-verify: true\n    flow: xtls-rprx-vision\n    udp: true\n"
+                    ),
+                    "anytls-v2" => format!(
+                        "  - name: p-out\n    type: anytls\n    server: 127.0.0.1\n    port: {srv_port}\n    password: \"{secret}\"\n    sni: localhost\n    skip-cert-verify: true\n    udp: true\n"
+                    ),
+                    "hysteria2" => format!(
+                        "  - name: p-out\n    type: hysteria2\n    server: 127.0.0.1\n    port: {srv_port}\n    password: \"{secret}\"\n    sni: localhost\n    skip-cert-verify: true\n    udp: true\n"
+                    ),
+                    "tuic-v5" => format!(
+                        "  - name: p-out\n    type: tuic\n    server: 127.0.0.1\n    port: {srv_port}\n    uuid: \"{uuid}\"\n    password: \"{secret}\"\n    congestion-controller: bbr\n    sni: localhost\n    skip-cert-verify: true\n    udp-relay-mode: native\n    udp: true\n"
+                    ),
+                    "halo-tcp-splice" => format!(
+                        "  - name: p-out\n    type: halo\n    server: 127.0.0.1\n    port: {srv_port}\n    password: \"{halo_pw}\"\n    network: tcp\n    flow: halo-splice\n    sni: localhost\n    skip-cert-verify: true\n"
+                    ),
+                    "halo-h2" => format!(
+                        "  - name: p-out\n    type: halo\n    server: 127.0.0.1\n    port: {srv_port}\n    password: \"{halo_pw}\"\n    network: h2\n    sni: localhost\n    skip-cert-verify: true\n"
+                    ),
+                    "halo-quic-bbr" => format!(
+                        "  - name: p-out\n    type: halo\n    server: 127.0.0.1\n    port: {srv_port}\n    password: \"{halo_pw}\"\n    network: quic\n    congestion-controller: bbr\n    sni: localhost\n    skip-cert-verify: true\n"
+                    ),
+                    other => panic!("unexpected yaml proxy proto {other}"),
+                };
+                let srv_yaml = format!(
+                    "log-level: silent\nipv6: false\ndns:\n  enable: false\nmixed-port: {srv_health_port}\nlisteners:\n{listener_yaml}rules:\n  - MATCH,DIRECT\n"
+                );
+                let cli_yaml = format!(
+                    "log-level: silent\nipv6: false\ndns:\n  enable: false\nmixed-port: {socks_port}\nproxies:\n{proxy_yaml}rules:\n  - MATCH,p-out\n"
+                );
+                let sc = srv_dir.path().join("srv.yaml");
+                let cc = cli_dir.path().join("cli.yaml");
+                std::fs::write(&sc, srv_yaml).unwrap();
+                std::fs::write(&cc, cli_yaml).unwrap();
+                let bin = if kernel == "fletch" {
+                    &fletch_bin
+                } else {
+                    &mihomo_bin
+                };
+                (sc, cc, bin, false, kernel == "mihomo")
+            }
+            "sing-box" => {
+                let inbound_json = match proto {
+                    "vless-tls-vision" => json!({
+                        "type": "vless",
+                        "tag": "in-srv",
+                        "listen": "127.0.0.1",
+                        "listen_port": srv_port,
+                        "users": [{"name": "alice", "uuid": uuid, "flow": "xtls-rprx-vision"}],
+                        "tls": {"enabled": true, "server_name": "localhost", "certificate_path": crt_str, "key_path": key_str}
+                    }),
+                    "anytls-v2" => json!({
+                        "type": "anytls",
+                        "tag": "in-srv",
+                        "listen": "127.0.0.1",
+                        "listen_port": srv_port,
+                        "users": [{"name": "alice", "password": secret}],
+                        "tls": {"enabled": true, "server_name": "localhost", "certificate_path": crt_str, "key_path": key_str}
+                    }),
+                    "hysteria2" => json!({
+                        "type": "hysteria2",
+                        "tag": "in-srv",
+                        "listen": "127.0.0.1",
+                        "listen_port": srv_port,
+                        "users": [{"name": "alice", "password": secret}],
+                        "tls": {"enabled": true, "server_name": "localhost", "certificate_path": crt_str, "key_path": key_str}
+                    }),
+                    "tuic-v5" => json!({
+                        "type": "tuic",
+                        "tag": "in-srv",
+                        "listen": "127.0.0.1",
+                        "listen_port": srv_port,
+                        "users": [{"name": "alice", "uuid": uuid, "password": secret}],
+                        "congestion_control": "bbr",
+                        "tls": {"enabled": true, "server_name": "localhost", "certificate_path": crt_str, "key_path": key_str}
+                    }),
+                    other => panic!("unexpected sing-box proto {other}"),
+                };
+                let outbound_json = match proto {
+                    "vless-tls-vision" => json!({
+                        "type": "vless",
+                        "tag": "p-out",
+                        "server": "127.0.0.1",
+                        "server_port": srv_port,
+                        "uuid": uuid,
+                        "flow": "xtls-rprx-vision",
+                        "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
+                    }),
+                    "anytls-v2" => json!({
+                        "type": "anytls",
+                        "tag": "p-out",
+                        "server": "127.0.0.1",
+                        "server_port": srv_port,
+                        "password": secret,
+                        "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
+                    }),
+                    "hysteria2" => json!({
+                        "type": "hysteria2",
+                        "tag": "p-out",
+                        "server": "127.0.0.1",
+                        "server_port": srv_port,
+                        "password": secret,
+                        "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
+                    }),
+                    "tuic-v5" => json!({
+                        "type": "tuic",
+                        "tag": "p-out",
+                        "server": "127.0.0.1",
+                        "server_port": srv_port,
+                        "uuid": uuid,
+                        "password": secret,
+                        "congestion_control": "bbr",
+                        "udp_relay_mode": "native",
+                        "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
+                    }),
+                    other => panic!("unexpected sing-box outbound proto {other}"),
+                };
+                let srv_json = json!({
+                    "log": {"level": "error"},
+                    "inbounds": [
+                        {"type": "mixed", "tag": "in-health", "listen": "127.0.0.1", "listen_port": srv_health_port},
+                        inbound_json
+                    ],
+                    "outbounds": [{"type": "direct", "tag": "direct"}],
+                    "route": {"final": "direct"}
+                });
+                let cli_json = json!({
+                    "log": {"level": "error"},
+                    "inbounds": [
+                        {"type": "mixed", "tag": "in-mixed", "listen": "127.0.0.1", "listen_port": socks_port}
+                    ],
+                    "outbounds": [outbound_json, {"type": "direct", "tag": "direct"}],
+                    "route": {
+                        "rules": [{"inbound": ["in-mixed"], "outbound": "p-out"}],
+                        "final": "p-out"
+                    }
+                });
+                let sc = srv_dir.path().join("srv.json");
+                let cc = cli_dir.path().join("cli.json");
+                std::fs::write(&sc, serde_json::to_string_pretty(&srv_json).unwrap()).unwrap();
+                std::fs::write(&cc, serde_json::to_string_pretty(&cli_json).unwrap()).unwrap();
+                (sc, cc, &singbox_bin, true, false)
+            }
+            other => panic!("unknown kernel {other}"),
+        };
+
+        let srv_log = srv_dir.path().join("srv.log");
+        let cli_log = cli_dir.path().join("cli.log");
+
+        let mut srv_cmd = Command::new(bin_path);
+        let mut cli_cmd = Command::new(bin_path);
+        if is_singbox {
+            if let Some(p) = bin_path.parent() {
+                srv_cmd.current_dir(p);
+                cli_cmd.current_dir(p);
+            }
+            srv_cmd
+                .args(["run", "-c"])
+                .arg(&srv_cfg_path)
+                .arg("-D")
+                .arg(srv_dir.path());
+            cli_cmd
+                .args(["run", "-c"])
+                .arg(&cli_cfg_path)
+                .arg("-D")
+                .arg(cli_dir.path());
+        } else if is_mihomo {
+            srv_cmd
+                .args(["-f"])
+                .arg(&srv_cfg_path)
+                .arg("-d")
+                .arg(srv_dir.path());
+            cli_cmd
+                .args(["-f"])
+                .arg(&cli_cfg_path)
+                .arg("-d")
+                .arg(cli_dir.path());
+        } else {
+            srv_cmd
+                .args(["-c"])
+                .arg(&srv_cfg_path)
+                .arg("-d")
+                .arg(srv_dir.path());
+            cli_cmd
+                .args(["-c"])
+                .arg(&cli_cfg_path)
+                .arg("-d")
+                .arg(cli_dir.path());
+        }
+        srv_cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&srv_log).unwrap()));
+        cli_cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&cli_log).unwrap()));
+
+        let srv_guard = ChildGuard(spawn_hidden(&mut srv_cmd));
+        let cli_guard = ChildGuard(spawn_hidden(&mut cli_cmd));
+
+        let ready = wait_tcp_ready(srv_health_port).await && wait_tcp_ready(socks_port).await;
+        if !ready {
+            let sl = std::fs::read_to_string(&srv_log).unwrap_or_default();
+            let cl = std::fs::read_to_string(&cli_log).unwrap_or_default();
+            panic!("{kernel}/{proto} did not bind ports; srv_log={sl}\ncli_log={cl}");
+        }
+
+        // End-to-end warmup probe (also ensures QUIC UDP sockets are bound and session pools warmed)
+        let mut warmed = false;
+        let mut last_err = String::new();
+        for _ in 0..20 {
+            match socks5_echo(socks_port, bench_tcp_addr, b"Ewarmup").await {
+                Ok(_) => {
+                    warmed = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{e:#}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        if !warmed {
+            let sl = std::fs::read_to_string(&srv_log).unwrap_or_default();
+            let cl = std::fs::read_to_string(&cli_log).unwrap_or_default();
+            panic!("{kernel}/{proto} warmup failed: {last_err}\nsrv_log={sl}\ncli_log={cl}");
+        }
+
+        // 1. Warm TTFB P50 / P99 (32 sequential 64B SOCKS5 TCP echoes)
+        let mut ttfb_us = Vec::with_capacity(32);
+        for _ in 0..32 {
+            ttfb_us.push(
+                socks5_echo(socks_port, bench_tcp_addr, &echo_64)
+                    .await
+                    .unwrap_or_else(|e| panic!("{kernel}/{proto} ttfb failed: {e:#}")),
+            );
+        }
+        ttfb_us.sort_unstable();
+
+        // 2. 1x Single-Stream Throughput (32 MiB x 3 runs -> median MB/s)
+        const ONE_BYTES: usize = 32 * 1024 * 1024;
+        let mut thr1_runs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            socks5_download(socks_port, bench_tcp_addr, ONE_BYTES)
+                .await
+                .unwrap_or_else(|e| panic!("{kernel}/{proto} 1x dl failed: {e:#}"));
+            let el = t0.elapsed().as_secs_f64().max(0.0001);
+            thr1_runs.push((ONE_BYTES as f64 / (1024.0 * 1024.0)) / el);
+        }
+        thr1_runs.sort_by(|a, b| a.total_cmp(b));
+        let thr_1x_mb_s = thr1_runs[1];
+
+        // 3. 4x Concurrent Throughput (4 x 16 MiB = 64 MiB x 3 runs -> median MB/s)
+        const CONC_BYTES: usize = 16 * 1024 * 1024;
+        let mut thr4_runs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let mut futs = Vec::with_capacity(4);
+            for _ in 0..4 {
+                futs.push(tokio::spawn(async move {
+                    socks5_download(socks_port, bench_tcp_addr, CONC_BYTES).await
+                }));
+            }
+            for f in futs {
+                f.await
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{kernel}/{proto} 4x dl failed: {e:#}"));
+            }
+            let el = t0.elapsed().as_secs_f64().max(0.0001);
+            thr4_runs.push(((4 * CONC_BYTES) as f64 / (1024.0 * 1024.0)) / el);
+        }
+        thr4_runs.sort_by(|a, b| a.total_cmp(b));
+        let thr_4x_mb_s = thr4_runs[1];
+
+        // 4. 16-Concurrency Short-Request QPS (16 x 16 = 256 short SOCKS5 connections)
+        let t_qps = Instant::now();
+        let mut qfuts = Vec::with_capacity(16);
+        for _ in 0..16 {
+            qfuts.push(tokio::spawn(async move {
+                for _ in 0..16 {
+                    socks5_echo(socks_port, bench_tcp_addr, &echo_64).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
+        for f in qfuts {
+            f.await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{kernel}/{proto} qps failed: {e:#}"));
+        }
+        let qps_el = t_qps.elapsed().as_secs_f64().max(0.0001);
+        let short_qps = 256.0 / qps_el;
+
+        let cli_rss_mb = child_rss_mb(&cli_guard.0);
+        let srv_rss_mb = child_rss_mb(&srv_guard.0);
+
+        println!(
+            "{kernel:<9} | {proto:<18} | 1x={thr_1x_mb_s:7.2} MB/s | 4x={thr_4x_mb_s:7.2} MB/s | TTFB P50/P99={:5.2}/{:5.2} ms | QPS={short_qps:7.1} | RSS cli/srv={cli_rss_mb:5.1}/{srv_rss_mb:5.1} MiB",
+            percentile_us(&ttfb_us, 0.50),
+            percentile_us(&ttfb_us, 0.99),
+        );
+
+        results.push(json!({
+            "kernel": kernel,
+            "protocol": proto,
+            "throughput1xMbS": r2(thr_1x_mb_s),
+            "throughput4xMbS": r2(thr_4x_mb_s),
+            "warmTtfbMs": {
+                "p50": r2(percentile_us(&ttfb_us, 0.50)),
+                "p95": r2(percentile_us(&ttfb_us, 0.95)),
+                "p99": r2(percentile_us(&ttfb_us, 0.99)),
+            },
+            "shortConn16x16Qps": r2(short_qps),
+            "clientRssMb": r2(cli_rss_mb),
+            "serverRssMb": r2(srv_rss_mb),
+        }));
+    }
+
+    let fletch_bytes = std::fs::metadata(&fletch_bin).map_or(0, |m| m.len());
+    let mihomo_bytes = std::fs::metadata(&mihomo_bin).map_or(0, |m| m.len());
+    let singbox_dll_bytes = singbox_bin
+        .parent()
+        .and_then(|d| std::fs::metadata(d.join("libcronet.dll")).ok())
+        .map_or(0, |m| m.len());
+    let singbox_bytes = std::fs::metadata(&singbox_bin).map_or(0, |m| m.len()) + singbox_dll_bytes;
+
+    let report = json!({
+        "version": fletch::cli::FLETCH_VERSION,
+        "environment": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "topology": "socks5-driver -> standalone-client-process -> standalone-server-process -> local-tcp-target",
+            "shuffleSeed": "0x0017010033330001",
+            "executionOrder": cases.iter().map(|(k, p)| format!("{k}/{p}")).collect::<Vec<_>>(),
+        },
+        "binarySizes": {
+            "fletchBytes": fletch_bytes,
+            "mihomoBytes": mihomo_bytes,
+            "singBoxTotalBytes": singbox_bytes,
+        },
+        "results": results,
+    });
+    let pretty = serde_json::to_string_pretty(&report).unwrap();
+    if let Some(ws_root) = manifest_dir.parent() {
+        let out_path = ws_root.join("results_3kernel_v0171.json");
+        std::fs::write(&out_path, &pretty).unwrap();
+    }
+    println!("=== V0171_THREE_KERNEL_BENCHMARK ===\n{pretty}");
+    bench_sd.cancel();
+}

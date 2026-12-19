@@ -41,7 +41,48 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 ## Performance Benchmarks (`v0.17.1`)
 
-Same-environment Windows `x86_64` loopback comparison (`Fletch 0.17.1` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
+### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box
+
+Same-host Windows `x86_64` apples-to-apples comparison using standalone release OS processes in seeded randomized order (`SOCKS5 Driver -> Standalone Client Process -> Standalone Server Process -> Local TCP Target`, identical self-signed TLS 1.3 cert, `32 MiB` 1x median of 3 runs, `4 x 16 MiB` 4x median of 3 runs, `32` warm 64B echoes, `16 x 16` concurrent short requests):
+
+#### Binary & Active Memory Footprint
+
+| Kernel | Language / Build | Binary Size | Active Client RSS | Active Server RSS |
+| :--- | :--- | ---: | ---: | ---: |
+| **Fletch `0.17.1`** | Rust (single LTO binary, `ring`) | **13.17 MiB** (`1.0x`) | **11.9 – 14.4 MiB** | **12.1 – 16.2 MiB** |
+| `Mihomo Meta v1.19.34` | Go 1.26 (`windows-amd64-v3`) | 58.30 MiB (`4.4x`) | 32.3 – 34.1 MiB | 32.8 – 34.7 MiB |
+| `sing-box 1.14.6` | Go 1.26 (`windows-amd64` + `libcronet.dll`) | 88.03 MiB (`6.7x`) | 44.0 – 45.6 MiB | 44.2 – 45.4 MiB |
+
+#### End-to-End Speed & Latency
+
+| Protocol | Kernel | 1x Throughput | 4x Throughput | Warm TTFB P50 / P99 | 16-Conc QPS | Client RSS |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **VLESS + TLS + Vision** | **Fletch `0.17.1`** | **1,103.94 MB/s** | **3,181.59 MB/s** | 1.75 / 2.34 ms | 2,895 req/s | **12.3 MiB** |
+| | `sing-box 1.14.6` | 883.82 MB/s | 2,198.97 MB/s | 1.45 / 2.24 ms | 3,332 req/s | 44.4 MiB |
+| | `Mihomo v1.19.34` | 685.58 MB/s | 1,819.26 MB/s | **1.36 / 1.61 ms** | **3,526 req/s** | 32.3 MiB |
+| **AnyTLS v2** | **Fletch `0.17.1`** | **1,130.68 MB/s** | 2,574.30 MB/s | **0.54** / 0.74 ms | 7,081 req/s | **12.7 MiB** |
+| | `sing-box 1.14.6` | 853.98 MB/s | **2,692.06 MB/s** | 0.59 / **0.67 ms** | 7,223 req/s | 44.0 MiB |
+| | `Mihomo v1.19.34` | 748.27 MB/s | 1,891.63 MB/s | 0.68 / 0.81 ms | **7,692 req/s** | 33.0 MiB |
+| **Hysteria2** (QUIC BBR)\* | **Fletch `0.17.1`** | **552.85 MB/s** | **582.24 MB/s** | **0.60 / 0.79 ms** | 5,409 req/s | **12.3 MiB** |
+| | `sing-box 1.14.6` | 15.43 MB/s | 16.14 MB/s | 0.76 / 0.87 ms | **7,473 req/s** | 45.6 MiB |
+| | `Mihomo v1.19.34` | 14.87 MB/s | 16.10 MB/s | 0.67 / 0.85 ms | 7,390 req/s | 33.8 MiB |
+| **TUIC v5** (QUIC BBR)\* | **Fletch `0.17.1`** | **539.03 MB/s** | **635.44 MB/s** | **0.62** / 0.89 ms | **9,387 req/s** | **12.2 MiB** |
+| | `sing-box 1.14.6` | 15.39 MB/s | 16.12 MB/s | 0.69 / **0.83 ms** | 7,264 req/s | 44.8 MiB |
+| | `Mihomo v1.19.34` | 15.43 MB/s | 16.01 MB/s | 0.70 / 0.87 ms | 7,550 req/s | 34.1 MiB |
+| **Halo v1** (Fletch native) | `halo-tcp-splice` | 1,054.21 MB/s | **3,252.03 MB/s** | 1.83 / 2.31 ms | 3,767 req/s | **11.9 MiB** |
+| | `halo-h2` | 1,024.08 MB/s | 2,569.03 MB/s | 0.63 / 0.84 ms | 8,575 req/s | 14.4 MiB |
+| | `halo-quic-bbr` | 562.55 MB/s | 1,685.50 MB/s | 0.62 / 0.76 ms | **8,830 req/s** | 13.4 MiB |
+
+> \* **Note on Windows QUIC throughput**: Both `Mihomo` and `sing-box` use Go's `quic-go` (`sing-quic`), whose Windows pacing loop hits the default `15.625 ms` OS timer granularity (`~256 KiB / 15.6 ms ≈ 16 MB/s` on high-speed Windows loopback) and Winsock's `64 KiB` default UDP buffers. Fletch runs Rust `quinn` with explicit `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers (and 4-connection QUIC striping in `halo-quic-bbr`), sustaining `539–563 MB/s` (1x) and up to `1,685.50 MB/s` (4x) on the same Windows host. On Linux, `quic-go` throughput is significantly higher than on Windows.
+
+Reproduce the 3-kernel comparison locally (set `MIHOMO_BIN` and `SINGBOX_BIN` if located elsewhere):
+```bash
+cargo test --release --test benchmarks bench_v0171_three_kernel_comparison -- --ignored --nocapture --test-threads=1
+```
+
+### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix
+
+In-process Windows `x86_64` loopback comparison (`Fletch 0.17.1` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
 
 | Protocol | Cold TTFB P50 / P99 | Warm TTFB P50 / P99 | 1x Throughput | 4x Throughput | UDP RTT P50 / Jitter |
 | :--- | ---: | ---: | ---: | ---: | ---: |
