@@ -96,9 +96,12 @@ EOF
 chmod 0644 "${PKG_ROOT}/lib/systemd/system/fletch.service"
 
 cat > "${PKG_ROOT}/usr/lib/sysctl.d/99-fletch.conf" <<'EOF'
-# Allow Fletch QUIC (HALO / Hysteria2 / TUIC) listeners to allocate 4 MiB UDP socket buffers.
-net.core.rmem_max = 8388608
-net.core.wmem_max = 8388608
+# Allow Fletch QUIC (HALO / Hysteria2 / TUIC) listeners to allocate 4 MiB UDP socket buffers
+# and allow Linux TCP auto-tuning up to 16 MiB on high-BDP / lossy cross-border links.
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
 # Enable Linux kernel TCP BBR for higher throughput on TCP/H2 server egress.
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr

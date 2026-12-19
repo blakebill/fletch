@@ -1930,6 +1930,32 @@ proxies:
         vl_plus.h2_opts.as_ref().unwrap().host,
         vec!["h2.example.com".to_string()]
     );
+    let halo_uri = parse_single_share_link(
+        "halo://TIncnymQpGkqP-jE3Uqp32HpLFAVCTZ-sa1y9XoZk84@203.0.113.10:443?sni=www.bing.com&insecure=1&type=auto&flow=auto&udp-relay-mode=stream&congestion-controller=bbr&auto-policy=fixed#halo-hybrid",
+    )
+    .unwrap();
+    assert_eq!(halo_uri.proto, "halo");
+    assert_eq!(halo_uri.name, "halo-hybrid");
+    assert_eq!(halo_uri.network.as_deref(), Some("auto"));
+    assert_eq!(halo_uri.flow.as_deref(), Some("auto"));
+    assert_eq!(halo_uri.udp_relay_mode.as_deref(), Some("stream"));
+    assert_eq!(halo_uri.congestion_controller.as_deref(), Some("bbr"));
+    assert_eq!(halo_uri.sni.as_deref(), Some("www.bing.com"));
+    assert_eq!(halo_uri.skip_cert_verify, Some(true));
+    assert_eq!(halo_uri.udp, Some(true));
+    assert_eq!(
+        halo_uri.extra.get("auto-policy").and_then(|v| v.as_str()),
+        Some("fixed")
+    );
+    {
+        init_crypto_provider();
+        let htmp = tempfile::tempdir().unwrap();
+        let hgeo = Arc::new(GeoDatabase::open(htmp.path()));
+        let hdns =
+            fletch::dns::DnsResolver::new(&Default::default(), &Default::default(), hgeo, false);
+        let hob = fletch::proxy::outbound::build_outbound(&halo_uri, hdns, true).unwrap();
+        assert_eq!(hob.name(), "halo-hybrid");
+    }
 
     // 4. Multi-frame + RFC 8878 skippable-frame Zstd `.mrs` parsing
     {

@@ -464,6 +464,19 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
             c.flow = ne("flow");
             c.obfs = ne("obfs");
             c.obfs_password = ne("obfs-password");
+            c.udp_relay_mode = q2("udp-relay-mode", "udp_relay_mode").cloned();
+            c.congestion_controller = q2("congestion-controller", "congestion_control").cloned();
+            for k in [
+                "port-hop-interval",
+                "traffic-class",
+                "auto-policy",
+                "auto-headstart-ms",
+                "auto-cooldown-ms",
+            ] {
+                if let Some(v) = ne(k) {
+                    c.extra.insert(k.into(), serde_yaml::Value::String(v));
+                }
+            }
             c
         }
         "hysteria2" | "hy2" => {

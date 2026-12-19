@@ -2447,7 +2447,7 @@ pub async fn dial_physical_tcp(target: SocketAddr, to: Duration) -> Result<TcpSt
     )
     .await
     .map_err(|_| anyhow!("TCP connect timeout {target}"))??;
-    cs::tune_tcp_stream(&c);
+    let _ = c.set_nodelay(true);
     Ok(c)
 }
 pub fn create_std_udp_socket_for_ip(v6: bool, lo: bool) -> Result<std::net::UdpSocket> {
