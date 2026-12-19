@@ -1,6 +1,4 @@
-use super::{
-    be16, eof_err, inv_err, poll_drain_tx, put_or_spill, read_hs_record, reality::RealityTlsStream,
-};
+use super::{be16, eof_err, inv_err, poll_drain_tx, read_hs_record, reality::RealityTlsStream};
 use super::{
     timed,
     tls::{build_rustls_client_config, normalize_tls_sni, TlsOptions},
@@ -89,7 +87,23 @@ impl RustlsEngine {
 }
 impl TlsRecordEngine for RustlsEngine {
     fn drain_pending(&mut self, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
-        let (mut got, mut tmp) = (false, [0u8; 4096]);
+        let mut got = false;
+        while dst.remaining() > 0 {
+            let unfilled = dst.initialize_unfilled();
+            match self.0.reader().read(unfilled) {
+                Ok(0) => {
+                    b.eof = true;
+                    return Ok(got);
+                }
+                Ok(n) => {
+                    dst.advance(n);
+                    got = true;
+                }
+                Err(e) if e.kind() == K::WouldBlock => return Ok(got),
+                Err(e) => return Err(e),
+            }
+        }
+        let mut tmp = [0u8; 4096];
         loop {
             match self.0.reader().read(&mut tmp) {
                 Ok(0) => {
@@ -98,7 +112,7 @@ impl TlsRecordEngine for RustlsEngine {
                 }
                 Ok(n) => {
                     got = true;
-                    put_or_spill(&tmp[..n], &mut b.plain, dst);
+                    b.plain.extend_from_slice(&tmp[..n]);
                 }
                 Err(e) if e.kind() == K::WouldBlock => break,
                 Err(e) => return Err(e),

@@ -60,7 +60,10 @@ use quinn::{
     TransportConfig,
 };
 use quinn_proto::{
-    congestion::{Bbr, BbrConfig, Controller, ControllerFactory, ControllerMetrics},
+    congestion::{
+        Bbr, BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig,
+        NewRenoConfig,
+    },
     RttEstimator,
 };
 use tokio::{
@@ -72,7 +75,13 @@ use {
     ring::aead::{Aad, Algorithm, LessSafeKey, Nonce as RingNonce, UnboundKey},
 };
 use {
-    std::{any::Any, collections::HashMap, future::Future, time::Instant},
+    std::{
+        any::Any,
+        collections::HashMap,
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering::AcqRel},
+        time::Instant,
+    },
     tokio_util::sync::CancellationToken,
 };
 pub(crate) struct OutboundCore {
@@ -625,6 +634,10 @@ impl PacketRelay for FramedStreamUdpRelay {
         recv_pkt(&self.rx, buf, "framed").await
     }
 }
+pub(crate) const PRIORITY_LOW_LAT: i32 = 20;
+const PRIORITY_INIT: i32 = 10;
+const PRIORITY_BULK: i32 = 0;
+const BULK_DEMOTE_BYTES: u64 = 64 * 1024;
 pub struct QuicBiStream {
     pub send: SendStream,
     pub recv: RecvStream,
@@ -650,10 +663,105 @@ impl AsyncWrite for QuicBiStream {
         Pin::new(&mut self.send).poll_shutdown(cx)
     }
 }
+pub(crate) struct PriorityQuicBiStream {
+    send: SendStream,
+    recv: RecvStream,
+    counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+    transferred: u64,
+    low_lat: bool,
+    demoted: bool,
+}
+impl PriorityQuicBiStream {
+    pub(crate) fn new(
+        send: SendStream,
+        recv: RecvStream,
+        low_lat: bool,
+        counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+    ) -> Self {
+        let _ = send.set_priority(if low_lat {
+            PRIORITY_LOW_LAT
+        } else {
+            PRIORITY_INIT
+        });
+        if let Some((active, _)) = &counters {
+            active.fetch_add(1, AcqRel);
+        }
+        Self {
+            send,
+            recv,
+            counters,
+            transferred: 0,
+            low_lat,
+            demoted: false,
+        }
+    }
+    pub(crate) fn with_immediate_bulk(mut self) -> Self {
+        if !self.low_lat && !self.demoted {
+            self.demoted = true;
+            let _ = self.send.set_priority(PRIORITY_BULK);
+            if let Some((_, bulk)) = &self.counters {
+                bulk.fetch_add(1, AcqRel);
+            }
+        }
+        self
+    }
+    #[inline]
+    fn account_bytes(&mut self, n: usize) {
+        if self.low_lat || self.demoted || n == 0 {
+            return;
+        }
+        self.transferred = self.transferred.saturating_add(n as u64);
+        if self.transferred >= BULK_DEMOTE_BYTES {
+            self.demoted = true;
+            let _ = self.send.set_priority(PRIORITY_BULK);
+            if let Some((_, bulk)) = &self.counters {
+                bulk.fetch_add(1, AcqRel);
+            }
+        }
+    }
+}
+impl Drop for PriorityQuicBiStream {
+    fn drop(&mut self) {
+        let _ = self.recv.stop(0u32.into());
+        if let Some((active, bulk)) = &self.counters {
+            active.fetch_sub(1, AcqRel);
+            if self.demoted {
+                bulk.fetch_sub(1, AcqRel);
+            }
+        }
+    }
+}
+impl AsyncRead for PriorityQuicBiStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>, b: &mut ReadBuf<'_>) -> P<()> {
+        let before = b.filled().len();
+        let res = Pin::new(&mut self.recv).poll_read(cx, b);
+        if matches!(res, Ready(Ok(()))) {
+            let n = b.filled().len().saturating_sub(before);
+            self.account_bytes(n);
+        }
+        res
+    }
+}
+impl AsyncWrite for PriorityQuicBiStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>, b: &[u8]) -> P<usize> {
+        let res = Pin::new(&mut self.send).poll_write(cx, b).map_err(oth_err);
+        if let Ready(Ok(n)) = res {
+            self.account_bytes(n);
+        }
+        res
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
 pub(crate) struct QuicBbrFactory(pub(crate) Arc<BbrConfig>);
 #[derive(Clone)]
 struct QuicBbrController {
     b: Bbr,
+    mtu: u16,
     min: u64,
 }
 impl Controller for QuicBbrController {
@@ -662,6 +770,14 @@ impl Controller for QuicBbrController {
     }
     fn on_ack(&mut self, n: Instant, s: Instant, b: u64, al: bool, r: &RttEstimator) {
         self.b.on_ack(n, s, b, al, r);
+        let rtt = r.get();
+        self.min = if rtt < Duration::from_millis(2) {
+            128 * self.mtu as u64
+        } else if rtt < Duration::from_millis(10) {
+            24 * self.mtu as u64
+        } else {
+            8 * self.mtu as u64
+        };
     }
     fn on_end_acks(&mut self, n: Instant, f: u64, al: bool, lg: Option<u64>) {
         self.b.on_end_acks(n, f, al, lg);
@@ -671,7 +787,8 @@ impl Controller for QuicBbrController {
     }
     fn on_mtu_update(&mut self, mtu: u16) {
         let m = mtu.max(1200);
-        self.min = 64 * m as u64;
+        self.mtu = m;
+        self.min = self.min.min(128 * m as u64).max(8 * m as u64);
         self.b.on_mtu_update(m);
     }
     fn window(&self) -> u64 {
@@ -697,7 +814,8 @@ impl ControllerFactory for QuicBbrFactory {
         let m = mtu.max(1200);
         Box::new(QuicBbrController {
             b: Bbr::new(self.0.clone(), m),
-            min: 64 * m as u64,
+            mtu: m,
+            min: 32 * m as u64,
         })
     }
 }
@@ -882,9 +1000,15 @@ pub(crate) fn parse_salamander_pw(cfg: &ProxyConfig) -> Option<Vec<u8>> {
         })
         .flatten()
 }
-pub(crate) fn base_quic_transport(max_uni: u32) -> TransportConfig {
+fn quic_transport(
+    max_uni: u32,
+    init_win: u64,
+    fair: bool,
+    dgram_buf: usize,
+    sal_obfs: bool,
+) -> TransportConfig {
     let (mut tr, mut b) = (TransportConfig::default(), BbrConfig::default());
-    b.initial_window(256 * 1024);
+    b.initial_window(init_win);
     tr.max_idle_timeout(Some(secs(30).try_into().unwrap()));
     tr.keep_alive_interval(Some(secs(10)));
     tr.max_concurrent_bidi_streams(512u32.into());
@@ -893,10 +1017,35 @@ pub(crate) fn base_quic_transport(max_uni: u32) -> TransportConfig {
     tr.receive_window((32u32 << 20).into());
     tr.send_window(32 << 20);
     tr.initial_rtt(Duration::from_millis(20));
-    tr.send_fairness(false);
-    tr.datagram_receive_buffer_size(Some(2 << 20));
+    tr.send_fairness(fair);
+    tr.datagram_receive_buffer_size(Some(dgram_buf));
+    if fair {
+        tr.datagram_send_buffer_size(dgram_buf);
+    }
+    if sal_obfs {
+        let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
+        mtu_cfg.upper_bound(1440);
+        tr.mtu_discovery_config(Some(mtu_cfg));
+    }
     tr.congestion_controller_factory(Arc::new(QuicBbrFactory(Arc::new(b))));
     tr
+}
+pub(crate) fn base_quic_transport(max_uni: u32) -> TransportConfig {
+    quic_transport(max_uni, 256 * 1024, false, 2 << 20, false)
+}
+pub(crate) fn halo_quic_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
+    quic_transport(max_uni, 128 * 1024, true, 4 << 20, sal_obfs)
+}
+pub(crate) fn apply_quic_congestion(tr: &mut TransportConfig, cc: Option<&str>) {
+    match cc.unwrap_or("bbr").trim().to_ascii_lowercase().as_str() {
+        "cubic" => {
+            tr.congestion_controller_factory(Arc::new(CubicConfig::default()));
+        }
+        "new_reno" | "newreno" => {
+            tr.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+        }
+        _ => {}
+    }
 }
 pub(crate) fn build_quic_client_config(
     sni: &str,

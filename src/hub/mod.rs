@@ -3,6 +3,7 @@ use crate::{
     config::{load_config_from_file, parse_and_validate_yaml},
     feedback::DialFeedbackStore,
     log_store::{LogHub, LogLevel},
+    transport::halo::HaloTelemetry,
     tunnel::{Tunnel, TunnelMode},
 };
 use axum::{
@@ -180,7 +181,17 @@ pub async fn start_controller(
             .delete(h!(s => { s.tunnel.dns.clear_records(); NC })))
         .route("/fletch/geodata/compile", post(h!(s => geo_op(s, true).await)))
         .route("/fletch/geodata/reload", post(h!(s => geo_op(s, false).await)))
-        .route("/fletch/dial-feedback", get(get_dial_feedback)).route("/dart/dial-feedback", get(get_dial_feedback));
+        .route("/fletch/dial-feedback", get(get_dial_feedback)).route("/dart/dial-feedback", get(get_dial_feedback))
+        .route("/halo/stats", get(|| async { json_no_store(HaloTelemetry::global().stats_json()) }))
+        .route("/halo/carriers", get(|| async { json_no_store(HaloTelemetry::global().carriers_json()) }))
+        .route("/halo/pools", get(|| async { json_no_store(HaloTelemetry::global().pools_json()) }))
+        .route("/halo/sessions", get(|| async { json_no_store(HaloTelemetry::global().sessions_json()) }))
+        .route("/halo/performance", get(|| async { json_no_store(HaloTelemetry::global().performance_json()) }))
+        .route("/halo/health", get(h!(s => json_no_store(HaloTelemetry::global().health_json(
+            s.tunnel.config_generation(),
+            crate::dns::current_egress_generation(),
+            s.tunnel.tun_active.load(Ordering::Relaxed),
+        )))));
     for (p, r) in [("proxies", false), ("rules", true)] {
         app = app
             .route(&format!("/providers/{p}"), get(h!(s => prov_json(&s, r))))
@@ -337,7 +348,8 @@ async fn fletch_info(State(s): S) -> impl IntoResponse {
     Json(
         json!({ "engine": "fletch", "version": FLETCH_VERSION, "smart": true, "tun": true, "mrs": true, "fgd": true,
         "smartModes": ["balanced", "latency", "stable"], "tunActive": s.tunnel.tun_active.load(Ordering::Relaxed),
-        "tunMtu": s.tunnel.get_tun_mtu(), "tunStack": s.tunnel.get_tun_stack(), "geodataBackend": be,
+        "tunMtu": s.tunnel.get_tun_mtu(), "tunStack": s.tunnel.get_tun_stack(),
+        "configGeneration": s.tunnel.config_generation(), "geodataBackend": be,
         "fgdGeositeCategories": gs, "fgdGeoipCategories": gi, "fgdHasAsn": has_asn, "fgdAsnRanges": asn_r }),
     )
 }

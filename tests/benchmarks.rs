@@ -1260,3 +1260,923 @@ async fn bench_v0140_hundred_x_hotpaths() {
     );
     println!("============================================================================\n");
 }
+
+// ==================== 7. M2 Reproducible 4-Protocol + Impairment Benchmark Suite ====================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bench_v0171_halo_four_protocol_and_impairment_matrix() {
+    use base64::engine::general_purpose as b64;
+    use common::{process_cpu_time_ms, start_udp_echo_server, xorshift64};
+    use fletch::config::ProxyConfig;
+    use fletch::inbound::LiveInboundRebinder;
+    use fletch::proxy::outbound::{build_outbound, direct::DirectOutbound};
+    use fletch::proxy::OutboundHandler;
+    use fletch::transport::halo::{
+        derive_master_key, encode_auth_token_at, HaloServerAuth, HaloTelemetry, CARRIER_H2,
+        CARRIER_QUIC, CARRIER_TCP, REPLAY_BUCKET_SECS,
+    };
+    use fletch::transport::reality::x25519_basepoint;
+    use serde_json::{json, Value as JsonValue};
+    use std::collections::HashMap;
+    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+    use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+    use tokio::net::{TcpStream, UdpSocket};
+    use tokio::sync::Mutex;
+
+    init_crypto_provider();
+
+    fn free_dual_port(used: &mut Vec<u16>) -> u16 {
+        for _ in 0..256 {
+            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if !used.contains(&port) && StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                used.push(port);
+                return port;
+            }
+        }
+        panic!("failed to allocate dual TCP/UDP port");
+    }
+
+    // Dual-mode local benchmark server:
+    //   'E' (1B) + payload -> echo back
+    //   'S' (1B) + len (4B BE) -> stream `len` bytes of deterministic payload back
+    let bench_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bench_tcp_addr = bench_ln.local_addr().unwrap();
+    let bench_sd = CancellationToken::new();
+    let srv_sd = bench_sd.clone();
+    tokio::spawn(async move {
+        let block = Arc::new(vec![0x5Au8; 64 * 1024]);
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = srv_sd.cancelled() => break,
+                r = bench_ln.accept() => match r {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            };
+            let (mut s, _) = acc;
+            let _ = s.set_nodelay(true);
+            let blk = block.clone();
+            tokio::spawn(async move {
+                let mut tag = [0u8; 1];
+                if s.read_exact(&mut tag).await.is_err() {
+                    return;
+                }
+                if tag[0] == b'S' {
+                    let mut lb = [0u8; 4];
+                    if s.read_exact(&mut lb).await.is_err() {
+                        return;
+                    }
+                    let mut rem = u32::from_be_bytes(lb) as usize;
+                    while rem > 0 {
+                        let n = rem.min(blk.len());
+                        if s.write_all(&blk[..n]).await.is_err() {
+                            return;
+                        }
+                        rem -= n;
+                    }
+                    let _ = s.flush().await;
+                    let _ = s.shutdown().await;
+                } else {
+                    let mut buf = [0u8; 4096];
+                    if s.write_all(&tag).await.is_err() {
+                        return;
+                    }
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = s.shutdown().await;
+                }
+            });
+        }
+    });
+    let udp_echo = start_udp_echo_server().await;
+
+    // Decoy server for REALITY
+    let decoy_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy_ln.local_addr().unwrap();
+    let dec_sd = bench_sd.clone();
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = dec_sd.cancelled() => break,
+                r = decoy_ln.accept() => match r {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            };
+            let (mut s, _) = acc;
+            tokio::spawn(async move {
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    // Allocate listener ports for all 4 protocols
+    let mut used_ports = Vec::new();
+    let p_vless = free_dual_port(&mut used_ports);
+    let p_hy2_bbr = free_dual_port(&mut used_ports);
+    let p_hy2_brutal = free_dual_port(&mut used_ports);
+    let p_tuic = free_dual_port(&mut used_ports);
+    let p_halo_bbr = free_dual_port(&mut used_ports);
+    let p_halo_cubic = free_dual_port(&mut used_ports);
+    let p_impair = free_dual_port(&mut used_ports);
+
+    let uid = uuid::Uuid::new_v4();
+    let mut priv_k = [0x66u8; 32];
+    priv_k[0] &= 248;
+    priv_k[31] = (priv_k[31] & 127) | 64;
+    let priv_b64 = b64::URL_SAFE_NO_PAD.encode(priv_k);
+    let pub_b64 = b64::URL_SAFE_NO_PAD.encode(x25519_basepoint(priv_k));
+    let sid_hex = "0123456789abcdef";
+    let halo_pw = "bench-halo-v0171-secret-key";
+
+    let srv_yaml = format!(
+        r#"mixed-port: 0
+log-level: error
+listeners:
+  - name: bench-vless
+    type: vless
+    listen: 127.0.0.1
+    port: {p_vless}
+    users:
+      - username: b1
+        uuid: "{uid}"
+        flow: xtls-rprx-vision-udp443
+    reality-config:
+      dest: "{decoy_addr}"
+      private-key: "{priv_b64}"
+      short-id:
+        - "{sid_hex}"
+      server-names:
+        - "www.microsoft.com"
+  - name: bench-hy2-bbr
+    type: hysteria2
+    listen: 127.0.0.1
+    port: {p_hy2_bbr}
+    self-signed: true
+    password: hy2-bench-password
+  - name: bench-hy2-brutal
+    type: hysteria2
+    listen: 127.0.0.1
+    port: {p_hy2_brutal}
+    self-signed: true
+    password: hy2-bench-password
+    up: 1000 Mbps
+    down: 1000 Mbps
+  - name: bench-tuic
+    type: tuic
+    listen: 127.0.0.1
+    port: {p_tuic}
+    self-signed: true
+    users:
+      "{uid}": tuic-bench-password
+  - name: bench-halo-bbr
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo_bbr}
+    self-signed: true
+    password: "{halo_pw}"
+    congestion-controller: bbr
+    sni: localhost
+  - name: bench-halo-cubic
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo_cubic}
+    self-signed: true
+    password: "{halo_pw}"
+    congestion-controller: cubic
+    sni: localhost
+rules:
+  - MATCH,DIRECT
+"#
+    );
+
+    let sdir = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(&srv_yaml).unwrap();
+    let tun = Tunnel::from_config(cfg.clone(), sdir.path()).unwrap();
+    let rb = LiveInboundRebinder::new(&tun, sdir.path().to_path_buf(), bench_sd.clone(), false);
+    tun.set_inbound_rebinder(rb.clone());
+    rb.sync_listeners(&cfg.listeners, cfg.ipv6).await.unwrap();
+
+    let cdir = tempfile::tempdir().unwrap();
+    let dns = DnsResolver::new(
+        &Default::default(),
+        &Default::default(),
+        Arc::new(GeoDatabase::open(cdir.path())),
+        false,
+    );
+
+    let build_ob = |yaml: Option<&str>| -> Arc<dyn OutboundHandler> {
+        match yaml {
+            None => DirectOutbound::new("direct", dns.clone(), true),
+            Some(y) => {
+                let pc: ProxyConfig = serde_yaml::from_str(y).unwrap();
+                build_outbound(&pc, dns.clone(), true).unwrap()
+            }
+        }
+    };
+
+    let proto_specs: Vec<(&str, Option<String>, Option<usize>)> = vec![
+        ("direct", None, None),
+        (
+            "vless-reality-vision",
+            Some(format!(
+                "name: vl\ntype: vless\nserver: 127.0.0.1\nport: {p_vless}\nuuid: \"{uid}\"\nflow: xtls-rprx-vision-udp443\nservername: www.microsoft.com\nudp: true\nreality-opts:\n  public-key: \"{pub_b64}\"\n  short-id: \"{sid_hex}\"\n"
+            )),
+            None,
+        ),
+        (
+            "hysteria2-bbr",
+            Some(format!(
+                "name: hy2-bbr\ntype: hysteria2\nserver: 127.0.0.1\nport: {p_hy2_bbr}\npassword: hy2-bench-password\nskip-cert-verify: true\nudp: true\n"
+            )),
+            None,
+        ),
+        (
+            "hysteria2-brutal",
+            Some(format!(
+                "name: hy2-brutal\ntype: hysteria2\nserver: 127.0.0.1\nport: {p_hy2_brutal}\npassword: hy2-bench-password\nup: 1000 Mbps\ndown: 1000 Mbps\nskip-cert-verify: true\nudp: true\n"
+            )),
+            None,
+        ),
+        (
+            "tuic-v5",
+            Some(format!(
+                "name: tuic5\ntype: tuic\nserver: 127.0.0.1\nport: {p_tuic}\nuuid: \"{uid}\"\npassword: tuic-bench-password\ncongestion-controller: bbr\nudp-relay-mode: native\nskip-cert-verify: true\nudp: true\n"
+            )),
+            None,
+        ),
+        (
+            "halo-tcp-splice",
+            Some(format!(
+                "name: halo-tcp\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: tcp\nsni: localhost\nskip-cert-verify: true\n"
+            )),
+            Some(CARRIER_TCP),
+        ),
+        (
+            "halo-h2",
+            Some(format!(
+                "name: halo-h2\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: localhost\nskip-cert-verify: true\n"
+            )),
+            Some(CARRIER_H2),
+        ),
+        (
+            "halo-quic-bbr",
+            Some(format!(
+                "name: halo-qb\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: quic\ncongestion-controller: bbr\nsni: localhost\nskip-cert-verify: true\n"
+            )),
+            Some(CARRIER_QUIC),
+        ),
+        (
+            "halo-quic-cubic",
+            Some(format!(
+                "name: halo-qc\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_cubic}\npassword: \"{halo_pw}\"\nnetwork: quic\ncongestion-controller: cubic\nsni: localhost\nskip-cert-verify: true\n"
+            )),
+            Some(CARRIER_QUIC),
+        ),
+        (
+            "halo-auto-dynamic",
+            Some(format!(
+                "name: halo-ad\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: auto\nauto-policy: dynamic\nsni: localhost\nskip-cert-verify: true\n"
+            )),
+            Some(CARRIER_QUIC),
+        ),
+        (
+            "halo-auto-fixed",
+            Some(format!(
+                "name: halo-af\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: auto\nauto-policy: fixed\nsni: localhost\nskip-cert-verify: true\n"
+            )),
+            Some(CARRIER_QUIC),
+        ),
+    ];
+
+    // Deterministic seeded Fisher-Yates shuffle for fair randomized execution order
+    let mut order: Vec<usize> = (0..proto_specs.len()).collect();
+    let mut shuffle_seed = 0x0017_0100_2026_0001u64;
+    for i in (1..order.len()).rev() {
+        let j = (xorshift64(&mut shuffle_seed) as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    let exec_order: Vec<&str> = order.iter().map(|&i| proto_specs[i].0).collect();
+
+    async fn measure_ttfb_us(ob: &Arc<dyn OutboundHandler>, dst: SocketAddr) -> u64 {
+        let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(dst));
+        let t0 = Instant::now();
+        let mut s = ob.dial_tcp(&meta).await.expect("bench dial_tcp").stream;
+        s.write_all(b"Eping").await.unwrap();
+        s.flush().await.unwrap();
+        let mut got = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"Eping");
+        t0.elapsed().as_micros() as u64
+    }
+
+    async fn download_bytes(ob: &Arc<dyn OutboundHandler>, dst: SocketAddr, bytes: usize) {
+        let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(dst));
+        let mut s = ob.dial_tcp(&meta).await.expect("bench dl dial").stream;
+        let mut req = [0u8; 5];
+        req[0] = b'S';
+        req[1..5].copy_from_slice(&(bytes as u32).to_be_bytes());
+        s.write_all(&req).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        while got < bytes {
+            let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "unexpected EOF at {got}/{bytes}");
+            got += n;
+        }
+    }
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut proto_results: Vec<JsonValue> = Vec::new();
+    let tel = HaloTelemetry::global();
+
+    for &idx in &order {
+        let (name, ref yaml_opt, carrier_idx) = proto_specs[idx];
+
+        // 1. Cold dial + TTFB (N = 8 fresh outbounds)
+        let mut cold_us = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let fresh = build_ob(yaml_opt.as_deref());
+            cold_us.push(measure_ttfb_us(&fresh, bench_tcp_addr).await);
+        }
+        cold_us.sort_unstable();
+
+        // 2. Warm dial + TTFB (N = 32 on single pooled outbound)
+        let ob = build_ob(yaml_opt.as_deref());
+        let _ = measure_ttfb_us(&ob, bench_tcp_addr).await; // warmup
+        let (dials_b, hits_b) = carrier_idx.map_or((0, 0), |c| {
+            (
+                tel.carriers[c].dials.load(Ordering::Relaxed),
+                tel.carriers[c].pool_hits.load(Ordering::Relaxed),
+            )
+        });
+        let mut warm_us = Vec::with_capacity(32);
+        for _ in 0..32 {
+            warm_us.push(measure_ttfb_us(&ob, bench_tcp_addr).await);
+        }
+        warm_us.sort_unstable();
+        let (dials_a, hits_a) = carrier_idx.map_or((0, 0), |c| {
+            (
+                tel.carriers[c].dials.load(Ordering::Relaxed),
+                tel.carriers[c].pool_hits.load(Ordering::Relaxed),
+            )
+        });
+        let pool_hit_rate = if dials_a > dials_b {
+            (hits_a.saturating_sub(hits_b) as f64) / ((dials_a - dials_b) as f64)
+        } else {
+            0.0
+        };
+
+        // 3. 1x Single-stream throughput (8 MiB) + CPU ms/GiB
+        const ONE_STREAM_BYTES: usize = 8 * 1024 * 1024;
+        let cpu0 = process_cpu_time_ms();
+        let t1 = Instant::now();
+        download_bytes(&ob, bench_tcp_addr, ONE_STREAM_BYTES).await;
+        let el1 = t1.elapsed().as_secs_f64().max(0.0001);
+        let cpu1_ms = (process_cpu_time_ms() - cpu0).max(0.0);
+        let thr_1x_mb_s = (ONE_STREAM_BYTES as f64 / (1024.0 * 1024.0)) / el1;
+        let cpu_ms_per_gib_1x = cpu1_ms * (1024.0 / (ONE_STREAM_BYTES as f64 / (1024.0 * 1024.0)));
+
+        // 4. 4x Concurrent throughput (4 x 4 MiB = 16 MiB)
+        const CONC_BYTES: usize = 4 * 1024 * 1024;
+        let cpu4_0 = process_cpu_time_ms();
+        let t4 = Instant::now();
+        let mut futs = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let obc = ob.clone();
+            futs.push(tokio::spawn(async move {
+                download_bytes(&obc, bench_tcp_addr, CONC_BYTES).await;
+            }));
+        }
+        for f in futs {
+            f.await.unwrap();
+        }
+        let el4 = t4.elapsed().as_secs_f64().max(0.0001);
+        let cpu4_ms = (process_cpu_time_ms() - cpu4_0).max(0.0);
+        let total_4x = (CONC_BYTES * 4) as f64;
+        let thr_4x_mb_s = (total_4x / (1024.0 * 1024.0)) / el4;
+        let cpu_ms_per_gib_4x = cpu4_ms * (1024.0 / (total_4x / (1024.0 * 1024.0)));
+
+        // 5. UDP echo RTT & jitter (N = 24 packets of 128B)
+        let udp_meta = Metadata::from_target(Network::Udp, "Bench", None, TargetAddr::Ip(udp_echo));
+        let udp_conn = ob.dial_udp(&udp_meta).await.expect("bench dial_udp").conn;
+        let mut udp_rtts_us = Vec::with_capacity(24);
+        let mut ubuf = [0u8; 2048];
+        let mut upayload = vec![0x33u8; 128];
+        for i in 0..24u8 {
+            upayload[0] = i;
+            let tu = Instant::now();
+            udp_conn
+                .send_to(&upayload, &TargetAddr::Ip(udp_echo))
+                .await
+                .unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), udp_conn.recv_from(&mut ubuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(n, upayload.len());
+            udp_rtts_us.push(tu.elapsed().as_micros() as u64);
+        }
+        let udp_jitter_ms = if udp_rtts_us.len() > 1 {
+            let sum_diff: f64 = udp_rtts_us
+                .windows(2)
+                .map(|w| (w[1] as f64 - w[0] as f64).abs() / 1000.0)
+                .sum();
+            sum_diff / ((udp_rtts_us.len() - 1) as f64)
+        } else {
+            0.0
+        };
+        udp_rtts_us.sort_unstable();
+
+        let (ws_b, priv_b) = process_memory_bytes();
+        proto_results.push(json!({
+            "protocol": name,
+            "coldTtfbMs": {
+                "p50": r2(percentile_us(&cold_us, 0.50)),
+                "p95": r2(percentile_us(&cold_us, 0.95)),
+                "p99": r2(percentile_us(&cold_us, 0.99)),
+                "p999": r2(percentile_us(&cold_us, 0.999)),
+            },
+            "warmTtfbMs": {
+                "p50": r2(percentile_us(&warm_us, 0.50)),
+                "p95": r2(percentile_us(&warm_us, 0.95)),
+                "p99": r2(percentile_us(&warm_us, 0.99)),
+                "p999": r2(percentile_us(&warm_us, 0.999)),
+            },
+            "throughput1xMbS": r2(thr_1x_mb_s),
+            "throughput4xMbS": r2(thr_4x_mb_s),
+            "cpuMsPerGib1x": r2(cpu_ms_per_gib_1x),
+            "cpuMsPerGib4x": r2(cpu_ms_per_gib_4x),
+            "udpRttMs": {
+                "p50": r2(percentile_us(&udp_rtts_us, 0.50)),
+                "p95": r2(percentile_us(&udp_rtts_us, 0.95)),
+                "p99": r2(percentile_us(&udp_rtts_us, 0.99)),
+                "jitter": r2(udp_jitter_ms),
+            },
+            "poolHitRate": r2(pool_hit_rate),
+            "rssMb": r2(ws_b as f64 / (1024.0 * 1024.0)),
+            "privateMb": r2(priv_b as f64 / (1024.0 * 1024.0)),
+        }));
+    }
+
+    // ---- Sub-benchmark 2: Multi-User Auth Scale (1, 16, 128, 1024 users) ----
+    let mut auth_scale = Vec::new();
+    let ekm_bench = [0x44u8; 32];
+    for &n_users in &[1usize, 16, 128, 1024] {
+        let users: Vec<(String, String)> = (0..n_users)
+            .map(|i| (format!("u{i}"), format!("bench-user-secret-{i:04}")))
+            .collect();
+        let last_mk = derive_master_key(&users[n_users - 1].1);
+        let auth = HaloServerAuth::new(users, false).unwrap();
+        let iters = if n_users >= 1024 { 400usize } else { 2000usize };
+        let base_ts = 1_800_000_000u64;
+        let tokens: Vec<(String, u64)> = (0..iters)
+            .map(|i| {
+                let ts = base_ts + ((i / 200) as u64) * REPLAY_BUCKET_SECS;
+                let nonce = (i as u64 + 1).to_le_bytes();
+                (
+                    encode_auth_token_at(&last_mk, &ekm_bench, false, ts, nonce),
+                    ts,
+                )
+            })
+            .collect();
+        let t_a = Instant::now();
+        for (tok, ts) in &tokens {
+            let ok = auth.verify_at(tok, &ekm_bench, *ts);
+            assert!(ok.is_some());
+            black_box(ok);
+        }
+        let ns_per = t_a.elapsed().as_nanos() as f64 / iters as f64;
+        let ops_s = 1_000_000_000.0 / ns_per.max(1.0);
+        auth_scale.push(json!({
+            "users": n_users,
+            "iters": iters,
+            "nsPerVerify": r2(ns_per),
+            "opsPerSec": ops_s.round() as u64,
+        }));
+    }
+
+    // ---- Sub-benchmark 3: Interactive P99 Idle vs Under 4x Concurrent Bulk ----
+    let ob_inter = build_ob(Some(&format!(
+        "name: qos-inter\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: quic\ncongestion-controller: bbr\ntraffic-class: interactive\nsni: localhost\nskip-cert-verify: true\n"
+    )));
+    let ob_bulk = build_ob(Some(&format!(
+        "name: qos-bulk\ntype: halo\nserver: 127.0.0.1\nport: {p_halo_bbr}\npassword: \"{halo_pw}\"\nnetwork: quic\ncongestion-controller: bbr\ntraffic-class: bulk\nsni: localhost\nskip-cert-verify: true\n"
+    )));
+    let _ = measure_ttfb_us(&ob_inter, bench_tcp_addr).await;
+    let mut idle_us = Vec::with_capacity(24);
+    for _ in 0..24 {
+        idle_us.push(measure_ttfb_us(&ob_inter, bench_tcp_addr).await);
+    }
+    idle_us.sort_unstable();
+
+    let bulk_stop = Arc::new(AtomicBool::new(false));
+    let bulk_bytes = Arc::new(AtomicU64::new(0));
+    let mut bulk_tasks = Vec::new();
+    let t_bulk0 = Instant::now();
+    for _ in 0..4 {
+        let obc = ob_bulk.clone();
+        let stp = bulk_stop.clone();
+        let bb = bulk_bytes.clone();
+        bulk_tasks.push(tokio::spawn(async move {
+            while !stp.load(Ordering::Relaxed) {
+                download_bytes(&obc, bench_tcp_addr, 2 * 1024 * 1024).await;
+                bb.fetch_add(2 * 1024 * 1024, Ordering::Relaxed);
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut loaded_us = Vec::with_capacity(24);
+    for _ in 0..24 {
+        loaded_us.push(measure_ttfb_us(&ob_inter, bench_tcp_addr).await);
+    }
+    bulk_stop.store(true, Ordering::Relaxed);
+    for bt in bulk_tasks {
+        let _ = bt.await;
+    }
+    let bulk_el = t_bulk0.elapsed().as_secs_f64().max(0.001);
+    let bulk_agg_mb_s = (bulk_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)) / bulk_el;
+    loaded_us.sort_unstable();
+    let qos_json = json!({
+        "idleMs": {
+            "p50": r2(percentile_us(&idle_us, 0.50)),
+            "p95": r2(percentile_us(&idle_us, 0.95)),
+            "p99": r2(percentile_us(&idle_us, 0.99)),
+        },
+        "under4xBulkMs": {
+            "p50": r2(percentile_us(&loaded_us, 0.50)),
+            "p95": r2(percentile_us(&loaded_us, 0.95)),
+            "p99": r2(percentile_us(&loaded_us, 0.99)),
+        },
+        "bulkAggregateMbS": r2(bulk_agg_mb_s),
+    });
+
+    // ---- Sub-benchmark 4: In-Process L4 Impairment Matrix (Auto-Dynamic vs Auto-Fixed) ----
+    struct ImpairCtrl {
+        one_way_ms: AtomicU64,
+        jitter_ms: AtomicU64,
+        loss_bps: AtomicU64,
+        udp_blackhole: AtomicBool,
+    }
+    let impair = Arc::new(ImpairCtrl {
+        one_way_ms: AtomicU64::new(1),
+        jitter_ms: AtomicU64::new(0),
+        loss_bps: AtomicU64::new(0),
+        udp_blackhole: AtomicBool::new(false),
+    });
+    let target_halo = SocketAddr::from(([127, 0, 0, 1], p_halo_bbr));
+    let imp_tcp_ln = TcpListener::bind(("127.0.0.1", p_impair)).await.unwrap();
+    let imp_udp_sock = Arc::new(UdpSocket::bind(("127.0.0.1", p_impair)).await.unwrap());
+
+    // TCP impairment forwarder
+    {
+        let imp = impair.clone();
+        let sd = bench_sd.clone();
+        tokio::spawn(async move {
+            let mut prng = 0xCAFE_BABE_0017_0100u64;
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = imp_tcp_ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let (cli, _) = acc;
+                let impc = imp.clone();
+                let seed_c = xorshift64(&mut prng) | 1;
+                tokio::spawn(async move {
+                    let ow = impc.one_way_ms.load(Ordering::Relaxed);
+                    if ow > 0 {
+                        tokio::time::sleep(Duration::from_millis(ow)).await;
+                    }
+                    let Ok(srv) = TcpStream::connect(target_halo).await else {
+                        return;
+                    };
+                    let _ = cli.set_nodelay(true);
+                    let _ = srv.set_nodelay(true);
+                    let (mut cr, mut cw) = cli.into_split();
+                    let (mut sr, mut sw) = srv.into_split();
+                    let i1 = impc.clone();
+                    let i2 = impc.clone();
+                    let t1 = tokio::spawn(async move {
+                        let mut p = seed_c;
+                        let mut b = [0u8; 16384];
+                        while let Ok(n) = cr.read(&mut b).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let ow = i1.one_way_ms.load(Ordering::Relaxed);
+                            let jit = i1.jitter_ms.load(Ordering::Relaxed);
+                            let lbps = i1.loss_bps.load(Ordering::Relaxed);
+                            let mut d = ow;
+                            if jit > 0 {
+                                d += xorshift64(&mut p) % (jit + 1);
+                            }
+                            if lbps > 0 && (xorshift64(&mut p) % 10_000) < lbps {
+                                d += (ow * 2).max(10);
+                            }
+                            if d > 0 {
+                                tokio::time::sleep(Duration::from_millis(d)).await;
+                            }
+                            if sw.write_all(&b[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sw.shutdown().await;
+                    });
+                    let t2 = tokio::spawn(async move {
+                        let mut p = seed_c ^ 0xA5A5_5A5A;
+                        let mut b = [0u8; 16384];
+                        while let Ok(n) = sr.read(&mut b).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let ow = i2.one_way_ms.load(Ordering::Relaxed);
+                            let jit = i2.jitter_ms.load(Ordering::Relaxed);
+                            let lbps = i2.loss_bps.load(Ordering::Relaxed);
+                            let mut d = ow;
+                            if jit > 0 {
+                                d += xorshift64(&mut p) % (jit + 1);
+                            }
+                            if lbps > 0 && (xorshift64(&mut p) % 10_000) < lbps {
+                                d += (ow * 2).max(10);
+                            }
+                            if d > 0 {
+                                tokio::time::sleep(Duration::from_millis(d)).await;
+                            }
+                            if cw.write_all(&b[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = cw.shutdown().await;
+                    });
+                    let _ = tokio::join!(t1, t2);
+                });
+            }
+        });
+    }
+
+    // UDP impairment forwarder
+    {
+        let imp = impair.clone();
+        let sd = bench_sd.clone();
+        let front = imp_udp_sock.clone();
+        tokio::spawn(async move {
+            let peers: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let mut buf = vec![0u8; 65535];
+            let mut prng = 0x1234_5678_9ABC_DEF1u64;
+            loop {
+                let rec = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = front.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    }
+                };
+                let (n, src) = rec;
+                if imp.udp_blackhole.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let lbps = imp.loss_bps.load(Ordering::Relaxed);
+                if lbps > 0 && (xorshift64(&mut prng) % 10_000) < lbps {
+                    continue;
+                }
+                let up = {
+                    let mut g = peers.lock().await;
+                    if let Some(u) = g.get(&src) {
+                        u.clone()
+                    } else {
+                        let Ok(u) = UdpSocket::bind("127.0.0.1:0").await else {
+                            continue;
+                        };
+                        let ua = Arc::new(u);
+                        g.insert(src, ua.clone());
+                        let ur = ua.clone();
+                        let fr = front.clone();
+                        let ir = imp.clone();
+                        let sdr = sd.clone();
+                        tokio::spawn(async move {
+                            let mut rb = vec![0u8; 65535];
+                            let mut rp = 0xFEED_FACE_1357_2468u64;
+                            loop {
+                                let rr = tokio::select! {
+                                    biased;
+                                    _ = sdr.cancelled() => break,
+                                    v = ur.recv_from(&mut rb) => match v {
+                                        Ok(x) => x,
+                                        Err(_) => break,
+                                    }
+                                };
+                                if ir.udp_blackhole.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let lb = ir.loss_bps.load(Ordering::Relaxed);
+                                if lb > 0 && (xorshift64(&mut rp) % 10_000) < lb {
+                                    continue;
+                                }
+                                let ow = ir.one_way_ms.load(Ordering::Relaxed);
+                                let jit = ir.jitter_ms.load(Ordering::Relaxed);
+                                let d = ow
+                                    + if jit > 0 {
+                                        xorshift64(&mut rp) % (jit + 1)
+                                    } else {
+                                        0
+                                    };
+                                let pkt = rb[..rr.0].to_vec();
+                                let fr2 = fr.clone();
+                                if d == 0 {
+                                    let _ = fr2.send_to(&pkt, src).await;
+                                } else {
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(d)).await;
+                                        let _ = fr2.send_to(&pkt, src).await;
+                                    });
+                                }
+                            }
+                        });
+                        ua
+                    }
+                };
+                let ow = imp.one_way_ms.load(Ordering::Relaxed);
+                let jit = imp.jitter_ms.load(Ordering::Relaxed);
+                let d = ow
+                    + if jit > 0 {
+                        xorshift64(&mut prng) % (jit + 1)
+                    } else {
+                        0
+                    };
+                let pkt = buf[..n].to_vec();
+                if d == 0 {
+                    let _ = up.send_to(&pkt, target_halo).await;
+                } else {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(d)).await;
+                        let _ = up.send_to(&pkt, target_halo).await;
+                    });
+                }
+            }
+        });
+    }
+
+    let profiles: [(&str, u64, u64, u64, bool); 8] = [
+        ("LAN", 1, 0, 0, false),
+        ("Good", 10, 2, 0, false),
+        ("Normal", 30, 5, 10, false),
+        ("CrossRegion", 75, 10, 50, false),
+        ("HighRTT", 125, 15, 100, false),
+        ("Weak", 90, 25, 300, false),
+        ("Severe", 125, 40, 500, false),
+        ("UdpUnreachable", 40, 5, 0, true),
+    ];
+
+    let mut matrix_results = Vec::new();
+    for (pname, ow_ms, jit_ms, loss_bps, udp_bh) in profiles {
+        impair.one_way_ms.store(ow_ms, Ordering::Relaxed);
+        impair.jitter_ms.store(jit_ms, Ordering::Relaxed);
+        impair.loss_bps.store(loss_bps, Ordering::Relaxed);
+        impair.udp_blackhole.store(udp_bh, Ordering::Relaxed);
+
+        let mut pol_map = serde_json::Map::new();
+        for pol in ["dynamic", "fixed"] {
+            let ob = build_ob(Some(&format!(
+                "name: imp-{pname}-{pol}\ntype: halo\nserver: 127.0.0.1\nport: {p_impair}\npassword: \"{halo_pw}\"\nnetwork: auto\nauto-policy: {pol}\nsni: localhost\nskip-cert-verify: true\n"
+            )));
+            let mut ok_cnt = 0u32;
+            let mut lats = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let meta = Metadata::from_target(
+                    Network::Tcp,
+                    "Impair",
+                    None,
+                    TargetAddr::Ip(bench_tcp_addr),
+                );
+                let t0 = Instant::now();
+                if let Ok(Ok(d)) =
+                    tokio::time::timeout(Duration::from_secs(4), ob.dial_tcp(&meta)).await
+                {
+                    let mut s = d.stream;
+                    if s.write_all(b"Eok").await.is_ok() && s.flush().await.is_ok() {
+                        let mut g = [0u8; 3];
+                        if matches!(
+                            tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut g))
+                                .await,
+                            Ok(Ok(_))
+                        ) && &g == b"Eok"
+                        {
+                            ok_cnt += 1;
+                            lats.push(t0.elapsed().as_micros() as u64);
+                        }
+                    }
+                }
+            }
+            lats.sort_unstable();
+            pol_map.insert(
+                pol.into(),
+                json!({
+                    "successRate": r2(ok_cnt as f64 / 4.0),
+                    "ttfbP50Ms": r2(percentile_us(&lats, 0.50)),
+                    "ttfbP99Ms": r2(percentile_us(&lats, 0.99)),
+                }),
+            );
+        }
+        matrix_results.push(json!({
+            "profile": pname,
+            "rttMs": ow_ms * 2,
+            "jitterMs": jit_ms,
+            "lossPct": r2(loss_bps as f64 / 100.0),
+            "udpBlackhole": udp_bh,
+            "policies": pol_map,
+        }));
+    }
+
+    // DynamicSwitch recovery benchmark (UDP blackhole -> restore + egress_generation bump)
+    impair.one_way_ms.store(20, Ordering::Relaxed);
+    impair.jitter_ms.store(2, Ordering::Relaxed);
+    impair.loss_bps.store(0, Ordering::Relaxed);
+    impair.udp_blackhole.store(true, Ordering::Relaxed);
+    let dyn_sw = build_ob(Some(&format!(
+        "name: imp-switch-dyn\ntype: halo\nserver: 127.0.0.1\nport: {p_impair}\npassword: \"{halo_pw}\"\nnetwork: auto\nauto-policy: dynamic\nsni: localhost\nskip-cert-verify: true\n"
+    )));
+    let fix_sw = build_ob(Some(&format!(
+        "name: imp-switch-fix\ntype: halo\nserver: 127.0.0.1\nport: {p_impair}\npassword: \"{halo_pw}\"\nnetwork: auto\nauto-policy: fixed\nsni: localhost\nskip-cert-verify: true\n"
+    )));
+    let _ = measure_ttfb_us(&dyn_sw, bench_tcp_addr).await;
+    let _ = measure_ttfb_us(&fix_sw, bench_tcp_addr).await;
+    impair.udp_blackhole.store(false, Ordering::Relaxed);
+    fletch::dns::bump_egress_generation();
+    let dyn_rec_ms = measure_ttfb_us(&dyn_sw, bench_tcp_addr).await as f64 / 1000.0;
+    let fix_rec_ms = measure_ttfb_us(&fix_sw, bench_tcp_addr).await as f64 / 1000.0;
+    matrix_results.push(json!({
+        "profile": "DynamicSwitch",
+        "rttMs": 40,
+        "jitterMs": 2,
+        "lossPct": 0.0,
+        "udpBlackhole": false,
+        "policies": {
+            "dynamic": { "recoveryTtfbMs": r2(dyn_rec_ms), "egressGenReset": true },
+            "fixed": { "recoveryTtfbMs": r2(fix_rec_ms), "egressGenReset": true },
+        }
+    }));
+
+    let report = json!({
+        "version": fletch::cli::FLETCH_VERSION,
+        "environment": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "harness": "in-process-loopback-and-l4-impairment",
+            "shuffleSeed": "0x0017010020260001",
+            "executionOrder": exec_order,
+        },
+        "protocols": proto_results,
+        "authScale": auth_scale,
+        "qosIsolation": qos_json,
+        "impairmentMatrix": matrix_results,
+        "haloTelemetry": {
+            "stats": tel.stats_json(),
+            "carriers": tel.carriers_json(),
+            "sessions": tel.sessions_json(),
+            "performance": tel.performance_json(),
+        }
+    });
+
+    let pretty = serde_json::to_string_pretty(&report).unwrap();
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let docs_json = manifest_dir
+        .join("docs")
+        .join("halo")
+        .join("benchmarks_v0171.json");
+    if let Some(parent) = docs_json.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&docs_json, &pretty).unwrap();
+    if let Some(ws_root) = manifest_dir.parent() {
+        let ws_json = ws_root.join("results_halo_v0171.json");
+        std::fs::write(&ws_json, &pretty).unwrap();
+    }
+    println!("=== V0171_HALO_BENCHMARK_SUMMARY ===\n{pretty}");
+
+    bench_sd.cancel();
+    rb.shutdown_all().await;
+}

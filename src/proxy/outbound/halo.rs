@@ -1,36 +1,53 @@
 use super::{
-    base_quic_transport, build_quic_client_config, dial_quic_connection,
+    apply_quic_congestion, build_quic_client_config, dial_quic_connection, halo_quic_transport,
     hysteria2::SalamanderUdpSocket, mono_ms, new_quic_client_udp, open_h3_ctrl_uni,
-    parse_salamander_pw, prelude::*, FragAssembler, QuicBiStream, QuicConn, QuicEndpointPool,
+    parse_salamander_pw, prelude::*, FragAssembler, PriorityQuicBiStream, QuicConn,
+    PRIORITY_LOW_LAT,
 };
-use crate::transport::{
-    clean_path, format_uri_host,
-    h2::{connect_http_upgrade_with_headers, read_h3_headers_map, H2Stream},
-    halo::{
-        build_http1_upgrade_request, decode_halo_quic_dgram, decode_halo_stream_udp,
-        derive_master_key, encode_auth_token, encode_h3_request_headers, encode_halo_quic_dgrams,
-        encode_halo_stream_udp, encode_plain_frame, HaloOuter, HaloProfile, HaloStream,
-        RespStripMode, EKM_CTX, EKM_LABEL, FLAG_FIN, FRAME_FIN, FRAME_HDR_LEN, FRAME_OPEN_UDP,
-        FRAME_UDP_DGRAM, HINT_ENCRYPTED, HINT_LOW_LATENCY, MAX_FRAME_PAYLOAD,
+use crate::{
+    common::stream::PrefixedStream,
+    transport::{
+        clean_path, format_uri_host,
+        h2::{h2_client_handshake, read_h3_headers_map, H2Stream},
+        halo::{
+            build_http1_upgrade_request, decode_halo_quic_dgram, decode_halo_stream_udp,
+            derive_master_key, encode_auth_token, encode_h3_halo_headers, encode_halo_quic_dgrams,
+            encode_halo_stream_udp, encode_plain_frame, http1_has_fast1_cap, peek_frame_header,
+            HaloFailKind, HaloOuter, HaloPoolInspect, HaloProfile, HaloStream, HaloTelemetry,
+            RespStripMode, CARRIER_H2, CARRIER_QUIC, CARRIER_TCP, EKM_CTX, EKM_LABEL,
+            FAST_STREAM_MAGIC, FLAG_FIN, FLAG_PASSTHROUGH_CAP, FRAME_FIN, FRAME_HDR_LEN,
+            FRAME_OPEN_TCP, FRAME_OPEN_UDP, FRAME_UDP_DGRAM, HALO_CAP_FAST1, HALO_CAP_HDR,
+            HINT_ENCRYPTED, HINT_LOW_LATENCY, PEER_CAP_FAST1, PEER_CAP_LEGACY, PEER_CAP_UNKNOWN,
+        },
+        http_status, read_http_raw,
+        tls::{connect_tls, TlsOptions},
+        vision::RustlsRecordStream,
     },
-    tls::{connect_tls, TlsOptions},
-    vision::RustlsRecordStream,
 };
 use dashmap::DashMap;
 use http::{Method, Request};
 use parking_lot::Mutex as SyncMutex;
 use rand::Rng;
+use serde_json::{json, Value as JsonValue};
 use std::{
     collections::HashMap,
     future::Future,
-    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+    sync::{
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*},
+        Weak,
+    },
     time::Instant,
 };
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-const H2_POOL_WIDTH: usize = 2;
+const H2_POOL_WIDTH: usize = 4;
+const QUIC_POOL_WIDTH: usize = 4;
 const QUIC_COOLDOWN_MS: u64 = 30_000;
+const AUTO_QUIC_HEADSTART_MS: u64 = 300;
+const POOL_IDLE_TIMEOUT_MS: u64 = 180_000;
+const MAX_CLIENT_UDP_QUEUED_BYTES: usize = 4 << 20;
+const UDP_FALLBACK_STREAM_AID: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HaloCarrier {
@@ -40,6 +57,17 @@ enum HaloCarrier {
     TcpSplice,
 }
 
+impl HaloCarrier {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Quic => "quic",
+            Self::H2 => "h2",
+            Self::TcpSplice => "tcp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HaloFlow {
     Auto,
@@ -47,51 +75,196 @@ enum HaloFlow {
     Cdn,
 }
 
+impl HaloFlow {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Splice => "halo-splice",
+            Self::Cdn => "halo-cdn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpRelayMode {
+    Auto,
+    Quic,
+    Stream,
+}
+
+impl UdpRelayMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Quic => "quic",
+            Self::Stream => "stream",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrafficClass {
+    Auto,
+    Interactive,
+    Standard,
+    Bulk,
+}
+
+impl TrafficClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Interactive => "interactive",
+            Self::Standard => "standard",
+            Self::Bulk => "bulk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoPolicy {
+    Dynamic,
+    Fixed,
+}
+
+impl AutoPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
+fn classify_halo_err(e: &anyhow::Error) -> HaloFailKind {
+    let m = e.to_string().to_ascii_lowercase();
+    if m.contains("auth rejected")
+        || m.contains("unauthorized")
+        || m.contains("upgrade rejected")
+        || m.contains("status '401'")
+        || m.contains("status '403'")
+        || m.contains("status '404'")
+    {
+        HaloFailKind::Auth
+    } else if m.contains("timeout") || m.contains("timed out") {
+        HaloFailKind::Timeout
+    } else if m.contains("target") {
+        HaloFailKind::Target
+    } else if m.contains("reset") || m.contains("closed") || m.contains("broken pipe") {
+        HaloFailKind::MidStream
+    } else {
+        HaloFailKind::UdpUnreachable
+    }
+}
+
+#[inline]
+fn update_ewma_ms(slot: &AtomicU64, sample_ms: u64) {
+    let s = sample_ms.max(1);
+    let old = slot.load(Relaxed);
+    let next = if old == 0 { s } else { (old * 7 + s * 3) / 10 };
+    slot.store(next.max(1), Relaxed);
+}
+
+struct DialSlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for DialSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AcqRel);
+    }
+}
+
+fn try_claim_slot(
+    dialing: &AtomicUsize,
+    live_len: usize,
+    width: usize,
+) -> Option<DialSlotGuard<'_>> {
+    let mut cur = dialing.load(Acquire);
+    loop {
+        if live_len + cur >= width {
+            return None;
+        }
+        match dialing.compare_exchange_weak(cur, cur + 1, AcqRel, Acquire) {
+            Ok(_) => return Some(DialSlotGuard(dialing)),
+            Err(v) => cur = v,
+        }
+    }
+}
+
 struct H2ConnEntry {
     sender: h2::client::SendRequest<Bytes>,
     ekm: [u8; 32],
     created: Instant,
+    last_used_ms: AtomicU64,
     bytes: Arc<AtomicU64>,
     active: Arc<AtomicUsize>,
     egress_gen: u64,
     dead: Arc<AtomicBool>,
+    cap: Arc<AtomicU8>,
+}
+
+impl Drop for H2ConnEntry {
+    fn drop(&mut self) {
+        HaloTelemetry::global().carriers[CARRIER_H2]
+            .active_conns
+            .fetch_sub(1, Relaxed);
+    }
 }
 
 impl H2ConnEntry {
     #[inline]
     fn is_eligible(&self, profile: &HaloProfile) -> bool {
+        let act = self.active.load(Relaxed);
+        let idle_ok = act > 0
+            || mono_ms().saturating_sub(self.last_used_ms.load(Relaxed)) <= POOL_IDLE_TIMEOUT_MS;
         !self.dead.load(Acquire)
+            && idle_ok
             && self.egress_gen == crate::dns::current_egress_generation()
             && self.created.elapsed() < profile.rot_max_age
             && self.bytes.load(Relaxed) < profile.rot_max_bytes
-            && self.active.load(Relaxed) < 64
+            && act < 64
     }
 }
 
 struct HaloH2Pool {
     entries: SyncMutex<Vec<Arc<H2ConnEntry>>>,
-    rr: AtomicUsize,
-    dial_lock: Mutex<()>,
+    dialing: AtomicUsize,
+    init_lock: Mutex<()>,
 }
 
 impl HaloH2Pool {
     fn new() -> Self {
         Self {
             entries: SyncMutex::new(Vec::with_capacity(H2_POOL_WIDTH)),
-            rr: AtomicUsize::new(0),
-            dial_lock: Mutex::new(()),
+            dialing: AtomicUsize::new(0),
+            init_lock: Mutex::new(()),
         }
     }
 
-    fn pick_eligible(&self, profile: &HaloProfile) -> Option<(Arc<H2ConnEntry>, usize)> {
+    fn pick_best(&self, profile: &HaloProfile) -> Option<(Arc<H2ConnEntry>, usize, usize)> {
         let mut guard = self.entries.lock();
         guard.retain(|e| e.is_eligible(profile));
         let len = guard.len();
         if len == 0 {
             return None;
         }
-        let idx = self.rr.fetch_add(1, Relaxed) % len;
-        Some((guard[idx].clone(), len))
+        let best = guard
+            .iter()
+            .min_by_key(|e| e.active.load(Relaxed))
+            .cloned()?;
+        best.last_used_ms.store(mono_ms(), Relaxed);
+        let min_active = best.active.load(Relaxed);
+        Some((best, len, min_active))
+    }
+
+    fn stats(&self, profile: &HaloProfile) -> (usize, usize) {
+        let mut guard = self.entries.lock();
+        guard.retain(|e| e.is_eligible(profile));
+        let active: usize = guard.iter().map(|e| e.active.load(Relaxed)).sum();
+        (guard.len(), active)
+    }
+
+    fn try_claim_scale_slot(&self, live_len: usize) -> Option<DialSlotGuard<'_>> {
+        try_claim_slot(&self.dialing, live_len, H2_POOL_WIDTH)
     }
 
     fn push_entry(&self, entry: Arc<H2ConnEntry>, profile: &HaloProfile) {
@@ -111,9 +284,14 @@ impl HaloH2Pool {
 
 struct HaloQuicExtra {
     ekm: [u8; 32],
+    fast_streams: bool,
+    last_used_ms: AtomicU64,
     next_sid: AtomicU32,
     next_assoc: AtomicU16,
+    active_streams: Arc<AtomicUsize>,
+    bulk_streams: Arc<AtomicUsize>,
     udp_demux: Arc<DashMap<u16, mpsc::Sender<Bytes>>>,
+    udp_queued_bytes: Arc<AtomicUsize>,
     _ctrl_uni: Option<quinn::SendStream>,
     cancel: CancellationToken,
 }
@@ -121,11 +299,162 @@ struct HaloQuicExtra {
 impl Drop for HaloQuicExtra {
     fn drop(&mut self) {
         self.cancel.cancel();
+        HaloTelemetry::global().carriers[CARRIER_QUIC]
+            .active_conns
+            .fetch_sub(1, Relaxed);
+    }
+}
+
+impl HaloQuicExtra {
+    fn alloc_assoc_id(&self) -> Option<u16> {
+        for _ in 0..=u16::MAX {
+            let aid = self.next_assoc.fetch_add(1, Relaxed);
+            if aid != 0 && !self.udp_demux.contains_key(&aid) {
+                return Some(aid);
+            }
+        }
+        None
+    }
+}
+
+struct HaloQuicPool {
+    general: SyncMutex<Vec<(Arc<QuicConn<HaloQuicExtra>>, u64)>>,
+    fast_lane: SyncMutex<Option<(Arc<QuicConn<HaloQuicExtra>>, u64)>>,
+    dialing: AtomicUsize,
+    init_lock: Mutex<()>,
+    fast_lock: Mutex<()>,
+}
+
+impl HaloQuicPool {
+    fn new() -> Self {
+        Self {
+            general: SyncMutex::new(Vec::with_capacity(QUIC_POOL_WIDTH)),
+            fast_lane: SyncMutex::new(None),
+            dialing: AtomicUsize::new(0),
+            init_lock: Mutex::new(()),
+            fast_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_live(entry: &(Arc<QuicConn<HaloQuicExtra>>, u64), gen: u64) -> bool {
+        let ex = &entry.0.extra;
+        let idle_ok = ex.active_streams.load(Relaxed) > 0
+            || !ex.udp_demux.is_empty()
+            || mono_ms().saturating_sub(ex.last_used_ms.load(Relaxed)) <= POOL_IDLE_TIMEOUT_MS;
+        entry.1 == gen && entry.0.conn.close_reason().is_none() && idle_ok
+    }
+
+    fn has_live(&self) -> bool {
+        let gen = crate::dns::current_egress_generation();
+        let mut g = self.general.lock();
+        g.retain(|e| Self::is_live(e, gen));
+        if !g.is_empty() {
+            return true;
+        }
+        drop(g);
+        let mut f = self.fast_lane.lock();
+        if f.as_ref().is_some_and(|e| !Self::is_live(e, gen)) {
+            *f = None;
+        }
+        f.is_some()
+    }
+
+    fn pick_general(&self) -> Option<(Arc<QuicConn<HaloQuicExtra>>, usize, usize, usize)> {
+        let gen = crate::dns::current_egress_generation();
+        let mut g = self.general.lock();
+        g.retain(|e| Self::is_live(e, gen));
+        let len = g.len();
+        if len == 0 {
+            return None;
+        }
+        let best = g
+            .iter()
+            .min_by_key(|(c, _)| {
+                (
+                    c.extra.bulk_streams.load(Relaxed),
+                    c.extra.active_streams.load(Relaxed),
+                )
+            })
+            .map(|(c, _)| c.clone())?;
+        best.extra.last_used_ms.store(mono_ms(), Relaxed);
+        let bulk = best.extra.bulk_streams.load(Relaxed);
+        let active = best.extra.active_streams.load(Relaxed);
+        Some((best, len, bulk, active))
+    }
+
+    fn pick_fast_lane(&self) -> Option<Arc<QuicConn<HaloQuicExtra>>> {
+        let gen = crate::dns::current_egress_generation();
+        let mut f = self.fast_lane.lock();
+        if let Some(e) = f.as_ref() {
+            if Self::is_live(e, gen) {
+                e.0.extra.last_used_ms.store(mono_ms(), Relaxed);
+                return Some(e.0.clone());
+            }
+            *f = None;
+        }
+        None
+    }
+
+    fn stats(&self) -> (usize, bool, usize, usize) {
+        let gen = crate::dns::current_egress_generation();
+        let mut g = self.general.lock();
+        g.retain(|e| Self::is_live(e, gen));
+        let g_len = g.len();
+        let mut active: usize = g
+            .iter()
+            .map(|(c, _)| c.extra.active_streams.load(Relaxed))
+            .sum();
+        let mut bulk: usize = g
+            .iter()
+            .map(|(c, _)| c.extra.bulk_streams.load(Relaxed))
+            .sum();
+        drop(g);
+        let mut f = self.fast_lane.lock();
+        if f.as_ref().is_some_and(|e| !Self::is_live(e, gen)) {
+            *f = None;
+        }
+        let has_fast = if let Some((c, _)) = f.as_ref() {
+            active += c.extra.active_streams.load(Relaxed);
+            bulk += c.extra.bulk_streams.load(Relaxed);
+            true
+        } else {
+            false
+        };
+        (g_len, has_fast, active, bulk)
+    }
+
+    fn try_claim_scale_slot(&self, live_len: usize) -> Option<DialSlotGuard<'_>> {
+        try_claim_slot(&self.dialing, live_len, QUIC_POOL_WIDTH)
+    }
+
+    fn push_general(&self, st: Arc<QuicConn<HaloQuicExtra>>, gen: u64) {
+        let mut g = self.general.lock();
+        g.retain(|e| Self::is_live(e, gen));
+        if g.len() < QUIC_POOL_WIDTH {
+            g.push((st, gen));
+        } else {
+            g[0] = (st, gen);
+        }
+    }
+
+    fn set_fast_lane(&self, st: Arc<QuicConn<HaloQuicExtra>>, gen: u64) {
+        *self.fast_lane.lock() = Some((st, gen));
+    }
+
+    fn invalidate(&self, st: &Arc<QuicConn<HaloQuicExtra>>) {
+        self.general.lock().retain(|(c, _)| !Arc::ptr_eq(c, st));
+        let mut f = self.fast_lane.lock();
+        if f.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, st)) {
+            *f = None;
+        }
+        st.conn.close(0u32.into(), b"evict");
     }
 }
 
 struct HaloQuicUdpRelay {
     conn: Arc<QuicConn<HaloQuicExtra>>,
+    fallback_aid: u16,
     targets: Mutex<HashMap<TargetAddr, (u16, u8)>>,
     assoc_targets: Arc<DashMap<u16, TargetAddr>>,
     acked: Arc<DashMap<u16, bool>>,
@@ -136,9 +465,23 @@ struct HaloQuicUdpRelay {
 
 impl Drop for HaloQuicUdpRelay {
     fn drop(&mut self) {
+        self.conn.extra.udp_demux.remove(&self.fallback_aid);
         for entry in self.assoc_targets.iter() {
             self.conn.extra.udp_demux.remove(entry.key());
         }
+        let mut drained = 0usize;
+        while let Ok(pkt) = self.rx.get_mut().0.try_recv() {
+            drained += pkt.len();
+        }
+        if drained > 0 {
+            self.conn.extra.udp_queued_bytes.fetch_sub(drained, Relaxed);
+            HaloTelemetry::global()
+                .udp_queued_bytes
+                .fetch_sub(drained as u64, Relaxed);
+        }
+        HaloTelemetry::global()
+            .udp_sessions_active
+            .fetch_sub(1, Relaxed);
     }
 }
 
@@ -154,18 +497,19 @@ impl PacketRelay for HaloQuicUdpRelay {
                     *cnt += 1;
                 }
                 (*aid, wa)
-            } else {
-                if map.len() >= 128 {
-                    bail!("HALO QUIC UDP > 128 targets per relay");
-                }
-                let mut aid = self.conn.extra.next_assoc.fetch_add(1, Relaxed);
-                if aid == 0 {
-                    aid = self.conn.extra.next_assoc.fetch_add(1, Relaxed).max(1);
-                }
+            } else if let Some(aid) = (map.len() < 128)
+                .then(|| self.conn.extra.alloc_assoc_id())
+                .flatten()
+            {
                 self.conn.extra.udp_demux.insert(aid, self.rx_tx.clone());
                 self.assoc_targets.insert(aid, target.clone());
                 map.insert(target.clone(), (aid, 1));
                 (aid, true)
+            } else {
+                self.assoc_targets
+                    .entry(self.fallback_aid)
+                    .or_insert_with(|| target.clone());
+                (self.fallback_aid, true)
             }
         };
         let pid = self.next_pid.fetch_add(1, Relaxed);
@@ -177,6 +521,8 @@ impl PacketRelay for HaloQuicUdpRelay {
                 .send_datagram(pkt)
                 .map_err(|e| anyhow!("HALO QUIC datagram: {e}"))?;
         }
+        self.conn.extra.last_used_ms.store(mono_ms(), Relaxed);
+        HaloTelemetry::global().udp_dgrams_tx.fetch_add(1, Relaxed);
         Ok(data.len())
     }
 
@@ -186,10 +532,17 @@ impl PacketRelay for HaloQuicUdpRelay {
             let Some(raw) = rx.recv().await else {
                 bail!("HALO QUIC UDP closed");
             };
+            let rlen = raw.len();
+            self.conn.extra.udp_queued_bytes.fetch_sub(rlen, Relaxed);
+            let tel = HaloTelemetry::global();
+            tel.udp_queued_bytes.fetch_sub(rlen as u64, Relaxed);
+            tel.udp_dgrams_rx.fetch_add(1, Relaxed);
             let Some((aid, pid, fid, fc, opt_addr, payload)) = decode_halo_quic_dgram(&raw) else {
                 continue;
             };
-            self.acked.insert(aid, true);
+            if aid != self.fallback_aid {
+                self.acked.insert(aid, true);
+            }
             let Some(addr) = opt_addr.or_else(|| self.assoc_targets.get(&aid).map(|v| v.clone()))
             else {
                 continue;
@@ -198,10 +551,23 @@ impl PacketRelay for HaloQuicUdpRelay {
                 return Ok((copy_out(payload, buf), addr));
             }
             if let Some((full, ca)) = reasm.insert(pid, fid, fc, Some(addr.clone()), payload) {
+                tel.udp_frags_reassembled.fetch_add(1, Relaxed);
                 return Ok((copy_out(&full, buf), ca.unwrap_or(addr)));
             }
         }
     }
+}
+
+async fn drain_udp_tx(w: &mut tokio::io::WriteHalf<BoxS>, buf: &mut BytesMut) -> Result<()> {
+    while !buf.is_empty() {
+        let n = w.write(buf).await?;
+        if n == 0 {
+            bail!("HALO stream UDP write zero");
+        }
+        buf.advance(n);
+    }
+    buf.clear();
+    Ok(())
 }
 
 struct StreamUdpTx {
@@ -222,10 +588,22 @@ struct HaloStreamUdpRelay {
     tx: Mutex<StreamUdpTx>,
     rx: Mutex<StreamUdpRx>,
     shared_assocs: Arc<DashMap<u16, TargetAddr>>,
+    peer_cap: Arc<AtomicU8>,
+}
+
+impl Drop for HaloStreamUdpRelay {
+    fn drop(&mut self) {
+        HaloTelemetry::global()
+            .udp_sessions_active
+            .fetch_sub(1, Relaxed);
+    }
 }
 
 impl HaloStreamUdpRelay {
-    fn new(raw: BoxS) -> Arc<dyn PacketRelay> {
+    fn into_relay(raw: BoxS, peer_cap: Arc<AtomicU8>) -> Arc<dyn PacketRelay> {
+        let tel = HaloTelemetry::global();
+        tel.udp_sessions_opened.fetch_add(1, Relaxed);
+        tel.udp_sessions_active.fetch_add(1, Relaxed);
         let (r, w) = tokio::io::split(raw);
         Arc::new(Self {
             tx: Mutex::new(StreamUdpTx {
@@ -233,14 +611,15 @@ impl HaloStreamUdpRelay {
                 buf: BytesMut::with_capacity(2048),
                 opened: false,
                 targets: HashMap::new(),
-                next_assoc: 1,
+                next_assoc: UDP_FALLBACK_STREAM_AID + 1,
             }),
             rx: Mutex::new(StreamUdpRx {
                 r,
-                buf: BytesMut::with_capacity(8192),
+                buf: BytesMut::with_capacity(16 * 1024),
                 assocs: HashMap::new(),
             }),
             shared_assocs: Arc::new(DashMap::new()),
+            peer_cap,
         })
     }
 }
@@ -248,79 +627,81 @@ impl HaloStreamUdpRelay {
 #[async_trait]
 impl PacketRelay for HaloStreamUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        let mut st = self.tx.lock().await;
-        if !st.opened {
-            encode_plain_frame(&mut st.buf, 0, FRAME_OPEN_UDP, 0, &[]);
-            st.opened = true;
+        let StreamUdpTx {
+            w,
+            buf,
+            opened,
+            targets,
+            next_assoc,
+        } = &mut *self.tx.lock().await;
+        drain_udp_tx(w, buf).await?;
+        if !*opened {
+            encode_plain_frame(buf, FLAG_PASSTHROUGH_CAP, FRAME_OPEN_UDP, 0, &[]);
+            *opened = true;
         }
-        let (assoc_id, with_addr) = if let Some(&aid) = st.targets.get(target) {
-            (aid, false)
-        } else {
-            if st.targets.len() >= 512 {
-                st.targets.clear();
-            }
-            let aid = st.next_assoc.max(1);
-            st.next_assoc = aid.wrapping_add(1).max(1);
-            st.targets.insert(target.clone(), aid);
+        let compact_ok = self.peer_cap.load(Acquire) == PEER_CAP_FAST1;
+        let (assoc_id, with_addr) = if let Some(&aid) = targets.get(target) {
+            (aid, !compact_ok)
+        } else if targets.len() < 255 {
+            let aid = (*next_assoc).max(UDP_FALLBACK_STREAM_AID + 1);
+            *next_assoc = aid.wrapping_add(1).max(UDP_FALLBACK_STREAM_AID + 1);
+            targets.insert(target.clone(), aid);
             self.shared_assocs.insert(aid, target.clone());
             (aid, true)
+        } else {
+            self.shared_assocs
+                .entry(UDP_FALLBACK_STREAM_AID)
+                .or_insert_with(|| target.clone());
+            (UDP_FALLBACK_STREAM_AID, true)
         };
-        encode_halo_stream_udp(&mut st.buf, assoc_id, with_addr.then_some(target), data)?;
-        let mut out = st.buf.split();
-        while !out.is_empty() {
-            let n = st.w.write(&out).await?;
-            if n == 0 {
-                bail!("HALO stream UDP write zero");
-            }
-            out.advance(n);
+        let prev_len = buf.len();
+        if let Err(e) = encode_halo_stream_udp(buf, assoc_id, with_addr.then_some(target), data) {
+            buf.truncate(prev_len);
+            return Err(e);
         }
-        st.w.flush().await?;
+        drain_udp_tx(w, buf).await?;
+        w.flush().await?;
         Ok(data.len())
     }
 
     async fn recv_from(&self, out: &mut [u8]) -> Result<(usize, TargetAddr)> {
         let StreamUdpRx { r, buf, assocs } = &mut *self.rx.lock().await;
         loop {
-            if buf.len() >= FRAME_HDR_LEN {
-                let (flags, ftype) = (buf[0], buf[1]);
-                let plen = be16(&buf[2..4]) as usize;
-                let aid = u32::from_be_bytes(arr(&buf[4..8])) as u16;
-                if plen > MAX_FRAME_PAYLOAD {
-                    bail!("HALO stream UDP frame > 16KiB");
-                }
-                let total = FRAME_HDR_LEN + plen;
-                if buf.len() >= total {
-                    let res = if ftype == FRAME_UDP_DGRAM {
-                        decode_halo_stream_udp(flags, &buf[FRAME_HDR_LEN..total]).and_then(
-                            |(opt_addr, payload)| {
-                                let addr = if let Some(a) = opt_addr {
+            if let Some((flags, ftype, sid, total)) = peek_frame_header(buf)? {
+                let aid = sid as u16;
+                let res = if ftype == FRAME_UDP_DGRAM {
+                    decode_halo_stream_udp(flags, &buf[FRAME_HDR_LEN..total]).and_then(
+                        |(opt_addr, payload)| {
+                            let addr = if let Some(a) = opt_addr {
+                                if aid != UDP_FALLBACK_STREAM_AID {
                                     assocs.insert(aid, a.clone());
-                                    a
-                                } else {
-                                    assocs.get(&aid).cloned().or_else(|| {
-                                        self.shared_assocs.get(&aid).map(|v| v.clone())
-                                    })?
-                                };
-                                Some((copy_out(payload, out), addr))
-                            },
-                        )
-                    } else {
-                        None
-                    };
-                    buf.advance(total);
-                    if let Some(pkt) = res {
-                        return Ok(pkt);
-                    }
-                    if ftype == FRAME_FIN {
-                        bail!("HALO stream UDP closed");
-                    }
-                    continue;
+                                }
+                                a
+                            } else {
+                                assocs
+                                    .get(&aid)
+                                    .cloned()
+                                    .or_else(|| self.shared_assocs.get(&aid).map(|v| v.clone()))?
+                            };
+                            Some((copy_out(payload, out), addr))
+                        },
+                    )
+                } else {
+                    None
+                };
+                buf.advance(total);
+                if let Some(pkt) = res {
+                    return Ok(pkt);
                 }
+                if ftype == FRAME_FIN {
+                    bail!("HALO stream UDP closed");
+                }
+                continue;
             }
             if buf.is_empty() {
                 buf.clear();
             }
-            buf.reserve(8192);
+            buf.reserve(16 * 1024);
             if r.read_buf(buf).await? == 0 {
                 bail!("HALO stream UDP closed");
             }
@@ -334,18 +715,69 @@ struct HaloDial {
     profile: HaloProfile,
     carrier: HaloCarrier,
     flow: HaloFlow,
+    udp_mode: UdpRelayMode,
+    traffic_class: TrafficClass,
+    auto_policy: AutoPolicy,
+    cc_name: String,
+    headstart_override_ms: Option<u64>,
+    cooldown_override_ms: Option<u64>,
     sni: String,
     path: String,
-    alpn: Vec<String>,
+    quic_client_cfg: quinn::ClientConfig,
     skip_cert_verify: bool,
     sal_pw: Option<Vec<u8>>,
     port_hop_secs: u64,
     tcp_concurrent: bool,
     dns: Arc<DnsResolver>,
-    quic_pool: QuicEndpointPool<HaloQuicExtra>,
+    quic_pool: HaloQuicPool,
     h2_pool: HaloH2Pool,
     next_stream_id: AtomicU32,
     quic_retry_after_ms: AtomicU64,
+    quic_cooldown_gen: AtomicU64,
+    quic_ewma_ms: AtomicU64,
+    h2_ewma_ms: AtomicU64,
+    consec_quic_fails: AtomicU32,
+    last_reason: SyncMutex<&'static str>,
+}
+
+impl HaloPoolInspect for HaloDial {
+    fn pool_snapshot(&self) -> JsonValue {
+        let (qg, qfast, qact, qbulk) = self.quic_pool.stats();
+        let (h2c, h2act) = self.h2_pool.stats(&self.profile);
+        let cd_rem = if self.in_quic_cooldown() {
+            self.quic_retry_after_ms
+                .load(Acquire)
+                .saturating_sub(mono_ms())
+        } else {
+            0
+        };
+        json!({
+            "name": self.core.name,
+            "carrier": self.carrier.as_str(),
+            "flow": self.flow.as_str(),
+            "udpRelayMode": self.udp_mode.as_str(),
+            "trafficClass": self.traffic_class.as_str(),
+            "autoPolicy": self.auto_policy.as_str(),
+            "congestionController": self.cc_name,
+            "quicGeneralConns": qg,
+            "quicFastLane": qfast,
+            "quicActiveStreams": qact,
+            "quicBulkStreams": qbulk,
+            "h2Conns": h2c,
+            "h2ActiveStreams": h2act,
+            "quicEwmaMs": self.quic_ewma_ms.load(Relaxed),
+            "h2EwmaMs": self.h2_ewma_ms.load(Relaxed),
+            "headstartMs": self.effective_headstart_ms(),
+            "cooldownRemMs": cd_rem,
+            "consecQuicFails": self.consec_quic_fails.load(Relaxed),
+            "lastReason": *self.last_reason.lock(),
+        })
+    }
+    fn active_streams(&self) -> (usize, usize) {
+        let (_, _, qact, _) = self.quic_pool.stats();
+        let (_, h2act) = self.h2_pool.stats(&self.profile);
+        (qact, h2act)
+    }
 }
 
 impl HaloDial {
@@ -353,12 +785,63 @@ impl HaloDial {
         self.flow == HaloFlow::Cdn
     }
 
-    fn hints_for_meta(meta: &Metadata) -> u8 {
+    fn effective_class(&self, meta: &Metadata) -> TrafficClass {
+        match self.traffic_class {
+            TrafficClass::Auto => {
+                if meta.dst_port == 53
+                    || meta.dst_port == 853
+                    || meta.dst_port == 22
+                    || meta.dst_port == 123
+                    || matches!(meta.network, crate::common::Network::Udp)
+                {
+                    TrafficClass::Interactive
+                } else {
+                    TrafficClass::Standard
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
+    fn tls_opts(&self, alpn: &str) -> TlsOptions {
+        TlsOptions {
+            sni: self.sni.clone(),
+            alpn: vec![alpn.into()],
+            skip_cert_verify: self.skip_cert_verify,
+        }
+    }
+
+    fn wrap_client_halo(
+        &self,
+        outer: HaloOuter,
+        hdr: BytesMut,
+        strip: RespStripMode,
+        meta: &Metadata,
+        splice: bool,
+        peer_cap: Option<Arc<AtomicU8>>,
+    ) -> BoxS {
+        let mut s = HaloStream::new_client(
+            outer,
+            self.next_sid(),
+            self.profile.clone(),
+            hdr,
+            strip,
+            self.hints_for_meta(meta),
+            meta.target_addr(),
+            splice,
+        );
+        if let Some(cap) = peer_cap {
+            s = s.with_peer_cap(cap);
+        }
+        Box::new(s)
+    }
+
+    fn hints_for_meta(&self, meta: &Metadata) -> u8 {
         let mut h = 0u8;
         if meta.dst_port == 443 || meta.dst_port == 853 || meta.sniffed_host.is_some() {
             h |= HINT_ENCRYPTED;
         }
-        if meta.dst_port == 53 || matches!(meta.network, crate::common::Network::Udp) {
+        if self.effective_class(meta) == TrafficClass::Interactive {
             h |= HINT_LOW_LATENCY;
         }
         h
@@ -373,32 +856,149 @@ impl HaloDial {
         }
     }
 
+    #[inline]
+    fn effective_headstart_ms(&self) -> u64 {
+        if let Some(ov) = self.headstart_override_ms {
+            return ov.clamp(20, 5000);
+        }
+        if self.auto_policy == AutoPolicy::Fixed {
+            return AUTO_QUIC_HEADSTART_MS;
+        }
+        let eg = crate::dns::current_egress_generation();
+        if self.quic_cooldown_gen.load(Acquire) == eg && self.consec_quic_fails.load(Relaxed) > 0 {
+            return 90;
+        }
+        let q = self.quic_ewma_ms.load(Relaxed);
+        if q > 0 {
+            (q.saturating_mul(9) / 4).clamp(100, 600)
+        } else {
+            AUTO_QUIC_HEADSTART_MS
+        }
+    }
+
+    #[inline]
+    fn note_quic_success(&self, reason: &'static str) {
+        self.consec_quic_fails.store(0, Relaxed);
+        *self.last_reason.lock() = reason;
+    }
+
+    #[inline]
+    fn note_quic_cooldown_kind(&self, kind: HaloFailKind, reason: &'static str) {
+        let eg = crate::dns::current_egress_generation();
+        let prev_eg = self.quic_cooldown_gen.swap(eg, AcqRel);
+        let fails = if prev_eg == eg {
+            self.consec_quic_fails.fetch_add(1, Relaxed) + 1
+        } else {
+            self.consec_quic_fails.store(1, Relaxed);
+            1
+        };
+        HaloTelemetry::global().carriers[CARRIER_QUIC].record_fail(kind);
+        let cd = if let Some(ov) = self.cooldown_override_ms {
+            ov
+        } else if self.auto_policy == AutoPolicy::Fixed {
+            QUIC_COOLDOWN_MS
+        } else if kind == HaloFailKind::SlowRace {
+            10_000
+        } else {
+            (15_000u64.saturating_mul(1u64 << fails.saturating_sub(1).min(3))).min(120_000)
+        };
+        self.quic_retry_after_ms.store(mono_ms() + cd, Release);
+        *self.last_reason.lock() = reason;
+    }
+
+    #[inline]
+    fn in_quic_cooldown(&self) -> bool {
+        let eg = crate::dns::current_egress_generation();
+        if self.quic_cooldown_gen.load(Acquire) != eg {
+            return false;
+        }
+        mono_ms() < self.quic_retry_after_ms.load(Acquire)
+    }
+
     async fn try_quic_or<T, Q, F>(&self, quic_fut: Q, fb_fut: F) -> Result<T>
     where
         Q: Future<Output = Result<T>>,
         F: Future<Output = Result<T>>,
     {
-        if mono_ms() >= self.quic_retry_after_ms.load(Acquire) {
-            match quic_fut.await {
-                Ok(v) => return Ok(v),
-                Err(_) => {
-                    self.quic_retry_after_ms
-                        .store(mono_ms() + QUIC_COOLDOWN_MS, Release);
+        if self.quic_pool.has_live() {
+            return match quic_fut.await {
+                Ok(v) => {
+                    self.note_quic_success("quic-live-pool");
+                    Ok(v)
                 }
+                Err(e) => {
+                    let kind = classify_halo_err(&e);
+                    if kind == HaloFailKind::Auth {
+                        HaloTelemetry::global().carriers[CARRIER_QUIC].record_fail(kind);
+                        *self.last_reason.lock() = "quic-auth-rejected";
+                        return Err(e);
+                    }
+                    self.note_quic_cooldown_kind(kind, "quic-live-failed-fallback");
+                    fb_fut.await
+                }
+            };
+        }
+        if self.in_quic_cooldown() {
+            *self.last_reason.lock() = "quic-cooldown-fallback";
+            return fb_fut.await;
+        }
+        let hs = self.effective_headstart_ms();
+        tokio::pin!(quic_fut);
+        tokio::select! {
+            biased;
+            res = &mut quic_fut => match res {
+                Ok(v) => {
+                    self.note_quic_success("quic-headstart-win");
+                    return Ok(v);
+                }
+                Err(e) => {
+                    let kind = classify_halo_err(&e);
+                    if kind == HaloFailKind::Auth {
+                        HaloTelemetry::global().carriers[CARRIER_QUIC].record_fail(kind);
+                        *self.last_reason.lock() = "quic-auth-rejected";
+                        return Err(e);
+                    }
+                    self.note_quic_cooldown_kind(kind, "quic-headstart-err-fallback");
+                    return fb_fut.await;
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_millis(hs)) => {}
+        }
+        tokio::pin!(fb_fut);
+        tokio::select! {
+            res = &mut quic_fut => match res {
+                Ok(v) => {
+                    self.note_quic_success("quic-race-win");
+                    Ok(v)
+                }
+                Err(e) => {
+                    let kind = classify_halo_err(&e);
+                    if kind == HaloFailKind::Auth {
+                        HaloTelemetry::global().carriers[CARRIER_QUIC].record_fail(kind);
+                        *self.last_reason.lock() = "quic-auth-rejected";
+                        return Err(e);
+                    }
+                    self.note_quic_cooldown_kind(kind, "quic-race-err-fallback");
+                    fb_fut.await
+                }
+            },
+            res = &mut fb_fut => match res {
+                Ok(v) => {
+                    self.note_quic_cooldown_kind(HaloFailKind::SlowRace, "fallback-race-win");
+                    Ok(v)
+                }
+                Err(e) => match quic_fut.await {
+                    Ok(v) => {
+                        self.note_quic_success("quic-after-fallback-err");
+                        Ok(v)
+                    }
+                    Err(_) => Err(e),
+                },
             }
         }
-        fb_fut.await
     }
 
     async fn dial_quic(&self) -> Result<QuicConn<HaloQuicExtra>> {
-        let mut tr = base_quic_transport(32);
-        tr.datagram_send_buffer_size(2 << 20);
-        let alpn = if self.alpn.is_empty() {
-            vec!["h3".to_string()]
-        } else {
-            self.alpn.clone()
-        };
-        let cfg = build_quic_client_config(&self.sni, &alpn, self.skip_cert_verify, tr)?;
         let dial_to = if self.carrier == HaloCarrier::Auto {
             secs(3)
         } else {
@@ -410,7 +1010,7 @@ impl HaloDial {
                 &self.dns,
                 &self.core,
                 &self.sni,
-                cfg,
+                self.quic_client_cfg.clone(),
                 self.sal_pw.as_deref(),
                 "HALO",
             ),
@@ -424,8 +1024,9 @@ impl HaloDial {
         let ctrl_uni = open_h3_ctrl_uni(&conn).await;
 
         let (mut asend, mut arecv) = conn.open_bi().await?;
+        let _ = asend.set_priority(PRIORITY_LOW_LAT);
         let token = encode_auth_token(&self.master_key, &ekm, false);
-        let mut auth_buf = encode_h3_request_headers(&self.sni, &self.path, &token);
+        let mut auth_buf = encode_h3_halo_headers(&self.sni, &self.path, &token, true);
         encode_plain_frame(&mut auth_buf, FLAG_FIN, FRAME_FIN, 0, &[]);
         asend.write_all(&auth_buf).await?;
         let _ = asend.finish();
@@ -437,13 +1038,23 @@ impl HaloDial {
         .await?;
         let st = hdrs.get(":status").map(String::as_str).unwrap_or("");
         if st != "200" {
+            conn.close(0x100u32.into(), b"auth rejected");
             bail!("HALO QUIC auth rejected (status '{st}')");
         }
+        let fast_streams = hdrs
+            .get(HALO_CAP_HDR)
+            .is_some_and(|v| v.eq_ignore_ascii_case(HALO_CAP_FAST1));
 
         let cancel = CancellationToken::new();
         let udp_demux: Arc<DashMap<u16, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
+        let udp_queued_bytes = Arc::new(AtomicUsize::new(0));
         {
-            let (rc, dm, cc) = (conn.clone(), udp_demux.clone(), cancel.clone());
+            let (rc, dm, qb, cc) = (
+                conn.clone(),
+                udp_demux.clone(),
+                udp_queued_bytes.clone(),
+                cancel.clone(),
+            );
             tokio::spawn(async move {
                 loop {
                     let pkt = tokio::select! {
@@ -456,7 +1067,19 @@ impl HaloDial {
                     };
                     if pkt.len() >= 7 {
                         if let Some(tx) = dm.get(&be16(&pkt[1..3])).map(|v| v.clone()) {
-                            let _ = tx.try_send(pkt);
+                            let plen = pkt.len();
+                            if qb.load(Relaxed).saturating_add(plen) <= MAX_CLIENT_UDP_QUEUED_BYTES
+                                && tx.try_send(pkt).is_ok()
+                            {
+                                qb.fetch_add(plen, Relaxed);
+                                HaloTelemetry::global()
+                                    .udp_queued_bytes
+                                    .fetch_add(plen as u64, Relaxed);
+                            } else {
+                                HaloTelemetry::global()
+                                    .udp_queue_drops
+                                    .fetch_add(1, Relaxed);
+                            }
                         }
                     }
                 }
@@ -506,53 +1129,219 @@ impl HaloDial {
             });
         }
 
+        HaloTelemetry::global().carriers[CARRIER_QUIC]
+            .active_conns
+            .fetch_add(1, Relaxed);
         Ok(QuicConn {
             _ep: ep,
             conn,
             extra: HaloQuicExtra {
                 ekm,
+                fast_streams,
+                last_used_ms: AtomicU64::new(mono_ms()),
                 next_sid: AtomicU32::new(1),
                 next_assoc: AtomicU16::new(1),
+                active_streams: Arc::new(AtomicUsize::new(0)),
+                bulk_streams: Arc::new(AtomicUsize::new(0)),
                 udp_demux,
+                udp_queued_bytes,
                 _ctrl_uni: ctrl_uni,
                 cancel,
             },
         })
     }
 
-    async fn dial_quic_tcp(&self, meta: &Metadata) -> Result<BoxS> {
-        let (target, hints) = (meta.target_addr(), Self::hints_for_meta(meta));
-        self.quic_pool
-            .retry_conn(
-                || self.dial_quic(),
-                move |st| {
-                    let target = target.clone();
-                    async move {
-                        let (send, recv) = st.conn.open_bi().await?;
-                        let sid = st.extra.next_sid.fetch_add(1, Relaxed).max(1);
-                        let token = encode_auth_token(&self.master_key, &st.extra.ekm, false);
-                        let h3_hdr = encode_h3_request_headers(&self.sni, &self.path, &token);
-                        Ok(Box::new(HaloStream::new_client(
-                            HaloOuter::Boxed(Box::new(QuicBiStream { send, recv })),
-                            sid,
-                            self.profile.clone(),
-                            h3_hdr,
-                            RespStripMode::H3Headers,
-                            hints,
-                            target,
-                            false,
-                        )) as BoxS)
+    async fn get_or_dial_fast_lane(&self) -> Option<Arc<QuicConn<HaloQuicExtra>>> {
+        let _fg = self.quic_pool.fast_lock.lock().await;
+        if let Some(fast) = self.quic_pool.pick_fast_lane() {
+            return Some(fast);
+        }
+        let gen = crate::dns::current_egress_generation();
+        let arc = Arc::new(self.dial_quic().await.ok()?);
+        self.quic_pool.set_fast_lane(arc.clone(), gen);
+        Some(arc)
+    }
+
+    async fn try_scale_general(&self, live_len: usize) -> Option<Arc<QuicConn<HaloQuicExtra>>> {
+        let _slot = self.quic_pool.try_claim_scale_slot(live_len)?;
+        let gen = crate::dns::current_egress_generation();
+        let arc = Arc::new(self.dial_quic().await.ok()?);
+        self.quic_pool.push_general(arc.clone(), gen);
+        Some(arc)
+    }
+
+    async fn get_quic_conn(
+        &self,
+        prefer_fast_lane: bool,
+        never_fast_lane: bool,
+    ) -> Result<(Arc<QuicConn<HaloQuicExtra>>, bool)> {
+        if prefer_fast_lane && !never_fast_lane {
+            if let Some(fast) = self
+                .quic_pool
+                .pick_fast_lane()
+                .filter(|f| f.extra.bulk_streams.load(Relaxed) == 0)
+            {
+                return Ok((fast, true));
+            }
+            if let Some((best, len, bulk, active)) = self.quic_pool.pick_general() {
+                if len == 1 && bulk == 0 && active == 0 {
+                    return Ok((best, true));
+                }
+                return Ok((self.get_or_dial_fast_lane().await.unwrap_or(best), false));
+            }
+        }
+        if let Some((best, len, bulk, active)) = self.quic_pool.pick_general() {
+            if bulk == 0 {
+                if !prefer_fast_lane && active >= 1 {
+                    if let Some(arc) = self.try_scale_general(len).await {
+                        return Ok((arc, false));
                     }
-                },
-            )
+                }
+                return Ok((best, true));
+            }
+            if len < QUIC_POOL_WIDTH {
+                if let Some(arc) = self.try_scale_general(len).await {
+                    return Ok((arc, false));
+                }
+            }
+            if !never_fast_lane {
+                if let Some(fast) = self
+                    .quic_pool
+                    .pick_fast_lane()
+                    .filter(|f| prefer_fast_lane || f.extra.bulk_streams.load(Relaxed) == 0)
+                {
+                    return Ok((fast, true));
+                }
+                if prefer_fast_lane || bulk > 0 {
+                    if let Some(arc) = self.get_or_dial_fast_lane().await {
+                        return Ok((arc, false));
+                    }
+                }
+            }
+            return Ok((best, true));
+        }
+
+        let _ig = self.quic_pool.init_lock.lock().await;
+        if let Some((best, _, _, _)) = self.quic_pool.pick_general() {
+            return Ok((best, true));
+        }
+        let gen = crate::dns::current_egress_generation();
+        let arc = Arc::new(self.dial_quic().await?);
+        self.quic_pool.push_general(arc.clone(), gen);
+        Ok((arc, false))
+    }
+
+    async fn open_quic_tcp_stream(
+        &self,
+        st: Arc<QuicConn<HaloQuicExtra>>,
+        target: TargetAddr,
+        hints: u8,
+        immediate_bulk: bool,
+    ) -> Result<BoxS> {
+        st.extra.last_used_ms.store(mono_ms(), Relaxed);
+        let (send, recv) = st.conn.open_bi().await?;
+        let low_lat = (hints & HINT_LOW_LATENCY) != 0;
+        let mut prio = PriorityQuicBiStream::new(
+            send,
+            recv,
+            low_lat,
+            Some((
+                st.extra.active_streams.clone(),
+                st.extra.bulk_streams.clone(),
+            )),
+        );
+        if immediate_bulk {
+            prio = prio.with_immediate_bulk();
+        }
+        if st.extra.fast_streams {
+            HaloTelemetry::global().fast_streams.fetch_add(1, Relaxed);
+            let mut hdr = BytesMut::with_capacity(32);
+            hdr.put_u8(FAST_STREAM_MAGIC);
+            hdr.put_u8(FRAME_OPEN_TCP);
+            hdr.put_u8(hints);
+            target.write_socks5(&mut hdr)?;
+            return Ok(Box::new(LazyHeaderStream::new(
+                prio,
+                hdr,
+                RespHeaderMode::None,
+            )));
+        }
+        let sid = st.extra.next_sid.fetch_add(1, Relaxed).max(1);
+        let token = encode_auth_token(&self.master_key, &st.extra.ekm, false);
+        let h3_hdr = encode_h3_halo_headers(&self.sni, &self.path, &token, false);
+        Ok(Box::new(HaloStream::new_client(
+            HaloOuter::Boxed(Box::new(prio)),
+            sid,
+            self.profile.clone(),
+            h3_hdr,
+            RespStripMode::H3Headers,
+            hints,
+            target,
+            false,
+        )))
+    }
+
+    async fn dial_quic_tcp(&self, meta: &Metadata) -> Result<BoxS> {
+        let t0 = Instant::now();
+        let cm = &HaloTelemetry::global().carriers[CARRIER_QUIC];
+        cm.dials.fetch_add(1, Relaxed);
+        let cls = self.effective_class(meta);
+        let (target, hints) = (meta.target_addr(), self.hints_for_meta(meta));
+        let (low_lat, imm_bulk) = (cls == TrafficClass::Interactive, cls == TrafficClass::Bulk);
+        let (st, pool_hit) = self.get_quic_conn(low_lat, imm_bulk).await?;
+        if pool_hit {
+            cm.pool_hits.fetch_add(1, Relaxed);
+        }
+        let res = match self
+            .open_quic_tcp_stream(st.clone(), target.clone(), hints, imm_bulk)
             .await
+        {
+            Ok(s) => Ok(s),
+            Err(_) if st.conn.close_reason().is_some() => {
+                self.quic_pool.invalidate(&st);
+                let (fresh, _) = self.get_quic_conn(low_lat, imm_bulk).await?;
+                self.open_quic_tcp_stream(fresh, target, hints, imm_bulk)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if res.is_ok() {
+            let us = t0.elapsed().as_micros() as u64;
+            cm.successes.fetch_add(1, Relaxed);
+            cm.latency.record_us(us);
+            if !pool_hit {
+                update_ewma_ms(&self.quic_ewma_ms, (us / 1000).max(1));
+            }
+        }
+        res
     }
 
     async fn dial_quic_udp(&self) -> Result<Arc<dyn PacketRelay>> {
-        let st = self.quic_pool.get_live(|| self.dial_quic()).await?;
-        let (rx_tx, rx_rx) = mpsc::channel(256);
+        let t0 = Instant::now();
+        let cm = &HaloTelemetry::global().carriers[CARRIER_QUIC];
+        cm.dials.fetch_add(1, Relaxed);
+        let (st, pool_hit) = self.get_quic_conn(true, false).await?;
+        if pool_hit {
+            cm.pool_hits.fetch_add(1, Relaxed);
+        }
+        let (rx_tx, rx_rx) = mpsc::channel(1024);
+        let fallback_aid = st
+            .extra
+            .alloc_assoc_id()
+            .ok_or_else(|| anyhow!("HALO QUIC UDP assoc IDs exhausted"))?;
+        st.extra.udp_demux.insert(fallback_aid, rx_tx.clone());
+        let tel = HaloTelemetry::global();
+        tel.udp_sessions_opened.fetch_add(1, Relaxed);
+        tel.udp_sessions_active.fetch_add(1, Relaxed);
+        let us = t0.elapsed().as_micros() as u64;
+        cm.successes.fetch_add(1, Relaxed);
+        cm.latency.record_us(us);
+        if !pool_hit {
+            update_ewma_ms(&self.quic_ewma_ms, (us / 1000).max(1));
+        }
         Ok(Arc::new(HaloQuicUdpRelay {
             conn: st,
+            fallback_aid,
             targets: Mutex::new(HashMap::new()),
             assoc_targets: Arc::new(DashMap::new()),
             acked: Arc::new(DashMap::new()),
@@ -560,6 +1349,59 @@ impl HaloDial {
             rx: Mutex::new((rx_rx, FragAssembler::default())),
             next_pid: AtomicU16::new(1),
         }))
+    }
+
+    async fn connect_h2_transport(
+        &self,
+        base: BoxS,
+    ) -> Result<(h2::client::SendRequest<Bytes>, [u8; 32], Arc<AtomicBool>)> {
+        let tls = connect_tls(base, &self.tls_opts("h2"), secs(10)).await?;
+        let mut ekm = [0u8; 32];
+        tls.get_ref()
+            .1
+            .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
+            .map_err(|e| anyhow!("HALO H2 export_keying_material: {e}"))?;
+        let (sender, conn) =
+            h2_client_handshake(tls, secs(10), "HALO H2 handshake timeout").await?;
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_bg = dead.clone();
+        tokio::spawn(async move {
+            let _ = conn.await;
+            dead_bg.store(true, Release);
+        });
+        Ok((sender, ekm, dead))
+    }
+
+    fn send_h2_halo_request(
+        &self,
+        cli: &mut h2::client::SendRequest<Bytes>,
+        ekm: &[u8; 32],
+        bytes: Arc<AtomicU64>,
+        active: Arc<AtomicUsize>,
+        cap: Arc<AtomicU8>,
+    ) -> Result<BoxS> {
+        let token = encode_auth_token(&self.master_key, ekm, self.is_cdn());
+        let uri = format!(
+            "https://{}{}",
+            format_uri_host(&self.sni),
+            clean_path(&self.path)
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/octet-stream")
+            .header("user-agent", "Mozilla/5.0")
+            .header("authorization", format!("Bearer {token}"))
+            .body(())?;
+        let (resp, send) = cli.send_request(req, false)?;
+        active.fetch_add(1, AcqRel);
+        Ok(Box::new(
+            H2Stream::from_client_parts(send, resp, bytes, active).with_cap_probe(
+                HALO_CAP_HDR,
+                HALO_CAP_FAST1,
+                cap,
+            ),
+        ))
     }
 
     async fn dial_new_h2_entry(&self) -> Result<Arc<H2ConnEntry>> {
@@ -572,65 +1414,55 @@ impl HaloDial {
             secs(10),
         )
         .await?;
-        let tls = connect_tls(
-            tcp,
-            &TlsOptions {
-                sni: self.sni.clone(),
-                alpn: vec!["h2".into()],
-                skip_cert_verify: self.skip_cert_verify,
-            },
-            secs(10),
-        )
-        .await?;
-        let mut ekm = [0u8; 32];
-        tls.get_ref()
-            .1
-            .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
-            .map_err(|e| anyhow!("HALO H2 export_keying_material: {e}"))?;
-        let (sender, conn) = timed(
-            secs(10),
-            h2::client::handshake(tls),
-            "HALO H2 handshake timeout",
-        )
-        .await?;
-        let dead = Arc::new(AtomicBool::new(false));
-        let dead_bg = dead.clone();
-        tokio::spawn(async move {
-            let _ = conn.await;
-            dead_bg.store(true, Release);
-        });
+        let (sender, ekm, dead) = self.connect_h2_transport(Box::new(tcp)).await?;
+        HaloTelemetry::global().carriers[CARRIER_H2]
+            .active_conns
+            .fetch_add(1, Relaxed);
         Ok(Arc::new(H2ConnEntry {
             sender,
             ekm,
             created: Instant::now(),
+            last_used_ms: AtomicU64::new(mono_ms()),
             bytes: Arc::new(AtomicU64::new(0)),
             active: Arc::new(AtomicUsize::new(0)),
             egress_gen,
             dead,
+            cap: Arc::new(AtomicU8::new(PEER_CAP_UNKNOWN)),
         }))
     }
 
-    async fn get_h2_entry(&self) -> Result<Arc<H2ConnEntry>> {
-        if let Some((entry, len)) = self.h2_pool.pick_eligible(&self.profile) {
-            if len >= H2_POOL_WIDTH || entry.active.load(Relaxed) < 8 {
-                return Ok(entry);
+    async fn get_h2_entry(&self) -> Result<(Arc<H2ConnEntry>, bool)> {
+        if let Some((entry, len, min_active)) = self.h2_pool.pick_best(&self.profile) {
+            if min_active == 0 || len >= H2_POOL_WIDTH {
+                return Ok((entry, true));
             }
+            if let Some(_slot) = self.h2_pool.try_claim_scale_slot(len) {
+                if let Ok(fresh) = self.dial_new_h2_entry().await {
+                    self.h2_pool.push_entry(fresh.clone(), &self.profile);
+                    return Ok((fresh, false));
+                }
+            }
+            return Ok((entry, true));
         }
-        let _g = self.h2_pool.dial_lock.lock().await;
-        if let Some((entry, len)) = self.h2_pool.pick_eligible(&self.profile) {
-            if len >= H2_POOL_WIDTH {
-                return Ok(entry);
-            }
+        let _g = self.h2_pool.init_lock.lock().await;
+        if let Some((entry, _, _)) = self.h2_pool.pick_best(&self.profile) {
+            return Ok((entry, true));
         }
         let entry = self.dial_new_h2_entry().await?;
         self.h2_pool.push_entry(entry.clone(), &self.profile);
-        Ok(entry)
+        Ok((entry, false))
     }
 
-    async fn open_h2_raw_stream(&self) -> Result<BoxS> {
+    async fn open_h2_raw_stream(&self) -> Result<(BoxS, Arc<AtomicU8>)> {
+        let t0 = Instant::now();
+        let cm = &HaloTelemetry::global().carriers[CARRIER_H2];
+        cm.dials.fetch_add(1, Relaxed);
         let mut last_err = anyhow!("HALO H2 pool open failed");
         for _ in 0..2 {
-            let entry = self.get_h2_entry().await?;
+            let (entry, pool_hit) = self.get_h2_entry().await?;
+            if pool_hit {
+                cm.pool_hits.fetch_add(1, Relaxed);
+            }
             let mut cli = match timed(
                 secs(8),
                 entry.sender.clone().ready(),
@@ -645,97 +1477,118 @@ impl HaloDial {
                     continue;
                 }
             };
-            let token = encode_auth_token(&self.master_key, &entry.ekm, self.is_cdn());
-            let uri = format!(
-                "https://{}{}",
-                format_uri_host(&self.sni),
-                clean_path(&self.path)
-            );
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri(uri)
-                .header("content-type", "application/octet-stream")
-                .header("user-agent", "Mozilla/5.0")
-                .header("authorization", format!("Bearer {token}"))
-                .body(())?;
-            match cli.send_request(req, false) {
-                Ok((resp, send)) => {
-                    entry.active.fetch_add(1, AcqRel);
-                    return Ok(Box::new(H2Stream::from_client_parts(
-                        send,
-                        resp,
-                        entry.bytes.clone(),
-                        entry.active.clone(),
-                    )));
+            match self.send_h2_halo_request(
+                &mut cli,
+                &entry.ekm,
+                entry.bytes.clone(),
+                entry.active.clone(),
+                entry.cap.clone(),
+            ) {
+                Ok(stream) => {
+                    entry.last_used_ms.store(mono_ms(), Relaxed);
+                    let us = t0.elapsed().as_micros() as u64;
+                    cm.successes.fetch_add(1, Relaxed);
+                    cm.latency.record_us(us);
+                    if !pool_hit {
+                        update_ewma_ms(&self.h2_ewma_ms, (us / 1000).max(1));
+                    }
+                    return Ok((stream, entry.cap.clone()));
                 }
                 Err(e) => {
                     self.h2_pool.evict(&entry);
-                    last_err = e.into();
+                    last_err = e;
                 }
             }
         }
+        cm.record_fail(classify_halo_err(&last_err));
         Err(last_err)
     }
 
     async fn dial_h2_tcp(&self, meta: &Metadata) -> Result<BoxS> {
-        let raw = self.open_h2_raw_stream().await?;
-        Ok(Box::new(HaloStream::new_client(
+        let (raw, cap) = self.open_h2_raw_stream().await?;
+        Ok(self.wrap_client_halo(
             HaloOuter::Boxed(raw),
-            self.next_sid(),
-            self.profile.clone(),
             BytesMut::new(),
             RespStripMode::None,
-            Self::hints_for_meta(meta),
-            meta.target_addr(),
+            meta,
             false,
-        )))
+            Some(cap),
+        ))
     }
 
     async fn dial_h2_udp(&self) -> Result<Arc<dyn PacketRelay>> {
-        Ok(HaloStreamUdpRelay::new(self.open_h2_raw_stream().await?))
+        let (raw, cap) = self.open_h2_raw_stream().await?;
+        Ok(HaloStreamUdpRelay::into_relay(raw, cap))
+    }
+
+    async fn wrap_h2_over(&self, base: BoxS, meta: &Metadata) -> Result<BoxS> {
+        let (sender, ekm, _) = self.connect_h2_transport(base).await?;
+        let mut cli = timed(secs(8), sender.ready(), "HALO H2 relay ready timeout").await?;
+        let cap = Arc::new(AtomicU8::new(PEER_CAP_UNKNOWN));
+        let raw = self.send_h2_halo_request(
+            &mut cli,
+            &ekm,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            cap.clone(),
+        )?;
+        Ok(self.wrap_client_halo(
+            HaloOuter::Boxed(raw),
+            BytesMut::new(),
+            RespStripMode::None,
+            meta,
+            false,
+            Some(cap),
+        ))
     }
 
     async fn wrap_tcp_splice(&self, base: BoxS, meta: &Metadata) -> Result<BoxS> {
-        let tls = RustlsRecordStream::connect(
-            base,
-            &TlsOptions {
-                sni: self.sni.clone(),
-                alpn: vec!["http/1.1".into()],
-                skip_cert_verify: self.skip_cert_verify,
-            },
-            secs(10),
-        )
-        .await?;
+        let tls = RustlsRecordStream::connect(base, &self.tls_opts("http/1.1"), secs(10)).await?;
         let mut ekm = [0u8; 32];
         tls.engine()
             .export_keying_material(&mut ekm, EKM_LABEL, EKM_CTX)?;
         let token = encode_auth_token(&self.master_key, &ekm, self.is_cdn());
         let hdr = build_http1_upgrade_request(&self.sni, &self.path, &token);
-        Ok(Box::new(HaloStream::new_client(
+        Ok(self.wrap_client_halo(
             HaloOuter::Splice(tls),
-            self.next_sid(),
-            self.profile.clone(),
             hdr,
             RespStripMode::Http1Upgrade,
-            Self::hints_for_meta(meta),
-            meta.target_addr(),
-            true,
-        )))
+            meta,
+            !self.is_cdn(),
+            None,
+        ))
     }
 
     async fn dial_tcp_splice(&self, meta: &Metadata) -> Result<BoxS> {
-        let tcp = dial_proxy_tcp(
-            &self.dns,
-            &self.core.server,
-            self.core.port,
-            self.tcp_concurrent,
-            secs(10),
-        )
-        .await?;
-        self.wrap_tcp_splice(Box::new(tcp), meta).await
+        let t0 = Instant::now();
+        let cm = &HaloTelemetry::global().carriers[CARRIER_TCP];
+        cm.dials.fetch_add(1, Relaxed);
+        let res = async {
+            let tcp = dial_proxy_tcp(
+                &self.dns,
+                &self.core.server,
+                self.core.port,
+                self.tcp_concurrent,
+                secs(10),
+            )
+            .await?;
+            self.wrap_tcp_splice(Box::new(tcp), meta).await
+        }
+        .await;
+        match &res {
+            Ok(_) => {
+                cm.successes.fetch_add(1, Relaxed);
+                cm.latency.record_us(t0.elapsed().as_micros() as u64);
+            }
+            Err(e) => cm.record_fail(classify_halo_err(e)),
+        }
+        res
     }
 
     async fn dial_tcp_splice_udp(&self) -> Result<Arc<dyn PacketRelay>> {
+        let t0 = Instant::now();
+        let cm = &HaloTelemetry::global().carriers[CARRIER_TCP];
+        cm.dials.fetch_add(1, Relaxed);
         let tcp = dial_proxy_tcp(
             &self.dns,
             &self.core.server,
@@ -744,36 +1597,46 @@ impl HaloDial {
             secs(10),
         )
         .await?;
-        let tls = connect_tls(
-            tcp,
-            &TlsOptions {
-                sni: self.sni.clone(),
-                alpn: vec!["http/1.1".into()],
-                skip_cert_verify: self.skip_cert_verify,
-            },
-            secs(10),
-        )
-        .await?;
+        let tls = connect_tls(tcp, &self.tls_opts("http/1.1"), secs(10)).await?;
         let mut ekm = [0u8; 32];
         tls.get_ref()
             .1
             .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
             .map_err(|e| anyhow!("HALO UDP export_keying_material: {e}"))?;
         let token = encode_auth_token(&self.master_key, &ekm, self.is_cdn());
-        let hdrs = [
-            ("User-Agent".into(), "Mozilla/5.0".into()),
-            ("Authorization".into(), format!("Bearer {token}")),
-        ];
-        let raw = connect_http_upgrade_with_headers(
-            Box::new(tls),
-            "GET",
-            &self.sni,
-            &self.path,
-            &hdrs,
+        let req = build_http1_upgrade_request(&self.sni, &self.path, &token);
+        let (tls, cap_v, left) = timed(
             secs(10),
+            async {
+                let mut s = tls;
+                s.write_all(&req).await?;
+                s.flush().await?;
+                let (raw, end) = read_http_raw(&mut s, 8192, "EOF HALO UDP 101").await?;
+                let (code, line) = http_status(&raw[..end]);
+                if code != Some(101) {
+                    bail!("HALO UDP upgrade rejected: {line}");
+                }
+                let cap_v = if http1_has_fast1_cap(&raw[..end]) {
+                    PEER_CAP_FAST1
+                } else {
+                    PEER_CAP_LEGACY
+                };
+                Ok::<_, anyhow::Error>((s, cap_v, raw[end..].to_vec()))
+            },
+            "HALO UDP upgrade timeout",
         )
         .await?;
-        Ok(HaloStreamUdpRelay::new(raw))
+        cm.successes.fetch_add(1, Relaxed);
+        cm.latency.record_us(t0.elapsed().as_micros() as u64);
+        let raw: BoxS = if left.is_empty() {
+            Box::new(tls)
+        } else {
+            Box::new(PrefixedStream::new(left, tls))
+        };
+        Ok(HaloStreamUdpRelay::into_relay(
+            raw,
+            Arc::new(AtomicU8::new(cap_v)),
+        ))
     }
 
     async fn dial_tcp_fallback(&self, meta: &Metadata) -> Result<BoxS> {
@@ -843,35 +1706,97 @@ impl HaloOutbound {
         let path = custom_path
             .map(clean_path)
             .unwrap_or_else(|| profile.default_path.clone());
-        let port_hop_secs = cfg
-            .extra
-            .get("port-hop-interval")
-            .and_then(|v| {
+        let extra_u64 = |k: &str| -> Option<u64> {
+            cfg.extra.get(k).and_then(|v| {
                 v.as_u64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
             })
-            .unwrap_or(45);
-        Ok(Arc::new(Self {
-            p: Arc::new(HaloDial {
-                core: OutboundCore::from_config(cfg, true),
-                master_key,
-                profile,
-                carrier,
-                flow,
-                sni: cfg.effective_sni(),
-                path,
-                alpn: cfg.alpn.clone().unwrap_or_default(),
-                skip_cert_verify: cfg.skip_cert_verify.unwrap_or(false),
-                sal_pw: parse_salamander_pw(cfg),
-                port_hop_secs,
-                tcp_concurrent: conc,
-                dns,
-                quic_pool: QuicEndpointPool::new(),
-                h2_pool: HaloH2Pool::new(),
-                next_stream_id: AtomicU32::new(1),
-                quic_retry_after_ms: AtomicU64::new(0),
-            }),
-        }))
+        };
+        let port_hop_secs = extra_u64("port-hop-interval").unwrap_or(0);
+        let udp_mode = match cfg
+            .udp_relay_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("quic" | "native") => UdpRelayMode::Quic,
+            Some("stream" | "h2" | "tcp") => UdpRelayMode::Stream,
+            _ => UdpRelayMode::Auto,
+        };
+        let traffic_class = match cfg
+            .extra
+            .get("traffic-class")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("interactive" | "low-latency") => TrafficClass::Interactive,
+            Some("standard") => TrafficClass::Standard,
+            Some("bulk") => TrafficClass::Bulk,
+            _ => TrafficClass::Auto,
+        };
+        let auto_policy = match cfg
+            .extra
+            .get("auto-policy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("fixed") => AutoPolicy::Fixed,
+            _ => AutoPolicy::Dynamic,
+        };
+        let headstart_override_ms = extra_u64("auto-headstart-ms");
+        let cooldown_override_ms = extra_u64("auto-cooldown-ms");
+        let sni = cfg.effective_sni();
+        let skip_cert_verify = cfg.skip_cert_verify.unwrap_or(false);
+        let sal_pw = parse_salamander_pw(cfg);
+        let quic_alpn = cfg
+            .alpn
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["h3".to_string()]);
+        let cc_name = cfg
+            .congestion_controller
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bbr".to_string());
+        let mut quic_tr = halo_quic_transport(32, sal_pw.is_some());
+        apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
+        let quic_client_cfg =
+            build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
+        let p = Arc::new(HaloDial {
+            core: OutboundCore::from_config(cfg, true),
+            master_key,
+            profile,
+            carrier,
+            flow,
+            udp_mode,
+            traffic_class,
+            auto_policy,
+            cc_name,
+            headstart_override_ms,
+            cooldown_override_ms,
+            sni,
+            path,
+            quic_client_cfg,
+            skip_cert_verify,
+            sal_pw,
+            port_hop_secs,
+            tcp_concurrent: conc,
+            dns,
+            quic_pool: HaloQuicPool::new(),
+            h2_pool: HaloH2Pool::new(),
+            next_stream_id: AtomicU32::new(1),
+            quic_retry_after_ms: AtomicU64::new(0),
+            quic_cooldown_gen: AtomicU64::new(0),
+            quic_ewma_ms: AtomicU64::new(0),
+            h2_ewma_ms: AtomicU64::new(0),
+            consec_quic_fails: AtomicU32::new(0),
+            last_reason: SyncMutex::new("init"),
+        });
+        HaloTelemetry::global().register_pool(Arc::downgrade(&p) as Weak<dyn HaloPoolInspect>);
+        Ok(Arc::new(Self { p }))
     }
 }
 
@@ -894,23 +1819,35 @@ impl OutboundHandler for HaloOutbound {
     }
 
     async fn dial_tcp_over(&self, stream: BoxS, meta: &Metadata) -> Result<DialedTcp> {
-        Ok(self
-            .p
-            .core
-            .lazy_tcp(self.p.wrap_tcp_splice(stream, meta).await?))
+        let wrapped = if self.p.carrier == HaloCarrier::H2 || self.p.is_cdn() {
+            self.p.wrap_h2_over(stream, meta).await?
+        } else {
+            self.p.wrap_tcp_splice(stream, meta).await?
+        };
+        Ok(self.p.core.lazy_tcp(wrapped))
     }
 
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
         self.p.core.require_udp("HALO")?;
-        let relay: Arc<dyn PacketRelay> = match self.p.carrier {
-            HaloCarrier::Quic => self.p.dial_quic_udp().await?,
-            HaloCarrier::H2 => self.p.dial_h2_udp().await?,
-            HaloCarrier::TcpSplice => self.p.dial_tcp_splice_udp().await?,
-            HaloCarrier::Auto => {
-                self.p
-                    .try_quic_or(self.p.dial_quic_udp(), self.p.dial_h2_udp())
-                    .await?
+        let relay: Arc<dyn PacketRelay> = match self.p.udp_mode {
+            UdpRelayMode::Quic => self.p.dial_quic_udp().await?,
+            UdpRelayMode::Stream => {
+                if self.p.carrier == HaloCarrier::TcpSplice || self.p.flow == HaloFlow::Splice {
+                    self.p.dial_tcp_splice_udp().await?
+                } else {
+                    self.p.dial_h2_udp().await?
+                }
             }
+            UdpRelayMode::Auto => match self.p.carrier {
+                HaloCarrier::Quic => self.p.dial_quic_udp().await?,
+                HaloCarrier::H2 => self.p.dial_h2_udp().await?,
+                HaloCarrier::TcpSplice => self.p.dial_tcp_splice_udp().await?,
+                HaloCarrier::Auto => {
+                    self.p
+                        .try_quic_or(self.p.dial_quic_udp(), self.p.dial_h2_udp())
+                        .await?
+                }
+            },
         };
         Ok(DialedUdp::simple(relay, &self.p.core.name))
     }

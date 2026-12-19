@@ -303,7 +303,7 @@ impl LiveInboundRebinder {
             st,
             self.root,
             want,
-            Some(if ov { 35 } else { 0 }),
+            ov.then_some(35),
             20,
             |cfg_pair, tok, _p| {
                 start_configured_listeners(&t, &wd, &cfg_pair.1, cfg_pair.0, &tok)

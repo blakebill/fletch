@@ -6,7 +6,7 @@ use std::{
     io::{ErrorKind as K, Result as IoRes},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -28,6 +28,46 @@ use {
     tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
 };
 type P<T> = Poll<IoRes<T>>;
+pub const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+pub const H2_CONN_WINDOW: u32 = 32 * 1024 * 1024;
+pub const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+
+pub async fn h2_client_handshake<T>(
+    io: T,
+    to: Duration,
+    err_ctx: &'static str,
+) -> Result<(
+    h2::client::SendRequest<Bytes>,
+    h2::client::Connection<T, Bytes>,
+)>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut b = h2::client::Builder::new();
+    b.initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .max_send_buffer_size(H2_STREAM_WINDOW as usize)
+        .enable_push(false);
+    timed(to, b.handshake(io), err_ctx).await
+}
+
+pub async fn h2_server_handshake<T>(
+    io: T,
+    to: Duration,
+    err_ctx: &'static str,
+) -> Result<h2::server::Connection<T, Bytes>>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut b = h2::server::Builder::new();
+    b.initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .max_send_buffer_size(H2_STREAM_WINDOW as usize)
+        .max_concurrent_streams(256);
+    timed(to, b.handshake(io), err_ctx).await
+}
 enum Rx {
     Resp(Mutex<h2::client::ResponseFuture>),
     Data(h2::RecvStream),
@@ -43,6 +83,7 @@ pub struct H2Stream {
     grpc: bool,
     srv_grpc: bool,
     acct: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
+    cap_probe: Option<(&'static str, &'static str, Arc<AtomicU8>)>,
 }
 impl Drop for H2Stream {
     fn drop(&mut self) {
@@ -67,7 +108,17 @@ impl H2Stream {
             grpc: false,
             srv_grpc: false,
             acct: Some((bytes, active)),
+            cap_probe: None,
         }
+    }
+    pub fn with_cap_probe(
+        mut self,
+        hdr: &'static str,
+        val: &'static str,
+        slot: Arc<AtomicU8>,
+    ) -> Self {
+        self.cap_probe = Some((hdr, val, slot));
+        self
     }
     pub fn from_server_parts(
         send: h2::SendStream<Bytes>,
@@ -83,6 +134,7 @@ impl H2Stream {
             grpc,
             srv_grpc: grpc,
             acct: None,
+            cap_probe: None,
         }
     }
     async fn connect(s: BoxS, uri: String, grpc: bool, to: Duration) -> Result<Self> {
@@ -95,7 +147,7 @@ impl H2Stream {
                 .header("te", "trailers")
                 .header("user-agent", "grpc-go/1.64.0");
         }
-        let (cli, conn) = timed(to, h2::client::handshake(s), "H2 handshake timeout").await?;
+        let (cli, conn) = h2_client_handshake(s, to, "H2 handshake timeout").await?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -111,6 +163,7 @@ impl H2Stream {
             grpc,
             srv_grpc: false,
             acct: None,
+            cap_probe: None,
         })
     }
     fn poll_cap(&mut self, cx: &mut Ctx<'_>, want: usize) -> P<usize> {
@@ -213,7 +266,17 @@ impl AsyncRead for H2Stream {
         loop {
             match &mut t.rx {
                 Rx::Resp(f) => match ready!(Pin::new(f.get_mut()).poll(cx)) {
-                    Ok(r) if r.status().is_success() => t.rx = Rx::Data(r.into_body()),
+                    Ok(r) if r.status().is_success() => {
+                        if let Some((hk, hv, slot)) = t.cap_probe.take() {
+                            let ok = r
+                                .headers()
+                                .get(hk)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.eq_ignore_ascii_case(hv));
+                            slot.store(if ok { 2 } else { 1 }, Ordering::Release);
+                        }
+                        t.rx = Rx::Data(r.into_body());
+                    }
                     Ok(r) => {
                         t.rx = Rx::Done;
                         return Ready(Err(io_err(
@@ -291,21 +354,33 @@ impl AsyncWrite for H2Stream {
             return Ready(Ok(0));
         }
         ready!(t.poll_drain(cx))?;
-        let n = buf.len().min(16384);
-        let _ = ready!(t.poll_cap(cx, n))?;
-        if t.grpc {
-            let vl = 1 + usize::from(n >= 128) + usize::from(n >= 16384);
-            t.tx.reserve(6 + vl + n);
-            t.tx.put_u8(0);
-            t.tx.put_u32((1 + vl + n) as u32);
-            t.tx.put_u8(0x0a);
-            let mut r = n;
-            while r >= 0x80 {
-                t.tx.put_u8((r as u8 & 0x7f) | 0x80);
-                r >>= 7;
+        let want = buf.len().min(H2_MAX_FRAME_SIZE as usize);
+        let cap = ready!(t.poll_cap(cx, want))?;
+        if !t.grpc {
+            let n = want.min(cap);
+            if t.tx.capacity() < n {
+                t.tx.reserve(n.max(256 * 1024));
             }
-            t.tx.put_u8(r as u8);
+            t.tx.put_slice(&buf[..n]);
+            let chunk = t.tx.split_to(n).freeze();
+            t.send.send_data(chunk, false).map_err(oth_err)?;
+            if let Some((b, _)) = &t.acct {
+                b.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            return Ready(Ok(n));
         }
+        let n = want;
+        let vl = 1 + usize::from(n >= 128) + usize::from(n >= 16384);
+        t.tx.reserve(6 + vl + n);
+        t.tx.put_u8(0);
+        t.tx.put_u32((1 + vl + n) as u32);
+        t.tx.put_u8(0x0a);
+        let mut r = n;
+        while r >= 0x80 {
+            t.tx.put_u8((r as u8 & 0x7f) | 0x80);
+            r >>= 7;
+        }
+        t.tx.put_u8(r as u8);
         t.tx.put_slice(&buf[..n]);
         let _ = t.poll_drain(cx)?;
         Ready(Ok(n))
@@ -411,7 +486,7 @@ where
     F: Fn(H2Stream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let mut conn = timed(to, h2::server::handshake(s), "server H2 handshake timeout").await?;
+    let mut conn = h2_server_handshake(s, to, "server H2 handshake timeout").await?;
     let want_path = if grpc {
         let svc = expected_path.trim_matches('/');
         if svc.is_empty() {
@@ -483,22 +558,7 @@ pub async fn accept_http_upgrade(mut s: BoxS, expected_path: &str, to: Duration)
     let left = timed(
         to,
         async {
-            let (mut h, mut tmp) = (Vec::with_capacity(512), [0u8; 512]);
-            let end = loop {
-                if h.len() >= 8192 {
-                    anyhow::bail!("HTTPUpgrade request > 8192B");
-                }
-                let prev = h.len();
-                let n = s.read(&mut tmp).await?;
-                if n == 0 {
-                    anyhow::bail!("EOF HTTPUpgrade request");
-                }
-                h.extend_from_slice(&tmp[..n]);
-                let sc = prev.saturating_sub(3);
-                if let Some(p) = h[sc..].windows(4).position(|w| w == b"\r\n\r\n") {
-                    break sc + p + 4;
-                }
-            };
+            let (h, end) = super::read_http_raw(&mut s, 8192, "EOF HTTPUpgrade request").await?;
             let first = std::str::from_utf8(
                 &h[..h.windows(2).position(|w| w == b"\r\n").unwrap_or(end)],
             )
@@ -702,23 +762,58 @@ const HUFFMAN_CODES: &[(u8, u32, u8)] = &[
     (b'\\', 0x7fff0, 19),
 ];
 
+fn huffman_fast8_table() -> &'static [Option<(u8, u8)>; 256] {
+    static TBL: std::sync::OnceLock<[Option<(u8, u8)>; 256]> = std::sync::OnceLock::new();
+    TBL.get_or_init(|| {
+        let mut t = [None; 256];
+        for &(sym, code, len) in HUFFMAN_CODES {
+            if len <= 8 {
+                let shift = 8 - len;
+                let base = (code << shift) as usize;
+                let span = 1usize << shift;
+                for slot in &mut t[base..base + span] {
+                    *slot = Some((sym, len));
+                }
+            }
+        }
+        t
+    })
+}
+
 pub(crate) fn decode_hpack_huffman(input: &[u8]) -> Option<Vec<u8>> {
-    let (mut out, mut acc, mut bits) = (Vec::with_capacity(input.len() * 2), 0u64, 0u8);
+    const MAX_HUFFMAN_OUT: usize = 8192;
+    let fast8 = huffman_fast8_table();
+    let (mut out, mut acc, mut bits) = (
+        Vec::with_capacity((input.len() * 2).min(MAX_HUFFMAN_OUT)),
+        0u64,
+        0u8,
+    );
     for &byte in input {
         acc = (acc << 8) | byte as u64;
         bits += 8;
         while bits >= 5 {
-            let mut matched = None;
-            for &(sym, code, len) in HUFFMAN_CODES {
-                if bits >= len {
-                    let top = ((acc >> (bits - len)) & ((1u64 << len) - 1)) as u32;
-                    if top == code {
-                        matched = Some((sym, len));
-                        break;
+            let matched = if bits >= 8 {
+                let idx = ((acc >> (bits - 8)) & 0xff) as usize;
+                fast8[idx]
+            } else {
+                let idx = ((acc << (8 - bits)) & 0xff) as usize;
+                fast8[idx].filter(|&(_, len)| len <= bits)
+            }
+            .or_else(|| {
+                for &(sym, code, len) in HUFFMAN_CODES {
+                    if len > 8 && bits >= len {
+                        let top = ((acc >> (bits - len)) & ((1u64 << len) - 1)) as u32;
+                        if top == code {
+                            return Some((sym, len));
+                        }
                     }
                 }
-            }
+                None
+            });
             if let Some((sym, len)) = matched {
+                if out.len() >= MAX_HUFFMAN_OUT {
+                    return None;
+                }
                 out.push(sym);
                 bits -= len;
                 acc &= (1u64 << bits) - 1;
@@ -806,13 +901,31 @@ pub fn encode_h3_data_frame(body: &[u8]) -> BytesMut {
     frame
 }
 
+fn insert_h3_hdr(map: &mut HashMap<String, String>, key: String, val: String) {
+    if key == "cookie" {
+        map.entry(key)
+            .and_modify(|cur| {
+                if !cur.is_empty() {
+                    cur.push_str("; ");
+                }
+                cur.push_str(&val);
+            })
+            .or_insert(val);
+    } else {
+        map.insert(key, val);
+    }
+}
+
 pub fn decode_h3_headers(qp: &[u8]) -> HashMap<String, String> {
+    const MAX_H3_HEADERS: usize = 64;
     let mut map = HashMap::new();
     let mut pos = 0usize;
     if read_qpack_int(qp, &mut pos, 8).is_none() || read_qpack_int(qp, &mut pos, 7).is_none() {
         return map;
     }
-    while pos < qp.len() {
+    let mut count = 0usize;
+    while pos < qp.len() && count < MAX_H3_HEADERS {
+        count += 1;
         let b = qp[pos];
         if (b & 0x80) != 0 {
             let is_static = (b & 0x40) != 0;
@@ -821,7 +934,7 @@ pub fn decode_h3_headers(qp: &[u8]) -> HashMap<String, String> {
             };
             if is_static {
                 if let Some((k, v)) = static_qpack_pair(idx) {
-                    map.insert(k.to_string(), v.to_string());
+                    insert_h3_hdr(&mut map, k.to_string(), v.to_string());
                 }
             }
         } else if (b & 0xc0) == 0x40 {
@@ -834,7 +947,7 @@ pub fn decode_h3_headers(qp: &[u8]) -> HashMap<String, String> {
             };
             if is_static {
                 if let Some(k) = static_qpack_name(idx) {
-                    map.insert(k.to_string(), val);
+                    insert_h3_hdr(&mut map, k.to_string(), val);
                 }
             }
         } else if (b & 0xe0) == 0x20 {
@@ -844,7 +957,7 @@ pub fn decode_h3_headers(qp: &[u8]) -> HashMap<String, String> {
             let Some(val) = read_qpack_str(qp, &mut pos, 7) else {
                 break;
             };
-            map.insert(name.to_ascii_lowercase(), val);
+            insert_h3_hdr(&mut map, name.to_ascii_lowercase(), val);
         } else if (b & 0xf0) == 0x10 {
             if read_qpack_int(qp, &mut pos, 4).is_none() {
                 break;

@@ -147,13 +147,31 @@ impl SmartGroup {
         );
     }
     fn on_fail(&self, net: SmartNetwork, h: &str, tag: &str, t0: Instant, e: &anyhow::Error) {
-        let (el, n) = (t0.elapsed(), net.as_str());
+        let (el, n, cls) = (t0.elapsed(), net.as_str(), classify_error(e));
+        if cls == "canceled" {
+            crate::klog_debug!(
+                "[Smart] '{}' {n} '{tag}' canceled {h} ({:.0}ms): {e:#}",
+                self.base.name,
+                ms(el)
+            );
+            DialFeedbackStore::global().add_supplemental_signal(
+                &self.base.name,
+                tag,
+                n,
+                n,
+                false,
+                el,
+                cls,
+            );
+            return;
+        }
         crate::klog_warn!(
             "[Smart] '{}' {n} '{tag}' failed {h} ({:.0}ms): {e:#}",
             self.base.name,
             ms(el)
         );
-        self.record(net, h, tag, Failure, el, classify_error(e));
+        let outcome = if cls == "target" { SoftFail } else { Failure };
+        self.record(net, h, tag, outcome, el, cls);
     }
     fn commit_defer(c: &DeferCtx, dial: Duration, step: Duration, err: Option<&std::io::Error>) {
         if c.4.swap(true, AcqRel) {

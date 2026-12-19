@@ -7,8 +7,16 @@ use {
     std::path::{Path, PathBuf},
     uuid::Uuid,
 };
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub const EMBEDDED_WINTUN_AMD64_DLL: &[u8] = include_bytes!("../../../assets/wintun_amd64.dll");
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const EMBEDDED_WINTUN_ARM64_DLL: &[u8] = include_bytes!("../../../assets/wintun_arm64.dll");
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const EMBEDDED_WINTUN_DLL: &[u8] = EMBEDDED_WINTUN_AMD64_DLL;
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const EMBEDDED_WINTUN_DLL: &[u8] = EMBEDDED_WINTUN_ARM64_DLL;
+#[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub const EMBEDDED_WINTUN_DLL: &[u8] = &[];
 fn md5_wt(n: &str) -> [u8; 16] {
     let mut h = Md5::new();
     h.update(b"wintun");
@@ -20,18 +28,18 @@ pub fn compute_deterministic_wintun_guid(name: &str) -> Uuid {
 }
 #[cfg(windows)]
 pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<PathBuf> {
-    if !cfg!(target_arch = "x86_64") {
-        bail!("wintun needs x86_64 ({})", std::env::consts::ARCH);
+    if EMBEDDED_WINTUN_DLL.is_empty() {
+        bail!(
+            "wintun needs x86_64 or aarch64 ({})",
+            std::env::consts::ARCH
+        );
     }
     let abs = crate::common::absolutize_path(workdir);
     std::fs::create_dir_all(&abs).with_context(|| format!("create {}", abs.display()))?;
-    let (dst, want) = (
-        abs.join("wintun.dll"),
-        Sha256::digest(EMBEDDED_WINTUN_AMD64_DLL),
-    );
+    let (dst, want) = (abs.join("wintun.dll"), Sha256::digest(EMBEDDED_WINTUN_DLL));
     let ok = || std::fs::read(&dst).is_ok_and(|b| Sha256::digest(&b) == want);
     if !ok() {
-        if let Err(e) = crate::common::write_bytes_atomic(&dst, EMBEDDED_WINTUN_AMD64_DLL) {
+        if let Err(e) = crate::common::write_bytes_atomic(&dst, EMBEDDED_WINTUN_DLL) {
             if !ok() {
                 return Err(e).with_context(|| format!("install {}", dst.display()));
             }
@@ -118,7 +126,13 @@ mod win {
                     FreeLibrary(m); bail!("missing Wintun{}", $s); }; transmute(p) };)*
             let log: Option<unsafe extern "system" fn(Option<LogCb>)> = unsafe {
                 match GetProcAddress(m, b"WintunSetLogger\0".as_ptr()) {
-                    Some(p) => Some(transmute(p)), None => None } };
+                    Some(p) => Some(transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(Option<LogCb>),
+                    >(p)),
+                    None => None,
+                }
+            };
             Ok(Self { m, log, $($f,)* }) } } }; }
     wintun_symbols! {
     create: "CreateAdapter"(*const u16, *const u16, *const WinGuid) -> Raw,

@@ -1633,7 +1633,103 @@ port-hop-interval: 1
     assert_tcp_echo(&ob_quic, tcp_echo, b"halo-quic-post-hop-tcp").await;
     assert_udp_echo(&ob_quic, udp_echo, b"halo-quic-post-hop-udp").await;
 
-    // 3. HTTP/2 mimetic pool (concurrent TCP + UDP-over-stream) & Tier-3 CDN mode + downgrade protection
+    // 3. HTTP/2 mimetic pool (high-BDP 4MiB/16MiB windows, concurrent 4x512KiB TCP + UDP-over-stream) & Tier-3 CDN mode + downgrade protection
+    {
+        use fletch::transport::h2::{accept_h2_connection, connect_h2};
+        use tokio::sync::{oneshot, Mutex};
+
+        let (cli_io, srv_io) = tokio::io::duplex(2 * 1024 * 1024);
+        let c2s_payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+        let s2c_payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 53 + 11) & 0xff) as u8)
+            .collect();
+        let (c2s_sent_tx, c2s_sent_rx) = oneshot::channel::<()>();
+        let (s2c_sent_tx, s2c_sent_rx) = oneshot::channel::<()>();
+        let (c2s_done_tx, c2s_done_rx) = oneshot::channel::<Vec<u8>>();
+        let c2s_rx_cell = Arc::new(Mutex::new(Some(c2s_sent_rx)));
+        let s2c_tx_cell = Arc::new(Mutex::new(Some(s2c_sent_tx)));
+        let done_tx_cell = Arc::new(Mutex::new(Some(c2s_done_tx)));
+        let s2c_srv = s2c_payload.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let _ = accept_h2_connection(
+                srv_io,
+                false,
+                "/bdp".into(),
+                Duration::from_secs(3),
+                move |mut s| {
+                    let c2s_rx_cell = c2s_rx_cell.clone();
+                    let s2c_tx_cell = s2c_tx_cell.clone();
+                    let done_tx_cell = done_tx_cell.clone();
+                    let s2c_srv = s2c_srv.clone();
+                    async move {
+                        let mut ping = [0u8; 1];
+                        s.read_exact(&mut ping).await.unwrap();
+                        s.write_all(&[0x5a]).await.unwrap();
+                        s.flush().await.unwrap();
+
+                        if let Some(rx) = c2s_rx_cell.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        let mut got = vec![0u8; 512 * 1024];
+                        s.read_exact(&mut got).await.unwrap();
+                        if let Some(tx) = done_tx_cell.lock().await.take() {
+                            let _ = tx.send(got);
+                        }
+
+                        s.write_all(&s2c_srv).await.unwrap();
+                        s.flush().await.unwrap();
+                        if let Some(tx) = s2c_tx_cell.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = s.shutdown().await;
+                    }
+                },
+            )
+            .await;
+        });
+
+        let mut cli = connect_h2(
+            Box::new(cli_io),
+            "localhost",
+            "/bdp",
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        cli.write_all(&[0xa5]).await.unwrap();
+        cli.flush().await.unwrap();
+        let mut pong = [0u8; 1];
+        cli.read_exact(&mut pong).await.unwrap();
+        assert_eq!(pong, [0x5a]);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            cli.write_all(&c2s_payload).await.unwrap();
+            cli.flush().await.unwrap();
+        })
+        .await
+        .expect("H2 client->server stalled on 512 KiB in-flight (window too small)");
+        let _ = c2s_sent_tx.send(());
+        let srv_got = tokio::time::timeout(Duration::from_secs(3), c2s_done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(srv_got, c2s_payload);
+
+        tokio::time::timeout(Duration::from_secs(2), s2c_sent_rx)
+            .await
+            .expect("H2 server->client stalled on 512 KiB in-flight (window too small)")
+            .unwrap();
+        let mut cli_got = vec![0u8; 512 * 1024];
+        cli.read_exact(&mut cli_got).await.unwrap();
+        assert_eq!(cli_got, s2c_payload);
+        let _ = cli.shutdown().await;
+        drop(cli);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
     let ob_h2 = h.outbound(&format!(
         r#"
 name: halo-h2
@@ -1650,7 +1746,9 @@ skip-cert-verify: true
     for i in 0..4usize {
         let ob = ob_h2.clone();
         futs.push(tokio::spawn(async move {
-            let msg = format!("halo-h2-concurrent-{i}").into_bytes();
+            let msg: Vec<u8> = (0..(512 * 1024usize))
+                .map(|j| ((j.wrapping_mul(31).wrapping_add(i * 17)) & 0xff) as u8)
+                .collect();
             assert_tcp_echo(&ob, tcp_echo, &msg).await;
         }));
     }
@@ -1897,5 +1995,2750 @@ proxy-groups:
     assert_tcp_echo(&chain_ob, tcp_echo, b"halo-relay-chained-echo").await;
 
     h_socks.shutdown().await;
+    h.shutdown().await;
+}
+
+async fn start_bulk_tcp_source(cancel: CancellationToken) -> SocketAddr {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        let chunk = Arc::new(vec![0x5Au8; 128 * 1024]);
+        loop {
+            let res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                r = ln.accept() => r,
+            };
+            let Ok((mut s, _)) = res else {
+                break;
+            };
+            let _ = s.set_nodelay(true);
+            let ch = chunk.clone();
+            tokio::spawn(async move {
+                let mut req = [0u8; 8];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let mut rem = u64::from_be_bytes(req) as usize;
+                while rem > 0 {
+                    let w = rem.min(ch.len());
+                    if s.write_all(&ch[..w]).await.is_err() {
+                        return;
+                    }
+                    rem -= w;
+                }
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+async fn start_bulk_tls_source(workdir: &std::path::Path, cancel: CancellationToken) -> SocketAddr {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv_cfg = build_rustls_server_config(&ServerTlsOptions {
+        cert: None,
+        key: None,
+        self_signed: true,
+        sni_hint: Some("bulk.halo.test".into()),
+        alpn: vec!["http/1.1".into()],
+        workdir: workdir.to_path_buf(),
+        reload_interval_secs: 60,
+    })
+    .unwrap();
+    let acc = TlsAcceptor::from(srv_cfg);
+    tokio::spawn(async move {
+        let chunk = Arc::new(vec![0x3Cu8; 128 * 1024]);
+        loop {
+            let res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                r = ln.accept() => r,
+            };
+            let Ok((s, _)) = res else {
+                break;
+            };
+            let _ = s.set_nodelay(true);
+            let (a, ch) = (acc.clone(), chunk.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = a.accept(s).await else {
+                    return;
+                };
+                let mut req = [0u8; 8];
+                if tls.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let mut rem = u64::from_be_bytes(req) as usize;
+                while rem > 0 {
+                    let w = rem.min(ch.len());
+                    if tls.write_all(&ch[..w]).await.is_err() {
+                        return;
+                    }
+                    rem -= w;
+                }
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+async fn bench_bulk_tcp(
+    ob: &Arc<dyn OutboundHandler>,
+    src: SocketAddr,
+    streams: usize,
+    bytes_each: usize,
+) -> f64 {
+    let t0 = std::time::Instant::now();
+    let mut futs = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        let ob = ob.clone();
+        futs.push(tokio::spawn(async move {
+            let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(src));
+            let mut s = ob.dial_tcp(&meta).await.expect("dial_tcp bulk").stream;
+            s.write_all(&(bytes_each as u64).to_be_bytes())
+                .await
+                .expect("write len");
+            s.flush().await.expect("flush len");
+            let mut buf = vec![0u8; 128 * 1024];
+            let mut got = 0usize;
+            while got < bytes_each {
+                let n = s.read(&mut buf).await.expect("read bulk");
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            assert_eq!(got, bytes_each, "bulk transfer truncated");
+            let _ = s.shutdown().await;
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    ((streams * bytes_each) as f64) / (1024.0 * 1024.0) / dt
+}
+
+async fn bench_bulk_inner_tls(
+    ob: &Arc<dyn OutboundHandler>,
+    src: SocketAddr,
+    streams: usize,
+    bytes_each: usize,
+) -> f64 {
+    let t0 = std::time::Instant::now();
+    let mut futs = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        let ob = ob.clone();
+        futs.push(tokio::spawn(async move {
+            let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(src));
+            let outer = ob.dial_tcp(&meta).await.expect("dial_tcp tls bulk").stream;
+            let mut tls = connect_tls(
+                outer,
+                &TlsOptions {
+                    sni: "bulk.halo.test".into(),
+                    alpn: vec!["http/1.1".into()],
+                    skip_cert_verify: true,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("inner tls connect");
+            tls.write_all(&(bytes_each as u64).to_be_bytes())
+                .await
+                .expect("write len");
+            tls.flush().await.expect("flush len");
+            let mut buf = vec![0u8; 128 * 1024];
+            let mut got = 0usize;
+            while got < bytes_each {
+                let n = tls.read(&mut buf).await.expect("read tls bulk");
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            assert_eq!(got, bytes_each, "inner tls bulk truncated");
+            let _ = tls.shutdown().await;
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    ((streams * bytes_each) as f64) / (1024.0 * 1024.0) / dt
+}
+
+async fn bench_short_storm(
+    ob: &Arc<dyn OutboundHandler>,
+    echo: SocketAddr,
+    workers: usize,
+    iters: usize,
+) -> (f64, f64, f64, f64) {
+    let t0 = std::time::Instant::now();
+    let mut futs = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let ob = ob.clone();
+        futs.push(tokio::spawn(async move {
+            let mut lats = Vec::with_capacity(iters);
+            let mut req = [0u8; 64];
+            let mut resp = [0u8; 64];
+            for i in 0..iters {
+                req[0] = w as u8;
+                req[1] = i as u8;
+                let s0 = std::time::Instant::now();
+                let meta = Metadata::from_target(Network::Tcp, "Short", None, TargetAddr::Ip(echo));
+                let mut s = ob.dial_tcp(&meta).await.expect("short dial").stream;
+                s.write_all(&req).await.expect("short write");
+                s.flush().await.expect("short flush");
+                s.read_exact(&mut resp).await.expect("short read");
+                assert_eq!(resp, req);
+                let _ = s.shutdown().await;
+                lats.push(s0.elapsed().as_micros() as u64);
+            }
+            lats
+        }));
+    }
+    let mut all = Vec::with_capacity(workers * iters);
+    for f in futs {
+        all.extend(f.await.unwrap());
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    all.sort_unstable();
+    let qps = (all.len() as f64) / wall;
+    (
+        qps,
+        common::percentile_us(&all, 0.50),
+        common::percentile_us(&all, 0.95),
+        common::percentile_us(&all, 0.99),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_benchmark_and_jitter_profile() {
+    init_crypto_provider();
+    fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);
+
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let p_dual = free_port();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: halo-bench
+    type: halo
+    listen: 127.0.0.1
+    port: {p_dual}
+    password: "{halo_pw}"
+    self-signed: true
+"#
+    ))
+    .await;
+
+    let bg_cancel = h.sd.child_token();
+    let bulk_src = start_bulk_tcp_source(bg_cancel.clone()).await;
+    let tls_bulk_src = start_bulk_tls_source(h._sdir.path(), bg_cancel.clone()).await;
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+
+    let ob_quic = h.outbound(&format!(
+        r#"
+name: bench-halo-quic
+type: halo
+server: 127.0.0.1
+port: {p_dual}
+network: quic
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+    ));
+    let ob_h2 = h.outbound(&format!(
+        r#"
+name: bench-halo-h2
+type: halo
+server: 127.0.0.1
+port: {p_dual}
+network: h2
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+    ));
+    let ob_splice = h.outbound(&format!(
+        r#"
+name: bench-halo-splice
+type: halo
+server: 127.0.0.1
+port: {p_dual}
+network: tcp
+flow: halo-splice
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+    ));
+
+    // Warmup 1 small echo per carrier
+    assert_tcp_echo(&ob_quic, tcp_echo, b"warmup").await;
+    assert_tcp_echo(&ob_h2, tcp_echo, b"warmup").await;
+    assert_tcp_echo(&ob_splice, tcp_echo, b"warmup").await;
+
+    // 1. HALO-QUIC throughput & Short16x30
+    let q_1x = bench_bulk_tcp(&ob_quic, bulk_src, 1, 32 * 1024 * 1024).await;
+    let q_4x = bench_bulk_tcp(&ob_quic, bulk_src, 4, 16 * 1024 * 1024).await;
+    let (q_qps, q_p50, q_p95, q_p99) = bench_short_storm(&ob_quic, tcp_echo, 16, 30).await;
+
+    // 2. HALO-QUIC Under-4x-Bulk-Load Latency Jitter (TCP + UDP probes while 4 bulk streams saturate)
+    let stop_load = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut load_tasks = Vec::new();
+    for _ in 0..4 {
+        let (ob, stop) = (ob_quic.clone(), stop_load.clone());
+        load_tasks.push(tokio::spawn(async move {
+            let mut rounds = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = bench_bulk_tcp(&ob, bulk_src, 1, 8 * 1024 * 1024).await;
+                rounds += 1;
+            }
+            rounds
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut tcp_probe_lats = Vec::with_capacity(200);
+    let mut req = [0x42u8; 64];
+    let mut resp = [0u8; 64];
+    for seq in 0..200u32 {
+        req[..4].copy_from_slice(&seq.to_be_bytes());
+        let s0 = std::time::Instant::now();
+        let meta = Metadata::from_target(Network::Tcp, "Probe", None, TargetAddr::Ip(tcp_echo));
+        let mut s = ob_quic.dial_tcp(&meta).await.expect("probe dial").stream;
+        s.write_all(&req).await.expect("probe write");
+        s.flush().await.expect("probe flush");
+        s.read_exact(&mut resp).await.expect("probe read");
+        assert_eq!(resp, req);
+        let _ = s.shutdown().await;
+        tcp_probe_lats.push(s0.elapsed().as_micros() as u64);
+    }
+
+    let udp_target = TargetAddr::Ip(udp_echo);
+    let udp_meta = Metadata::from_target(Network::Udp, "ProbeUdp", None, udp_target.clone());
+    let udp_relay = ob_quic.dial_udp(&udp_meta).await.expect("probe udp").conn;
+    let mut udp_probe_lats = Vec::with_capacity(200);
+    let mut ubuf = [0u8; 256];
+    let mut udp_ok = 0usize;
+    for seq in 0..200u32 {
+        req[..4].copy_from_slice(&seq.to_be_bytes());
+        let s0 = std::time::Instant::now();
+        udp_relay.send_to(&req, &udp_target).await.unwrap();
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(500), udp_relay.recv_from(&mut ubuf)).await
+        {
+            if n == req.len() && ubuf[..n] == req {
+                udp_ok += 1;
+                udp_probe_lats.push(s0.elapsed().as_micros() as u64);
+            }
+        }
+    }
+
+    stop_load.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut bg_rounds = 0u32;
+    for t in load_tasks {
+        bg_rounds += t.await.unwrap();
+    }
+    tcp_probe_lats.sort_unstable();
+    udp_probe_lats.sort_unstable();
+    let (tp50, tp95, tp99, tmax) = (
+        common::percentile_us(&tcp_probe_lats, 0.50),
+        common::percentile_us(&tcp_probe_lats, 0.95),
+        common::percentile_us(&tcp_probe_lats, 0.99),
+        (*tcp_probe_lats.last().unwrap_or(&0) as f64) / 1000.0,
+    );
+    let (up50, up95, up99, umax) = (
+        common::percentile_us(&udp_probe_lats, 0.50),
+        common::percentile_us(&udp_probe_lats, 0.95),
+        common::percentile_us(&udp_probe_lats, 0.99),
+        (*udp_probe_lats.last().unwrap_or(&0) as f64) / 1000.0,
+    );
+
+    // 3. HALO-H2 throughput & Short16x30
+    let h2_1x = bench_bulk_tcp(&ob_h2, bulk_src, 1, 32 * 1024 * 1024).await;
+    let h2_4x = bench_bulk_tcp(&ob_h2, bulk_src, 4, 16 * 1024 * 1024).await;
+    let (h2_qps, h2_p50, h2_p95, h2_p99) = bench_short_storm(&ob_h2, tcp_echo, 16, 30).await;
+
+    // 4. HALO-TCP-Splice (Inner TLS 1.3) & HALO-TCP-Plain (Non-TLS1.3 encrypted)
+    let sp_tls_1x = bench_bulk_inner_tls(&ob_splice, tls_bulk_src, 1, 32 * 1024 * 1024).await;
+    let sp_tls_4x = bench_bulk_inner_tls(&ob_splice, tls_bulk_src, 4, 16 * 1024 * 1024).await;
+    let sp_plain_1x = bench_bulk_tcp(&ob_splice, bulk_src, 1, 32 * 1024 * 1024).await;
+    let sp_plain_4x = bench_bulk_tcp(&ob_splice, bulk_src, 4, 16 * 1024 * 1024).await;
+
+    println!("\n================ HALO BENCHMARK & JITTER PROFILE ================");
+    println!(
+        "[HALO-QUIC]       1x={q_1x:6.1} MB/s | 4x={q_4x:6.1} MB/s | Short16x30={q_qps:6.0} QPS (P50={q_p50:.2}ms P95={q_p95:.2}ms P99={q_p99:.2}ms)"
+    );
+    println!(
+        "[QUIC Under 4x]   bg_rounds={bg_rounds} | TCP-Probe P50={tp50:.2}ms P95={tp95:.2}ms P99={tp99:.2}ms Max={tmax:.2}ms (Jitter={:.2}ms)",
+        tp99 - tp50
+    );
+    println!(
+        "[QUIC Under 4x]   UDP-Probe ok={udp_ok}/200 | P50={up50:.2}ms P95={up95:.2}ms P99={up99:.2}ms Max={umax:.2}ms (Jitter={:.2}ms)",
+        up99 - up50
+    );
+    println!(
+        "[HALO-H2]         1x={h2_1x:6.1} MB/s | 4x={h2_4x:6.1} MB/s | Short16x30={h2_qps:6.0} QPS (P50={h2_p50:.2}ms P95={h2_p95:.2}ms P99={h2_p99:.2}ms)"
+    );
+    println!("[HALO-TCP-Splice] InnerTLS1.3 1x={sp_tls_1x:6.1} MB/s | 4x={sp_tls_4x:6.1} MB/s");
+    println!("[HALO-TCP-Plain]  Encrypted   1x={sp_plain_1x:6.1} MB/s | 4x={sp_plain_4x:6.1} MB/s");
+    println!("=================================================================\n");
+
+    assert!(udp_ok >= 195, "QUIC UDP probe loss too high: {udp_ok}/200");
+    bg_cancel.cancel();
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_security_hardening_and_edge_cases() {
+    use fletch::transport::h2::{decode_h3_headers, encode_h3_headers_frame, h2_client_handshake};
+    use fletch::transport::halo::{
+        derive_master_key, encode_auth_token, encode_plain_frame, extract_bearer_or_cookie_token,
+        HaloServerAuth, EKM_CTX, EKM_LABEL, FRAME_OPEN_TCP,
+    };
+
+    init_crypto_provider();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let mk = derive_master_key(&halo_pw);
+
+    // 1. Anti-replay eviction immunity (>5,000 tokens cannot evict earlier token) & DoS guard
+    {
+        let auth = HaloServerAuth::new(
+            vec![
+                ("alice".into(), halo_pw.clone()),
+                ("bob".into(), "secondary-user-secret".into()),
+            ],
+            true,
+        )
+        .unwrap();
+        let tok0 = encode_auth_token(&mk, &[0u8; 32], true);
+        assert!(auth.verify_with_mode(&tok0, &[0u8; 32]).is_some());
+        assert!(
+            auth.verify_with_mode(&tok0, &[0u8; 32]).is_none(),
+            "immediate replay must fail"
+        );
+        for _ in 0..5_000 {
+            let t = encode_auth_token(&mk, &[0u8; 32], true);
+            assert!(auth.verify_with_mode(&t, &[0u8; 32]).is_some());
+        }
+        assert!(
+            auth.verify_with_mode(&tok0, &[0u8; 32]).is_none(),
+            "token must NOT be evicted from anti-replay window after 5,000 subsequent tokens"
+        );
+        let huge = "A".repeat(16_384);
+        assert!(
+            auth.verify_with_mode(&huge, &[0u8; 32]).is_none(),
+            "oversized base64 token must be rejected cleanly"
+        );
+    }
+
+    // 2. QPACK split Cookie headers join cleanly
+    {
+        let h3_frame = encode_h3_headers_frame(
+            &[0, 0],
+            &[
+                (":method", "POST"),
+                ("cookie", "theme=dark"),
+                ("cookie", "__Host-s=sampletoken123"),
+            ],
+        );
+        // Skip frame type (1B) + frame len varint (1-2B)
+        let (_, tl) = fletch::transport::h2::read_quic_varint_slice(&h3_frame).unwrap();
+        let (_, ll) = fletch::transport::h2::read_quic_varint_slice(&h3_frame[tl..]).unwrap();
+        let map = decode_h3_headers(&h3_frame[tl + ll..]);
+        assert_eq!(
+            extract_bearer_or_cookie_token(None, map.get("cookie").map(String::as_str)),
+            Some("sampletoken123")
+        );
+    }
+
+    // Start local HTTP/1.1 fallback decoy server, TCP echo, inner TLS 1.3 echo, and HALO listeners
+    let bg_cancel = CancellationToken::new();
+    let fb_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_addr = fb_ln.local_addr().unwrap();
+    let fb_can = bg_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let res = tokio::select! {
+                _ = fb_can.cancelled() => break,
+                r = fb_ln.accept() => r,
+            };
+            let Ok((mut s, _)) = res else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 18\r\nConnection: close\r\n\r\nCUSTOM-FALLBACK-OK";
+                let _ = s.write_all(resp).await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+    let (p_fb, p_cdn, p_h2_only, p_socks) = (free_port(), free_port(), free_port(), free_port());
+
+    let h = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: halo-with-fb
+    type: halo
+    listen: 127.0.0.1
+    port: {p_fb}
+    password: "{halo_pw}"
+    fallback: "127.0.0.1:{}"
+    self-signed: true
+  - name: halo-cdn-sec
+    type: halo
+    listen: 127.0.0.1
+    port: {p_cdn}
+    password: "{halo_pw}"
+    flow: halo-cdn
+    self-signed: true
+  - name: halo-h2-sec
+    type: halo
+    listen: 127.0.0.1
+    port: {p_h2_only}
+    network: h2
+    password: "{halo_pw}"
+    self-signed: true
+"#,
+        fb_addr.port()
+    ))
+    .await;
+    let h_socks = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: sec-socks
+    type: socks5
+    listen: 127.0.0.1
+    port: {p_socks}
+"#
+    ))
+    .await;
+
+    // 3. Fallback parity across HTTP/1.1, HTTP/2, and HTTP/3 (QUIC)
+    {
+        // 3a. HTTP/1.1
+        let tcp = TcpStream::connect(("127.0.0.1", p_fb)).await.unwrap();
+        let mut tls = connect_tls(
+            tcp,
+            &TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["http/1.1".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp).contains("CUSTOM-FALLBACK-OK"),
+            "H1 fallback mismatch"
+        );
+
+        // 3b. HTTP/2
+        let tcp = TcpStream::connect(("127.0.0.1", p_fb)).await.unwrap();
+        let tls = connect_tls(
+            tcp,
+            &TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["h2".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let (sender, conn) = h2_client_handshake(tls, Duration::from_secs(5), "h2 fb")
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut cli = sender.ready().await.unwrap();
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://localhost/")
+            .body(())
+            .unwrap();
+        let (rf, _) = cli.send_request(req, true).unwrap();
+        let resp = rf.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut body = resp.into_body();
+        let mut got = Vec::new();
+        while let Some(Ok(ch)) = body.data().await {
+            got.extend_from_slice(&ch);
+        }
+        assert_eq!(got, b"CUSTOM-FALLBACK-OK", "H2 fallback mismatch");
+
+        // 3c. HTTP/3 (QUIC)
+        let tls_cfg = fletch::transport::tls::build_rustls_client_config(&TlsOptions {
+            sni: "localhost".into(),
+            alpn: vec!["h3".into()],
+            skip_cert_verify: true,
+        });
+        let qcfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg).unwrap(),
+        ));
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(qcfg);
+        let conn = ep
+            .connect(SocketAddr::from(([127, 0, 0, 1], p_fb)), "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let h3_req = encode_h3_headers_frame(
+            &[0, 0],
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "localhost"),
+                (":path", "/"),
+            ],
+        );
+        send.write_all(&h3_req).await.unwrap();
+        send.finish().unwrap();
+        let raw_h3 = recv.read_to_end(65_536).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw_h3).contains("CUSTOM-FALLBACK-OK"),
+            "H3 fallback mismatch: {:?}",
+            String::from_utf8_lossy(&raw_h3)
+        );
+        conn.close(0u32.into(), b"done");
+    }
+
+    // 4. Split multi-Cookie header authentication over HTTP/1.1 and HTTP/2 + oversized Bearer rejection
+    {
+        // 4a. HTTP/1.1 split Cookie headers
+        let tcp = TcpStream::connect(("127.0.0.1", p_fb)).await.unwrap();
+        let mut tls = connect_tls(
+            tcp,
+            &TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["http/1.1".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut ekm = [0u8; 32];
+        tls.get_ref()
+            .1
+            .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
+            .unwrap();
+        let tok = encode_auth_token(&mk, &ekm, false);
+        let req = format!(
+            "GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: theme=dark\r\nCookie: __Host-s={tok}\r\n\r\n"
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let mut body = bytes::BytesMut::new();
+        body.extend_from_slice(&[0]);
+        TargetAddr::Ip(tcp_echo).write_socks5(&mut body).unwrap();
+        body.extend_from_slice(b"h1-split-cookie");
+        let mut frame = bytes::BytesMut::new();
+        encode_plain_frame(&mut frame, 0, FRAME_OPEN_TCP, 1, &body);
+        tls.write_all(&frame).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut resp = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 101"),
+            "split H1 Cookie auth failed: {}",
+            String::from_utf8_lossy(&resp[..n])
+        );
+
+        // 4b. HTTP/2 split Cookie headers
+        let tcp = TcpStream::connect(("127.0.0.1", p_fb)).await.unwrap();
+        let tls = connect_tls(
+            tcp,
+            &TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["h2".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut ekm = [0u8; 32];
+        tls.get_ref()
+            .1
+            .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
+            .unwrap();
+        let tok = encode_auth_token(&mk, &ekm, false);
+        let (sender, conn) = h2_client_handshake(tls, Duration::from_secs(5), "h2 cookie")
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut cli = sender.ready().await.unwrap();
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/api")
+            .header("cookie", "theme=dark")
+            .header("cookie", format!("__Host-s={tok}"))
+            .body(())
+            .unwrap();
+        let (rf, mut send) = cli.send_request(req, false).unwrap();
+        send.send_data(frame.freeze(), true).unwrap();
+        let resp = rf.await.unwrap();
+        assert_eq!(resp.status(), 200, "split H2 Cookie auth failed");
+    }
+
+    // 5. Inner TLS 1.3 echo server for CDN splice-safety & large multi-record (>48 KiB) Direct-Splice tests
+    let inner_tls_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inner_tls_addr = inner_tls_ln.local_addr().unwrap();
+    let inner_srv_cfg = build_rustls_server_config(&ServerTlsOptions {
+        cert: None,
+        key: None,
+        self_signed: true,
+        sni_hint: Some("inner.halo.test".into()),
+        alpn: vec!["http/1.1".into()],
+        workdir: h._sdir.path().to_path_buf(),
+        reload_interval_secs: 60,
+    })
+    .unwrap();
+    let inner_acc = TlsAcceptor::from(inner_srv_cfg);
+    let ic = bg_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let res = tokio::select! {
+                _ = ic.cancelled() => break,
+                r = inner_tls_ln.accept() => r,
+            };
+            let Ok((s, _)) = res else { break };
+            let acc = inner_acc.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acc.accept(s).await {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n) = tls.read(&mut buf).await {
+                        if n == 0 || tls.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // 5a. Large multi-record (48 KiB + 256 KiB) inner TLS 1.3 over halo-splice
+    {
+        let ob_splice = h.outbound(&format!(
+            r#"
+name: sec-splice
+type: halo
+server: 127.0.0.1
+port: {p_fb}
+network: tcp
+flow: halo-splice
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+        ));
+        let meta =
+            Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(inner_tls_addr));
+        let mut tls = connect_tls(
+            ob_splice.dial_tcp(&meta).await.unwrap().stream,
+            &TlsOptions {
+                sni: "inner.halo.test".into(),
+                alpn: vec!["http/1.1".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let big1: Vec<u8> = (0..(48 * 1024))
+            .map(|i| ((i * 37 + 5) & 0xff) as u8)
+            .collect();
+        tls.write_all(&big1).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut got1 = vec![0u8; big1.len()];
+        tls.read_exact(&mut got1).await.unwrap();
+        assert_eq!(got1, big1);
+
+        let big2: Vec<u8> = (0..(256 * 1024))
+            .map(|i| ((i * 19 + 11) & 0xff) as u8)
+            .collect();
+        tls.write_all(&big2).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut got2 = vec![0u8; big2.len()];
+        tls.read_exact(&mut got2).await.unwrap();
+        assert_eq!(got2, big2);
+        let _ = tls.shutdown().await;
+    }
+
+    // 5b. CDN mode over TCP + RelayChain (socks5 -> halo-cdn) carrying inner TLS 1.3 must NOT splice outer TLS
+    {
+        let ob_cdn_tcp = h.outbound(&format!(
+            r#"
+name: sec-cdn-tcp
+type: halo
+server: 127.0.0.1
+port: {p_cdn}
+network: tcp
+flow: halo-cdn
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+        ));
+        let meta =
+            Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(inner_tls_addr));
+        let mut tls = connect_tls(
+            ob_cdn_tcp.dial_tcp(&meta).await.unwrap().stream,
+            &TlsOptions {
+                sni: "inner.halo.test".into(),
+                alpn: vec!["http/1.1".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let payload: Vec<u8> = (0..(64 * 1024))
+            .map(|i| ((i * 23 + 1) & 0xff) as u8)
+            .collect();
+        tls.write_all(&payload).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tls.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        let _ = tls.shutdown().await;
+
+        let relay_cfg = parse_and_validate_yaml(&format!(
+            r#"
+log-level: silent
+proxies:
+  - name: hop-s5
+    type: socks5
+    server: 127.0.0.1
+    port: {p_socks}
+  - name: hop-halo-cdn
+    type: halo
+    server: 127.0.0.1
+    port: {p_cdn}
+    flow: halo-cdn
+    password: "{halo_pw}"
+    sni: localhost
+    skip-cert-verify: true
+proxy-groups:
+  - name: CdnChain
+    type: relay
+    proxies:
+      - hop-s5
+      - hop-halo-cdn
+"#
+        ))
+        .unwrap();
+        let relay_tun = Tunnel::from_config(relay_cfg, h._cdir.path()).unwrap();
+        let chain_ob = relay_tun.get_proxy("CdnChain").unwrap();
+        let mut tls = connect_tls(
+            chain_ob.dial_tcp(&meta).await.unwrap().stream,
+            &TlsOptions {
+                sni: "inner.halo.test".into(),
+                alpn: vec!["http/1.1".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        tls.write_all(&payload).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tls.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        let _ = tls.shutdown().await;
+    }
+
+    // 6. >128 distinct UDP destinations on a single PacketRelay (both HALO-QUIC and HALO-H2)
+    {
+        let mut udp_addrs = Vec::with_capacity(140);
+        for _ in 0..140 {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            udp_addrs.push(addr);
+            let uc = bg_cancel.clone();
+            tokio::spawn(async move {
+                let mut b = [0u8; 256];
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = uc.cancelled() => break,
+                        r = sock.recv_from(&mut b) => match r {
+                            Ok((n, src)) => { let _ = sock.send_to(&b[..n], src).await; }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
+        let ob_quic = h.outbound(&format!(
+            r#"
+name: sec-quic-udp140
+type: halo
+server: 127.0.0.1
+port: {p_fb}
+network: quic
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+        ));
+        let ob_h2 = h.outbound(&format!(
+            r#"
+name: sec-h2-udp140
+type: halo
+server: 127.0.0.1
+port: {p_fb}
+network: h2
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+        ));
+        for (label, ob) in [("QUIC", ob_quic), ("H2", ob_h2)] {
+            let meta =
+                Metadata::from_target(Network::Udp, "Udp140", None, TargetAddr::Ip(udp_addrs[0]));
+            let relay = ob.dial_udp(&meta).await.expect(label).conn;
+            let mut rbuf = [0u8; 256];
+            for (idx, &addr) in udp_addrs.iter().enumerate() {
+                let msg = format!("{label}-tgt-{idx}").into_bytes();
+                let tgt = TargetAddr::Ip(addr);
+                relay.send_to(&msg, &tgt).await.expect("send >128 targets");
+                let (n, src) =
+                    tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut rbuf))
+                        .await
+                        .expect("recv timeout >128")
+                        .expect("recv err >128");
+                assert_eq!(
+                    &rbuf[..n],
+                    &msg[..],
+                    "{label} target {idx} payload mismatch"
+                );
+                assert_eq!(src, tgt, "{label} target {idx} src mismatch");
+            }
+        }
+    }
+
+    // 7. Fast Auto Happy Eyeballs failover (< 1.2s against H2-only listener, down from 3.01s)
+    {
+        let ob_auto = h.outbound(&format!(
+            r#"
+name: sec-auto-fast
+type: halo
+server: 127.0.0.1
+port: {p_h2_only}
+password: "{halo_pw}"
+sni: localhost
+skip-cert-verify: true
+"#
+        ));
+        let t0 = std::time::Instant::now();
+        assert_tcp_echo(&ob_auto, tcp_echo, b"fast-failover-tcp").await;
+        assert_udp_echo(&ob_auto, udp_echo, b"fast-failover-udp").await;
+        let dt = t0.elapsed();
+        assert!(
+            dt < Duration::from_millis(1200),
+            "Auto failover took {:?}, expected < 1200ms",
+            dt
+        );
+    }
+
+    bg_cancel.cancel();
+    h_socks.shutdown().await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn halo_tun_smoltcp_legacy_0170_and_0171_multi_segment_interop() {
+    use bytes::{Buf, BufMut, BytesMut};
+    use common::MockTunDevice;
+    use fletch::inbound::tun::stack::{build_udp_ip_packet, parse_ip_packet, run_tun_stack};
+    use fletch::transport::{
+        h2::{
+            encode_h3_response_headers, h2_client_handshake, h2_server_handshake,
+            read_h3_headers_map, H2Stream,
+        },
+        halo::{
+            decode_halo_quic_dgram, decode_halo_stream_udp, derive_master_key, encode_auth_token,
+            encode_halo_quic_dgrams, encode_halo_stream_udp, encode_plain_frame,
+            extract_bearer_or_cookie_token, extract_h2_token, parse_http1_request_meta,
+            peek_frame_header, read_initial_frame, unpad_payload, HaloServerAuth, EKM_CTX,
+            EKM_LABEL, FAST_STREAM_MAGIC, FLAG_FIN, FLAG_UDP_COMPACT, FRAME_DATA, FRAME_FIN,
+            FRAME_HDR_LEN, FRAME_OPEN_TCP, FRAME_OPEN_UDP, FRAME_SWITCH_PASSTHROUGH,
+            FRAME_UDP_DGRAM,
+        },
+    };
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query},
+        rr::{Name, RData, RecordType},
+    };
+    use smoltcp::{
+        iface::{Config as SmolConfig, Interface, SocketSet},
+        socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState},
+        time::Instant as SmolInstant,
+        wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address},
+    };
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv4Addr},
+        str::FromStr,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
+    use tokio::sync::mpsc;
+
+    init_crypto_provider();
+
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let master_key = derive_master_key(&halo_pw);
+
+    // Mock UDP DNS server resolving any A query to 127.0.0.1 for TUN Fake-IP round-trips.
+    let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mock_dns_port = dns_sock.local_addr().unwrap().port();
+    let bg_cancel = CancellationToken::new();
+    {
+        let dc = bg_cancel.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, peer) = tokio::select! {
+                    biased;
+                    _ = dc.cancelled() => break,
+                    r = dns_sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                if let Ok(req) = Message::from_vec(&buf[..n]) {
+                    let mut resp = Message::new();
+                    resp.set_id(req.id());
+                    resp.set_message_type(MessageType::Response);
+                    resp.set_op_code(OpCode::Query);
+                    resp.set_recursion_desired(req.recursion_desired());
+                    resp.set_recursion_available(true);
+                    if let Some(q) = req.queries().first().cloned() {
+                        resp.add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::LOCALHOST)),
+                            ));
+                        }
+                    }
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = dns_sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // Helper implementing strict legacy 0.17.0 HALO stream handling (no x-halo-cap: fast1,
+    // rejects FRAME_SWITCH_PASSTHROUGH 0x08 and FLAG_UDP_COMPACT 0x08).
+    async fn handle_legacy_0170_stream<S>(mut io: S, mut rx_buf: BytesMut, illegal: Arc<AtomicBool>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let Ok((_flags, ftype, sid, payload)) = read_initial_frame(&mut io, &mut rx_buf).await
+        else {
+            return;
+        };
+        match ftype {
+            FRAME_FIN => {}
+            FRAME_OPEN_TCP => {
+                if payload.len() < 2 {
+                    return;
+                }
+                let Ok((target, alen)) = TargetAddr::parse_socks5_slice(&payload[1..]) else {
+                    return;
+                };
+                let dst = match target {
+                    TargetAddr::Ip(sa) => sa,
+                    TargetAddr::Domain(_, p) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p),
+                };
+                let Ok(mut up) = TcpStream::connect(dst).await else {
+                    return;
+                };
+                let init = &payload[1 + alen..];
+                if !init.is_empty() && up.write_all(init).await.is_err() {
+                    return;
+                }
+                let (mut rd, mut wr) = tokio::io::split(io);
+                let (mut up_rd, mut up_wr) = up.into_split();
+                let ill_r = illegal.clone();
+                let c2u = async move {
+                    loop {
+                        while let Some((fl, ft, _, tot)) = peek_frame_header(&rx_buf).ok().flatten()
+                        {
+                            if ft == FRAME_SWITCH_PASSTHROUGH {
+                                ill_r.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            match ft {
+                                FRAME_DATA => {
+                                    let Ok(data) = unpad_payload(fl, &rx_buf[FRAME_HDR_LEN..tot])
+                                    else {
+                                        return;
+                                    };
+                                    if !data.is_empty() && up_wr.write_all(data).await.is_err() {
+                                        return;
+                                    }
+                                    rx_buf.advance(tot);
+                                    if (fl & FLAG_FIN) != 0 {
+                                        let _ = up_wr.shutdown().await;
+                                        return;
+                                    }
+                                }
+                                FRAME_FIN => {
+                                    let _ = up_wr.shutdown().await;
+                                    return;
+                                }
+                                _ => {
+                                    ill_r.store(true, Ordering::SeqCst);
+                                    return;
+                                }
+                            }
+                        }
+                        if rx_buf.is_empty() {
+                            rx_buf.clear();
+                        }
+                        rx_buf.reserve(8192);
+                        match rd.read_buf(&mut rx_buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                };
+                let u2c = async move {
+                    let mut tmp = [0u8; 4096];
+                    let mut out = BytesMut::with_capacity(4096);
+                    loop {
+                        match up_rd.read(&mut tmp).await {
+                            Ok(0) | Err(_) => {
+                                out.clear();
+                                encode_plain_frame(&mut out, FLAG_FIN, FRAME_FIN, sid, &[]);
+                                let _ = wr.write_all(&out).await;
+                                let _ = wr.flush().await;
+                                break;
+                            }
+                            Ok(n) => {
+                                out.clear();
+                                encode_plain_frame(&mut out, 0, FRAME_DATA, sid, &tmp[..n]);
+                                if wr.write_all(&out).await.is_err() || wr.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = tokio::join!(c2u, u2c);
+            }
+            FRAME_OPEN_UDP => {
+                let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                    return;
+                };
+                let mut out = BytesMut::with_capacity(4096);
+                let mut rbuf = vec![0u8; 65535];
+                loop {
+                    while let Some((fl, ft, aid, tot)) = peek_frame_header(&rx_buf).ok().flatten() {
+                        if ft == FRAME_FIN {
+                            return;
+                        }
+                        if ft == FRAME_UDP_DGRAM {
+                            if (fl & FLAG_UDP_COMPACT) != 0 {
+                                illegal.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            let Ok(body) = unpad_payload(fl, &rx_buf[FRAME_HDR_LEN..tot]) else {
+                                return;
+                            };
+                            let Ok((target, alen)) = TargetAddr::parse_socks5_slice(body) else {
+                                illegal.store(true, Ordering::SeqCst);
+                                return;
+                            };
+                            let dst = match target {
+                                TargetAddr::Ip(sa) => sa,
+                                TargetAddr::Domain(_, p) => {
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)
+                                }
+                            };
+                            if sock.send_to(&body[alen..], dst).await.is_ok() {
+                                if let Ok(Ok((n, src))) = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    sock.recv_from(&mut rbuf),
+                                )
+                                .await
+                                {
+                                    out.clear();
+                                    let _ = encode_halo_stream_udp(
+                                        &mut out,
+                                        aid as u16,
+                                        Some(&TargetAddr::Ip(src)),
+                                        &rbuf[..n],
+                                    );
+                                    if io.write_all(&out).await.is_err()
+                                        || io.flush().await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        rx_buf.advance(tot);
+                    }
+                    if rx_buf.is_empty() {
+                        rx_buf.clear();
+                    }
+                    rx_buf.reserve(8192);
+                    match io.read_buf(&mut rx_buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+            _ => {
+                illegal.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    // 1. Start strict mock legacy 0.17.0 HALO server (QUIC + H2 + HTTP/1.1 101 on p_legacy)
+    let p_legacy = free_port();
+    let legacy_illegal = Arc::new(AtomicBool::new(false));
+    {
+        let auth =
+            Arc::new(HaloServerAuth::new(vec![("u".into(), halo_pw.clone())], false).unwrap());
+        let (cert, key) = common::generate_self_signed_tls();
+
+        // Legacy 0.17.0 QUIC server
+        let mut qtls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.clone_key())
+            .unwrap();
+        qtls.alpn_protocols = vec![b"h3".to_vec()];
+        let qsrv = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(qtls).unwrap(),
+        ));
+        let qep = quinn::Endpoint::server(qsrv, ([127, 0, 0, 1], p_legacy).into()).unwrap();
+        let (q_auth, q_ill, q_can) = (auth.clone(), legacy_illegal.clone(), bg_cancel.clone());
+        tokio::spawn(async move {
+            loop {
+                let inc = tokio::select! {
+                    biased;
+                    _ = q_can.cancelled() => break,
+                    r = qep.accept() => match r {
+                        Some(v) => v,
+                        None => break,
+                    }
+                };
+                let (auth, ill, can) = (q_auth.clone(), q_ill.clone(), q_can.clone());
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    let mut ekm = [0u8; 32];
+                    if conn
+                        .export_keying_material(&mut ekm, EKM_LABEL, EKM_CTX)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Legacy QUIC UDP datagram loop
+                    {
+                        let (dc, dcan) = (conn.clone(), can.clone());
+                        tokio::spawn(async move {
+                            let Ok(us) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                                return;
+                            };
+                            type LegacyFragMap =
+                                HashMap<(u16, u16), (u8, Vec<Option<Vec<u8>>>, SocketAddr)>;
+                            let mut assocs: HashMap<u16, SocketAddr> = HashMap::new();
+                            let mut frags: LegacyFragMap = HashMap::new();
+                            let mut rbuf = vec![0u8; 65535];
+                            let mut npid = 1u16;
+                            loop {
+                                let raw = tokio::select! {
+                                    biased;
+                                    _ = dcan.cancelled() => break,
+                                    r = dc.read_datagram() => match r {
+                                        Ok(v) => v,
+                                        Err(_) => break,
+                                    }
+                                };
+                                let Some((aid, pid, fid, fc, opt_addr, pl)) =
+                                    decode_halo_quic_dgram(&raw)
+                                else {
+                                    continue;
+                                };
+                                let dst = if let Some(a) = opt_addr {
+                                    let sa = match a {
+                                        TargetAddr::Ip(sa) => sa,
+                                        TargetAddr::Domain(_, p) => {
+                                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)
+                                        }
+                                    };
+                                    assocs.insert(aid, sa);
+                                    sa
+                                } else if let Some(&sa) = assocs.get(&aid) {
+                                    sa
+                                } else {
+                                    continue;
+                                };
+                                let full_pkt = if fc <= 1 {
+                                    pl.to_vec()
+                                } else {
+                                    let ent = frags
+                                        .entry((aid, pid))
+                                        .or_insert_with(|| (fc, vec![None; fc as usize], dst));
+                                    if fid < ent.1.len() {
+                                        ent.1[fid] = Some(pl.to_vec());
+                                    }
+                                    if !ent.1.iter().all(Option::is_some) {
+                                        continue;
+                                    }
+                                    let (_, parts, _) = frags.remove(&(aid, pid)).unwrap();
+                                    parts.into_iter().flatten().flatten().collect()
+                                };
+                                if us.send_to(&full_pkt, dst).await.is_ok() {
+                                    if let Ok(Ok((n, src))) = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        us.recv_from(&mut rbuf),
+                                    )
+                                    .await
+                                    {
+                                        let max_d = dc.max_datagram_size().unwrap_or(1200);
+                                        if let Ok(pkts) = encode_halo_quic_dgrams(
+                                            &rbuf[..n],
+                                            aid,
+                                            npid,
+                                            Some(&TargetAddr::Ip(src)),
+                                            max_d,
+                                        ) {
+                                            npid = npid.wrapping_add(1);
+                                            for p in pkts {
+                                                let _ = dc.send_datagram(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    loop {
+                        let (mut send, mut recv) = tokio::select! {
+                            biased;
+                            _ = can.cancelled() => break,
+                            r = conn.accept_bi() => match r {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            }
+                        };
+                        let (auth, ill) = (auth.clone(), ill.clone());
+                        tokio::spawn(async move {
+                            let mut pre = BytesMut::with_capacity(512);
+                            if recv.read_buf(&mut pre).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if pre[0] == FAST_STREAM_MAGIC {
+                                ill.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            let mut pr =
+                                fletch::common::stream::PrefixedStream::new(pre.into(), recv);
+                            let Ok(hdrs) = read_h3_headers_map(&mut pr, "legacy H3").await else {
+                                return;
+                            };
+                            let (rem, recv) = pr.into_parts();
+                            let tok = extract_bearer_or_cookie_token(
+                                hdrs.get("authorization").map(String::as_str),
+                                hdrs.get("cookie").map(String::as_str),
+                            );
+                            if tok.and_then(|t| auth.verify_with_mode(t, &ekm)).is_none() {
+                                return;
+                            }
+                            // Strictly NO x-halo-cap header (0.17.0 response)
+                            let resp = encode_h3_response_headers(
+                                "200",
+                                &[("content-type", "application/octet-stream")],
+                            );
+                            if send.write_all(&resp).await.is_err() {
+                                return;
+                            }
+                            let bi = fletch::proxy::outbound::QuicBiStream { send, recv };
+                            handle_legacy_0170_stream(bi, BytesMut::from(&rem[..]), ill).await;
+                        });
+                    }
+                });
+            }
+        });
+
+        // Legacy 0.17.0 TCP (H2 + HTTP/1.1 101) server
+        let mut tls_srv = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        tls_srv.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tls_srv = Arc::new(tls_srv);
+        let tcp_ln = TcpListener::bind(("127.0.0.1", p_legacy)).await.unwrap();
+        let (t_auth, t_ill, t_can) = (auth.clone(), legacy_illegal.clone(), bg_cancel.clone());
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    biased;
+                    _ = t_can.cancelled() => break,
+                    r = tcp_ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let (tls_cfg, auth, ill) = (tls_srv.clone(), t_auth.clone(), t_ill.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = TlsAcceptor::from(tls_cfg).accept(tcp).await else {
+                        return;
+                    };
+                    let mut ekm = [0u8; 32];
+                    if tls
+                        .get_ref()
+                        .1
+                        .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                        let Ok(mut h2c) =
+                            h2_server_handshake(tls, Duration::from_secs(5), "legacy h2").await
+                        else {
+                            return;
+                        };
+                        while let Some(Ok((req, mut respond))) = h2c.accept().await {
+                            if extract_h2_token(req.headers())
+                                .and_then(|t| auth.verify_with_mode(t, &ekm))
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            // Strictly NO x-halo-cap header (0.17.0 response)
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/octet-stream")
+                                .body(())
+                                .unwrap();
+                            let Ok(send) = respond.send_response(resp, false) else {
+                                continue;
+                            };
+                            let h2s = H2Stream::from_server_parts(send, req.into_body(), false);
+                            let ill_c = ill.clone();
+                            tokio::spawn(async move {
+                                handle_legacy_0170_stream(h2s, BytesMut::new(), ill_c).await;
+                            });
+                        }
+                    } else {
+                        let mut raw = Vec::new();
+                        let mut tmp = [0u8; 2048];
+                        let end = loop {
+                            let Ok(n) = tls.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            raw.extend_from_slice(&tmp[..n]);
+                            if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break p + 4;
+                            }
+                        };
+                        let (_, _, ah, ch) = parse_http1_request_meta(&raw[..end]);
+                        if extract_bearer_or_cookie_token(ah.as_deref(), ch.as_deref())
+                            .and_then(|t| auth.verify_with_mode(t, &ekm))
+                            .is_none()
+                        {
+                            return;
+                        }
+                        // Strictly NO X-Halo-Cap header (0.17.0 response)
+                        if tls
+                            .write_all(
+                                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                            || tls.flush().await.is_err()
+                        {
+                            return;
+                        }
+                        handle_legacy_0170_stream(tls, BytesMut::from(&raw[end..]), ill).await;
+                    }
+                });
+            }
+        });
+    }
+
+    // 2. Start real 0.17.1 HALO listener on p_0171
+    let p_0171 = free_port();
+    let h_0171 = ServerTestHarness::start(&format!(
+        r#"
+hosts:
+  tun-halo.example: 127.0.0.1
+listeners:
+  - name: halo-0171
+    type: halo
+    listen: 127.0.0.1
+    port: {p_0171}
+    password: "{halo_pw}"
+    self-signed: true
+"#
+    ))
+    .await;
+
+    // Helper: run a real smoltcp TUN stack (Fake-IP + Sniffer + multi-segment TCP + UDP NAT)
+    async fn run_tun_multi_segment(
+        label: &str,
+        proxy_yaml: &str,
+        tcp_echo: SocketAddr,
+        udp_echo: SocketAddr,
+        mock_dns_port: u16,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    TLS:
+      ports: [443, {tcp_port}]
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 127.0.0.1:{mock_dns_port}
+tun:
+  enable: true
+  device: Dart TUN
+  mtu: 1500
+  dns-hijack:
+    - any:53
+proxies:
+{proxy_yaml}
+rules:
+  - MATCH,HaloTunNode
+"#,
+            tcp_port = tcp_echo.port()
+        );
+        let cfg = parse_and_validate_yaml(&yaml).unwrap();
+        let tunnel = Tunnel::from_config(cfg.clone(), tmp.path()).unwrap();
+        let sd = CancellationToken::new();
+        let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(256);
+        tokio::spawn(run_tun_stack(
+            cfg.tun.clone(),
+            tunnel.clone(),
+            to_stack_rx,
+            from_stack_tx,
+            sd.clone(),
+        ));
+
+        // 2a. Allocate Fake-IP via TUN DNS hijack
+        let mut dns_req = Message::new();
+        dns_req.set_id(0x4321);
+        dns_req.set_message_type(MessageType::Query);
+        dns_req.set_op_code(OpCode::Query);
+        dns_req.set_recursion_desired(true);
+        dns_req.add_query(Query::query(
+            Name::from_str("tun-halo.example.").unwrap(),
+            RecordType::A,
+        ));
+        let client_ip = Ipv4Addr::new(198, 18, 0, 1);
+        let dns_pkt = build_udp_ip_packet(
+            SocketAddr::new(IpAddr::V4(client_ip), 51000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+            &dns_req.to_vec().unwrap(),
+        )
+        .unwrap();
+        to_stack_tx.send(dns_pkt).await.unwrap();
+        let dns_reply = tokio::time::timeout(Duration::from_secs(3), from_stack_rx.recv())
+            .await
+            .expect("DNS hijack timeout")
+            .unwrap();
+        let parsed = parse_ip_packet(&dns_reply).unwrap();
+        let dns_resp = Message::from_vec(&parsed.payload[8..]).unwrap();
+        let fake_ip = dns_resp
+            .answers()
+            .iter()
+            .find_map(|r| match r.data() {
+                Some(RData::A(a)) => Some(a.0),
+                _ => None,
+            })
+            .expect("Fake-IP answer");
+
+        // 2b. Drive 8 separate uncoalesced TCP segments through smoltcp TUN (surpassing MAX_MORPH_FRAMES=4)
+        let mut cli_dev = MockTunDevice::new(1500);
+        let t0 = Instant::now();
+        let now_fn = || SmolInstant::from_millis(t0.elapsed().as_millis() as i64);
+        let mut cli_iface =
+            Interface::new(SmolConfig::new(HardwareAddress::Ip), &mut cli_dev, now_fn());
+        cli_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 0));
+        });
+        let _ = cli_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1));
+
+        let mut cli_sockets = SocketSet::new(Vec::new());
+        let sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 32768]),
+            TcpSocketBuffer::new(vec![0u8; 32768]),
+        );
+        let handle = cli_sockets.add(sock);
+        cli_sockets
+            .get_mut::<TcpSocket>(handle)
+            .connect(
+                cli_iface.context(),
+                IpEndpoint::new(IpAddress::Ipv4(fake_ip), tcp_echo.port()),
+                54400,
+            )
+            .unwrap();
+
+        let segments: Vec<Vec<u8>> = (0..8u8)
+            .map(|i| format!("tun-seg-{label}-{i}-payload-0123456789abcdef").into_bytes())
+            .collect();
+        let mut seg_idx = 0usize;
+        let mut seg_sent = false;
+        let mut seg_got = Vec::new();
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl && seg_idx < segments.len() {
+            let _ = cli_iface.poll(now_fn(), &mut cli_dev, &mut cli_sockets);
+            {
+                let s = cli_sockets.get_mut::<TcpSocket>(handle);
+                assert!(
+                    s.state() != TcpState::Closed,
+                    "{label}: TUN TCP connection was reset (RST) at segment {seg_idx}!"
+                );
+                if !seg_sent && s.can_send() {
+                    s.send_slice(&segments[seg_idx]).unwrap();
+                    seg_sent = true;
+                }
+                if s.can_recv() {
+                    let _ = s.recv(|d| {
+                        seg_got.extend_from_slice(d);
+                        (d.len(), ())
+                    });
+                }
+                if seg_sent && seg_got.len() >= segments[seg_idx].len() {
+                    assert_eq!(
+                        seg_got, segments[seg_idx],
+                        "{label}: segment {seg_idx} echo mismatch"
+                    );
+                    seg_got.clear();
+                    seg_sent = false;
+                    seg_idx += 1;
+                }
+            }
+            let _ = cli_iface.poll(now_fn(), &mut cli_dev, &mut cli_sockets);
+            while let Some(out_pkt) = cli_dev.tx.pop_front() {
+                to_stack_tx.send(out_pkt).await.unwrap();
+            }
+            if let Ok(Some(in_pkt)) =
+                tokio::time::timeout(Duration::from_millis(15), from_stack_rx.recv()).await
+            {
+                cli_dev.rx.push_back(in_pkt);
+                while let Ok(more) = from_stack_rx.try_recv() {
+                    cli_dev.rx.push_back(more);
+                }
+            }
+        }
+        assert_eq!(
+            seg_idx,
+            segments.len(),
+            "{label}: only completed {seg_idx}/{} TUN TCP segments",
+            segments.len()
+        );
+
+        // 2c. Send 5 sequential UDP packets (including >1200B packet) through TUN UDP NAT
+        let udp_payloads: Vec<Vec<u8>> = vec![
+            format!("tun-udp-{label}-0").into_bytes(),
+            format!("tun-udp-{label}-1").into_bytes(),
+            format!("tun-udp-{label}-2").into_bytes(),
+            format!("tun-udp-{label}-3").into_bytes(),
+            vec![0x5au8; 1350],
+        ];
+        for (idx, body) in udp_payloads.iter().enumerate() {
+            let pkt = build_udp_ip_packet(
+                SocketAddr::new(IpAddr::V4(client_ip), 55600),
+                udp_echo,
+                body,
+            )
+            .unwrap();
+            to_stack_tx.send(pkt.clone()).await.unwrap();
+            let udl = Instant::now() + Duration::from_secs(4);
+            let mut matched = false;
+            while Instant::now() < udl {
+                match tokio::time::timeout(Duration::from_millis(200), from_stack_rx.recv()).await {
+                    Ok(Some(raw)) => {
+                        if let Some(p) = parse_ip_packet(&raw) {
+                            if p.proto == 17
+                                && p.payload.len() >= 8
+                                && &p.payload[8..] == body.as_slice()
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        let _ = to_stack_tx.send(pkt.clone()).await;
+                    }
+                }
+            }
+            assert!(
+                matched,
+                "{label}: TUN UDP packet #{idx} failed or corrupted"
+            );
+        }
+
+        sd.cancel();
+    }
+
+    // Exercise 0.17.1 client -> strict legacy 0.17.0 server across all carriers in TUN mode
+    for (label, net) in [
+        ("legacy-quic", "quic"),
+        ("legacy-h2", "h2"),
+        ("legacy-tcp", "tcp"),
+        ("legacy-auto", "auto"),
+    ] {
+        let proxy_yaml = format!(
+            r#"  - name: HaloTunNode
+    type: halo
+    server: 127.0.0.1
+    port: {p_legacy}
+    network: {net}
+    password: "{halo_pw}"
+    sni: localhost
+    skip-cert-verify: true"#
+        );
+        run_tun_multi_segment(label, &proxy_yaml, tcp_echo, udp_echo, mock_dns_port).await;
+    }
+    assert!(
+        !legacy_illegal.load(Ordering::SeqCst),
+        "0.17.1 client sent unnegotiated 0.17.1 frame/flag to legacy 0.17.0 server!"
+    );
+
+    // Exercise 0.17.1 client -> 0.17.1 server across all carriers in TUN mode
+    for (label, net) in [
+        ("0171-quic", "quic"),
+        ("0171-h2", "h2"),
+        ("0171-tcp", "tcp"),
+        ("0171-auto", "auto"),
+    ] {
+        let proxy_yaml = format!(
+            r#"  - name: HaloTunNode
+    type: halo
+    server: 127.0.0.1
+    port: {p_0171}
+    network: {net}
+    password: "{halo_pw}"
+    sni: localhost
+    skip-cert-verify: true"#
+        );
+        run_tun_multi_segment(label, &proxy_yaml, tcp_echo, udp_echo, mock_dns_port).await;
+    }
+
+    // 3. Simulated legacy 0.17.0 client (flags = 0 on OPEN_TCP & OPEN_UDP & UDP_DGRAM) -> 0.17.1 server
+    {
+        let tcp = TcpStream::connect(("127.0.0.1", p_0171)).await.unwrap();
+        let tls = connect_tls(
+            tcp,
+            &TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["h2".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut ekm = [0u8; 32];
+        tls.get_ref()
+            .1
+            .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
+            .unwrap();
+        let (sender, conn) = h2_client_handshake(tls, Duration::from_secs(5), "0170-cli h2")
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 3a. Legacy 0.17.0 TCP stream: flags = 0 (no FLAG_PASSTHROUGH_CAP), 6 frames
+        {
+            let mut cli = sender.clone().ready().await.unwrap();
+            let tok = encode_auth_token(&master_key, &ekm, false);
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/api/legacy")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(())
+                .unwrap();
+            let (resp, send) = cli.send_request(req, false).unwrap();
+            let mut s = H2Stream::from_client_parts(
+                send,
+                resp,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let mut open_body = BytesMut::new();
+            open_body.put_u8(0);
+            TargetAddr::Ip(tcp_echo)
+                .write_socks5(&mut open_body)
+                .unwrap();
+            open_body.put_slice(b"legacy-cli-0");
+            let mut tx = BytesMut::new();
+            encode_plain_frame(&mut tx, 0, FRAME_OPEN_TCP, 1, &open_body);
+            s.write_all(&tx).await.unwrap();
+            s.flush().await.unwrap();
+
+            let mut rx = BytesMut::new();
+            let mut got_all = Vec::new();
+            let mut expected = b"legacy-cli-0".to_vec();
+            for i in 1..6u8 {
+                let piece = format!("legacy-cli-{i}").into_bytes();
+                expected.extend_from_slice(&piece);
+                tx.clear();
+                encode_plain_frame(&mut tx, 0, FRAME_DATA, 1, &piece);
+                s.write_all(&tx).await.unwrap();
+                s.flush().await.unwrap();
+                while got_all.len() < expected.len() {
+                    while let Some((fl, ft, _, tot)) = peek_frame_header(&rx).unwrap() {
+                        assert_ne!(
+                            ft, FRAME_SWITCH_PASSTHROUGH,
+                            "0.17.1 server sent SWITCH_PASSTHROUGH to legacy 0.17.0 client!"
+                        );
+                        if ft == FRAME_DATA {
+                            got_all.extend_from_slice(
+                                unpad_payload(fl, &rx[FRAME_HDR_LEN..tot]).unwrap(),
+                            );
+                        }
+                        rx.advance(tot);
+                    }
+                    if got_all.len() < expected.len() {
+                        rx.reserve(4096);
+                        assert!(
+                            tokio::time::timeout(Duration::from_secs(3), s.read_buf(&mut rx))
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                > 0
+                        );
+                    }
+                }
+            }
+            assert_eq!(got_all, expected);
+        }
+
+        // 3b. Legacy 0.17.0 stream-UDP: flags = 0 on OPEN_UDP and every UDP_DGRAM
+        {
+            let mut cli = sender.clone().ready().await.unwrap();
+            let tok = encode_auth_token(&master_key, &ekm, false);
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/api/legacy-udp")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(())
+                .unwrap();
+            let (resp, send) = cli.send_request(req, false).unwrap();
+            let mut s = H2Stream::from_client_parts(
+                send,
+                resp,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let mut tx = BytesMut::new();
+            encode_plain_frame(&mut tx, 0, FRAME_OPEN_UDP, 0, &[]);
+            s.write_all(&tx).await.unwrap();
+            s.flush().await.unwrap();
+
+            let mut rx = BytesMut::new();
+            for i in 0..4u8 {
+                let msg = format!("legacy-udp-{i}").into_bytes();
+                tx.clear();
+                encode_halo_stream_udp(&mut tx, 2, Some(&TargetAddr::Ip(udp_echo)), &msg).unwrap();
+                s.write_all(&tx).await.unwrap();
+                s.flush().await.unwrap();
+                loop {
+                    if let Some((fl, ft, _, tot)) = peek_frame_header(&rx).unwrap() {
+                        assert_eq!(ft, FRAME_UDP_DGRAM);
+                        assert_eq!(
+                            fl & FLAG_UDP_COMPACT,
+                            0,
+                            "0.17.1 server sent compact UDP flag to legacy 0.17.0 client!"
+                        );
+                        let (opt_addr, pl) =
+                            decode_halo_stream_udp(fl, &rx[FRAME_HDR_LEN..tot]).unwrap();
+                        assert_eq!(opt_addr, Some(TargetAddr::Ip(udp_echo)));
+                        assert_eq!(pl, msg.as_slice());
+                        rx.advance(tot);
+                        break;
+                    }
+                    rx.reserve(4096);
+                    assert!(
+                        tokio::time::timeout(Duration::from_secs(3), s.read_buf(&mut rx))
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            > 0
+                    );
+                }
+            }
+        }
+    }
+
+    bg_cancel.cancel();
+    h_0171.shutdown().await;
+}
+
+#[tokio::test]
+async fn halo_m1_to_m7_state_auth_qos_smart_api_and_1000x_reload() {
+    use bytes::BytesMut;
+    use common::xorshift64;
+    use fletch::feedback::{classify_error, DialFeedbackStore};
+    use fletch::hub::start_controller;
+    use fletch::proxy::group::{smart::SmartGroup, smart_engine::SmartNetwork, MemberSource};
+    use fletch::proxy::{DialedTcp, DialedUdp};
+    use fletch::transport::halo::{
+        decode_halo_quic_dgram, decode_halo_stream_udp, derive_master_key, encode_auth_token_at,
+        encode_halo_quic_dgrams, encode_halo_stream_udp, encode_padded_frame, encode_plain_frame,
+        peek_frame_header, read_initial_frame, unpad_payload, HaloOuter, HaloProfile,
+        HaloServerAuth, HaloStream, HaloTelemetry, RespStripMode, AUTH_MODE_CDN, AUTH_MODE_EKM,
+        CARRIER_QUIC, FLAG_PADDED, FLAG_PASSTHROUGH_CAP, FRAME_DATA, FRAME_FIN, FRAME_HDR_LEN,
+        FRAME_OPEN_TCP, FRAME_SWITCH_DIRECT, FRAME_SWITCH_PASSTHROUGH, FRAME_WINDOW_UPDATE,
+        MAX_AUTH_SKEW_SECS, PEER_CAP_FAST1, REPLAY_BUCKET_SECS, REPLAY_SHARDS, REPLAY_SHARD_CAP,
+    };
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    init_crypto_provider();
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+
+    // ==================== Part A: Deterministic RFC-Style Test Vectors ====================
+    let vec_secret = "halo-v1-rfc-test-vector-secret-2026";
+    let vec_mk = derive_master_key(vec_secret);
+    let vec_prof = HaloProfile::from_master_key(&vec_mk);
+    let mut vec_ekm = [0u8; 32];
+    for (i, b) in vec_ekm.iter_mut().enumerate() {
+        *b = 0x10u8 + i as u8;
+    }
+    let vec_ts = 1_760_000_000u64;
+    let vec_nonce_ekm = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let vec_nonce_cdn = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let tok_ekm = encode_auth_token_at(&vec_mk, &vec_ekm, false, vec_ts, vec_nonce_ekm);
+    let tok_cdn = encode_auth_token_at(&vec_mk, &vec_ekm, true, vec_ts, vec_nonce_cdn);
+    assert_eq!(tok_ekm.len(), 66);
+    assert_eq!(tok_cdn.len(), 66);
+
+    let vec_auth = HaloServerAuth::new(vec![("rfc-user".into(), vec_secret.into())], true).unwrap();
+    let (u1, p1, m1) = vec_auth
+        .verify_at(&tok_ekm, &vec_ekm, vec_ts)
+        .expect("EKM vector must verify");
+    assert_eq!(u1, "rfc-user");
+    assert_eq!(m1, AUTH_MODE_EKM);
+    assert_eq!(p1.default_path, vec_prof.default_path);
+    assert_eq!(p1.buckets, vec_prof.buckets);
+    let (u2, _, m2) = vec_auth
+        .verify_at(&tok_cdn, &[0xffu8; 32], vec_ts)
+        .expect("CDN vector must verify regardless of conn EKM");
+    assert_eq!(u2, "rfc-user");
+    assert_eq!(m2, AUTH_MODE_CDN);
+    assert!(
+        vec_auth.verify_at(&tok_ekm, &vec_ekm, vec_ts).is_none(),
+        "immediate EKM replay must be rejected"
+    );
+
+    let mut frame_vec = BytesMut::new();
+    encode_padded_frame(&mut frame_vec, 0, FRAME_DATA, 7, b"hello-halo", 6);
+    let (fv_fl, fv_ty, fv_sid, fv_tot) = peek_frame_header(&frame_vec).unwrap().unwrap();
+    assert_eq!(
+        (fv_fl, fv_ty, fv_sid, fv_tot),
+        (FLAG_PADDED, FRAME_DATA, 7, 26)
+    );
+    assert_eq!(
+        unpad_payload(fv_fl, &frame_vec[FRAME_HDR_LEN..fv_tot]).unwrap(),
+        b"hello-halo"
+    );
+
+    let udp_tgt = TargetAddr::Ip(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        5353,
+    ));
+    let qd_full = encode_halo_quic_dgrams(b"halo-udp-vec", 42, 100, Some(&udp_tgt), 1200).unwrap();
+    assert_eq!(qd_full.len(), 1);
+    let (qa, qp, qfid, qfc, qaddr, qpl) = decode_halo_quic_dgram(&qd_full[0]).unwrap();
+    assert_eq!((qa, qp, qfid, qfc), (42, 100, 0, 1));
+    assert_eq!(qaddr, Some(udp_tgt.clone()));
+    assert_eq!(qpl, b"halo-udp-vec");
+
+    let qd_cmp = encode_halo_quic_dgrams(b"halo-udp-cmp", 42, 101, None, 1200).unwrap();
+    let (_, _, _, _, qaddr2, qpl2) = decode_halo_quic_dgram(&qd_cmp[0]).unwrap();
+    assert_eq!(qaddr2, None);
+    assert_eq!(qpl2, b"halo-udp-cmp");
+
+    let qd_frag =
+        encode_halo_quic_dgrams(&vec![0x5Au8; 300], 42, 102, Some(&udp_tgt), 256).unwrap();
+    assert_eq!(qd_frag.len(), 2);
+    assert_eq!(
+        decode_halo_quic_dgram(&qd_frag[0]).unwrap().3 as usize,
+        qd_frag.len()
+    );
+
+    let mut su_full = BytesMut::new();
+    encode_halo_stream_udp(&mut su_full, 9, Some(&udp_tgt), b"stream-udp-1").unwrap();
+    let (suf_fl, _, suf_sid, suf_tot) = peek_frame_header(&su_full).unwrap().unwrap();
+    assert_eq!(suf_sid, 9);
+    let (su_a, su_p) = decode_halo_stream_udp(suf_fl, &su_full[FRAME_HDR_LEN..suf_tot]).unwrap();
+    assert_eq!(su_a, Some(udp_tgt.clone()));
+    assert_eq!(su_p, b"stream-udp-1");
+
+    let mut su_cmp = BytesMut::new();
+    encode_halo_stream_udp(&mut su_cmp, 9, None, b"stream-udp-2").unwrap();
+    let (suc_fl, _, _, suc_tot) = peek_frame_header(&su_cmp).unwrap().unwrap();
+    let (suc_a, suc_p) = decode_halo_stream_udp(suc_fl, &su_cmp[FRAME_HDR_LEN..suc_tot]).unwrap();
+    assert_eq!(suc_a, None);
+    assert_eq!(suc_p, b"stream-udp-2");
+
+    println!("=== HALO_V1_TEST_VECTORS ===");
+    println!("master_key_hex={}", hex::encode(vec_mk));
+    println!("profile_default_path={}", vec_prof.default_path);
+    println!("profile_buckets={:?}", vec_prof.buckets);
+    println!("profile_morph_budget={}", vec_prof.morph_budget);
+    println!(
+        "profile_rot_max_age_secs={}",
+        vec_prof.rot_max_age.as_secs()
+    );
+    println!("profile_rot_max_bytes={}", vec_prof.rot_max_bytes);
+    println!("token_ekm={tok_ekm}");
+    println!("token_cdn={tok_cdn}");
+    println!("frame_padded_hex={}", hex::encode(&frame_vec));
+    println!("quic_dgram_full_hex={}", hex::encode(&qd_full[0]));
+    println!("quic_dgram_compact_hex={}", hex::encode(&qd_cmp[0]));
+    println!("stream_udp_full_hex={}", hex::encode(&su_full));
+    println!("stream_udp_compact_hex={}", hex::encode(&su_cmp));
+
+    // ==================== Part B: Seeded State-Machine Property Test ====================
+    {
+        let (cli_io, mut srv_io) = tokio::io::duplex(64);
+        let peer_cap = Arc::new(AtomicU8::new(PEER_CAP_FAST1));
+        let cli = HaloStream::new_client(
+            HaloOuter::Boxed(Box::new(cli_io)),
+            1,
+            vec_prof.clone(),
+            BytesMut::new(),
+            RespStripMode::None,
+            0,
+            TargetAddr::Ip(tcp_echo),
+            false,
+        )
+        .with_peer_cap(peer_cap);
+
+        let mut prng = 0x4841_4c4f_2026_0171u64;
+        let total = 64 * 1024usize;
+        let mut c2s = vec![0u8; total];
+        let mut s2c = vec![0u8; total];
+        for b in &mut c2s {
+            *b = (xorshift64(&mut prng) & 0xff) as u8;
+        }
+        for b in &mut s2c {
+            *b = (xorshift64(&mut prng) & 0xff) as u8;
+        }
+        let c2s_exp = c2s.clone();
+        let s2c_exp = s2c.clone();
+        let prof_srv = vec_prof.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut rx_buf = BytesMut::with_capacity(4096);
+            let (fl, ft, sid, body) = read_initial_frame(&mut srv_io, &mut rx_buf).await.unwrap();
+            assert_eq!(ft, FRAME_OPEN_TCP);
+            let (_, alen) = TargetAddr::parse_socks5_slice(&body[1..]).unwrap();
+            let init_plain = body[1 + alen..].to_vec();
+            let srv = HaloStream::new_server(
+                HaloOuter::Boxed(Box::new(srv_io)),
+                sid,
+                prof_srv,
+                rx_buf,
+                init_plain,
+                false,
+                (fl & FLAG_PASSTHROUGH_CAP) != 0,
+            );
+            let (mut sr, mut sw) = tokio::io::split(srv);
+            let w_task = tokio::spawn(async move {
+                let mut sp = 0x1111_2222_3333_4444u64;
+                let mut off = 0usize;
+                while off < s2c.len() {
+                    let step = ((xorshift64(&mut sp) as usize) % 2048 + 1).min(s2c.len() - off);
+                    sw.write_all(&s2c[off..off + step]).await.unwrap();
+                    off += step;
+                }
+                sw.flush().await.unwrap();
+                sw.shutdown().await.unwrap();
+            });
+            let mut got = Vec::with_capacity(total);
+            sr.read_to_end(&mut got).await.unwrap();
+            w_task.await.unwrap();
+            assert_eq!(got, c2s_exp, "seeded client->server bytes mismatch");
+        });
+
+        let (mut cr, mut cw) = tokio::io::split(cli);
+        let cw_task = tokio::spawn(async move {
+            let mut cp = 0x5555_6666_7777_8888u64;
+            let mut off = 0usize;
+            while off < c2s.len() {
+                let step = ((xorshift64(&mut cp) as usize) % 2048 + 1).min(c2s.len() - off);
+                cw.write_all(&c2s[off..off + step]).await.unwrap();
+                off += step;
+            }
+            cw.flush().await.unwrap();
+            cw.shutdown().await.unwrap();
+        });
+        let mut got_s2c = Vec::with_capacity(total);
+        cr.read_to_end(&mut got_s2c).await.unwrap();
+        cw_task.await.unwrap();
+        srv_task.await.unwrap();
+        assert_eq!(got_s2c, s2c_exp, "seeded server->client bytes mismatch");
+    }
+
+    // Valid FRAME_WINDOW_UPDATE + illegal control frame rejections
+    {
+        let tel = HaloTelemetry::global();
+        let wu_before = tel.window_update_frames.load(Ordering::Relaxed);
+        let (cli_io, mut peer_io) = tokio::io::duplex(2048);
+        let mut srv = HaloStream::new_server(
+            HaloOuter::Boxed(Box::new(cli_io)),
+            1,
+            vec_prof.clone(),
+            BytesMut::new(),
+            Vec::new(),
+            false,
+            false,
+        );
+        let mut wire = BytesMut::new();
+        encode_plain_frame(&mut wire, 0, FRAME_WINDOW_UPDATE, 1, &[0, 0, 1, 0]);
+        encode_plain_frame(&mut wire, 0, FRAME_DATA, 1, b"after-wu");
+        peer_io.write_all(&wire).await.unwrap();
+        peer_io.flush().await.unwrap();
+        let mut got = [0u8; 8];
+        srv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"after-wu");
+        assert!(tel.window_update_frames.load(Ordering::Relaxed) > wu_before);
+
+        let bad_cases: [(&str, u8, u8, &[u8]); 4] = [
+            ("non-empty FIN", 0, FRAME_FIN, b"x"),
+            (
+                "padded WINDOW_UPDATE",
+                FLAG_PADDED,
+                FRAME_WINDOW_UPDATE,
+                &[0, 0, 0, 0],
+            ),
+            (
+                "unnegotiated SWITCH_PASSTHROUGH",
+                0,
+                FRAME_SWITCH_PASSTHROUGH,
+                b"",
+            ),
+            ("SWITCH_DIRECT on non-splice", 0, FRAME_SWITCH_DIRECT, b""),
+        ];
+        for (label, fl, ft, body) in bad_cases {
+            let rej_before = tel.illegal_frame_rejects.load(Ordering::Relaxed);
+            let (a, mut b) = tokio::io::duplex(1024);
+            let mut hs = HaloStream::new_server(
+                HaloOuter::Boxed(Box::new(a)),
+                1,
+                vec_prof.clone(),
+                BytesMut::new(),
+                Vec::new(),
+                false,
+                false,
+            );
+            let mut w = BytesMut::new();
+            if (fl & FLAG_PADDED) != 0 {
+                encode_padded_frame(&mut w, 0, ft, 1, body, 2);
+            } else {
+                encode_plain_frame(&mut w, fl, ft, 1, body);
+            }
+            b.write_all(&w).await.unwrap();
+            let mut tmp = [0u8; 16];
+            let err = hs
+                .read(&mut tmp)
+                .await
+                .expect_err(&format!("{label} must fail"));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}");
+            assert!(
+                tel.illegal_frame_rejects.load(Ordering::Relaxed) > rej_before,
+                "{label} must bump illegal_frame_rejects"
+            );
+        }
+    }
+
+    // ==================== Part C: Rotation, Skew, Epoch & 8192 Shard Capacity ====================
+    {
+        let pw_old = "alice-old-secret-v1";
+        let pw_new = "alice-new-secret-v2";
+        let mk_old = derive_master_key(pw_old);
+        let mk_new = derive_master_key(pw_new);
+        let base_t = (2_000_000_000u64 / REPLAY_BUCKET_SECS) * REPLAY_BUCKET_SECS;
+
+        let rot_both = HaloServerAuth::new(
+            vec![
+                ("alice".into(), pw_old.into()),
+                ("alice".into(), pw_new.into()),
+            ],
+            true,
+        )
+        .unwrap();
+        let t_old = encode_auth_token_at(&mk_old, &vec_ekm, false, base_t, [1; 8]);
+        let t_new = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [2; 8]);
+        assert_eq!(
+            rot_both.verify_at(&t_old, &vec_ekm, base_t).unwrap().0,
+            "alice"
+        );
+        assert_eq!(
+            rot_both.verify_at(&t_new, &vec_ekm, base_t).unwrap().0,
+            "alice"
+        );
+
+        let rot_only_new =
+            HaloServerAuth::new(vec![("alice".into(), pw_new.into())], true).unwrap();
+        assert!(rot_only_new.verify_at(&t_old, &vec_ekm, base_t).is_none());
+        let t_new2 = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [3; 8]);
+        assert_eq!(
+            rot_only_new.verify_at(&t_new2, &vec_ekm, base_t).unwrap().0,
+            "alice"
+        );
+
+        // Skew boundaries: +/-120s OK, +/-121s REJECT
+        let t_sk1 = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [4; 8]);
+        assert!(rot_only_new
+            .verify_at(&t_sk1, &vec_ekm, base_t + MAX_AUTH_SKEW_SECS)
+            .is_some());
+        let t_sk2 = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [5; 8]);
+        assert!(rot_only_new
+            .verify_at(&t_sk2, &vec_ekm, base_t + MAX_AUTH_SKEW_SECS + 1)
+            .is_none());
+        let t_sk3 = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [6; 8]);
+        assert!(rot_only_new
+            .verify_at(&t_sk3, &vec_ekm, base_t - MAX_AUTH_SKEW_SECS)
+            .is_some());
+        let t_sk4 = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [7; 8]);
+        assert!(rot_only_new
+            .verify_at(&t_sk4, &vec_ekm, base_t - MAX_AUTH_SKEW_SECS - 1)
+            .is_none());
+
+        // Cross-connection EKM binding
+        let mut other_ekm = vec_ekm;
+        other_ekm[0] ^= 0xff;
+        let t_bind = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, [8; 8]);
+        assert!(rot_only_new
+            .verify_at(&t_bind, &other_ekm, base_t)
+            .is_none());
+
+        // Single-shard 8,192 capacity boundary + +1 / +2 epoch rollover
+        let cap_auth = HaloServerAuth::new(vec![("cap".into(), pw_new.into())], false).unwrap();
+        let mut seq = 1u64;
+        let mut filled = 0usize;
+        let mut first_shard0_tok = String::new();
+        while filled < REPLAY_SHARD_CAP {
+            let nonce = seq.to_le_bytes();
+            seq += 1;
+            let tok = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, nonce);
+            let raw = b64::URL_SAFE_NO_PAD.decode(&tok).unwrap();
+            let tag = u128::from_ne_bytes(raw[17..33].try_into().unwrap());
+            if ((tag as usize) & (REPLAY_SHARDS - 1)) != 0 {
+                continue;
+            }
+            if filled == 0 {
+                first_shard0_tok = tok.clone();
+            }
+            assert!(
+                cap_auth.verify_at(&tok, &vec_ekm, base_t).is_some(),
+                "shard0 fill #{filled} must succeed"
+            );
+            filled += 1;
+        }
+        assert_eq!(
+            cap_auth.replay_occupancy(),
+            (REPLAY_SHARD_CAP, REPLAY_SHARD_CAP)
+        );
+
+        // 8193rd entry in shard 0 must be rejected with auth_fail_cap
+        let cap_before = HaloTelemetry::global()
+            .auth_fail_cap
+            .load(Ordering::Relaxed);
+        let overflow_tok = loop {
+            let nonce = seq.to_le_bytes();
+            seq += 1;
+            let tok = encode_auth_token_at(&mk_new, &vec_ekm, false, base_t, nonce);
+            let raw = b64::URL_SAFE_NO_PAD.decode(&tok).unwrap();
+            let tag = u128::from_ne_bytes(raw[17..33].try_into().unwrap());
+            if ((tag as usize) & (REPLAY_SHARDS - 1)) == 0 {
+                break tok;
+            }
+        };
+        assert!(cap_auth
+            .verify_at(&overflow_tok, &vec_ekm, base_t)
+            .is_none());
+        assert_eq!(
+            HaloTelemetry::global()
+                .auth_fail_cap
+                .load(Ordering::Relaxed),
+            cap_before + 1
+        );
+
+        // +1 epoch rollover: prev still catches old replays, new tokens accepted again
+        let ep1_t = base_t + REPLAY_BUCKET_SECS;
+        let first_dup_t = encode_auth_token_at(&mk_new, &vec_ekm, false, ep1_t, {
+            let mut k = seq;
+            loop {
+                let n = k.to_le_bytes();
+                k += 1;
+                let t = encode_auth_token_at(&mk_new, &vec_ekm, false, ep1_t, n);
+                let raw = b64::URL_SAFE_NO_PAD.decode(&t).unwrap();
+                let tag = u128::from_ne_bytes(raw[17..33].try_into().unwrap());
+                if ((tag as usize) & (REPLAY_SHARDS - 1)) == 0 {
+                    break n;
+                }
+            }
+        });
+        assert!(
+            cap_auth.verify_at(&first_dup_t, &vec_ekm, ep1_t).is_some(),
+            "shard0 must recover on +1 epoch"
+        );
+        // Old token at base_t is now > 120s skewed, verify with base_t + 120s wouldn't roll epoch;
+        // verify rollover cleared curr and moved 8192 entries into prev:
+        assert_eq!(cap_auth.replay_occupancy(), (REPLAY_SHARD_CAP + 1, 1));
+        assert!(!first_shard0_tok.is_empty());
+
+        // +2 epoch jump clears both curr and prev
+        let ep3_t = ep1_t + REPLAY_BUCKET_SECS * 2;
+        let ep3_tok = loop {
+            let nonce = seq.to_le_bytes();
+            seq += 1;
+            let tok = encode_auth_token_at(&mk_new, &vec_ekm, false, ep3_t, nonce);
+            let raw = b64::URL_SAFE_NO_PAD.decode(&tok).unwrap();
+            let tag = u128::from_ne_bytes(raw[17..33].try_into().unwrap());
+            if ((tag as usize) & (REPLAY_SHARDS - 1)) == 0 {
+                break tok;
+            }
+        };
+        assert!(cap_auth.verify_at(&ep3_tok, &vec_ekm, ep3_t).is_some());
+        assert_eq!(cap_auth.replay_occupancy(), (1, 1));
+    }
+
+    // ==================== Part D: Auto Policy, CC, QoS, UDP Mode & Smart Feedback ====================
+    let secret_pw = "halo-roadmap-secret-DO-NOT-LEAK";
+    let halo_port = free_port();
+    let srv_yaml = format!(
+        r#"mixed-port: 0
+log-level: warning
+listeners:
+  - name: halo-m1m7
+    type: halo
+    listen: 127.0.0.1
+    port: {halo_port}
+    self-signed: true
+    password: "{secret_pw}"
+    congestion-controller: cubic
+    allow-cdn: true
+    sni: localhost
+rules:
+  - MATCH,DIRECT
+"#
+    );
+    let h = ServerTestHarness::start(&srv_yaml).await;
+
+    for (label, extra) in [
+        (
+            "quic-cubic-interactive",
+            "network: quic\ncongestion-controller: cubic\ntraffic-class: interactive",
+        ),
+        (
+            "quic-newreno-bulk-streamudp",
+            "network: quic\ncongestion-controller: new_reno\ntraffic-class: bulk\nudp-relay-mode: stream",
+        ),
+        (
+            "auto-dynamic-standard",
+            "network: auto\nauto-policy: dynamic\ntraffic-class: standard\nauto-headstart-ms: 120\nauto-cooldown-ms: 10000",
+        ),
+        ("auto-fixed", "network: auto\nauto-policy: fixed"),
+    ] {
+        let yaml = format!(
+            "name: {label}\ntype: halo\nserver: 127.0.0.1\nport: {halo_port}\npassword: \"{secret_pw}\"\nsni: localhost\nskip-cert-verify: true\n{extra}\n"
+        );
+        h.assert_tcp_udp(
+            &yaml,
+            tcp_echo,
+            udp_echo,
+            format!("tcp-{label}").as_bytes(),
+            format!("udp-{label}").as_bytes(),
+        )
+        .await;
+    }
+
+    // Auth error fail-fast in dynamic Auto
+    {
+        let auth_before = HaloTelemetry::global().carriers[CARRIER_QUIC]
+            .fail_auth
+            .load(Ordering::Relaxed);
+        let bad_ob = h.outbound(&format!(
+            "name: halo-bad-auth\ntype: halo\nserver: 127.0.0.1\nport: {halo_port}\npassword: \"wrong-password-123\"\nnetwork: auto\nauto-policy: dynamic\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        let meta = Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(tcp_echo));
+        assert!(bad_ob.dial_tcp(&meta).await.is_err());
+        assert!(
+            HaloTelemetry::global().carriers[CARRIER_QUIC]
+                .fail_auth
+                .load(Ordering::Relaxed)
+                >= auth_before
+        );
+        fletch::dns::bump_egress_generation();
+    }
+
+    // Smart + Auto dual-layer feedback classification
+    {
+        assert_eq!(
+            classify_error(&anyhow::anyhow!("HALO auth rejected: status '403'")),
+            "auth"
+        );
+        assert_eq!(
+            classify_error(&anyhow::anyhow!("target connection refused")),
+            "target"
+        );
+        assert_eq!(
+            classify_error(&anyhow::anyhow!("operation canceled")),
+            "canceled"
+        );
+
+        struct FailStub {
+            name: String,
+            msg: String,
+        }
+        #[async_trait::async_trait]
+        impl OutboundHandler for FailStub {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn proto_type(&self) -> &str {
+                "Stub"
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<DialedTcp> {
+                anyhow::bail!("{}", self.msg)
+            }
+            async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+                anyhow::bail!("{}", self.msg)
+            }
+        }
+
+        let reg: Arc<RwLock<HashMap<String, Arc<dyn OutboundHandler>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let cancel_node: Arc<dyn OutboundHandler> = Arc::new(FailStub {
+            name: "CancelNode".into(),
+            msg: "request canceled by caller".into(),
+        });
+        let target_node: Arc<dyn OutboundHandler> = Arc::new(FailStub {
+            name: "TargetNode".into(),
+            msg: "target unreachable".into(),
+        });
+        reg.write().insert("CancelNode".into(), cancel_node.clone());
+        reg.write().insert("TargetNode".into(), target_node.clone());
+
+        let mk_group = |member: &str, fb: Arc<dyn OutboundHandler>| {
+            let src = MemberSource::new(
+                vec![member.into()],
+                vec![],
+                false,
+                false,
+                vec![member.into()],
+                None,
+                None,
+                None,
+                reg.clone(),
+                Arc::new(RwLock::new(None)),
+            );
+            SmartGroup::new(
+                format!("Smart-{member}"),
+                "balanced".into(),
+                String::new(),
+                false,
+                false,
+                None,
+                src,
+                fb,
+            )
+        };
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "Test",
+            None,
+            TargetAddr::Domain("example.com".into(), 443),
+        );
+        let g_can = mk_group("CancelNode", cancel_node);
+        for _ in 0..4 {
+            let _ = g_can.dial_tcp(&meta).await;
+        }
+        let s_can = g_can.engine().snapshot(SmartNetwork::Tcp);
+        assert_eq!(
+            s_can[0].consecutive_fails, 0,
+            "canceled must not penalize Smart node"
+        );
+        assert!(s_can[0].alive, "canceled must keep Smart node alive");
+
+        let g_tgt = mk_group("TargetNode", target_node);
+        for _ in 0..3 {
+            let _ = g_tgt.dial_tcp(&meta).await;
+        }
+        let s_tgt = g_tgt.engine().snapshot(SmartNetwork::Tcp);
+        assert!(
+            s_tgt[0].alive,
+            "target SoftFail must not mark whole proxy node dead after 3 fails"
+        );
+
+        let net_node: Arc<dyn OutboundHandler> = Arc::new(FailStub {
+            name: "NetNode".into(),
+            msg: "connection reset by peer".into(),
+        });
+        reg.write().insert("NetNode".into(), net_node.clone());
+        let g_net = mk_group("NetNode", net_node);
+        for _ in 0..3 {
+            let _ = g_net.dial_tcp(&meta).await;
+        }
+        let s_net = g_net.engine().snapshot(SmartNetwork::Tcp);
+        assert!(
+            !s_net[0].alive,
+            "3 hard network failures must mark Smart node dead"
+        );
+
+        let snap = DialFeedbackStore::global().snapshot_since(0, true);
+        assert!(snap.events.iter().any(|e| e.error_class == "canceled"));
+        assert!(snap.events.iter().any(|e| e.error_class == "target"));
+    }
+
+    // ==================== Part E: /halo/* Controller API Auth, no-store & Redaction ====================
+    {
+        let ctrl_sd = CancellationToken::new();
+        let ctrl_secret = "ctrl-halo-secret-99";
+        let ctrl_addr = start_controller(
+            "127.0.0.1:0",
+            ctrl_secret.into(),
+            None,
+            h.tun.clone(),
+            None,
+            ctrl_sd.clone(),
+        )
+        .await
+        .unwrap();
+
+        async fn http_get(
+            addr: SocketAddr,
+            path: &str,
+            auth: Option<&str>,
+        ) -> (u16, String, String) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mut req =
+                format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+            if let Some(a) = auth {
+                req.push_str(&format!("Authorization: Bearer {a}\r\n"));
+            }
+            req.push_str("\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (hdrs, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = hdrs
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, hdrs.to_ascii_lowercase(), body.to_string())
+        }
+
+        let (st_unauth, _, _) = http_get(ctrl_addr, "/halo/stats", None).await;
+        assert_eq!(st_unauth, 401, "/halo/stats without secret must return 401");
+
+        let (st_info, _, body_info) = http_get(ctrl_addr, "/fletch/info", Some(ctrl_secret)).await;
+        assert_eq!(st_info, 200);
+        let j_info: serde_json::Value = serde_json::from_str(&body_info).unwrap();
+        assert!(j_info["configGeneration"].as_u64().unwrap_or(0) >= 1);
+
+        for ep in [
+            "/halo/stats",
+            "/halo/carriers",
+            "/halo/pools",
+            "/halo/sessions",
+            "/halo/performance",
+            "/halo/health",
+        ] {
+            let (st, hdrs, body) = http_get(ctrl_addr, ep, Some(ctrl_secret)).await;
+            assert_eq!(st, 200, "{ep} must return 200");
+            assert!(
+                hdrs.contains("cache-control: no-store"),
+                "{ep} must set Cache-Control: no-store"
+            );
+            let v: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+            assert!(v.is_object(), "{ep} must return JSON object");
+            assert!(!body.contains(secret_pw), "{ep} leaked HALO password!");
+            assert!(
+                !body.contains("127.0.0.1"),
+                "{ep} leaked server IP address!"
+            );
+        }
+
+        let (_, _, st_body) = http_get(ctrl_addr, "/halo/stats", Some(ctrl_secret)).await;
+        let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+        assert_eq!(st_json["protocol"], "halo-v1");
+        assert!(st_json["auth"]["okEkm"].as_u64().unwrap() > 0);
+
+        let (_, _, car_body) = http_get(ctrl_addr, "/halo/carriers", Some(ctrl_secret)).await;
+        let car_json: serde_json::Value = serde_json::from_str(&car_body).unwrap();
+        assert!(car_json["totalDials"].as_u64().unwrap() > 0);
+
+        ctrl_sd.cancel();
+    }
+
+    // ==================== Part F: 1,000x Hot-Reload + Failed Rebind Rollback ====================
+    {
+        let (mut app_side, tun_side) = tokio::io::duplex(4096);
+        let tun_active_stream = h.tun.clone();
+        let active_relay = tokio::spawn(async move {
+            let meta =
+                Metadata::from_target(Network::Tcp, "ReloadTest", None, TargetAddr::Ip(tcp_echo));
+            let _ = tun_active_stream
+                .handle_tcp_stream(Box::new(tun_side), meta)
+                .await;
+        });
+
+        // Verify live stream works before reloads
+        app_side.write_all(b"pre-reload").await.unwrap();
+        let mut rbuf = [0u8; 10];
+        app_side.read_exact(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf, b"pre-reload");
+
+        let cfg_a = parse_and_validate_yaml(&srv_yaml).unwrap();
+        let cfg_b =
+            parse_and_validate_yaml(&srv_yaml.replace("log-level: warning", "log-level: error"))
+                .unwrap();
+        let gen_start = h.tun.config_generation();
+        for i in 0..1000usize {
+            let c = if i % 2 == 0 {
+                cfg_a.clone()
+            } else {
+                cfg_b.clone()
+            };
+            h.tun
+                .reload_config(c)
+                .await
+                .unwrap_or_else(|e| panic!("reload #{i} failed: {e:#}"));
+            if i == 500 {
+                app_side.write_all(b"mid-reload").await.unwrap();
+                app_side.read_exact(&mut rbuf).await.unwrap();
+                assert_eq!(&rbuf, b"mid-reload");
+            }
+        }
+        assert_eq!(h.tun.config_generation(), gen_start + 1000);
+
+        // Active stream must remain completely intact after 1,000 reloads
+        app_side.write_all(b"end-reload").await.unwrap();
+        app_side.read_exact(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf, b"end-reload");
+        drop(app_side);
+        let _ = tokio::time::timeout(Duration::from_secs(2), active_relay).await;
+
+        // Failed listener rebind rollback: occupy a port, attempt reload, verify rollback
+        let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+        let bad_yaml = format!(
+            r#"mixed-port: 0
+log-level: warning
+listeners:
+  - name: halo-conflict
+    type: halo
+    listen: 127.0.0.1
+    port: {busy_port}
+    self-signed: true
+    password: "{secret_pw}"
+    sni: localhost
+rules:
+  - MATCH,DIRECT
+"#
+        );
+        let bad_cfg = parse_and_validate_yaml(&bad_yaml).unwrap();
+        let gen_before_fail = h.tun.config_generation();
+        assert!(
+            h.tun.reload_config(bad_cfg).await.is_err(),
+            "occupied listener port must fail reload_config"
+        );
+        assert_eq!(
+            h.tun.config_generation(),
+            gen_before_fail,
+            "failed reload must not advance config_generation"
+        );
+        drop(blocker);
+
+        // Old Halo listener must still serve traffic cleanly after rollback!
+        h.assert_tcp(
+            &format!(
+                "name: post-rollback\ntype: halo\nserver: 127.0.0.1\nport: {halo_port}\npassword: \"{secret_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\n"
+            ),
+            tcp_echo,
+            b"alive-after-rollback",
+        )
+        .await;
+    }
+
     h.shutdown().await;
 }

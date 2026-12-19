@@ -1,27 +1,32 @@
 use super::{
     arr, be16, clean_path, copy_buf, eof_err, format_uri_host,
-    h2::{
-        decode_h3_headers, encode_h3_data_frame, encode_h3_headers_frame,
-        encode_h3_response_headers, read_quic_varint_slice,
-    },
-    inv_err, io_err, poll_drain_tx, put_or_spill, rand_bytes, unix_secs,
+    h2::{decode_h3_headers, encode_h3_headers_frame, read_quic_varint_slice},
+    http_status, inv_err, io_err, poll_drain_tx, put_or_spill, rand_bytes, unix_secs,
     vision::{detect_tls13_server_hello, is_tls_client_hello, xorshift64, RustlsRecordStream},
     ReadFlushTimer,
 };
-use crate::common::{stream::BoxedStream, TargetAddr};
+use crate::{
+    common::{stream::BoxedStream, TargetAddr},
+    proxy::outbound::quic_chunks,
+};
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose as b64, Engine};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
+use serde_json::{json, Value as JsonValue};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     io::{ErrorKind as K, Result as IoRes},
     pin::Pin as Pn,
+    sync::{
+        atomic::{AtomicU64, AtomicU8, Ordering::*},
+        Arc, OnceLock, Weak,
+    },
     task::{
         ready, Context as Ctx,
         Poll::{self, Ready},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::io::poll_read_buf;
@@ -41,7 +46,8 @@ pub const MAX_STREAM_UDP_PAYLOAD: usize = MAX_FRAME_PAYLOAD - 280;
 pub const FLAG_PADDED: u8 = 0x01;
 pub const FLAG_FIN: u8 = 0x02;
 pub const FLAG_SPLICE_CAP: u8 = 0x04;
-pub const FLAG_UDP_ADDR: u8 = 0x08;
+pub const FLAG_UDP_COMPACT: u8 = 0x08;
+pub const FLAG_PASSTHROUGH_CAP: u8 = 0x10;
 
 pub const FRAME_OPEN_TCP: u8 = 0x01;
 pub const FRAME_DATA: u8 = 0x02;
@@ -50,6 +56,447 @@ pub const FRAME_WINDOW_UPDATE: u8 = 0x04;
 pub const FRAME_SWITCH_DIRECT: u8 = 0x05;
 pub const FRAME_OPEN_UDP: u8 = 0x06;
 pub const FRAME_UDP_DGRAM: u8 = 0x07;
+pub const FRAME_SWITCH_PASSTHROUGH: u8 = 0x08;
+
+pub const FAST_STREAM_MAGIC: u8 = 0xfe;
+pub const HALO_CAP_HDR: &str = "x-halo-cap";
+pub const HALO_CAP_FAST1: &str = "fast1";
+pub const PEER_CAP_UNKNOWN: u8 = 0;
+pub const PEER_CAP_LEGACY: u8 = 1;
+pub const PEER_CAP_FAST1: u8 = 2;
+
+pub const CARRIER_QUIC: usize = 0;
+pub const CARRIER_H2: usize = 1;
+pub const CARRIER_TCP: usize = 2;
+pub const CARRIER_NAMES: [&str; 3] = ["quic", "h2", "tcp_splice"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaloFailKind {
+    Timeout,
+    UdpUnreachable,
+    Auth,
+    Target,
+    SlowRace,
+    MidStream,
+}
+
+const HIST_BOUNDS_US: [u64; 16] = [
+    500,
+    1_000,
+    2_000,
+    4_000,
+    8_000,
+    16_000,
+    32_000,
+    64_000,
+    128_000,
+    256_000,
+    512_000,
+    1_024_000,
+    2_048_000,
+    4_096_000,
+    8_192_000,
+    u64::MAX,
+];
+
+#[derive(Default)]
+pub struct LatencyHist {
+    buckets: [AtomicU64; 16],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl LatencyHist {
+    #[inline]
+    pub fn record_us(&self, us: u64) {
+        let idx = HIST_BOUNDS_US.iter().position(|&b| us <= b).unwrap_or(15);
+        self.buckets[idx].fetch_add(1, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.sum_us.fetch_add(us, Relaxed);
+        let mut cur = self.max_us.load(Relaxed);
+        while us > cur {
+            match self.max_us.compare_exchange_weak(cur, us, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    pub fn snapshot_json(&self) -> JsonValue {
+        let mut counts = [0u64; 16];
+        let mut total = 0u64;
+        for (i, b) in self.buckets.iter().enumerate() {
+            let c = b.load(Relaxed);
+            counts[i] = c;
+            total += c;
+        }
+        let max_us = self.max_us.load(Relaxed);
+        let sum_us = self.sum_us.load(Relaxed);
+        let q_ms = |q: f64| -> f64 {
+            if total == 0 {
+                return 0.0;
+            }
+            let target = ((total as f64) * q).ceil().max(1.0) as u64;
+            let mut acc = 0u64;
+            for (i, &c) in counts.iter().enumerate() {
+                acc += c;
+                if acc >= target {
+                    let ub = HIST_BOUNDS_US[i].min(max_us.max(1));
+                    return (ub as f64) / 1000.0;
+                }
+            }
+            (max_us as f64) / 1000.0
+        };
+        let avg_ms = if total == 0 {
+            0.0
+        } else {
+            (sum_us as f64 / total as f64) / 1000.0
+        };
+        json!({
+            "samples": total,
+            "avgMs": (avg_ms * 100.0).round() / 100.0,
+            "p50Ms": (q_ms(0.50) * 100.0).round() / 100.0,
+            "p95Ms": (q_ms(0.95) * 100.0).round() / 100.0,
+            "p99Ms": (q_ms(0.99) * 100.0).round() / 100.0,
+            "p999Ms": (q_ms(0.999) * 100.0).round() / 100.0,
+            "maxMs": ((max_us as f64 / 1000.0) * 100.0).round() / 100.0,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct CarrierMetrics {
+    pub dials: AtomicU64,
+    pub successes: AtomicU64,
+    pub pool_hits: AtomicU64,
+    pub active_conns: AtomicU64,
+    pub active_streams: AtomicU64,
+    pub bytes_tx: AtomicU64,
+    pub bytes_rx: AtomicU64,
+    pub fail_timeout: AtomicU64,
+    pub fail_udp_unreachable: AtomicU64,
+    pub fail_auth: AtomicU64,
+    pub fail_target: AtomicU64,
+    pub fail_slow_race: AtomicU64,
+    pub fail_mid_stream: AtomicU64,
+    pub latency: LatencyHist,
+}
+
+impl CarrierMetrics {
+    pub fn record_fail(&self, kind: HaloFailKind) {
+        match kind {
+            HaloFailKind::Timeout => &self.fail_timeout,
+            HaloFailKind::UdpUnreachable => &self.fail_udp_unreachable,
+            HaloFailKind::Auth => &self.fail_auth,
+            HaloFailKind::Target => &self.fail_target,
+            HaloFailKind::SlowRace => &self.fail_slow_race,
+            HaloFailKind::MidStream => &self.fail_mid_stream,
+        }
+        .fetch_add(1, Relaxed);
+    }
+
+    fn snapshot_json(&self, name: &str, active_streams_override: Option<u64>) -> JsonValue {
+        let dials = self.dials.load(Relaxed);
+        let hits = self.pool_hits.load(Relaxed);
+        let hit_rate = if dials == 0 {
+            0.0
+        } else {
+            ((hits as f64 / dials as f64) * 1000.0).round() / 1000.0
+        };
+        let active_streams = active_streams_override
+            .unwrap_or(0)
+            .saturating_add(self.active_streams.load(Relaxed));
+        json!({
+            "carrier": name,
+            "dials": dials,
+            "successes": self.successes.load(Relaxed),
+            "poolHits": hits,
+            "poolHitRate": hit_rate,
+            "activeConns": self.active_conns.load(Relaxed),
+            "activeStreams": active_streams,
+            "bytesTx": self.bytes_tx.load(Relaxed),
+            "bytesRx": self.bytes_rx.load(Relaxed),
+            "failures": {
+                "timeout": self.fail_timeout.load(Relaxed),
+                "udpUnreachable": self.fail_udp_unreachable.load(Relaxed),
+                "auth": self.fail_auth.load(Relaxed),
+                "target": self.fail_target.load(Relaxed),
+                "slowRace": self.fail_slow_race.load(Relaxed),
+                "midStream": self.fail_mid_stream.load(Relaxed),
+            },
+            "latency": self.latency.snapshot_json(),
+        })
+    }
+}
+
+pub trait HaloPoolInspect: Send + Sync {
+    fn pool_snapshot(&self) -> JsonValue;
+    fn active_streams(&self) -> (usize, usize) {
+        (0, 0)
+    }
+}
+
+pub struct HaloTelemetry {
+    pub carriers: [CarrierMetrics; 3],
+    pub framed_streams: AtomicU64,
+    pub passthrough_switches: AtomicU64,
+    pub raw_splice_switches: AtomicU64,
+    pub fast_streams: AtomicU64,
+    pub window_update_frames: AtomicU64,
+    pub illegal_frame_rejects: AtomicU64,
+    pub bytes_framed: AtomicU64,
+    pub bytes_passthrough: AtomicU64,
+    pub bytes_raw_splice: AtomicU64,
+    pub bytes_fast_stream: AtomicU64,
+    pub wire_overhead_bytes: AtomicU64,
+    pub udp_sessions_opened: AtomicU64,
+    pub udp_sessions_active: AtomicU64,
+    pub udp_dgrams_tx: AtomicU64,
+    pub udp_dgrams_rx: AtomicU64,
+    pub udp_frags_reassembled: AtomicU64,
+    pub udp_queue_drops: AtomicU64,
+    pub udp_oversize_drops: AtomicU64,
+    pub udp_queued_bytes: AtomicU64,
+    pub hs_overload_rejects: AtomicU64,
+    pub decoy_responses: AtomicU64,
+    pub auth_ok_ekm: AtomicU64,
+    pub auth_ok_cdn: AtomicU64,
+    pub auth_fail_malformed: AtomicU64,
+    pub auth_fail_mac: AtomicU64,
+    pub auth_fail_skew: AtomicU64,
+    pub auth_fail_replay: AtomicU64,
+    pub auth_fail_cap: AtomicU64,
+    pub auth_active_tasks: AtomicU64,
+    pub auth_hist: LatencyHist,
+    auths: Mutex<Vec<Weak<HaloServerAuth>>>,
+    pools: Mutex<Vec<Weak<dyn HaloPoolInspect>>>,
+}
+
+impl Default for HaloTelemetry {
+    fn default() -> Self {
+        Self {
+            carriers: std::array::from_fn(|_| CarrierMetrics::default()),
+            framed_streams: AtomicU64::new(0),
+            passthrough_switches: AtomicU64::new(0),
+            raw_splice_switches: AtomicU64::new(0),
+            fast_streams: AtomicU64::new(0),
+            window_update_frames: AtomicU64::new(0),
+            illegal_frame_rejects: AtomicU64::new(0),
+            bytes_framed: AtomicU64::new(0),
+            bytes_passthrough: AtomicU64::new(0),
+            bytes_raw_splice: AtomicU64::new(0),
+            bytes_fast_stream: AtomicU64::new(0),
+            wire_overhead_bytes: AtomicU64::new(0),
+            udp_sessions_opened: AtomicU64::new(0),
+            udp_sessions_active: AtomicU64::new(0),
+            udp_dgrams_tx: AtomicU64::new(0),
+            udp_dgrams_rx: AtomicU64::new(0),
+            udp_frags_reassembled: AtomicU64::new(0),
+            udp_queue_drops: AtomicU64::new(0),
+            udp_oversize_drops: AtomicU64::new(0),
+            udp_queued_bytes: AtomicU64::new(0),
+            hs_overload_rejects: AtomicU64::new(0),
+            decoy_responses: AtomicU64::new(0),
+            auth_ok_ekm: AtomicU64::new(0),
+            auth_ok_cdn: AtomicU64::new(0),
+            auth_fail_malformed: AtomicU64::new(0),
+            auth_fail_mac: AtomicU64::new(0),
+            auth_fail_skew: AtomicU64::new(0),
+            auth_fail_replay: AtomicU64::new(0),
+            auth_fail_cap: AtomicU64::new(0),
+            auth_active_tasks: AtomicU64::new(0),
+            auth_hist: LatencyHist::default(),
+            auths: Mutex::new(Vec::new()),
+            pools: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HaloTelemetry {
+    pub fn global() -> &'static Self {
+        static INST: OnceLock<HaloTelemetry> = OnceLock::new();
+        INST.get_or_init(Self::default)
+    }
+
+    pub fn register_auth(&self, auth: Weak<HaloServerAuth>) {
+        let mut g = self.auths.lock();
+        g.retain(|w| w.strong_count() > 0);
+        if g.len() < 64 {
+            g.push(auth);
+        }
+    }
+
+    pub fn register_pool(&self, pool: Weak<dyn HaloPoolInspect>) {
+        let mut g = self.pools.lock();
+        g.retain(|w| w.strong_count() > 0);
+        if g.len() < 64 {
+            g.push(pool);
+        }
+    }
+
+    fn replay_summary(&self) -> (usize, usize, usize) {
+        let mut g = self.auths.lock();
+        g.retain(|w| w.strong_count() > 0);
+        let (mut total, mut max_shard, mut listeners) = (0usize, 0usize, 0usize);
+        for w in g.iter() {
+            if let Some(a) = w.upgrade() {
+                listeners += 1;
+                let (t, m) = a.replay_occupancy();
+                total += t;
+                max_shard = max_shard.max(m);
+            }
+        }
+        (listeners, total, max_shard)
+    }
+
+    pub fn stats_json(&self) -> JsonValue {
+        let b_fr = self.bytes_framed.load(Relaxed);
+        let b_pt = self.bytes_passthrough.load(Relaxed);
+        let b_rs = self.bytes_raw_splice.load(Relaxed);
+        let b_fs = self.bytes_fast_stream.load(Relaxed);
+        let payload = b_fr + b_pt + b_rs + b_fs;
+        let overhead = self.wire_overhead_bytes.load(Relaxed);
+        let wire_ratio = if payload == 0 {
+            1.0
+        } else {
+            (((payload + overhead) as f64 / payload as f64) * 10_000.0).round() / 10_000.0
+        };
+        json!({
+            "protocol": "halo-v1",
+            "streams": {
+                "framed": self.framed_streams.load(Relaxed),
+                "passthroughSwitches": self.passthrough_switches.load(Relaxed),
+                "rawSpliceSwitches": self.raw_splice_switches.load(Relaxed),
+                "fastStreams": self.fast_streams.load(Relaxed),
+                "windowUpdateFrames": self.window_update_frames.load(Relaxed),
+                "illegalFrameRejects": self.illegal_frame_rejects.load(Relaxed),
+            },
+            "bytes": {
+                "framed": b_fr,
+                "passthrough": b_pt,
+                "rawSplice": b_rs,
+                "fastStream": b_fs,
+                "wireOverhead": overhead,
+                "wireToPayloadRatio": wire_ratio,
+            },
+            "auth": {
+                "okEkm": self.auth_ok_ekm.load(Relaxed),
+                "okCdn": self.auth_ok_cdn.load(Relaxed),
+                "failMalformed": self.auth_fail_malformed.load(Relaxed),
+                "failMac": self.auth_fail_mac.load(Relaxed),
+                "failSkew": self.auth_fail_skew.load(Relaxed),
+                "failReplay": self.auth_fail_replay.load(Relaxed),
+                "failCapacity": self.auth_fail_cap.load(Relaxed),
+                "activeTasks": self.auth_active_tasks.load(Relaxed),
+                "decoyResponses": self.decoy_responses.load(Relaxed),
+                "hsOverloadRejects": self.hs_overload_rejects.load(Relaxed),
+            },
+        })
+    }
+
+    fn pool_active_streams(&self) -> (u64, u64) {
+        let mut g = self.pools.lock();
+        g.retain(|w| w.strong_count() > 0);
+        let (mut q, mut h) = (0u64, 0u64);
+        for w in g.iter() {
+            if let Some(p) = w.upgrade() {
+                let (qa, ha) = p.active_streams();
+                q = q.saturating_add(qa as u64);
+                h = h.saturating_add(ha as u64);
+            }
+        }
+        (q, h)
+    }
+
+    pub fn carriers_json(&self) -> JsonValue {
+        let (qa, ha) = self.pool_active_streams();
+        let ov = [Some(qa), Some(ha), None];
+        let list: Vec<JsonValue> = CARRIER_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| self.carriers[i].snapshot_json(n, ov[i]))
+            .collect();
+        let total_dials: u64 = self.carriers.iter().map(|c| c.dials.load(Relaxed)).sum();
+        json!({
+            "totalDials": total_dials,
+            "carriers": list,
+        })
+    }
+
+    pub fn pools_json(&self) -> JsonValue {
+        let snaps: Vec<JsonValue> = {
+            let mut g = self.pools.lock();
+            g.retain(|w| w.strong_count() > 0);
+            g.iter()
+                .filter_map(|w| w.upgrade().map(|p| p.pool_snapshot()))
+                .collect()
+        };
+        json!({
+            "count": snaps.len(),
+            "pools": snaps,
+        })
+    }
+
+    pub fn sessions_json(&self) -> JsonValue {
+        let (listeners, replay_entries, max_shard) = self.replay_summary();
+        json!({
+            "udp": {
+                "opened": self.udp_sessions_opened.load(Relaxed),
+                "active": self.udp_sessions_active.load(Relaxed),
+                "dgramsTx": self.udp_dgrams_tx.load(Relaxed),
+                "dgramsRx": self.udp_dgrams_rx.load(Relaxed),
+                "fragsReassembled": self.udp_frags_reassembled.load(Relaxed),
+                "queueDrops": self.udp_queue_drops.load(Relaxed),
+                "oversizeDrops": self.udp_oversize_drops.load(Relaxed),
+                "queuedBytes": self.udp_queued_bytes.load(Relaxed),
+            },
+            "replay": {
+                "listeners": listeners,
+                "shards": REPLAY_SHARDS,
+                "shardCap": REPLAY_SHARD_CAP,
+                "totalEntries": replay_entries,
+                "maxShardEntries": max_shard,
+            },
+        })
+    }
+
+    pub fn performance_json(&self) -> JsonValue {
+        json!({
+            "quicDial": self.carriers[CARRIER_QUIC].latency.snapshot_json(),
+            "h2Dial": self.carriers[CARRIER_H2].latency.snapshot_json(),
+            "tcpSpliceDial": self.carriers[CARRIER_TCP].latency.snapshot_json(),
+            "serverAuth": self.auth_hist.snapshot_json(),
+        })
+    }
+
+    pub fn health_json(&self, config_gen: u64, egress_gen: u64, tun_active: bool) -> JsonValue {
+        let (_, _, max_shard) = self.replay_summary();
+        let replay_cap_rejects = self.auth_fail_cap.load(Relaxed);
+        let hs_rejects = self.hs_overload_rejects.load(Relaxed);
+        let status =
+            if max_shard >= (REPLAY_SHARD_CAP * 9) / 10 || replay_cap_rejects > 0 || hs_rejects > 0
+            {
+                "degraded"
+            } else {
+                "ok"
+            };
+        let (qa, ha) = self.pool_active_streams();
+        json!({
+            "status": status,
+            "configGeneration": config_gen,
+            "egressGeneration": egress_gen,
+            "tunActive": tun_active,
+            "activeQuicStreams": qa.saturating_add(self.carriers[CARRIER_QUIC].active_streams.load(Relaxed)),
+            "activeH2Streams": ha.saturating_add(self.carriers[CARRIER_H2].active_streams.load(Relaxed)),
+            "activeUdpSessions": self.udp_sessions_active.load(Relaxed),
+            "udpQueueDrops": self.udp_queue_drops.load(Relaxed),
+            "replayMaxShardEntries": max_shard,
+            "replayShardCap": REPLAY_SHARD_CAP,
+            "hsOverloadRejects": hs_rejects,
+        })
+    }
+}
 
 pub const HINT_ENCRYPTED: u8 = 0x01;
 pub const HINT_LOW_LATENCY: u8 = 0x02;
@@ -119,8 +566,8 @@ impl HaloProfile {
             default_path,
             buckets: [b0, b1, b2, b3],
             morph_budget: (12 + ((seed[16] as usize) % 9)) * 1024,
-            rot_max_age: Duration::from_secs(240 + (seed[17] as u64) * 3),
-            rot_max_bytes: (64 + (seed[18] as u64)) * 1024 * 1024,
+            rot_max_age: Duration::from_secs(600 + (seed[17] as u64) * 4),
+            rot_max_bytes: (512 + (seed[18] as u64) * 2) * 1024 * 1024,
         }
     }
 
@@ -131,12 +578,12 @@ impl HaloProfile {
         if max_pad == 0 {
             return 0;
         }
-        for &b in &self.buckets {
+        for &b in &self.buckets[..3] {
             if (b as usize) >= base {
                 return ((b as usize) - base).min(max_pad);
             }
         }
-        (16 + (xorshift64(prng) as usize % 49)).min(max_pad)
+        ((xorshift64(prng) as usize) & 31).min(max_pad)
     }
 }
 
@@ -156,15 +603,19 @@ fn compute_auth_mac(
     h.finalize()
 }
 
-pub fn encode_auth_token(master_key: &[u8; 32], conn_ekm: &[u8; 32], cdn_mode: bool) -> String {
+pub fn encode_auth_token_at(
+    master_key: &[u8; 32],
+    conn_ekm: &[u8; 32],
+    cdn_mode: bool,
+    ts_secs: u64,
+    nonce: [u8; 8],
+) -> String {
     let (mode, bind_ekm) = if cdn_mode {
         (AUTH_MODE_CDN, &[0u8; 32])
     } else {
         (AUTH_MODE_EKM, conn_ekm)
     };
-    let ts_be = unix_secs().to_be_bytes();
-    let mut nonce = [0u8; 8];
-    rand_bytes(&mut nonce);
+    let ts_be = ts_secs.to_be_bytes();
     let mac = compute_auth_mac(master_key, mode, bind_ekm, &ts_be, &nonce);
     let mut raw = [0u8; 49];
     raw[0] = mode;
@@ -172,6 +623,12 @@ pub fn encode_auth_token(master_key: &[u8; 32], conn_ekm: &[u8; 32], cdn_mode: b
     raw[9..17].copy_from_slice(&nonce);
     raw[17..49].copy_from_slice(mac.as_bytes());
     b64::URL_SAFE_NO_PAD.encode(raw)
+}
+
+pub fn encode_auth_token(master_key: &[u8; 32], conn_ekm: &[u8; 32], cdn_mode: bool) -> String {
+    let mut nonce = [0u8; 8];
+    rand_bytes(&mut nonce);
+    encode_auth_token_at(master_key, conn_ekm, cdn_mode, unix_secs(), nonce)
 }
 
 pub fn extract_bearer_or_cookie_token<'a>(
@@ -194,39 +651,75 @@ pub fn extract_bearer_or_cookie_token<'a>(
     })
 }
 
-const REPLAY_CAP: usize = 4096;
-
-struct ReplayRing {
-    order: VecDeque<(u64, [u8; 8])>,
-    seen: HashSet<(u64, [u8; 8])>,
+pub fn extract_h2_token(headers: &http::HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = extract_bearer_or_cookie_token(Some(auth), None) {
+            return Some(tok);
+        }
+    }
+    for val in headers.get_all("cookie") {
+        if let Ok(s) = val.to_str() {
+            if let Some(tok) = extract_bearer_or_cookie_token(None, Some(s)) {
+                return Some(tok);
+            }
+        }
+    }
+    None
 }
 
-impl ReplayRing {
-    fn new() -> Self {
+pub const REPLAY_SHARDS: usize = 16;
+pub const REPLAY_BUCKET_SECS: u64 = MAX_AUTH_SKEW_SECS * 2 + 16;
+pub const REPLAY_SHARD_CAP: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayCheck {
+    Fresh,
+    Duplicate,
+    CapacityFull,
+}
+
+struct ReplayShard {
+    epoch: u64,
+    curr: HashSet<u128>,
+    prev: HashSet<u128>,
+}
+
+impl ReplayShard {
+    fn new(epoch: u64) -> Self {
         Self {
-            order: VecDeque::with_capacity(REPLAY_CAP),
-            seen: HashSet::with_capacity(REPLAY_CAP),
+            epoch,
+            curr: HashSet::with_capacity(256),
+            prev: HashSet::new(),
         }
     }
 
-    fn check_and_insert(&mut self, key: (u64, [u8; 8])) -> bool {
-        if !self.seen.insert(key) {
-            return false;
-        }
-        if self.order.len() >= REPLAY_CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
+    fn check_and_insert(&mut self, now_secs: u64, tag: u128) -> ReplayCheck {
+        let now_epoch = now_secs / REPLAY_BUCKET_SECS;
+        if now_epoch > self.epoch {
+            if now_epoch == self.epoch + 1 {
+                self.prev.clear();
+                std::mem::swap(&mut self.prev, &mut self.curr);
+            } else {
+                self.prev.clear();
+                self.curr.clear();
             }
+            self.epoch = now_epoch;
         }
-        self.order.push_back(key);
-        true
+        if self.curr.contains(&tag) || self.prev.contains(&tag) {
+            return ReplayCheck::Duplicate;
+        }
+        if self.curr.len() >= REPLAY_SHARD_CAP {
+            return ReplayCheck::CapacityFull;
+        }
+        self.curr.insert(tag);
+        ReplayCheck::Fresh
     }
 }
 
 pub struct HaloServerAuth {
     users: Vec<(String, [u8; 32], HaloProfile)>,
     allow_cdn: bool,
-    replay: Mutex<ReplayRing>,
+    replay: [Mutex<ReplayShard>; REPLAY_SHARDS],
 }
 
 impl HaloServerAuth {
@@ -242,38 +735,127 @@ impl HaloServerAuth {
                 (name, k, p)
             })
             .collect();
+        let init_epoch = unix_secs() / REPLAY_BUCKET_SECS;
+        let replay = std::array::from_fn(|_| Mutex::new(ReplayShard::new(init_epoch)));
         Ok(Self {
             users,
             allow_cdn,
-            replay: Mutex::new(ReplayRing::new()),
+            replay,
         })
     }
 
-    pub fn verify(&self, token: &str, conn_ekm: &[u8; 32]) -> Option<(String, HaloProfile)> {
-        let raw = b64::URL_SAFE_NO_PAD.decode(token.trim()).ok()?;
-        if raw.len() != 49 {
+    pub fn replay_occupancy(&self) -> (usize, usize) {
+        let (mut total, mut max_shard) = (0usize, 0usize);
+        for shard in &self.replay {
+            let g = shard.lock();
+            let n = g.curr.len() + g.prev.len();
+            total += n;
+            max_shard = max_shard.max(g.curr.len());
+        }
+        (total, max_shard)
+    }
+
+    pub fn verify_with_mode(
+        &self,
+        token: &str,
+        conn_ekm: &[u8; 32],
+    ) -> Option<(String, HaloProfile, u8)> {
+        self.verify_at(token, conn_ekm, unix_secs())
+    }
+
+    pub fn verify_at(
+        &self,
+        token: &str,
+        conn_ekm: &[u8; 32],
+        now: u64,
+    ) -> Option<(String, HaloProfile, u8)> {
+        let t0 = Instant::now();
+        let tel = HaloTelemetry::global();
+        tel.auth_active_tasks.fetch_add(1, Relaxed);
+        let res = self.verify_at_inner(token, conn_ekm, now, tel);
+        tel.auth_active_tasks.fetch_sub(1, Relaxed);
+        tel.auth_hist.record_us(t0.elapsed().as_micros() as u64);
+        res
+    }
+
+    fn verify_at_inner(
+        &self,
+        token: &str,
+        conn_ekm: &[u8; 32],
+        now: u64,
+        tel: &HaloTelemetry,
+    ) -> Option<(String, HaloProfile, u8)> {
+        let trimmed = token.trim().trim_end_matches('=');
+        if trimmed.len() != 66 {
+            tel.auth_fail_malformed.fetch_add(1, Relaxed);
+            return None;
+        }
+        let mut raw = [0u8; 52];
+        let Ok(n) = b64::URL_SAFE_NO_PAD.decode_slice(trimmed, &mut raw) else {
+            tel.auth_fail_malformed.fetch_add(1, Relaxed);
+            return None;
+        };
+        if n != 49 {
+            tel.auth_fail_malformed.fetch_add(1, Relaxed);
             return None;
         }
         let mode = raw[0];
         let bind_ekm: &[u8; 32] = match mode {
             AUTH_MODE_EKM => conn_ekm,
             AUTH_MODE_CDN if self.allow_cdn => &[0u8; 32],
-            _ => return None,
+            _ => {
+                tel.auth_fail_malformed.fetch_add(1, Relaxed);
+                return None;
+            }
         };
         let ts_be: [u8; 8] = arr(&raw[1..9]);
-        if unix_secs().abs_diff(u64::from_be_bytes(ts_be)) > MAX_AUTH_SKEW_SECS {
-            return None;
-        }
         let nonce: [u8; 8] = arr(&raw[9..17]);
         let got_mac = blake3::Hash::from_bytes(arr(&raw[17..49]));
-        let matched = self.users.iter().find_map(|(name, key, prof)| {
+        let mut matched_idx: Option<usize> = None;
+        for (idx, (_, key, _)) in self.users.iter().enumerate() {
             let exp = compute_auth_mac(key, mode, bind_ekm, &ts_be, &nonce);
-            (exp == got_mac).then(|| (name.clone(), prof.clone()))
-        })?;
-        let ekm_tag = u64::from_ne_bytes(arr(&bind_ekm[..8]));
-        let fresh = self.replay.lock().check_and_insert((ekm_tag, nonce));
-        fresh.then_some(matched)
+            if exp == got_mac {
+                matched_idx = Some(idx);
+            }
+        }
+        let Some(idx) = matched_idx else {
+            tel.auth_fail_mac.fetch_add(1, Relaxed);
+            return None;
+        };
+        if now.abs_diff(u64::from_be_bytes(ts_be)) > MAX_AUTH_SKEW_SECS {
+            tel.auth_fail_skew.fetch_add(1, Relaxed);
+            return None;
+        }
+        let tag = u128::from_ne_bytes(arr(&got_mac.as_bytes()[..16]));
+        match self.replay[(tag as usize) & (REPLAY_SHARDS - 1)]
+            .lock()
+            .check_and_insert(now, tag)
+        {
+            ReplayCheck::Fresh => {}
+            ReplayCheck::Duplicate => {
+                tel.auth_fail_replay.fetch_add(1, Relaxed);
+                return None;
+            }
+            ReplayCheck::CapacityFull => {
+                tel.auth_fail_cap.fetch_add(1, Relaxed);
+                return None;
+            }
+        }
+        if mode == AUTH_MODE_EKM {
+            tel.auth_ok_ekm.fetch_add(1, Relaxed);
+        } else {
+            tel.auth_ok_cdn.fetch_add(1, Relaxed);
+        }
+        let (name, _, prof) = &self.users[idx];
+        Some((name.clone(), prof.clone(), mode))
     }
+}
+
+#[inline]
+pub fn sanitize_hdr_val(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
 }
 
 pub fn decoy_status_and_body(method: &str, path: &str) -> (u16, &'static str, &'static [u8]) {
@@ -285,11 +867,11 @@ pub fn decoy_status_and_body(method: &str, path: &str) -> (u16, &'static str, &'
 }
 
 pub fn build_http1_upgrade_request(host: &str, path: &str, token: &str) -> BytesMut {
+    let p = sanitize_hdr_val(&clean_path(path));
+    let h = sanitize_hdr_val(&format_uri_host(host));
+    let t = sanitize_hdr_val(token);
     let s = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer {}\r\n\r\n",
-        clean_path(path),
-        format_uri_host(host),
-        token
+        "GET {p} HTTP/1.1\r\nHost: {h}\r\nUser-Agent: Mozilla/5.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer {t}\r\n\r\n"
     );
     BytesMut::from(s.as_bytes())
 }
@@ -306,18 +888,39 @@ pub fn parse_http1_request_meta(raw: &[u8]) -> (String, String, Option<String>, 
         .next()
         .unwrap_or("/")
         .to_string();
-    let (mut auth, mut cookie) = (None, None);
+    let (mut auth, mut cookie): (Option<String>, Option<String>) = (None, None);
     for line in lines.take_while(|l| !l.is_empty()) {
         if let Some((k, v)) = line.split_once(':') {
             let kt = k.trim();
             if kt.eq_ignore_ascii_case("authorization") {
                 auth = Some(v.trim().to_string());
             } else if kt.eq_ignore_ascii_case("cookie") {
-                cookie = Some(v.trim().to_string());
+                let piece = v.trim();
+                if !piece.is_empty() {
+                    if let Some(ref mut cur) = cookie {
+                        cur.push_str("; ");
+                        cur.push_str(piece);
+                    } else {
+                        cookie = Some(piece.to_string());
+                    }
+                }
             }
         }
     }
     (method, path, auth, cookie)
+}
+
+pub fn http1_has_fast1_cap(hdr: &[u8]) -> bool {
+    std::str::from_utf8(hdr)
+        .unwrap_or("")
+        .split("\r\n")
+        .skip(1)
+        .any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case(HALO_CAP_HDR)
+                    && v.trim().eq_ignore_ascii_case(HALO_CAP_FAST1)
+            })
+        })
 }
 
 pub fn build_http1_decoy_response(method: &str, path: &str, alt_svc_port: Option<u16>) -> Vec<u8> {
@@ -337,41 +940,21 @@ pub fn build_http1_decoy_response(method: &str, path: &str, alt_svc_port: Option
     out
 }
 
-pub fn encode_h3_request_headers(host: &str, path: &str, token: &str) -> BytesMut {
-    let bearer = format!("Bearer {token}");
-    let p = clean_path(path);
-    let h = format_uri_host(host);
-    encode_h3_headers_frame(
-        &[0, 0],
-        &[
-            (":method", "POST"),
-            (":scheme", "https"),
-            (":authority", &h),
-            (":path", &p),
-            ("content-type", "application/octet-stream"),
-            ("user-agent", "Mozilla/5.0"),
-            ("authorization", &bearer),
-        ],
-    )
-}
-
-pub fn build_h3_decoy_response(method: &str, path: &str) -> BytesMut {
-    let (code, _, body) = decoy_status_and_body(method, path);
-    let st = if code == 200 { "200" } else { "404" };
-    let cl = body.len().to_string();
-    let mut out = encode_h3_response_headers(
-        st,
-        &[
-            ("server", "nginx"),
-            ("content-type", "text/html; charset=utf-8"),
-            ("cache-control", "public, max-age=300"),
-            ("content-length", &cl),
-        ],
-    );
-    if method != "HEAD" {
-        out.extend_from_slice(&encode_h3_data_frame(body));
-    }
-    out
+pub fn encode_h3_halo_headers(host: &str, path: &str, token: &str, fast_cap: bool) -> BytesMut {
+    let bearer = format!("Bearer {}", sanitize_hdr_val(token));
+    let p = sanitize_hdr_val(&clean_path(path));
+    let h = sanitize_hdr_val(&format_uri_host(host));
+    let hdrs = [
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", &h),
+        (":path", &p),
+        ("content-type", "application/octet-stream"),
+        ("user-agent", "Mozilla/5.0"),
+        ("authorization", &bearer),
+        (HALO_CAP_HDR, HALO_CAP_FAST1),
+    ];
+    encode_h3_headers_frame(&[0, 0], if fast_cap { &hdrs[..] } else { &hdrs[..7] })
 }
 
 #[inline]
@@ -408,7 +991,6 @@ pub fn encode_padded_frame(
     stream_id: u32,
     payload: &[u8],
     pad_len: usize,
-    prng: &mut u64,
 ) {
     let total = 2 + payload.len() + pad_len;
     debug_assert!(total <= MAX_FRAME_PAYLOAD);
@@ -423,11 +1005,7 @@ pub fn encode_padded_frame(
     out.put_u16(pad_len as u16);
     out.put_slice(payload);
     if pad_len > 0 {
-        let start = out.len();
-        out.resize(start + pad_len, 0);
-        for chunk in out[start..].chunks_mut(8) {
-            chunk.copy_from_slice(&xorshift64(prng).to_le_bytes()[..chunk.len()]);
-        }
+        out.put_bytes(0, pad_len);
     }
 }
 
@@ -459,14 +1037,7 @@ pub fn encode_halo_quic_dgrams(
     }
     let ov = 7 + addr_buf.len();
     let max_p = max_dgram.max(256).saturating_sub(ov).max(64);
-    let chunks: Vec<&[u8]> = if data.is_empty() {
-        vec![&[]]
-    } else {
-        data.chunks(max_p).collect()
-    };
-    if chunks.len() > 255 {
-        bail!("HALO UDP > 255 fragments");
-    }
+    let chunks = quic_chunks(data, max_p, "HALO")?;
     let (fc, flags) = (
         chunks.len() as u8,
         if addr.is_some() {
@@ -492,9 +1063,9 @@ pub fn encode_halo_quic_dgrams(
     Ok(out)
 }
 
-pub fn decode_halo_quic_dgram(
-    raw: &[u8],
-) -> Option<(u16, u16, usize, u8, Option<TargetAddr>, &[u8])> {
+pub type DecodedQuicDgram<'a> = (u16, u16, usize, u8, Option<TargetAddr>, &'a [u8]);
+
+pub fn decode_halo_quic_dgram(raw: &[u8]) -> Option<DecodedQuicDgram<'_>> {
     if raw.len() < 7 {
         return None;
     }
@@ -528,15 +1099,22 @@ pub fn encode_halo_stream_udp(
         let mut body = BytesMut::with_capacity(32 + data.len());
         a.write_socks5(&mut body)?;
         body.put_slice(data);
-        encode_plain_frame(out, FLAG_UDP_ADDR, FRAME_UDP_DGRAM, assoc_id as u32, &body);
+        encode_plain_frame(out, 0, FRAME_UDP_DGRAM, assoc_id as u32, &body);
     } else {
-        encode_plain_frame(out, 0, FRAME_UDP_DGRAM, assoc_id as u32, data);
+        encode_plain_frame(
+            out,
+            FLAG_UDP_COMPACT,
+            FRAME_UDP_DGRAM,
+            assoc_id as u32,
+            data,
+        );
     }
     Ok(())
 }
 
 pub fn decode_halo_stream_udp(flags: u8, body: &[u8]) -> Option<(Option<TargetAddr>, &[u8])> {
-    if (flags & FLAG_UDP_ADDR) != 0 {
+    let body = unpad_payload(flags, body).ok()?;
+    if (flags & FLAG_UDP_COMPACT) == 0 {
         let (addr, alen) = TargetAddr::parse_socks5_slice(body).ok()?;
         Some((Some(addr), &body[alen..]))
     } else {
@@ -544,24 +1122,36 @@ pub fn decode_halo_stream_udp(flags: u8, body: &[u8]) -> Option<(Option<TargetAd
     }
 }
 
+#[inline]
+pub fn peek_frame_header(buf: &[u8]) -> IoRes<Option<(u8, u8, u32, usize)>> {
+    if buf.len() < FRAME_HDR_LEN {
+        return Ok(None);
+    }
+    let plen = be16(&buf[2..4]) as usize;
+    if plen > MAX_FRAME_PAYLOAD {
+        return Err(inv_err(format!("HALO frame > 16KiB ({plen})")));
+    }
+    let total = FRAME_HDR_LEN + plen;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((
+        buf[0],
+        buf[1],
+        u32::from_be_bytes(arr(&buf[4..8])),
+        total,
+    )))
+}
+
 pub async fn read_initial_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
 ) -> Result<(u8, u8, u32, Vec<u8>)> {
     loop {
-        if buf.len() >= FRAME_HDR_LEN {
-            let (flags, ftype) = (buf[0], buf[1]);
-            let plen = be16(&buf[2..4]) as usize;
-            let sid = u32::from_be_bytes(arr(&buf[4..8]));
-            if plen > MAX_FRAME_PAYLOAD {
-                bail!("HALO frame > 16KiB ({plen})");
-            }
-            if buf.len() >= FRAME_HDR_LEN + plen {
-                let unpadded =
-                    unpad_payload(flags, &buf[FRAME_HDR_LEN..FRAME_HDR_LEN + plen])?.to_vec();
-                buf.advance(FRAME_HDR_LEN + plen);
-                return Ok((flags, ftype, sid, unpadded));
-            }
+        if let Some((flags, ftype, sid, total)) = peek_frame_header(buf)? {
+            let unpadded = unpad_payload(flags, &buf[FRAME_HDR_LEN..total])?.to_vec();
+            buf.advance(total);
+            return Ok((flags, ftype, sid, unpadded));
         }
         buf.reserve(4096);
         if stream.read_buf(buf).await? == 0 {
@@ -570,6 +1160,7 @@ pub async fn read_initial_frame<S: AsyncRead + Unpin>(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum HaloOuter {
     Boxed(BoxedStream),
     Splice(RustlsRecordStream<BoxedStream>),
@@ -603,6 +1194,13 @@ impl HaloOuter {
             s.switch_tx_to_raw();
         }
     }
+
+    #[inline]
+    pub fn set_batch_records(&mut self, enable: bool) {
+        if let Self::Splice(s) = self {
+            s.set_batch_records(enable);
+        }
+    }
 }
 
 impl AsyncRead for HaloOuter {
@@ -632,73 +1230,233 @@ pub enum RespStripMode {
     H3Headers,
 }
 
+const HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
 #[derive(Default)]
-struct InnerTls13Detector {
+struct TlsRecordTracker {
+    th: [u8; 5],
+    thl: u8,
+    rem: usize,
+    is_app: bool,
+    desync: bool,
+}
+
+impl TlsRecordTracker {
+    #[inline]
+    fn is_at_boundary(&self) -> bool {
+        self.desync || (self.rem == 0 && self.thl == 0)
+    }
+
+    fn step_record(&mut self, buf: &[u8], pos: &mut usize) -> Option<bool> {
+        let n = buf.len();
+        if self.desync || *pos >= n {
+            return None;
+        }
+        if self.rem == 0 {
+            let hl = self.thl as usize;
+            let cp = (5 - hl).min(n - *pos);
+            self.th[hl..hl + cp].copy_from_slice(&buf[*pos..*pos + cp]);
+            self.thl += cp as u8;
+            *pos += cp;
+            if self.thl < 5 {
+                return None;
+            }
+            self.thl = 0;
+            let rl = be16(&self.th[3..]) as usize;
+            if !matches!(self.th[0], 0x14..=0x17) || self.th[1] != 0x03 || rl > 16_640 {
+                self.desync = true;
+                return None;
+            }
+            self.is_app = self.th[0] == 0x17 && self.th[2] == 0x03;
+            self.rem = rl;
+        }
+        let avail = n - *pos;
+        if avail < self.rem {
+            self.rem -= avail;
+            *pos = n;
+            return None;
+        }
+        *pos += self.rem;
+        self.rem = 0;
+        Some(std::mem::replace(&mut self.is_app, false))
+    }
+
+    fn feed_all(&mut self, buf: &[u8]) {
+        let mut pos = 0;
+        while self.step_record(buf, &mut pos).is_some() {}
+    }
+
+    fn scan_client_app_end(&mut self, buf: &[u8]) -> Option<usize> {
+        let (mut pos, n) = (0, buf.len());
+        while let Some(was_app) = self.step_record(buf, &mut pos) {
+            if was_app {
+                while pos + 5 <= n && buf[pos..pos + 3] == [0x17, 0x03, 0x03] {
+                    let rl = be16(&buf[pos + 3..]) as usize;
+                    if rl > 16_640 || pos + 5 + rl > n {
+                        break;
+                    }
+                    pos += 5 + rl;
+                }
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    fn advance_to_boundary(&mut self, buf: &[u8]) -> Option<usize> {
+        if self.is_at_boundary() {
+            return Some(0);
+        }
+        let mut pos = 0;
+        (self.step_record(buf, &mut pos).is_some() || self.desync).then_some(pos)
+    }
+}
+
+#[derive(Default)]
+struct InnerTlsScanner {
     saw_ch: bool,
     is_tls13: bool,
+    not_tls13: bool,
     ch_buf: [u8; 6],
     ch_len: usize,
     sh_buf: Vec<u8>,
     sh_chunks: u8,
+    tx_rec: TlsRecordTracker,
 }
 
-impl InnerTls13Detector {
+impl InnerTlsScanner {
     fn new() -> Self {
         Self {
-            sh_chunks: 8,
+            sh_chunks: 12,
             ..Default::default()
         }
     }
 
-    fn on_client_tx(&mut self, data: &[u8]) {
-        if self.saw_ch || data.is_empty() {
+    fn on_client_tx_chunk(&mut self, data: &[u8]) {
+        if self.not_tls13 || data.is_empty() {
             return;
         }
-        if self.ch_len < 6 {
-            let take = data.len().min(6 - self.ch_len);
-            self.ch_buf[self.ch_len..self.ch_len + take].copy_from_slice(&data[..take]);
-            self.ch_len += take;
+        if !self.saw_ch {
+            if self.ch_len == 0 && data[0] != 0x16 {
+                self.not_tls13 = true;
+                return;
+            }
+            if self.ch_len < 6 {
+                let take = data.len().min(6 - self.ch_len);
+                self.ch_buf[self.ch_len..self.ch_len + take].copy_from_slice(&data[..take]);
+                self.ch_len += take;
+            }
+            if self.ch_len >= 6 {
+                if is_tls_client_hello(&self.ch_buf[..self.ch_len]) {
+                    self.saw_ch = true;
+                } else {
+                    self.not_tls13 = true;
+                    return;
+                }
+            }
         }
-        if is_tls_client_hello(&self.ch_buf[..self.ch_len]) {
-            self.saw_ch = true;
+        self.tx_rec.feed_all(data);
+        if self.tx_rec.desync {
+            self.not_tls13 = true;
         }
     }
 
     fn on_client_rx(&mut self, data: &[u8]) {
-        if !self.saw_ch || self.is_tls13 || self.sh_chunks == 0 || data.is_empty() {
+        if !self.saw_ch || self.is_tls13 || self.not_tls13 || self.sh_chunks == 0 || data.is_empty()
+        {
             return;
         }
-        if self.sh_buf.is_empty() && data[0] != 0x16 {
+        if self.sh_buf.is_empty() && data[0] != 0x16 && data[0] != 0x14 {
+            self.not_tls13 = true;
             self.sh_chunks = 0;
             return;
         }
         self.sh_chunks = self.sh_chunks.saturating_sub(1);
-        if self.sh_buf.len() < 4096 {
-            let take = data.len().min(4096 - self.sh_buf.len());
+        if self.sh_buf.len() < 8192 {
+            let take = data.len().min(8192 - self.sh_buf.len());
             self.sh_buf.extend_from_slice(&data[..take]);
         }
-        match detect_tls13_server_hello(&self.sh_buf) {
-            Some(true) => {
-                self.is_tls13 = true;
-                self.sh_buf.clear();
+        loop {
+            if self.sh_buf.len() < 5 {
+                break;
             }
-            Some(false) => self.sh_buf.clear(),
-            None if self.sh_chunks == 0 => self.sh_buf.clear(),
-            None => {}
+            let rtype = self.sh_buf[0];
+            let rl = be16(&self.sh_buf[3..5]) as usize;
+            if rtype == 0x14 {
+                if self.sh_buf.len() < 5 + rl {
+                    break;
+                }
+                self.sh_buf.drain(..5 + rl);
+                continue;
+            }
+            if rtype != 0x16 || self.sh_buf[1] != 0x03 {
+                self.not_tls13 = true;
+                self.sh_buf.clear();
+                break;
+            }
+            if self.sh_buf.len() >= 43
+                && self.sh_buf[5] == 0x02
+                && self.sh_buf[11..43] == HRR_RANDOM
+            {
+                if self.sh_buf.len() < 5 + rl {
+                    break;
+                }
+                self.sh_buf.drain(..5 + rl);
+                continue;
+            }
+            match detect_tls13_server_hello(&self.sh_buf) {
+                Some(true) => {
+                    self.is_tls13 = true;
+                    self.sh_buf.clear();
+                    break;
+                }
+                Some(false) => {
+                    self.not_tls13 = true;
+                    self.sh_buf.clear();
+                    break;
+                }
+                None => {
+                    if self.sh_chunks == 0 {
+                        self.not_tls13 = true;
+                        self.sh_buf.clear();
+                    }
+                    break;
+                }
+            }
         }
     }
 
-    #[inline]
-    fn tx_has_tls13_appdata(&self, data: &[u8]) -> bool {
-        if !self.is_tls13 || data.len() < 5 {
-            return false;
+    fn scan_client_tx_splice(&mut self, buf: &[u8]) -> Option<usize> {
+        if !self.is_tls13 || self.not_tls13 {
+            return None;
         }
-        data[0..3] == [0x17, 0x03, 0x03]
-            || (data.len() >= 11
-                && data[0..6] == [0x14, 0x03, 0x03, 0x00, 0x01, 0x01]
-                && data[6..9] == [0x17, 0x03, 0x03])
+        let end = self.tx_rec.scan_client_app_end(buf);
+        if self.tx_rec.desync {
+            self.not_tls13 = true;
+        }
+        end
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Framed,
+    Passthrough,
+    RawSplice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingSwitch {
+    Passthrough,
+    RawSplice,
+}
+
+const MAX_MORPH_FRAMES: u8 = 4;
+const HALO_RX_RESERVE: usize = 64 * 1024;
+const HALO_TX_BATCH: usize = 128 * 1024;
 
 pub struct HaloStream {
     outer: HaloOuter,
@@ -715,12 +1473,17 @@ pub struct HaloStream {
     rx_buf: BytesMut,
     plain_out: BytesMut,
     tx_morph_rem: usize,
+    tx_morph_frames: u8,
     splice_capable: bool,
-    tls_det: InnerTls13Detector,
-    tx_switch_pending: bool,
+    passthrough_capable: bool,
+    peer_cap: Option<Arc<AtomicU8>>,
+    server_saw_client_byte: bool,
+    tls_scan: InnerTlsScanner,
+    srv_tx_rec: TlsRecordTracker,
+    tx_switch_pending: Option<PendingSwitch>,
     server_arm_tx_splice: bool,
-    tx_raw: bool,
-    rx_raw: bool,
+    tx_mode: StreamMode,
+    rx_mode: StreamMode,
     rx_eof: bool,
     tx_fin_sent: bool,
 }
@@ -738,10 +1501,19 @@ impl HaloStream {
         rx_buf: BytesMut,
         plain_out: BytesMut,
         splice_capable: bool,
+        passthrough_capable: bool,
     ) -> Self {
         let tx_morph_rem = profile.morph_budget;
+        let mut tls_scan = InnerTlsScanner::new();
+        let server_saw_client_byte = !is_client && !plain_out.is_empty();
+        if server_saw_client_byte && plain_out[0] != 0x16 {
+            tls_scan.not_tls13 = true;
+        }
+        HaloTelemetry::global().framed_streams.fetch_add(1, Relaxed);
         Self {
             splice_capable: splice_capable && outer.is_splice(),
+            passthrough_capable,
+            peer_cap: None,
             outer,
             is_client,
             stream_id,
@@ -756,11 +1528,14 @@ impl HaloStream {
             rx_buf,
             plain_out,
             tx_morph_rem,
-            tls_det: InnerTls13Detector::new(),
-            tx_switch_pending: false,
+            tx_morph_frames: MAX_MORPH_FRAMES,
+            server_saw_client_byte,
+            tls_scan,
+            srv_tx_rec: TlsRecordTracker::default(),
+            tx_switch_pending: None,
             server_arm_tx_splice: false,
-            tx_raw: false,
-            rx_raw: false,
+            tx_mode: StreamMode::Framed,
+            rx_mode: StreamMode::Framed,
             rx_eof: false,
             tx_fin_sent: false,
         }
@@ -777,11 +1552,10 @@ impl HaloStream {
         target: TargetAddr,
         splice_capable: bool,
     ) -> Self {
-        let open_flags = if splice_capable && outer.is_splice() {
-            FLAG_SPLICE_CAP
-        } else {
-            0
-        };
+        let mut open_flags = FLAG_PASSTHROUGH_CAP;
+        if splice_capable && outer.is_splice() {
+            open_flags |= FLAG_SPLICE_CAP;
+        }
         Self::new_inner(
             outer,
             true,
@@ -793,7 +1567,16 @@ impl HaloStream {
             BytesMut::with_capacity(4096),
             BytesMut::new(),
             splice_capable,
+            false,
         )
+    }
+
+    pub fn with_peer_cap(mut self, cap: Arc<AtomicU8>) -> Self {
+        if cap.load(Acquire) == PEER_CAP_FAST1 {
+            self.passthrough_capable = true;
+        }
+        self.peer_cap = Some(cap);
+        self
     }
 
     pub fn new_server(
@@ -803,6 +1586,7 @@ impl HaloStream {
         initial_rx_raw: BytesMut,
         initial_plain: Vec<u8>,
         splice_negotiated: bool,
+        passthrough_negotiated: bool,
     ) -> Self {
         let plain_out = if initial_plain.is_empty() {
             BytesMut::new()
@@ -820,24 +1604,52 @@ impl HaloStream {
             initial_rx_raw,
             plain_out,
             splice_negotiated,
+            passthrough_negotiated,
         )
     }
 
-    fn emit_morphed_frame(&mut self, flags: u8, ftype: u8, body: &[u8], morph_consume: usize) {
-        if self.tx_morph_rem > 0 && body.len() + 2 <= MAX_FRAME_PAYLOAD {
+    fn emit_morphed_frame(&mut self, flags: u8, ftype: u8, body: &[u8]) {
+        let tel = HaloTelemetry::global();
+        if self.tx_morph_frames > 0 && self.tx_morph_rem > 0 && body.len() + 2 <= MAX_FRAME_PAYLOAD
+        {
             let pad = self.profile.bucket_pad_len(body.len(), &mut self.prng);
-            encode_padded_frame(
-                &mut self.tx_buf,
-                flags,
-                ftype,
-                self.stream_id,
-                body,
-                pad,
-                &mut self.prng,
-            );
-            self.tx_morph_rem = self.tx_morph_rem.saturating_sub(morph_consume);
+            encode_padded_frame(&mut self.tx_buf, flags, ftype, self.stream_id, body, pad);
+            tel.wire_overhead_bytes
+                .fetch_add((FRAME_HDR_LEN + 2 + pad) as u64, Relaxed);
+            self.tx_morph_frames = self.tx_morph_frames.saturating_sub(1);
+            self.tx_morph_rem = self.tx_morph_rem.saturating_sub(2 + body.len() + pad);
+            if self.tx_morph_frames == 0 {
+                self.tx_morph_rem = 0;
+            }
         } else {
             encode_plain_frame(&mut self.tx_buf, flags, ftype, self.stream_id, body);
+            tel.wire_overhead_bytes
+                .fetch_add(FRAME_HDR_LEN as u64, Relaxed);
+        }
+        tel.bytes_framed.fetch_add(body.len() as u64, Relaxed);
+    }
+
+    fn emit_data_slice(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.tx_morph_frames > 0 && self.tx_morph_rem > 0 && data.len() + 2 <= MAX_FRAME_PAYLOAD
+        {
+            self.emit_morphed_frame(0, FRAME_DATA, data);
+        } else {
+            let chunks = data.len().div_ceil(MAX_FRAME_PAYLOAD);
+            self.tx_buf.reserve(data.len() + chunks * FRAME_HDR_LEN);
+            for ch in data.chunks(MAX_FRAME_PAYLOAD) {
+                encode_plain_frame(&mut self.tx_buf, 0, FRAME_DATA, self.stream_id, ch);
+            }
+            let tel = HaloTelemetry::global();
+            tel.bytes_framed.fetch_add(data.len() as u64, Relaxed);
+            tel.wire_overhead_bytes
+                .fetch_add((chunks * FRAME_HDR_LEN) as u64, Relaxed);
+            if self.tx_morph_frames > 0 {
+                self.tx_morph_frames = 0;
+                self.tx_morph_rem = 0;
+            }
         }
     }
 
@@ -852,17 +1664,89 @@ impl HaloStream {
         body.put_u8(hint_flags);
         target.write_socks5(&mut body).map_err(inv_err)?;
         body.put_slice(initial_data);
-        self.emit_morphed_frame(open_flags, FRAME_OPEN_TCP, &body, initial_data.len());
+        self.emit_morphed_frame(open_flags, FRAME_OPEN_TCP, &body);
         Ok(())
+    }
+
+    #[inline]
+    fn can_passthrough(&mut self) -> bool {
+        if !self.passthrough_capable {
+            if let Some(ref c) = self.peer_cap {
+                if c.load(Acquire) == PEER_CAP_FAST1 {
+                    self.passthrough_capable = true;
+                }
+            }
+        }
+        self.passthrough_capable
+    }
+
+    #[inline]
+    fn maybe_enable_batch_records(&mut self) {
+        if !self.splice_capable
+            && self.tx_mode == StreamMode::Passthrough
+            && self.rx_mode == StreamMode::Passthrough
+        {
+            self.outer.set_batch_records(true);
+        }
+    }
+
+    #[inline]
+    fn queue_switch(&mut self, ftype: u8, sw: PendingSwitch) {
+        encode_plain_frame(&mut self.tx_buf, 0, ftype, self.stream_id, &[]);
+        HaloTelemetry::global()
+            .wire_overhead_bytes
+            .fetch_add(FRAME_HDR_LEN as u64, Relaxed);
+        self.tx_switch_pending = Some(sw);
+    }
+
+    #[inline]
+    fn maybe_queue_passthrough(&mut self) {
+        if self.tx_mode == StreamMode::Framed
+            && self.tx_switch_pending.is_none()
+            && self.can_passthrough()
+            && self.tx_morph_rem == 0
+            && (!self.splice_capable || self.tls_scan.not_tls13)
+        {
+            self.queue_switch(FRAME_SWITCH_PASSTHROUGH, PendingSwitch::Passthrough);
+        }
+    }
+
+    #[inline]
+    fn poll_unframed_rx(&mut self, cx: &mut Ctx<'_>, dst: &mut ReadBuf<'_>) -> P<()> {
+        if copy_buf(&mut self.rx_buf, dst) {
+            if self.rx_buf.is_empty() {
+                self.rx_buf = BytesMut::new();
+            }
+            Ready(Ok(()))
+        } else {
+            Pn::new(&mut self.outer).poll_read(cx, dst)
+        }
     }
 
     fn drain_tx(&mut self, cx: &mut Ctx<'_>) -> P<()> {
         ready!(poll_drain_tx(&mut self.outer, &mut self.tx_buf, cx))?;
-        if self.tx_switch_pending {
-            ready!(Pn::new(&mut self.outer).poll_flush(cx))?;
-            self.outer.switch_tx_to_raw();
-            self.tx_raw = true;
-            self.tx_switch_pending = false;
+        if let Some(kind) = self.tx_switch_pending {
+            match kind {
+                PendingSwitch::RawSplice => {
+                    ready!(Pn::new(&mut self.outer).poll_flush(cx))?;
+                    self.outer.switch_tx_to_raw();
+                    self.tx_mode = StreamMode::RawSplice;
+                    self.tx_switch_pending = None;
+                    HaloTelemetry::global()
+                        .raw_splice_switches
+                        .fetch_add(1, Relaxed);
+                    crate::klog_debug!("[HALO] sid={} TX -> RawSplice", self.stream_id);
+                }
+                PendingSwitch::Passthrough => {
+                    self.tx_mode = StreamMode::Passthrough;
+                    self.tx_switch_pending = None;
+                    HaloTelemetry::global()
+                        .passthrough_switches
+                        .fetch_add(1, Relaxed);
+                    crate::klog_debug!("[HALO] sid={} TX -> Passthrough", self.stream_id);
+                    self.maybe_enable_batch_records();
+                }
+            }
         }
         Ready(Ok(()))
     }
@@ -873,19 +1757,15 @@ impl HaloStream {
             RespStripMode::Http1Upgrade => {
                 if let Some(pos) = self.rx_buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     let hdr = self.rx_buf.split_to(pos + 4);
-                    let line_end = hdr
-                        .windows(2)
-                        .position(|w| w == b"\r\n")
-                        .unwrap_or(hdr.len());
-                    let status_line = std::str::from_utf8(&hdr[..line_end]).unwrap_or("");
-                    let code: Option<u16> = status_line
-                        .strip_prefix("HTTP/")
-                        .and_then(|_| status_line.split_whitespace().nth(1)?.parse().ok());
+                    let (code, status_line) = http_status(&hdr);
                     if code != Some(101) {
                         return Err(io_err(
                             K::ConnectionRefused,
                             format!("HALO upgrade rejected: {status_line}"),
                         ));
+                    }
+                    if http1_has_fast1_cap(&hdr) {
+                        self.passthrough_capable = true;
                     }
                     self.resp_strip = RespStripMode::None;
                     Ok(true)
@@ -919,6 +1799,12 @@ impl HaloStream {
                             format!("HALO H3 auth/stream rejected: status '{st}'"),
                         ));
                     }
+                    if map
+                        .get(HALO_CAP_HDR)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(HALO_CAP_FAST1))
+                    {
+                        self.passthrough_capable = true;
+                    }
                     self.rx_buf.advance(total);
                     self.resp_strip = RespStripMode::None;
                     return Ok(true);
@@ -929,26 +1815,29 @@ impl HaloStream {
     }
 
     fn process_rx_frames(&mut self, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
-        let mut switched_raw = false;
-        while self.rx_buf.len() >= FRAME_HDR_LEN {
-            let (flags, ftype) = (self.rx_buf[0], self.rx_buf[1]);
-            let plen = be16(&self.rx_buf[2..4]) as usize;
-            if plen > MAX_FRAME_PAYLOAD {
-                return Err(inv_err("HALO frame > 16KiB"));
-            }
-            let total = FRAME_HDR_LEN + plen;
-            if self.rx_buf.len() < total {
-                break;
-            }
+        let mut switched = false;
+        while let Some((flags, ftype, _, total)) = peek_frame_header(&self.rx_buf)? {
+            let plen = total - FRAME_HDR_LEN;
             match ftype {
                 FRAME_DATA => {
                     let data = unpad_payload(flags, &self.rx_buf[FRAME_HDR_LEN..total])?;
-                    if self.is_client && self.splice_capable {
-                        self.tls_det.on_client_rx(data);
+                    if self.splice_capable && !data.is_empty() {
+                        if self.is_client {
+                            self.tls_scan.on_client_rx(data);
+                        } else if !self.server_saw_client_byte {
+                            self.server_saw_client_byte = true;
+                            if data[0] != 0x16 {
+                                self.tls_scan.not_tls13 = true;
+                            }
+                        }
                     }
                     if !data.is_empty() {
                         put_or_spill(data, &mut self.plain_out, dst);
                     }
+                    let tel = HaloTelemetry::global();
+                    tel.bytes_framed.fetch_add(data.len() as u64, Relaxed);
+                    tel.wire_overhead_bytes
+                        .fetch_add(total.saturating_sub(data.len()) as u64, Relaxed);
                     self.rx_buf.advance(total);
                     if (flags & FLAG_FIN) != 0 {
                         self.rx_eof = true;
@@ -959,50 +1848,122 @@ impl HaloStream {
                     }
                 }
                 FRAME_FIN => {
+                    let body = unpad_payload(flags, &self.rx_buf[FRAME_HDR_LEN..total])?;
+                    if !body.is_empty() {
+                        HaloTelemetry::global()
+                            .illegal_frame_rejects
+                            .fetch_add(1, Relaxed);
+                        return Err(inv_err("HALO FIN payload != 0"));
+                    }
                     self.rx_buf.advance(total);
                     self.rx_eof = true;
                     break;
                 }
                 FRAME_WINDOW_UPDATE => {
-                    if plen != 4 {
-                        return Err(inv_err("HALO WINDOW_UPDATE len != 4"));
+                    if plen != 4 || (flags & FLAG_PADDED) != 0 {
+                        HaloTelemetry::global()
+                            .illegal_frame_rejects
+                            .fetch_add(1, Relaxed);
+                        return Err(inv_err("HALO WINDOW_UPDATE invalid"));
                     }
+                    HaloTelemetry::global()
+                        .window_update_frames
+                        .fetch_add(1, Relaxed);
                     self.rx_buf.advance(total);
                 }
                 FRAME_SWITCH_DIRECT => {
-                    if !self.splice_capable {
+                    if plen != 0
+                        || (flags & FLAG_PADDED) != 0
+                        || !self.splice_capable
+                        || self.rx_mode != StreamMode::Framed
+                    {
+                        HaloTelemetry::global()
+                            .illegal_frame_rejects
+                            .fetch_add(1, Relaxed);
                         return Err(inv_err("HALO unexpected SWITCH_DIRECT"));
                     }
                     self.rx_buf.advance(total);
                     self.outer.switch_rx_to_raw();
-                    self.rx_raw = true;
-                    if !self.is_client && !self.tx_raw && !self.tx_switch_pending {
+                    self.rx_mode = StreamMode::RawSplice;
+                    HaloTelemetry::global()
+                        .raw_splice_switches
+                        .fetch_add(1, Relaxed);
+                    crate::klog_debug!("[HALO] sid={} RX -> RawSplice", self.stream_id);
+                    if !self.is_client
+                        && self.tx_mode == StreamMode::Framed
+                        && self.tx_switch_pending.is_none()
+                    {
                         self.server_arm_tx_splice = true;
                     }
-                    switched_raw = true;
+                    switched = true;
                     break;
                 }
-                other => return Err(inv_err(format!("HALO unexpected frame 0x{other:02x}"))),
+                FRAME_SWITCH_PASSTHROUGH => {
+                    if plen != 0
+                        || (flags & FLAG_PADDED) != 0
+                        || self.rx_mode != StreamMode::Framed
+                        || (!self.is_client && !self.passthrough_capable)
+                    {
+                        HaloTelemetry::global()
+                            .illegal_frame_rejects
+                            .fetch_add(1, Relaxed);
+                        return Err(inv_err("HALO illegal SWITCH_PASSTHROUGH"));
+                    }
+                    self.rx_buf.advance(total);
+                    self.passthrough_capable = true;
+                    self.rx_mode = StreamMode::Passthrough;
+                    HaloTelemetry::global()
+                        .passthrough_switches
+                        .fetch_add(1, Relaxed);
+                    crate::klog_debug!("[HALO] sid={} RX -> Passthrough", self.stream_id);
+                    self.maybe_enable_batch_records();
+                    if self.plain_out.is_empty() && !self.rx_buf.is_empty() && dst.remaining() > 0 {
+                        copy_buf(&mut self.rx_buf, dst);
+                    }
+                    switched = true;
+                    break;
+                }
+                other => {
+                    HaloTelemetry::global()
+                        .illegal_frame_rejects
+                        .fetch_add(1, Relaxed);
+                    return Err(inv_err(format!("HALO unexpected frame 0x{other:02x}")));
+                }
             }
         }
-        if self.rx_buf.is_empty() && self.rx_buf.capacity() > 64 * 1024 {
+        if self.rx_buf.is_empty()
+            && (self.rx_mode != StreamMode::Framed || self.rx_buf.capacity() > 128 * 1024)
+        {
             self.rx_buf = BytesMut::new();
         }
-        Ok(switched_raw)
+        Ok(switched)
     }
 }
 
 impl AsyncRead for HaloStream {
     fn poll_read(self: Pn<&mut Self>, cx: &mut Ctx<'_>, dst: &mut ReadBuf<'_>) -> P<()> {
         let t = self.get_mut();
-        if t.rx_raw
+        if t.rx_mode != StreamMode::Framed
             && t.plain_out.is_empty()
             && t.rx_buf.is_empty()
             && t.tx_buf.is_empty()
-            && !t.tx_switch_pending
+            && t.tx_switch_pending.is_none()
             && !t.need_flush
         {
-            return Pn::new(&mut t.outer).poll_read(cx, dst);
+            let before = dst.filled().len();
+            let res = Pn::new(&mut t.outer).poll_read(cx, dst);
+            if matches!(res, Ready(Ok(()))) {
+                let d = (dst.filled().len() - before) as u64;
+                if d > 0 {
+                    let tel = HaloTelemetry::global();
+                    if t.rx_mode == StreamMode::RawSplice {
+                        tel.bytes_raw_splice.fetch_add(d, Relaxed);
+                    } else {
+                        tel.bytes_passthrough.fetch_add(d, Relaxed);
+                    }
+                }
+            }
+            return res;
         }
         if dst.remaining() == 0 {
             return Ready(Ok(()));
@@ -1012,9 +1973,8 @@ impl AsyncRead for HaloStream {
             t.emit_open_frame(&[])?;
             t.need_flush = true;
         }
-        if (!t.tx_buf.is_empty() || t.tx_switch_pending || t.need_flush)
+        if t.need_flush
             && t.drain_tx(cx)?.is_ready()
-            && t.need_flush
             && Pn::new(&mut t.outer).poll_flush(cx)?.is_ready()
         {
             t.need_flush = false;
@@ -1022,12 +1982,8 @@ impl AsyncRead for HaloStream {
         if copy_buf(&mut t.plain_out, dst) {
             return Ready(Ok(()));
         }
-        if t.rx_raw {
-            return if copy_buf(&mut t.rx_buf, dst) {
-                Ready(Ok(()))
-            } else {
-                Pn::new(&mut t.outer).poll_read(cx, dst)
-            };
+        if t.rx_mode != StreamMode::Framed {
+            return t.poll_unframed_rx(cx, dst);
         }
         if t.rx_eof {
             return Ready(Ok(()));
@@ -1040,17 +1996,16 @@ impl AsyncRead for HaloStream {
                     return Ready(Ok(()));
                 }
                 if switched {
-                    return if copy_buf(&mut t.rx_buf, dst) {
-                        Ready(Ok(()))
-                    } else {
-                        Pn::new(&mut t.outer).poll_read(cx, dst)
-                    };
+                    return t.poll_unframed_rx(cx, dst);
                 }
             }
             if t.rx_buf.is_empty() {
                 t.rx_buf.clear();
             }
-            t.rx_buf.reserve(8192);
+            let want = dst.remaining().clamp(HALO_RX_RESERVE, 128 * 1024);
+            if t.rx_buf.capacity() - t.rx_buf.len() < 16 * 1024 {
+                t.rx_buf.reserve(want);
+            }
             if ready!(poll_read_buf(Pn::new(&mut t.outer), cx, &mut t.rx_buf))? == 0 {
                 if t.resp_strip != RespStripMode::None {
                     return Ready(Err(eof_err("EOF before HALO response header")));
@@ -1068,49 +2023,99 @@ impl AsyncRead for HaloStream {
 impl AsyncWrite for HaloStream {
     fn poll_write(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
         let t = self.get_mut();
-        if t.tx_raw {
-            return Pn::new(&mut t.outer).poll_write(cx, buf);
+        if t.tx_mode != StreamMode::Framed {
+            let res = Pn::new(&mut t.outer).poll_write(cx, buf);
+            if let Ready(Ok(n)) = res {
+                if n > 0 {
+                    let tel = HaloTelemetry::global();
+                    if t.tx_mode == StreamMode::RawSplice {
+                        tel.bytes_raw_splice.fetch_add(n as u64, Relaxed);
+                    } else {
+                        tel.bytes_passthrough.fetch_add(n as u64, Relaxed);
+                    }
+                }
+            }
+            return res;
         }
         t.read_timer.disarm();
         t.need_flush = false;
         ready!(t.drain_tx(cx))?;
-        if t.tx_raw {
-            return Pn::new(&mut t.outer).poll_write(cx, buf);
+        if t.tx_mode != StreamMode::Framed {
+            let res = Pn::new(&mut t.outer).poll_write(cx, buf);
+            if let Ready(Ok(n)) = res {
+                if n > 0 {
+                    let tel = HaloTelemetry::global();
+                    if t.tx_mode == StreamMode::RawSplice {
+                        tel.bytes_raw_splice.fetch_add(n as u64, Relaxed);
+                    } else {
+                        tel.bytes_passthrough.fetch_add(n as u64, Relaxed);
+                    }
+                }
+            }
+            return res;
         }
         if buf.is_empty() {
             return Ready(Ok(0));
         }
         if t.server_arm_tx_splice {
-            t.server_arm_tx_splice = false;
-            encode_plain_frame(&mut t.tx_buf, 0, FRAME_SWITCH_DIRECT, t.stream_id, &[]);
-            t.tx_switch_pending = true;
-            ready!(t.drain_tx(cx))?;
-            return Pn::new(&mut t.outer).poll_write(cx, buf);
+            let max_w = buf.len().min(HALO_TX_BATCH);
+            if let Some(end) = t.srv_tx_rec.advance_to_boundary(&buf[..max_w]) {
+                t.server_arm_tx_splice = false;
+                if end == 0 {
+                    t.queue_switch(FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice);
+                    ready!(t.drain_tx(cx))?;
+                    return Pn::new(&mut t.outer).poll_write(cx, buf);
+                }
+                t.emit_data_slice(&buf[..end]);
+                t.queue_switch(FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice);
+                let _ = t.drain_tx(cx)?;
+                return Ready(Ok(end));
+            }
+            t.emit_data_slice(&buf[..max_w]);
+            let _ = t.drain_tx(cx)?;
+            return Ready(Ok(max_w));
         }
         if t.pending_open.is_some() {
             let n = buf.len().min((MAX_FRAME_PAYLOAD - 320).min(8192));
             if t.is_client && t.splice_capable {
-                t.tls_det.on_client_tx(&buf[..n]);
+                t.tls_scan.on_client_tx_chunk(&buf[..n]);
             }
             t.emit_open_frame(&buf[..n])?;
             let _ = t.drain_tx(cx)?;
             return Ready(Ok(n));
         }
-        let max_chunk = if t.tx_morph_rem > 0 {
+        if t.is_client && t.splice_capable && t.tls_scan.is_tls13 && !t.tls_scan.not_tls13 {
+            let max_w = buf.len().min(HALO_TX_BATCH);
+            if let Some(dend) = t.tls_scan.scan_client_tx_splice(&buf[..max_w]) {
+                t.emit_data_slice(&buf[..dend]);
+                t.queue_switch(FRAME_SWITCH_DIRECT, PendingSwitch::RawSplice);
+                let _ = t.drain_tx(cx)?;
+                return Ready(Ok(dend));
+            }
+            t.emit_data_slice(&buf[..max_w]);
+            t.maybe_queue_passthrough();
+            let _ = t.drain_tx(cx)?;
+            return Ready(Ok(max_w));
+        }
+        let max_chunk = if t.tx_morph_frames > 0 && t.tx_morph_rem > 0 {
             MAX_FRAME_PAYLOAD - 66
         } else {
-            MAX_FRAME_PAYLOAD
+            HALO_TX_BATCH
         };
         let n = buf.len().min(max_chunk);
         let slice = &buf[..n];
-        t.emit_morphed_frame(0, FRAME_DATA, slice, n);
-        if t.is_client && t.splice_capable {
-            t.tls_det.on_client_tx(slice);
-            if t.tls_det.tx_has_tls13_appdata(slice) {
-                encode_plain_frame(&mut t.tx_buf, 0, FRAME_SWITCH_DIRECT, t.stream_id, &[]);
-                t.tx_switch_pending = true;
+        if t.splice_capable && !t.tls_scan.not_tls13 {
+            if t.is_client {
+                t.tls_scan.on_client_tx_chunk(slice);
+            } else {
+                t.srv_tx_rec.feed_all(slice);
+                if t.srv_tx_rec.desync {
+                    t.tls_scan.not_tls13 = true;
+                }
             }
         }
+        t.emit_data_slice(slice);
+        t.maybe_queue_passthrough();
         let _ = t.drain_tx(cx)?;
         Ready(Ok(n))
     }
@@ -1128,11 +2133,11 @@ impl AsyncWrite for HaloStream {
 
     fn poll_shutdown(mut self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
         let t = self.as_mut().get_mut();
-        if !t.tx_raw && !t.tx_fin_sent {
+        if t.tx_mode == StreamMode::Framed && !t.tx_fin_sent {
             if t.pending_open.is_some() {
                 t.emit_open_frame(&[])?;
             }
-            if !t.tx_switch_pending {
+            if t.tx_switch_pending.is_none() {
                 encode_plain_frame(&mut t.tx_buf, FLAG_FIN, FRAME_FIN, t.stream_id, &[]);
             }
             t.tx_fin_sent = true;

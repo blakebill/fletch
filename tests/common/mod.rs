@@ -278,6 +278,39 @@ pub fn process_memory_bytes() -> (u64, u64) {
     (0, 0)
 }
 
+#[cfg(windows)]
+pub fn process_cpu_time_ms() -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let mut cr: FILETIME = std::mem::zeroed();
+        let mut ex: FILETIME = std::mem::zeroed();
+        let mut kr: FILETIME = std::mem::zeroed();
+        let mut us: FILETIME = std::mem::zeroed();
+        if GetProcessTimes(GetCurrentProcess(), &mut cr, &mut ex, &mut kr, &mut us) != 0 {
+            let k = ((kr.dwHighDateTime as u64) << 32) | (kr.dwLowDateTime as u64);
+            let u = ((us.dwHighDateTime as u64) << 32) | (us.dwLowDateTime as u64);
+            ((k + u) as f64) / 10_000.0
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_cpu_time_ms() -> f64 {
+    0.0
+}
+
+pub fn xorshift64(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    x
+}
+
 pub fn percentile_us(sorted_us: &[u64], pct: f64) -> f64 {
     if sorted_us.is_empty() {
         return 0.0;

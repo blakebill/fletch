@@ -292,6 +292,7 @@ pub struct Tunnel {
     hc_cancel: RwLock<CancellationToken>,
     self_weak: RwLock<Weak<Self>>,
     hc_ms: AtomicU64,
+    config_gen: AtomicU64,
     reload_lock: tokio::sync::Mutex<()>,
 }
 fn strip_brackets(s: &str) -> &str {
@@ -552,6 +553,7 @@ impl Tunnel {
         if apply_mtu {
             self.set_tun_mtu(mtu);
         }
+        self.config_gen.fetch_add(1, AcqRel);
         self.restart_health_checks(&self.config.read().proxy_groups);
     }
     pub fn from_config(mut cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
@@ -591,6 +593,7 @@ impl Tunnel {
             hc_cancel: RwLock::default(),
             self_weak: RwLock::default(),
             hc_ms: AtomicU64::new(DEFAULT_HALF_CLOSE_IDLE_TIMEOUT.as_millis() as u64),
+            config_gen: AtomicU64::new(0),
             reload_lock: tokio::sync::Mutex::new(()),
         });
         *tun.self_weak.write() = Arc::downgrade(&tun);
@@ -610,6 +613,9 @@ impl Tunnel {
     }
     pub fn config_path(&self) -> Option<PathBuf> {
         self.cfg_path.read().clone()
+    }
+    pub fn config_generation(&self) -> u64 {
+        self.config_gen.load(Acquire)
     }
     pub fn set_inbound_rebinder(&self, rb: Arc<dyn InboundRebinder>) {
         *self.rebinder.write() = Some(rb);
@@ -726,6 +732,7 @@ impl Tunnel {
         self.rules.store(rl);
         LogHub::global().set_level(log);
         self.commit_config(cfg, true);
+        crate::klog_info!("[config] applied snapshot gen={}", self.config_generation());
         Ok(())
     }
     pub fn set_providers(&self, pp: Arc<dyn DynamicProviderLookup>, rp: Arc<dyn RuleSetLookup>) {

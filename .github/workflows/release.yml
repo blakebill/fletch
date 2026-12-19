@@ -108,6 +108,18 @@ jobs:
     runs-on: windows-2025
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - win_arch: amd64
+            target: x86_64-pc-windows-msvc
+            pe_machine: 34404
+            run_tests: true
+          - win_arch: arm64
+            target: aarch64-pc-windows-msvc
+            pe_machine: 43620
+            run_tests: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -117,67 +129,120 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-windows-amd64
+          key: release-windows-${{ matrix.win_arch }}
 
-      - name: Build fletch.exe (release)
+      - name: Ensure LLVM Clang for Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc'
         shell: pwsh
         run: |
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            $llvmDirs = @("C:\Program Files\LLVM\bin")
+            $vsw = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vsw) {
+              $vsPath = (& $vsw -latest -products * -property installationPath | Select-Object -First 1)
+              if ($vsPath) {
+                $llvmDirs += (Join-Path $vsPath "VC\Tools\Llvm\x64\bin")
+              }
+            }
+            $found = $llvmDirs | Where-Object { Test-Path (Join-Path $_ "clang.exe") } | Select-Object -First 1
+            if (-not $found) {
+              choco install llvm -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "choco install llvm failed with exit code $LASTEXITCODE" }
+              $found = "C:\Program Files\LLVM\bin"
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $found -Encoding utf8
+            $env:PATH = "$found;$env:PATH"
+          }
+          clang --version
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Build fletch.exe (release, ${{ matrix.win_arch }})
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          PE_MACHINE: ${{ matrix.pe_machine }}
+          RUN_TESTS: ${{ matrix.run_tests }}
+        run: |
           if (Test-Path "Cargo.lock") {
-            cargo build --release --locked --target x86_64-pc-windows-msvc
+            cargo build --release --locked --target $env:TARGET
           } else {
-            cargo build --release --target x86_64-pc-windows-msvc
+            cargo build --release --target $env:TARGET
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-          $exe = "target/x86_64-pc-windows-msvc/release/fletch.exe"
+          $exe = "target/$($env:TARGET)/release/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
-          & $exe geodata --help
-          if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
-          & $exe keygen --help
-          if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
+          $fs = [System.IO.File]::OpenRead($exe)
+          try {
+            $hdr = New-Object byte[] 4096
+            $null = $fs.Read($hdr, 0, $hdr.Length)
+          } finally {
+            $fs.Dispose()
+          }
+          $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
+          $machine = [BitConverter]::ToUInt16($hdr, $peOff + 4)
+          Write-Host ("Built {0} ({1} bytes, PE Machine: 0x{2:X4})" -f $exe, (Get-Item $exe).Length, $machine)
+          if ($machine -ne [int]$env:PE_MACHINE) {
+            throw "Unexpected PE machine type: got $machine, expected $env:PE_MACHINE"
+          }
+          if ($env:RUN_TESTS -eq "true") {
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
+            & $exe geodata --help
+            if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
+            & $exe keygen --help
+            if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Run full release test suite
+        if: matrix.run_tests
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo test --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+            cargo test --release --locked --target $env:TARGET -- --test-threads=1
           } else {
-            cargo test --release --target x86_64-pc-windows-msvc -- --test-threads=1
+            cargo test --release --target $env:TARGET -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
-      - name: Package Windows zip
+      - name: Package Windows zip (${{ matrix.win_arch }})
         if: needs.meta.outputs.should_release == 'true'
         shell: pwsh
         env:
           VER: ${{ needs.meta.outputs.version }}
+          WIN_ARCH: ${{ matrix.win_arch }}
+          TARGET: ${{ matrix.target }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $stage = "dist/stage"
           $outDir = "dist/release"
           New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/fletch.exe" (Join-Path $stage "fletch.exe") -Force
+          Copy-Item "target/$($env:TARGET)/release/fletch.exe" (Join-Path $stage "fletch.exe") -Force
           foreach ($extra in @("LICENSE", "LICENSE.txt", "README.md")) {
             if (Test-Path $extra) { Copy-Item $extra $stage -Force }
           }
-          $zipName = "fletch-windows-amd64-v$($env:VER).zip"
+          $zipName = "fletch-windows-$($env:WIN_ARCH)-v$($env:VER).zip"
           $zipPath = Join-Path $outDir $zipName
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
           Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
 
-      - name: Upload Windows artifact
+      - name: Upload Windows artifact (${{ matrix.win_arch }})
         if: needs.meta.outputs.should_release == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: dist-windows-amd64
-          path: dist/release/fletch-windows-amd64-*.zip
+          name: dist-windows-${{ matrix.win_arch }}
+          path: dist/release/fletch-windows-${{ matrix.win_arch }}-*.zip
           if-no-files-found: error
 
   build-linux:

@@ -120,7 +120,10 @@ impl DialFeedbackStore {
         };
         let ec = if ok {
             ""
-        } else if matches!(err_cls, "canceled" | "network" | "soft-fail" | "timeout") {
+        } else if matches!(
+            err_cls,
+            "auth" | "canceled" | "network" | "soft-fail" | "target" | "timeout"
+        ) {
             err_cls
         } else {
             "unknown"
@@ -186,6 +189,14 @@ pub fn classify_error(err: &anyhow::Error) -> &'static str {
         "timeout"
     } else if m.contains("cancel") {
         "canceled"
+    } else if m.contains("auth rejected")
+        || m.contains("unauthorized")
+        || m.contains("status '401'")
+        || m.contains("status '403'")
+    {
+        "auth"
+    } else if m.contains("target") && (m.contains("refused") || m.contains("unreachable")) {
+        "target"
     } else {
         "network"
     }
@@ -194,7 +205,8 @@ pub fn classify_io_error(err: &std::io::Error) -> &'static str {
     use std::io::ErrorKind as K;
     match err.kind() {
         K::TimedOut => "timeout",
-        K::Interrupted => "canceled",
+        K::Interrupted | K::ConnectionAborted => "canceled",
+        K::PermissionDenied => "auth",
         _ => "network",
     }
 }

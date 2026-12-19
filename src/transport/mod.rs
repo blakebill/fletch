@@ -199,7 +199,7 @@ pub(crate) fn format_uri_host(host: &str) -> String {
         h.into()
     }
 }
-fn http_status(h: &[u8]) -> (Option<u16>, &str) {
+pub(crate) fn http_status(h: &[u8]) -> (Option<u16>, &str) {
     let l = std::str::from_utf8(&h[..h.windows(2).position(|w| w == b"\r\n").unwrap_or(h.len())])
         .unwrap_or("")
         .trim();
@@ -209,12 +209,12 @@ fn http_status(h: &[u8]) -> (Option<u16>, &str) {
         l,
     )
 }
-pub(crate) async fn read_http_headers<S: AsyncRead + Unpin>(
+pub(crate) async fn read_http_raw<S: AsyncRead + Unpin>(
     s: &mut S,
     mx: usize,
     ef: &str,
-) -> Result<(Option<u16>, String, Vec<u8>)> {
-    let (mut h, mut tmp) = (Vec::with_capacity(512), [0u8; 512]);
+) -> Result<(Vec<u8>, usize)> {
+    let (mut h, mut tmp) = (Vec::with_capacity(512), [0u8; 4096]);
     while h.len() < mx {
         let (prev, n) = (h.len(), s.read(&mut tmp).await?);
         if n == 0 {
@@ -223,12 +223,19 @@ pub(crate) async fn read_http_headers<S: AsyncRead + Unpin>(
         h.extend_from_slice(&tmp[..n]);
         let sc = prev.saturating_sub(3);
         if let Some(p) = h[sc..].windows(4).position(|w| w == b"\r\n\r\n") {
-            let e = sc + p + 4;
-            let (c, l) = http_status(&h[..e]);
-            return Ok((c, l.into(), h[e..].to_vec()));
+            return Ok((h, sc + p + 4));
         }
     }
     bail!("HTTP header > {mx}B")
+}
+pub(crate) async fn read_http_headers<S: AsyncRead + Unpin>(
+    s: &mut S,
+    mx: usize,
+    ef: &str,
+) -> Result<(Option<u16>, String, Vec<u8>)> {
+    let (h, e) = read_http_raw(s, mx, ef).await?;
+    let (c, l) = http_status(&h[..e]);
+    Ok((c, l.into(), h[e..].to_vec()))
 }
 pub(crate) struct ReadFlushTimer(Option<Pn<Box<tokio::time::Sleep>>>);
 impl ReadFlushTimer {
@@ -247,6 +254,7 @@ impl ReadFlushTimer {
     }
 }
 pub(crate) const RECORD_SLAB_CAP: usize = 18 * 1024;
+pub(crate) const RECORD_BATCH_SLAB_CAP: usize = 64 * 1024;
 #[derive(Default)]
 pub(crate) struct RecordBufs {
     pub raw: BytesMut,
@@ -254,6 +262,7 @@ pub(crate) struct RecordBufs {
     pub wb: BytesMut,
     pub rx_raw: bool,
     pub tx_raw: bool,
+    pub batch_records: bool,
     pub eof: bool,
     pub closed: bool,
 }
@@ -271,10 +280,11 @@ pub(crate) fn poll_drain_tx<S: AsyncWrite + Unpin>(
     b.clear();
     Ready(Ok(()))
 }
-pub(crate) fn poll_tls_rec<S: AsyncRead + Unpin>(
+pub(crate) fn poll_tls_rec_with_cap<S: AsyncRead + Unpin>(
     s: &mut S,
     raw: &mut BytesMut,
     eof: &mut bool,
+    slab_cap: usize,
     cx: &mut Ctx<'_>,
 ) -> P<Option<usize>> {
     loop {
@@ -291,8 +301,9 @@ pub(crate) fn poll_tls_rec<S: AsyncRead + Unpin>(
             raw.clear();
         }
         let need = rl.map_or(5, |l| 5 + l);
-        if raw.capacity() - raw.len() < need.saturating_sub(raw.len()).max(4096) {
-            raw.reserve(need.max(RECORD_SLAB_CAP));
+        let min_spare = need.saturating_sub(raw.len()).max(4096);
+        if raw.capacity() - raw.len() < min_spare {
+            raw.reserve(need.max(slab_cap));
         }
         if ready!(poll_read_buf(Pn::new(&mut *s), cx, raw))? == 0 {
             return if raw.is_empty() {
@@ -303,6 +314,14 @@ pub(crate) fn poll_tls_rec<S: AsyncRead + Unpin>(
             };
         }
     }
+}
+pub(crate) fn poll_tls_rec<S: AsyncRead + Unpin>(
+    s: &mut S,
+    raw: &mut BytesMut,
+    eof: &mut bool,
+    cx: &mut Ctx<'_>,
+) -> P<Option<usize>> {
+    poll_tls_rec_with_cap(s, raw, eof, RECORD_SLAB_CAP, cx)
 }
 pub(crate) async fn read_hs_record<S: AsyncRead + Unpin>(
     s: &mut S,
@@ -347,6 +366,9 @@ impl<E, S> TlsRecordStream<E, S> {
     pub fn switch_tx_to_raw(&mut self) {
         self.b.tx_raw = true;
     }
+    pub fn set_batch_records(&mut self, enable: bool) {
+        self.b.batch_records = enable;
+    }
 }
 impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsRecordStream<E, S> {
     fn poll_read(self: Pn<&mut Self>, cx: &mut Ctx<'_>, dst: &mut ReadBuf<'_>) -> P<()> {
@@ -368,11 +390,28 @@ impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsRec
         if b.eof || t.e.drain_pending(b, dst)? || b.eof {
             return Ready(Ok(()));
         }
+        let slab = if b.batch_records {
+            RECORD_BATCH_SLAB_CAP
+        } else {
+            RECORD_SLAB_CAP
+        };
         loop {
-            let Some(rl) = ready!(poll_tls_rec(s, &mut b.raw, &mut b.eof, cx))? else {
+            let Some(rl) = ready!(poll_tls_rec_with_cap(s, &mut b.raw, &mut b.eof, slab, cx))?
+            else {
                 return Ready(Ok(()));
             };
-            let done = t.e.on_record(rl, b, dst)?;
+            let mut done = t.e.on_record(rl, b, dst)?;
+            if b.batch_records && !b.eof && !b.rx_raw {
+                while !b.eof && !b.rx_raw && dst.remaining() > 0 && b.raw.len() >= 5 {
+                    let nrl = be16(&b.raw[3..]) as usize;
+                    if nrl > 16_640 || b.raw.len() < 5 + nrl {
+                        break;
+                    }
+                    if t.e.on_record(nrl, b, dst)? {
+                        done = true;
+                    }
+                }
+            }
             if !b.tx_raw && !b.wb.is_empty() {
                 let _ = poll_drain_tx(s, &mut b.wb, cx)?;
             }
@@ -513,7 +552,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LazyHeaderStream<S> {
         t.tm.disarm();
         if t.armed {
             t.armed = false;
-            let n = buf.len().min(16 * 1024);
+            let n = buf.len().min(64 * 1024);
             t.wb.extend_from_slice(&buf[..n]);
             let _ = poll_drain_tx(&mut t.s, &mut t.wb, cx)?;
             return Ready(Ok(n));

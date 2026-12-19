@@ -99,6 +99,12 @@ impl<S> PrefixedStream<S> {
             inner,
         }
     }
+    pub fn into_parts(mut self) -> (Vec<u8>, S) {
+        if self.pos > 0 && self.pos <= self.prefix.len() {
+            self.prefix.drain(..self.pos);
+        }
+        (self.prefix, self.inner)
+    }
 }
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
@@ -112,6 +118,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             self.pos += n;
             if self.pos == self.prefix.len() {
                 self.prefix = Vec::new();
+                self.pos = 0;
             }
             return Poll::Ready(Ok(()));
         }

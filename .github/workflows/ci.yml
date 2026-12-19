@@ -15,6 +15,18 @@ concurrency:
 jobs:
   test-windows:
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - win_arch: amd64
+            target: x86_64-pc-windows-msvc
+            pe_machine: 34404
+            run_tests: true
+          - win_arch: arm64
+            target: aarch64-pc-windows-msvc
+            pe_machine: 43620
+            run_tests: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,38 +36,89 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-amd64
+          key: windows-${{ matrix.win_arch }}
 
-      - name: Build fletch.exe (release)
+      - name: Ensure LLVM Clang for Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc'
         shell: pwsh
         run: |
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            $llvmDirs = @("C:\Program Files\LLVM\bin")
+            $vsw = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vsw) {
+              $vsPath = (& $vsw -latest -products * -property installationPath | Select-Object -First 1)
+              if ($vsPath) {
+                $llvmDirs += (Join-Path $vsPath "VC\Tools\Llvm\x64\bin")
+              }
+            }
+            $found = $llvmDirs | Where-Object { Test-Path (Join-Path $_ "clang.exe") } | Select-Object -First 1
+            if (-not $found) {
+              choco install llvm -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "choco install llvm failed with exit code $LASTEXITCODE" }
+              $found = "C:\Program Files\LLVM\bin"
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $found -Encoding utf8
+            $env:PATH = "$found;$env:PATH"
+          }
+          clang --version
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Build fletch.exe (release, ${{ matrix.win_arch }})
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          PE_MACHINE: ${{ matrix.pe_machine }}
+          RUN_TESTS: ${{ matrix.run_tests }}
+        run: |
           if (Test-Path "Cargo.lock") {
-            cargo build --release --locked --target x86_64-pc-windows-msvc
+            cargo build --release --locked --target $env:TARGET
           } else {
-            cargo build --release --target x86_64-pc-windows-msvc
+            cargo build --release --target $env:TARGET
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-          $exe = "target/x86_64-pc-windows-msvc/release/fletch.exe"
+          $exe = "target/$($env:TARGET)/release/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
-          & $exe geodata --help
-          if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
-          & $exe keygen --help
-          if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
+          $fs = [System.IO.File]::OpenRead($exe)
+          try {
+            $hdr = New-Object byte[] 4096
+            $null = $fs.Read($hdr, 0, $hdr.Length)
+          } finally {
+            $fs.Dispose()
+          }
+          $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
+          $machine = [BitConverter]::ToUInt16($hdr, $peOff + 4)
+          Write-Host ("Built {0} ({1} bytes, PE Machine: 0x{2:X4}, SHA256: {3})" -f $exe, (Get-Item $exe).Length, $machine, (Get-FileHash $exe -Algorithm SHA256).Hash)
+          if ($machine -ne [int]$env:PE_MACHINE) {
+            throw "Unexpected PE machine type: got $machine, expected $env:PE_MACHINE"
+          }
+          if ($env:RUN_TESTS -eq "true") {
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "fletch --version failed with exit code $LASTEXITCODE" }
+            & $exe geodata --help
+            if ($LASTEXITCODE -ne 0) { throw "fletch geodata --help failed with exit code $LASTEXITCODE" }
+            & $exe keygen --help
+            if ($LASTEXITCODE -ne 0) { throw "fletch keygen --help failed with exit code $LASTEXITCODE" }
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Run full release test suite
+        if: matrix.run_tests
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo test --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+            cargo test --release --locked --target $env:TARGET -- --test-threads=1
           } else {
-            cargo test --release --target x86_64-pc-windows-msvc -- --test-threads=1
+            cargo test --release --target $env:TARGET -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
@@ -78,17 +141,24 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: linux-amd64
 
-      - name: Check client and server feature gates
+      - name: Format and Clippy static checks
+        run: |
+          cargo fmt --check -- --config newline_style=Unix
+          cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Check client, server, and Linux arm64 feature gates
         run: |
           cargo check --locked --no-default-features --features client
           cargo check --locked --no-default-features --features server
+          cargo check --locked --target aarch64-unknown-linux-gnu
 
       - name: Build static Linux binary and verify Debian package
         run: |
@@ -100,6 +170,7 @@ jobs:
           "$BIN" keygen halo
           VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' Cargo.toml | head -n 1)"
           bash scripts/package-deb.sh "$VER" amd64 "$BIN" dist/ci
+          sha256sum "$BIN" "dist/ci/fletch_${VER}_amd64.deb"
           dpkg-deb --info "dist/ci/fletch_${VER}_amd64.deb"
           sudo dpkg -i "dist/ci/fletch_${VER}_amd64.deb"
           fletch --version
@@ -108,3 +179,30 @@ jobs:
 
       - name: Run full release test suite (Linux)
         run: cargo test --release --locked --target x86_64-unknown-linux-gnu -- --test-threads=1
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64
+
+      - name: Build release binary (macOS)
+        run: |
+          cargo build --release --locked
+          BIN="target/release/fletch"
+          "$BIN" --version
+          "$BIN" keygen halo
+          shasum -a 256 "$BIN"
+
+      - name: Run full release test suite (macOS)
+        run: cargo test --release --locked -- --test-threads=1

@@ -1,0 +1,721 @@
+{
+  "authScale": [
+    {
+      "iters": 2000,
+      "nsPerVerify": 483.55,
+      "opsPerSec": 2068038,
+      "users": 1
+    },
+    {
+      "iters": 2000,
+      "nsPerVerify": 2246.4,
+      "opsPerSec": 445157,
+      "users": 16
+    },
+    {
+      "iters": 2000,
+      "nsPerVerify": 14785.5,
+      "opsPerSec": 67634,
+      "users": 128
+    },
+    {
+      "iters": 400,
+      "nsPerVerify": 112271.0,
+      "opsPerSec": 8907,
+      "users": 1024
+    }
+  ],
+  "environment": {
+    "arch": "x86_64",
+    "executionOrder": [
+      "vless-reality-vision",
+      "halo-auto-fixed",
+      "hysteria2-bbr",
+      "tuic-v5",
+      "halo-quic-cubic",
+      "halo-quic-bbr",
+      "direct",
+      "hysteria2-brutal",
+      "halo-auto-dynamic",
+      "halo-tcp-splice",
+      "halo-h2"
+    ],
+    "harness": "in-process-loopback-and-l4-impairment",
+    "os": "windows",
+    "shuffleSeed": "0x0017010020260001"
+  },
+  "haloTelemetry": {
+    "carriers": {
+      "carriers": [
+        {
+          "activeConns": 1,
+          "activeStreams": 0,
+          "bytesRx": 0,
+          "bytesTx": 0,
+          "carrier": "quic",
+          "dials": 309,
+          "failures": {
+            "auth": 0,
+            "midStream": 0,
+            "slowRace": 10,
+            "target": 0,
+            "timeout": 0,
+            "udpUnreachable": 0
+          },
+          "latency": {
+            "avgMs": 9.8,
+            "maxMs": 648.01,
+            "p50Ms": 0.5,
+            "p95Ms": 4.0,
+            "p999Ms": 648.01,
+            "p99Ms": 512.0,
+            "samples": 299
+          },
+          "poolHitRate": 0.754,
+          "poolHits": 233,
+          "successes": 299
+        },
+        {
+          "activeConns": 1,
+          "activeStreams": 0,
+          "bytesRx": 0,
+          "bytesTx": 0,
+          "carrier": "h2",
+          "dials": 82,
+          "failures": {
+            "auth": 0,
+            "midStream": 0,
+            "slowRace": 0,
+            "target": 0,
+            "timeout": 0,
+            "udpUnreachable": 0
+          },
+          "latency": {
+            "avgMs": 29.76,
+            "maxMs": 433.74,
+            "p50Ms": 0.5,
+            "p95Ms": 433.74,
+            "p999Ms": 433.74,
+            "p99Ms": 433.74,
+            "samples": 78
+          },
+          "poolHitRate": 0.72,
+          "poolHits": 59,
+          "successes": 78
+        },
+        {
+          "activeConns": 0,
+          "activeStreams": 0,
+          "bytesRx": 0,
+          "bytesTx": 0,
+          "carrier": "tcp_splice",
+          "dials": 47,
+          "failures": {
+            "auth": 0,
+            "midStream": 0,
+            "slowRace": 0,
+            "target": 0,
+            "timeout": 0,
+            "udpUnreachable": 0
+          },
+          "latency": {
+            "avgMs": 1.91,
+            "maxMs": 24.25,
+            "p50Ms": 2.0,
+            "p95Ms": 2.0,
+            "p999Ms": 24.25,
+            "p99Ms": 24.25,
+            "samples": 47
+          },
+          "poolHitRate": 0.0,
+          "poolHits": 0,
+          "successes": 47
+        }
+      ],
+      "totalDials": 438
+    },
+    "performance": {
+      "h2Dial": {
+        "avgMs": 29.76,
+        "maxMs": 433.74,
+        "p50Ms": 0.5,
+        "p95Ms": 433.74,
+        "p999Ms": 433.74,
+        "p99Ms": 433.74,
+        "samples": 78
+      },
+      "quicDial": {
+        "avgMs": 9.8,
+        "maxMs": 648.01,
+        "p50Ms": 0.5,
+        "p95Ms": 4.0,
+        "p999Ms": 648.01,
+        "p99Ms": 512.0,
+        "samples": 299
+      },
+      "serverAuth": {
+        "avgMs": 0.01,
+        "maxMs": 0.29,
+        "p50Ms": 0.29,
+        "p95Ms": 0.29,
+        "p999Ms": 0.29,
+        "p99Ms": 0.29,
+        "samples": 6592
+      },
+      "tcpSpliceDial": {
+        "avgMs": 1.91,
+        "maxMs": 24.25,
+        "p50Ms": 2.0,
+        "p95Ms": 2.0,
+        "p999Ms": 24.25,
+        "p99Ms": 24.25,
+        "samples": 47
+      }
+    },
+    "sessions": {
+      "replay": {
+        "listeners": 2,
+        "maxShardEntries": 16,
+        "shardCap": 8192,
+        "shards": 16,
+        "totalEntries": 192
+      },
+      "udp": {
+        "active": 0,
+        "dgramsRx": 240,
+        "dgramsTx": 240,
+        "fragsReassembled": 0,
+        "opened": 12,
+        "oversizeDrops": 0,
+        "queueDrops": 0,
+        "queuedBytes": 0
+      }
+    },
+    "stats": {
+      "auth": {
+        "activeTasks": 0,
+        "decoyResponses": 0,
+        "failCapacity": 0,
+        "failMac": 0,
+        "failMalformed": 0,
+        "failReplay": 0,
+        "failSkew": 0,
+        "hsOverloadRejects": 0,
+        "okCdn": 0,
+        "okEkm": 6592
+      },
+      "bytes": {
+        "fastStream": 0,
+        "framed": 330241,
+        "passthrough": 100335616,
+        "rawSplice": 0,
+        "wireOverhead": 116866,
+        "wireToPayloadRatio": 1.0012
+      },
+      "protocol": "halo-v1",
+      "streams": {
+        "fastStreams": 590,
+        "framed": 246,
+        "illegalFrameRejects": 0,
+        "passthroughSwitches": 20,
+        "rawSpliceSwitches": 0,
+        "windowUpdateFrames": 0
+      }
+    }
+  },
+  "impairmentMatrix": [
+    {
+      "jitterMs": 0,
+      "lossPct": 0.0,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 30.91,
+          "ttfbP99Ms": 31.11
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 31.04,
+          "ttfbP99Ms": 31.06
+        }
+      },
+      "profile": "LAN",
+      "rttMs": 2,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 2,
+      "lossPct": 0.0,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 30.88,
+          "ttfbP99Ms": 31.06
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 30.97,
+          "ttfbP99Ms": 31.04
+        }
+      },
+      "profile": "Good",
+      "rttMs": 20,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 5,
+      "lossPct": 0.1,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 92.45,
+          "ttfbP99Ms": 93.18
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 92.81,
+          "ttfbP99Ms": 92.98
+        }
+      },
+      "profile": "Normal",
+      "rttMs": 60,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 10,
+      "lossPct": 0.5,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 185.47,
+          "ttfbP99Ms": 185.61
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 355.15,
+          "ttfbP99Ms": 370.99
+        }
+      },
+      "profile": "CrossRegion",
+      "rttMs": 150,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 15,
+      "lossPct": 1.0,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 556.98,
+          "ttfbP99Ms": 557.38
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 572.79,
+          "ttfbP99Ms": 804.18
+        }
+      },
+      "profile": "HighRTT",
+      "rttMs": 250,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 25,
+      "lossPct": 3.0,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 478.93,
+          "ttfbP99Ms": 540.85
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 463.97,
+          "ttfbP99Ms": 617.67
+        }
+      },
+      "profile": "Weak",
+      "rttMs": 180,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 40,
+      "lossPct": 5.0,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 648.5,
+          "ttfbP99Ms": 665.34
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 309.14,
+          "ttfbP99Ms": 309.53
+        }
+      },
+      "profile": "Severe",
+      "rttMs": 250,
+      "udpBlackhole": false
+    },
+    {
+      "jitterMs": 5,
+      "lossPct": 0.0,
+      "policies": {
+        "dynamic": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 185.78,
+          "ttfbP99Ms": 186.02
+        },
+        "fixed": {
+          "successRate": 1.0,
+          "ttfbP50Ms": 185.76,
+          "ttfbP99Ms": 199.84
+        }
+      },
+      "profile": "UdpUnreachable",
+      "rttMs": 80,
+      "udpBlackhole": true
+    },
+    {
+      "jitterMs": 2,
+      "lossPct": 0.0,
+      "policies": {
+        "dynamic": {
+          "egressGenReset": true,
+          "recoveryTtfbMs": 525.93
+        },
+        "fixed": {
+          "egressGenReset": true,
+          "recoveryTtfbMs": 185.76
+        }
+      },
+      "profile": "DynamicSwitch",
+      "rttMs": 40,
+      "udpBlackhole": false
+    }
+  ],
+  "protocols": [
+    {
+      "coldTtfbMs": {
+        "p50": 0.92,
+        "p95": 0.94,
+        "p99": 0.94,
+        "p999": 0.94
+      },
+      "cpuMsPerGib1x": 4000.0,
+      "cpuMsPerGib4x": 0.0,
+      "poolHitRate": 0.0,
+      "privateMb": 7.31,
+      "protocol": "vless-reality-vision",
+      "rssMb": 13.89,
+      "throughput1xMbS": 1136.2,
+      "throughput4xMbS": 2286.53,
+      "udpRttMs": {
+        "jitter": 0.02,
+        "p50": 0.05,
+        "p95": 0.06,
+        "p99": 0.06
+      },
+      "warmTtfbMs": {
+        "p50": 0.73,
+        "p95": 0.93,
+        "p99": 0.95,
+        "p999": 0.95
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 1.95,
+        "p95": 2.17,
+        "p99": 2.17,
+        "p999": 2.17
+      },
+      "cpuMsPerGib1x": 0.0,
+      "cpuMsPerGib4x": 5000.0,
+      "poolHitRate": 1.0,
+      "privateMb": 9.75,
+      "protocol": "halo-auto-fixed",
+      "rssMb": 19.55,
+      "throughput1xMbS": 579.12,
+      "throughput4xMbS": 791.46,
+      "udpRttMs": {
+        "jitter": 0.03,
+        "p50": 0.06,
+        "p95": 0.1,
+        "p99": 0.11
+      },
+      "warmTtfbMs": {
+        "p50": 0.32,
+        "p95": 0.62,
+        "p99": 0.68,
+        "p999": 0.68
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 1.7,
+        "p95": 2.13,
+        "p99": 2.13,
+        "p999": 2.13
+      },
+      "cpuMsPerGib1x": 6000.0,
+      "cpuMsPerGib4x": 3000.0,
+      "poolHitRate": 0.0,
+      "privateMb": 11.11,
+      "protocol": "hysteria2-bbr",
+      "rssMb": 20.73,
+      "throughput1xMbS": 591.12,
+      "throughput4xMbS": 583.57,
+      "udpRttMs": {
+        "jitter": 0.04,
+        "p50": 0.06,
+        "p95": 0.11,
+        "p99": 0.12
+      },
+      "warmTtfbMs": {
+        "p50": 0.3,
+        "p95": 0.41,
+        "p99": 0.47,
+        "p999": 0.47
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 1.7,
+        "p95": 1.95,
+        "p99": 1.95,
+        "p999": 1.95
+      },
+      "cpuMsPerGib1x": 6000.0,
+      "cpuMsPerGib4x": 7000.0,
+      "poolHitRate": 0.0,
+      "privateMb": 12.38,
+      "protocol": "tuic-v5",
+      "rssMb": 22.75,
+      "throughput1xMbS": 574.37,
+      "throughput4xMbS": 590.58,
+      "udpRttMs": {
+        "jitter": 0.03,
+        "p50": 0.07,
+        "p95": 0.11,
+        "p99": 0.17
+      },
+      "warmTtfbMs": {
+        "p50": 0.29,
+        "p95": 0.4,
+        "p99": 0.42,
+        "p999": 0.42
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 2.02,
+        "p95": 2.15,
+        "p99": 2.15,
+        "p999": 2.15
+      },
+      "cpuMsPerGib1x": 8000.0,
+      "cpuMsPerGib4x": 4000.0,
+      "poolHitRate": 1.0,
+      "privateMb": 18.89,
+      "protocol": "halo-quic-cubic",
+      "rssMb": 27.25,
+      "throughput1xMbS": 609.3,
+      "throughput4xMbS": 839.08,
+      "udpRttMs": {
+        "jitter": 0.03,
+        "p50": 0.06,
+        "p95": 0.11,
+        "p99": 0.13
+      },
+      "warmTtfbMs": {
+        "p50": 0.34,
+        "p95": 0.51,
+        "p99": 0.61,
+        "p999": 0.61
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 2.03,
+        "p95": 2.23,
+        "p99": 2.23,
+        "p999": 2.23
+      },
+      "cpuMsPerGib1x": 2000.0,
+      "cpuMsPerGib4x": 4000.0,
+      "poolHitRate": 1.0,
+      "privateMb": 16.34,
+      "protocol": "halo-quic-bbr",
+      "rssMb": 27.05,
+      "throughput1xMbS": 234.19,
+      "throughput4xMbS": 856.76,
+      "udpRttMs": {
+        "jitter": 0.03,
+        "p50": 0.08,
+        "p95": 0.13,
+        "p99": 0.14
+      },
+      "warmTtfbMs": {
+        "p50": 0.35,
+        "p95": 0.44,
+        "p99": 0.48,
+        "p999": 0.48
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 0.32,
+        "p95": 0.33,
+        "p99": 0.33,
+        "p999": 0.33
+      },
+      "cpuMsPerGib1x": 0.0,
+      "cpuMsPerGib4x": 0.0,
+      "poolHitRate": 0.0,
+      "privateMb": 15.63,
+      "protocol": "direct",
+      "rssMb": 25.38,
+      "throughput1xMbS": 3825.55,
+      "throughput4xMbS": 9926.17,
+      "udpRttMs": {
+        "jitter": 0.01,
+        "p50": 0.03,
+        "p95": 0.07,
+        "p99": 0.07
+      },
+      "warmTtfbMs": {
+        "p50": 0.26,
+        "p95": 0.31,
+        "p99": 0.32,
+        "p999": 0.32
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 1.96,
+        "p95": 2.17,
+        "p99": 2.17,
+        "p999": 2.17
+      },
+      "cpuMsPerGib1x": 4000.0,
+      "cpuMsPerGib4x": 7000.0,
+      "poolHitRate": 0.0,
+      "privateMb": 17.46,
+      "protocol": "hysteria2-brutal",
+      "rssMb": 26.56,
+      "throughput1xMbS": 539.75,
+      "throughput4xMbS": 520.91,
+      "udpRttMs": {
+        "jitter": 0.04,
+        "p50": 0.11,
+        "p95": 0.15,
+        "p99": 0.16
+      },
+      "warmTtfbMs": {
+        "p50": 0.3,
+        "p95": 0.52,
+        "p99": 0.71,
+        "p999": 0.71
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 2.36,
+        "p95": 2.46,
+        "p99": 2.46,
+        "p999": 2.46
+      },
+      "cpuMsPerGib1x": 6000.0,
+      "cpuMsPerGib4x": 4000.0,
+      "poolHitRate": 1.0,
+      "privateMb": 18.36,
+      "protocol": "halo-auto-dynamic",
+      "rssMb": 28.85,
+      "throughput1xMbS": 510.42,
+      "throughput4xMbS": 780.16,
+      "udpRttMs": {
+        "jitter": 0.05,
+        "p50": 0.08,
+        "p95": 0.14,
+        "p99": 0.25
+      },
+      "warmTtfbMs": {
+        "p50": 0.39,
+        "p95": 0.47,
+        "p99": 0.47,
+        "p999": 0.47
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 1.86,
+        "p95": 2.04,
+        "p99": 2.04,
+        "p999": 2.04
+      },
+      "cpuMsPerGib1x": 0.0,
+      "cpuMsPerGib4x": 0.0,
+      "poolHitRate": 0.0,
+      "privateMb": 17.71,
+      "protocol": "halo-tcp-splice",
+      "rssMb": 27.92,
+      "throughput1xMbS": 1350.05,
+      "throughput4xMbS": 2360.79,
+      "udpRttMs": {
+        "jitter": 0.06,
+        "p50": 0.1,
+        "p95": 0.17,
+        "p99": 0.32
+      },
+      "warmTtfbMs": {
+        "p50": 1.72,
+        "p95": 1.98,
+        "p99": 2.06,
+        "p999": 2.06
+      }
+    },
+    {
+      "coldTtfbMs": {
+        "p50": 1.92,
+        "p95": 2.23,
+        "p99": 2.23,
+        "p999": 2.23
+      },
+      "cpuMsPerGib1x": 0.0,
+      "cpuMsPerGib4x": 2000.0,
+      "poolHitRate": 1.0,
+      "privateMb": 19.02,
+      "protocol": "halo-h2",
+      "rssMb": 28.9,
+      "throughput1xMbS": 1180.03,
+      "throughput4xMbS": 1336.8,
+      "udpRttMs": {
+        "jitter": 0.05,
+        "p50": 0.12,
+        "p95": 0.15,
+        "p99": 0.16
+      },
+      "warmTtfbMs": {
+        "p50": 0.39,
+        "p95": 0.45,
+        "p99": 0.46,
+        "p999": 0.46
+      }
+    }
+  ],
+  "qosIsolation": {
+    "bulkAggregateMbS": 798.76,
+    "idleMs": {
+      "p50": 0.35,
+      "p95": 0.4,
+      "p99": 0.42
+    },
+    "under4xBulkMs": {
+      "p50": 1.1,
+      "p95": 1.49,
+      "p99": 1.59
+    }
+  },
+  "version": "0.17.1"
+}

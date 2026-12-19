@@ -1,11 +1,11 @@
-use super::{base_quic_transport, build_quic_client_config, dial_quic_connection, prelude::*};
+use super::{
+    apply_quic_congestion, base_quic_transport, build_quic_client_config, dial_quic_connection,
+    prelude::*,
+};
 use super::{
     parse_salamander_pw, quic_chunks, FragAssembler, QuicBiStream, QuicConn, QuicEndpointPool,
 };
-use {
-    dashmap::DashMap,
-    quinn_proto::congestion::{CubicConfig, NewRenoConfig},
-};
+use dashmap::DashMap;
 use {
     std::sync::atomic::{AtomicU16, Ordering},
     tokio::sync::{mpsc, Mutex, Semaphore},
@@ -160,22 +160,7 @@ impl TuicOutbound {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("quic"));
         let mut tr = base_quic_transport(512);
-        match cfg
-            .congestion_controller
-            .as_deref()
-            .unwrap_or("bbr")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "cubic" => {
-                tr.congestion_controller_factory(Arc::new(CubicConfig::default()));
-            }
-            "new_reno" | "newreno" => {
-                tr.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
-            }
-            _ => {}
-        }
+        apply_quic_congestion(&mut tr, cfg.congestion_controller.as_deref());
         let client_cfg =
             build_quic_client_config(&sni, &alpn, cfg.skip_cert_verify.unwrap_or(false), tr)?;
         Ok(Arc::new(Self {
