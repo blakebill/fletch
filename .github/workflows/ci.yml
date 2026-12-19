@@ -15,6 +15,7 @@ concurrency:
 jobs:
   test-windows:
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +86,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
           $exe = "target/$($env:TARGET)/release/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
+          if (-not (Test-Path "LICENSE")) { throw "Missing LICENSE file" }
           $fs = [System.IO.File]::OpenRead($exe)
           try {
             $hdr = New-Object byte[] 4096
@@ -123,6 +125,7 @@ jobs:
 
   test-linux:
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -165,6 +168,10 @@ jobs:
       - name: Format and Clippy static checks
         if: matrix.run_lints
         run: |
+          test -f LICENSE
+          head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
+          test ! -e assets/wintun_amd64.dll
+          test ! -e assets/wintun_arm64.dll
           cargo fmt --check -- --config newline_style=Unix
           cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
 
@@ -192,6 +199,8 @@ jobs:
           sha256sum "$BIN" "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
           dpkg-deb --info "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
           sudo dpkg -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
+          test -f /usr/share/doc/fletch/LICENSE
+          test -f /usr/share/doc/fletch/copyright
           fletch --version
           sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
           sudo dpkg -P fletch
@@ -201,6 +210,7 @@ jobs:
 
   test-macos:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4

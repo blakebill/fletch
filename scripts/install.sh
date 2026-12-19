@@ -118,6 +118,7 @@ do_uninstall() {
     rm -f /usr/bin/fletch /usr/local/bin/fletch \
       /etc/systemd/system/fletch.service /lib/systemd/system/fletch.service \
       /etc/sysctl.d/99-fletch.conf /usr/lib/sysctl.d/99-fletch.conf
+    rm -rf /usr/share/doc/fletch
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload >/dev/null 2>&1 || true
     fi
@@ -215,6 +216,10 @@ install_from_tarball() {
   mkdir -p "$ext_dir" /etc/fletch /var/lib/fletch
   tar -xzf "$tar_path" -C "$ext_dir"
   install -m 0755 "${ext_dir}/fletch" /usr/bin/fletch
+  if [ -f "${ext_dir}/LICENSE" ]; then
+    mkdir -p /usr/share/doc/fletch
+    install -m 0644 "${ext_dir}/LICENSE" /usr/share/doc/fletch/LICENSE
+  fi
   if [ -f "${ext_dir}/fletch.service" ]; then
     install -m 0644 "${ext_dir}/fletch.service" /etc/systemd/system/fletch.service
   fi

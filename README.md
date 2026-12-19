@@ -3,7 +3,7 @@
 [![CI](https://github.com/blakebill/fletch/actions/workflows/ci.yml/badge.svg)](https://github.com/blakebill/fletch/actions/workflows/ci.yml)
 [![Release](https://github.com/blakebill/fletch/actions/workflows/release.yml/badge.svg)](https://github.com/blakebill/fletch/actions/workflows/release.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/blakebill/fletch)](https://github.com/blakebill/fletch/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Independent, lightweight, clean-room Rust proxy kernel (**client + server in a single pure-Rust `ring` binary**, zero OpenSSL dependency) featuring the native **Halo v1** multi-carrier protocol, Smart adaptive routing, zero-copy `fletch.fgd` GeoData, and Windows Wintun TUN.
 
@@ -11,14 +11,14 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 ## Highlights
 
-- **Single Binary, Client & Server**: Ships full client + server in one LTO binary (`~13.5 MiB` on Windows; fully static musl binaries on Linux), or compile slim single-role binaries with `--no-default-features --features client` / `--features server`.
+- **Single Binary, Client & Server**: Ships full client + server in one LTO binary (`~13 MiB` on Windows; fully static musl binaries on Linux), or compile slim single-role binaries with `--no-default-features --features client` / `--features server`.
 - **Native Halo v1 Protocol**: Multi-carrier encrypted proxy protocol serving **QUIC / HTTP/3** (Extended CONNECT), **HTTP/2** (high-BDP `4 MiB` / `16 MiB` pooled), and **TCP + HTTP/1.1 Upgrade** (zero-double-encryption TLS 1.3 raw record splice) on the same endpoint — with **`0.11%`** steady-state wire overhead, EKM connection-bound anti-replay auth, CDN mode (`halo-cdn`), Salamander UDP obfuscation, live port hopping, `fast_lane` interactive QoS isolation, and dynamic `auto` carrier racing. See [docs/halo/overview.md](docs/halo/overview.md).
 - **Full Modern Protocol Interoperability**: Native client outbounds and server `listeners:` across 9 protocol families (Halo v1, VLESS REALITY / XTLS-Vision / XUDP, Hysteria2, TUIC v5, AnyTLS v2, Shadowsocks Classic + 2022 EIH, Trojan, VMess AEAD, HTTP / SOCKS5 / Mixed).
 - **Sub-100 ns Core Engines**:
   - **RuleEngine**: Zero-alloc stack `HostLower`, flat reverse-label suffix radix-trie, and 64-bit bitsets (`~57 ns` 50k domain match, `~11 ns` IPv4).
   - **4-in-1 `fletch.fgd` v2 GeoData**: Zero-copy `mmap` on Windows & 64-bit Unix (`0 KB` mount RAM delta, `~23 ns` GeoIP, `~50 ns` GeoSite) with lazy `.mmdb` fallback and built-in offline compiler.
   - **DNS & Fake-IP**: Singleflight staggered racing over DoH (HTTP/2 pooled), DoT, TCP, and UDP, plus a 16-slot epoch-guarded `thread_local!` Fake-IP wire fast-path (`~28 ns` / `35.5M qps`).
-  - **Windows Wintun TUN**: Embedded `wintun.dll` (`amd64` & `arm64`), pure-Rust sharded `smoltcp` userspace stack by default (`MTU 9000`, crash-safe on Windows 11 24H2) and opt-in `system` TCP NAT stack.
+  - **Windows Wintun TUN**: External `wintun.dll` lookup (`<workdir>` / executable directory / system `PATH`) with automatic SHA-256-verified on-demand download from `wintun.net` (`amd64` & `arm64`), pure-Rust sharded `smoltcp` userspace stack by default (`MTU 9000`, crash-safe on Windows 11 24H2) and opt-in `system` TCP NAT stack.
 - **Zero-Downtime Operations**: Atomic config hot-reload (`PUT /configs`), live `listeners:` rebinding with rollback, TLS certificate `mtime` hot-reload, Clash/Mihomo-compatible REST & WebSocket API, and dedicated `/halo/*` observability endpoints.
 
 ---
@@ -325,4 +325,6 @@ cargo test --release --locked -- --test-threads=1
 
 ## License
 
-Fletch is licensed under the [MIT License](LICENSE).
+Fletch is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+
+Wintun (`wintun.dll`, GPL-2.0 by WireGuard LLC) is **not** embedded or redistributed with Fletch; on Windows TUN startup, Fletch loads an external `wintun.dll` or downloads the official Wintun `0.14.1` archive on demand with SHA-256 verification.

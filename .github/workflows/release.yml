@@ -31,6 +31,7 @@ concurrency:
 jobs:
   meta:
     runs-on: windows-2025
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -106,6 +107,7 @@ jobs:
   build-windows:
     needs: meta
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -227,9 +229,9 @@ jobs:
           $outDir = "dist/release"
           New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
           Copy-Item "target/$($env:TARGET)/release/fletch.exe" (Join-Path $stage "fletch.exe") -Force
-          foreach ($extra in @("LICENSE", "LICENSE.txt", "README.md")) {
-            if (Test-Path $extra) { Copy-Item $extra $stage -Force }
-          }
+          if (-not (Test-Path "LICENSE")) { throw "Missing LICENSE file" }
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE") -Force
+          if (Test-Path "README.md") { Copy-Item "README.md" (Join-Path $stage "README.md") -Force }
           $zipName = "fletch-windows-$($env:WIN_ARCH)-v$($env:VER).zip"
           $zipPath = Join-Path $outDir $zipName
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
@@ -247,6 +249,7 @@ jobs:
   build-linux:
     needs: meta
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -322,6 +325,8 @@ jobs:
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           sudo dpkg -i "dist/release/fletch_${VER}_${DEB_ARCH}.deb"
+          test -f /usr/share/doc/fletch/LICENSE
+          test -f /usr/share/doc/fletch/copyright
           fletch --version
           fletch keygen reality
           fletch keygen halo
@@ -342,6 +347,7 @@ jobs:
     needs: [meta, build-windows, build-linux]
     if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -366,6 +372,9 @@ jobs:
           draft: ${{ inputs.draft == true }}
           make_latest: ${{ inputs.draft == true && 'false' || 'true' }}
           files: dist/release/*
+          body: |
+            - **License**: GNU General Public License v3.0 (`GPL-3.0-only`).
+            - **Windows Wintun TUN**: `wintun.dll` is no longer embedded in `fletch.exe`. On Windows TUN startup, Fletch looks for `wintun.dll` in `<workdir>`, the `fletch.exe` directory, or system `PATH`, and automatically downloads & SHA-256 verifies official Wintun `0.14.1` from `wintun.net` if missing.
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

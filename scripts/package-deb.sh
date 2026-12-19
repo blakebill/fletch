@@ -23,6 +23,10 @@ if [ ! -f "$BIN_PATH" ]; then
   echo "Binary not found: $BIN_PATH" >&2
   exit 1
 fi
+if [ ! -f LICENSE ]; then
+  echo "Missing LICENSE file in repository root" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 WORK_DIR="$(mktemp -d)"
@@ -33,6 +37,7 @@ TAR_ROOT="${WORK_DIR}/tar"
 mkdir -p \
   "${PKG_ROOT}/DEBIAN" \
   "${PKG_ROOT}/usr/bin" \
+  "${PKG_ROOT}/usr/share/doc/fletch" \
   "${PKG_ROOT}/lib/systemd/system" \
   "${PKG_ROOT}/usr/lib/sysctl.d" \
   "${PKG_ROOT}/etc/fletch" \
@@ -40,6 +45,23 @@ mkdir -p \
 
 install -m 0755 "$BIN_PATH" "${PKG_ROOT}/usr/bin/fletch"
 install -m 0755 "$BIN_PATH" "${TAR_ROOT}/fletch"
+install -m 0644 LICENSE "${PKG_ROOT}/usr/share/doc/fletch/LICENSE"
+cat > "${PKG_ROOT}/usr/share/doc/fletch/copyright" <<'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: fletch
+Source: https://github.com/blakebill/fletch
+
+Files: *
+Copyright: 2026 Fletch Developers
+License: GPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it under
+ the terms of the GNU General Public License version 3 as published by the Free
+ Software Foundation.
+ .
+ The complete license text is provided in /usr/share/doc/fletch/LICENSE and on
+ Debian systems at /usr/share/common-licenses/GPL-3.
+EOF
+chmod 0644 "${PKG_ROOT}/usr/share/doc/fletch/copyright"
 
 cat > "${PKG_ROOT}/lib/systemd/system/fletch.service" <<'EOF'
 [Unit]
@@ -258,11 +280,10 @@ chmod 0755 "${PKG_ROOT}/DEBIAN/postrm"
 cp "${PKG_ROOT}/lib/systemd/system/fletch.service" "${TAR_ROOT}/fletch.service"
 cp "${PKG_ROOT}/usr/lib/sysctl.d/99-fletch.conf" "${TAR_ROOT}/99-fletch.conf"
 cp "${PKG_ROOT}/etc/fletch/config.yaml" "${TAR_ROOT}/config.example.yaml"
-for extra in LICENSE LICENSE.txt README.md; do
-  if [ -f "$extra" ]; then
-    cp "$extra" "${TAR_ROOT}/"
-  fi
-done
+cp LICENSE "${TAR_ROOT}/LICENSE"
+if [ -f README.md ]; then
+  cp README.md "${TAR_ROOT}/README.md"
+fi
 
 TAR_OUT="${OUT_DIR}/fletch-linux-${DEB_ARCH}-v${VERSION}.tar.gz"
 tar -czf "$TAR_OUT" -C "$TAR_ROOT" .

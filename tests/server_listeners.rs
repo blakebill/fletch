@@ -2551,7 +2551,10 @@ listeners:
             .unwrap();
         tls.flush().await.unwrap();
         let mut resp = Vec::new();
-        tls.read_to_end(&mut resp).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut resp))
+            .await
+            .expect("H1 fallback read timed out")
+            .unwrap();
         assert!(
             String::from_utf8_lossy(&resp).contains("CUSTOM-FALLBACK-OK"),
             "H1 fallback mismatch"
@@ -2583,13 +2586,20 @@ listeners:
             .body(())
             .unwrap();
         let (rf, _) = cli.send_request(req, true).unwrap();
-        let resp = rf.await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(10), rf)
+            .await
+            .expect("H2 fallback response timed out")
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let mut body = resp.into_body();
         let mut got = Vec::new();
-        while let Some(Ok(ch)) = body.data().await {
-            got.extend_from_slice(&ch);
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(ch)) = body.data().await {
+                got.extend_from_slice(&ch);
+            }
+        })
+        .await
+        .expect("H2 fallback body timed out");
         assert_eq!(got, b"CUSTOM-FALLBACK-OK", "H2 fallback mismatch");
 
         // 3c. HTTP/3 (QUIC)
@@ -2620,7 +2630,10 @@ listeners:
         );
         send.write_all(&h3_req).await.unwrap();
         send.finish().unwrap();
-        let raw_h3 = recv.read_to_end(65_536).await.unwrap();
+        let raw_h3 = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(65_536))
+            .await
+            .expect("H3 fallback read timed out")
+            .unwrap();
         assert!(
             String::from_utf8_lossy(&raw_h3).contains("CUSTOM-FALLBACK-OK"),
             "H3 fallback mismatch: {:?}",
@@ -2708,7 +2721,10 @@ listeners:
             .unwrap();
         let (rf, mut send) = cli.send_request(req, false).unwrap();
         send.send_data(frame.freeze(), true).unwrap();
-        let resp = rf.await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(10), rf)
+            .await
+            .expect("split H2 Cookie response timed out")
+            .unwrap();
         assert_eq!(resp.status(), 200, "split H2 Cookie auth failed");
     }
 
@@ -2749,6 +2765,28 @@ listeners:
         }
     });
 
+    async fn tls_echo_roundtrip<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        tls: &mut S,
+        payload: &[u8],
+        label: &str,
+    ) {
+        let (mut r, mut w) = tokio::io::split(tls);
+        let write_fut = async {
+            w.write_all(payload).await?;
+            w.flush().await
+        };
+        let mut got = vec![0u8; payload.len()];
+        let read_fut = async { r.read_exact(&mut got).await };
+        let (wres, rres) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(write_fut, read_fut)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label} timed out"));
+        wres.unwrap_or_else(|e| panic!("{label} write failed: {e}"));
+        rres.unwrap_or_else(|e| panic!("{label} read failed: {e}"));
+        assert_eq!(got, payload, "{label} payload mismatch");
+    }
+
     // 5a. Large multi-record (48 KiB + 256 KiB) inner TLS 1.3 over halo-splice
     {
         let ob_splice = h.outbound(&format!(
@@ -2780,20 +2818,12 @@ skip-cert-verify: true
         let big1: Vec<u8> = (0..(48 * 1024))
             .map(|i| ((i * 37 + 5) & 0xff) as u8)
             .collect();
-        tls.write_all(&big1).await.unwrap();
-        tls.flush().await.unwrap();
-        let mut got1 = vec![0u8; big1.len()];
-        tls.read_exact(&mut got1).await.unwrap();
-        assert_eq!(got1, big1);
+        tls_echo_roundtrip(&mut tls, &big1, "halo-splice 48KiB echo").await;
 
         let big2: Vec<u8> = (0..(256 * 1024))
             .map(|i| ((i * 19 + 11) & 0xff) as u8)
             .collect();
-        tls.write_all(&big2).await.unwrap();
-        tls.flush().await.unwrap();
-        let mut got2 = vec![0u8; big2.len()];
-        tls.read_exact(&mut got2).await.unwrap();
-        assert_eq!(got2, big2);
+        tls_echo_roundtrip(&mut tls, &big2, "halo-splice 256KiB echo").await;
         let _ = tls.shutdown().await;
     }
 
@@ -2828,11 +2858,7 @@ skip-cert-verify: true
         let payload: Vec<u8> = (0..(64 * 1024))
             .map(|i| ((i * 23 + 1) & 0xff) as u8)
             .collect();
-        tls.write_all(&payload).await.unwrap();
-        tls.flush().await.unwrap();
-        let mut got = vec![0u8; payload.len()];
-        tls.read_exact(&mut got).await.unwrap();
-        assert_eq!(got, payload);
+        tls_echo_roundtrip(&mut tls, &payload, "halo-cdn 64KiB echo").await;
         let _ = tls.shutdown().await;
 
         let relay_cfg = parse_and_validate_yaml(&format!(
@@ -2873,11 +2899,7 @@ proxy-groups:
         )
         .await
         .unwrap();
-        tls.write_all(&payload).await.unwrap();
-        tls.flush().await.unwrap();
-        let mut got = vec![0u8; payload.len()];
-        tls.read_exact(&mut got).await.unwrap();
-        assert_eq!(got, payload);
+        tls_echo_roundtrip(&mut tls, &payload, "CdnChain 64KiB echo").await;
         let _ = tls.shutdown().await;
     }
 

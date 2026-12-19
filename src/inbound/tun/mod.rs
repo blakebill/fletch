@@ -20,7 +20,7 @@ use {
     tokio::{spawn, sync::mpsc, time::timeout},
     win_route::{ensure_system_tcp_firewall_rule, TunRouteGuard},
     windows_sys::Win32::{Foundation::HANDLE, System::Threading::WaitForSingleObject},
-    wintun_ffi::{ensure_extracted_wintun_dll, WintunAdapter, WintunLibrary, WintunSession},
+    wintun_ffi::{ensure_wintun_dll, WintunAdapter, WintunLibrary, WintunSession},
 };
 use {
     crate::{config::TunConfig, tunnel::Tunnel},
@@ -276,7 +276,7 @@ pub async fn start_tun(
     cfg.inet4_address = vec![v4.to_string()];
     cfg.inet6_address = v6.iter().map(ToString::to_string).collect();
     let (dns_ip, mtu) = (derive_tun_dns_ip(v4), normalize_tun_mtu(cfg.mtu));
-    let dll = ensure_extracted_wintun_dll(workdir).map_err(te)?;
+    let dll = ensure_wintun_dll(workdir, &tun.dns).await.map_err(te)?;
     let ad = Arc::new(
         WintunLibrary::load(&dll)
             .map_err(te)?

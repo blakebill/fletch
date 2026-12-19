@@ -1,22 +1,19 @@
 #[cfg(windows)]
-use anyhow::Context;
+use {anyhow::Context, sha2::Sha256};
 use {
     anyhow::{bail, Result},
     md5::{Digest as _, Md5},
-    sha2::Sha256,
     std::path::{Path, PathBuf},
     uuid::Uuid,
 };
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub const EMBEDDED_WINTUN_AMD64_DLL: &[u8] = include_bytes!("../../../assets/wintun_amd64.dll");
-#[cfg(all(windows, target_arch = "aarch64"))]
-pub const EMBEDDED_WINTUN_ARM64_DLL: &[u8] = include_bytes!("../../../assets/wintun_arm64.dll");
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub const EMBEDDED_WINTUN_DLL: &[u8] = EMBEDDED_WINTUN_AMD64_DLL;
-#[cfg(all(windows, target_arch = "aarch64"))]
-pub const EMBEDDED_WINTUN_DLL: &[u8] = EMBEDDED_WINTUN_ARM64_DLL;
-#[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-pub const EMBEDDED_WINTUN_DLL: &[u8] = &[];
+pub const WINTUN_VERSION: &str = "0.14.1";
+pub const WINTUN_ZIP_URL: &str = "https://www.wintun.net/builds/wintun-0.14.1.zip";
+pub const WINTUN_ZIP_SHA256: &str =
+    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+pub const WINTUN_AMD64_SHA256: &str =
+    "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+pub const WINTUN_ARM64_SHA256: &str =
+    "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80";
 fn md5_wt(n: &str) -> [u8; 16] {
     let mut h = Md5::new();
     h.update(b"wintun");
@@ -26,30 +23,190 @@ fn md5_wt(n: &str) -> [u8; 16] {
 pub fn compute_deterministic_wintun_guid(name: &str) -> Uuid {
     Uuid::from_bytes_le(md5_wt(name))
 }
+fn is_non_empty_file(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
 #[cfg(windows)]
-pub fn ensure_extracted_wintun_dll(workdir: &Path) -> Result<PathBuf> {
-    if EMBEDDED_WINTUN_DLL.is_empty() {
-        bail!(
-            "wintun needs x86_64 or aarch64 ({})",
-            std::env::consts::ARCH
-        );
+fn system_root() -> PathBuf {
+    std::env::var_os("SYSTEMROOT")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+#[cfg(windows)]
+fn wintun_arch_spec() -> Result<(&'static str, &'static str)> {
+    #[cfg(target_arch = "x86_64")]
+    return Ok(("amd64", WINTUN_AMD64_SHA256));
+    #[cfg(target_arch = "aarch64")]
+    return Ok(("arm64", WINTUN_ARM64_SHA256));
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    bail!(
+        "wintun needs x86_64 or aarch64 ({})",
+        std::env::consts::ARCH
+    );
+}
+pub fn find_existing_wintun_dll(workdir: &Path) -> Option<PathBuf> {
+    let wd_dll = crate::common::absolutize_path(workdir).join("wintun.dll");
+    if is_non_empty_file(&wd_dll) {
+        return Some(wd_dll);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let exe_dll = dir.join("wintun.dll");
+            if is_non_empty_file(&exe_dll) {
+                return Some(exe_dll);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sys_dll = system_root().join("System32").join("wintun.dll");
+        if is_non_empty_file(&sys_dll) {
+            return Some(sys_dll);
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.is_absolute() {
+                    let cand = dir.join("wintun.dll");
+                    if is_non_empty_file(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+#[cfg(windows)]
+pub async fn install_wintun_dll_from_zip_bytes(
+    workdir: &Path,
+    zip_bytes: &[u8],
+    arch: &str,
+    expected_zip_sha256: &str,
+    expected_dll_sha256: &str,
+) -> Result<PathBuf> {
+    use {
+        std::sync::atomic::{AtomicU64, Ordering},
+        tokio::process::Command,
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let got_zip = hex::encode(Sha256::digest(zip_bytes));
+    if !got_zip.eq_ignore_ascii_case(expected_zip_sha256) {
+        bail!("wintun zip SHA-256 mismatch: expected {expected_zip_sha256}, got {got_zip}");
     }
     let abs = crate::common::absolutize_path(workdir);
     std::fs::create_dir_all(&abs).with_context(|| format!("create {}", abs.display()))?;
-    let (dst, want) = (abs.join("wintun.dll"), Sha256::digest(EMBEDDED_WINTUN_DLL));
-    let ok = || std::fs::read(&dst).is_ok_and(|b| Sha256::digest(&b) == want);
-    if !ok() {
-        if let Err(e) = crate::common::write_bytes_atomic(&dst, EMBEDDED_WINTUN_DLL) {
-            if !ok() {
-                return Err(e).with_context(|| format!("install {}", dst.display()));
-            }
+    let tmp_dir = abs.join(format!(
+        ".wintun-tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let zip_path = tmp_dir.join("wintun.zip");
+    std::fs::write(&zip_path, zip_bytes)
+        .with_context(|| format!("write {}", zip_path.display()))?;
+    let entry = format!("wintun/bin/{arch}/wintun.dll");
+    let tar_exe = system_root().join("System32").join("tar.exe");
+    let out = Command::new(&tar_exe)
+        .arg("-xf")
+        .arg(&zip_path)
+        .arg("-C")
+        .arg(&tmp_dir)
+        .arg(&entry)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await
+        .with_context(|| format!("run {}", tar_exe.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "tar extract {entry} failed (status {}): {}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    let extracted = tmp_dir
+        .join("wintun")
+        .join("bin")
+        .join(arch)
+        .join("wintun.dll");
+    let dll = std::fs::read(&extracted).with_context(|| format!("read {}", extracted.display()))?;
+    let got_dll = hex::encode(Sha256::digest(&dll));
+    if !got_dll.eq_ignore_ascii_case(expected_dll_sha256) {
+        bail!("wintun.dll SHA-256 mismatch: expected {expected_dll_sha256}, got {got_dll}");
+    }
+    let dst = abs.join("wintun.dll");
+    if let Err(e) = crate::common::write_bytes_atomic(&dst, &dll) {
+        let already_ok = std::fs::read(&dst).is_ok_and(|b| {
+            hex::encode(Sha256::digest(&b)).eq_ignore_ascii_case(expected_dll_sha256)
+        });
+        if !already_ok {
+            return Err(e).with_context(|| format!("install {}", dst.display()));
         }
     }
     Ok(dst)
 }
+#[cfg(windows)]
+pub async fn ensure_wintun_dll(
+    workdir: &Path,
+    dns: &std::sync::Arc<crate::dns::DnsResolver>,
+) -> Result<PathBuf> {
+    let (arch, expected_dll_sha256) = wintun_arch_spec()?;
+    if let Some(found) = find_existing_wintun_dll(workdir) {
+        return Ok(found);
+    }
+    let abs = crate::common::absolutize_path(workdir);
+    let dst = abs.join("wintun.dll");
+    crate::klog_info!(
+        "[TUN] wintun.dll not found locally; downloading Wintun {WINTUN_VERSION} ({arch}) from {WINTUN_ZIP_URL}"
+    );
+    let dl_res: Result<PathBuf> = async {
+        let zip = crate::provider::fetch_url_bytes(
+            WINTUN_ZIP_URL,
+            dns,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .with_context(|| format!("download {WINTUN_ZIP_URL}"))?;
+        install_wintun_dll_from_zip_bytes(
+            workdir,
+            &zip,
+            arch,
+            WINTUN_ZIP_SHA256,
+            expected_dll_sha256,
+        )
+        .await
+    }
+    .await;
+    match dl_res {
+        Ok(path) => {
+            crate::klog_info!(
+                "[TUN] Verified and installed Wintun {WINTUN_VERSION} ({arch}) to {}",
+                path.display()
+            );
+            Ok(path)
+        }
+        Err(e) => bail!(
+            "wintun.dll not found in {}, executable dir, or system PATH, and auto-download from {WINTUN_ZIP_URL} failed ({e:#}). Download Wintun {WINTUN_VERSION} manually and place wintun/bin/{arch}/wintun.dll at {}",
+            abs.display(),
+            dst.display()
+        ),
+    }
+}
 #[cfg(not(windows))]
-pub fn ensure_extracted_wintun_dll(_workdir: &Path) -> Result<PathBuf> {
-    let _ = Sha256::digest([]);
+pub async fn ensure_wintun_dll(
+    _workdir: &Path,
+    _dns: &std::sync::Arc<crate::dns::DnsResolver>,
+) -> Result<PathBuf> {
     bail!("Wintun is only supported on Windows")
 }
 #[cfg(windows)]

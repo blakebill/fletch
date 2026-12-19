@@ -16,9 +16,10 @@ use fletch::geodata::fgd::{assemble_fgd_v2_bytes, encode_geoip_payload, FgdGeoIp
 use fletch::geodata::GeoDatabase;
 use fletch::inbound::tun::stack::{build_udp_ip_packet, parse_ip_packet, run_tun_stack};
 #[cfg(windows)]
-use fletch::inbound::tun::wintun_ffi::EMBEDDED_WINTUN_DLL;
+use fletch::inbound::tun::wintun_ffi::install_wintun_dll_from_zip_bytes;
 use fletch::inbound::tun::wintun_ffi::{
-    compute_deterministic_wintun_guid, ensure_extracted_wintun_dll,
+    compute_deterministic_wintun_guid, ensure_wintun_dll, find_existing_wintun_dll,
+    WINTUN_AMD64_SHA256, WINTUN_ARM64_SHA256, WINTUN_ZIP_SHA256,
 };
 use fletch::init_crypto_provider;
 use fletch::tunnel::Tunnel;
@@ -47,8 +48,8 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-#[test]
-fn wintun_deterministic_guid_and_embedded_dll_extraction_match_dart_contract() {
+#[tokio::test]
+async fn wintun_deterministic_guid_lookup_and_verified_zip_install_contract() {
     // Exact contract verified in Dart's StoreAndSmartEngineTests.cs:548-549
     assert_eq!(
         compute_deterministic_wintun_guid("Dart TUN").to_string(),
@@ -58,22 +59,123 @@ fn wintun_deterministic_guid_and_embedded_dll_extraction_match_dart_contract() {
         compute_deterministic_wintun_guid("Dart").to_string(),
         "5045daf9-0d65-77bd-295f-b44f15309704"
     );
+    for h in [WINTUN_ZIP_SHA256, WINTUN_AMD64_SHA256, WINTUN_ARM64_SHA256] {
+        assert_eq!(h.len(), 64);
+        assert!(h.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml("log-level: silent\n").unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+    // 0-byte placeholder in workdir must be ignored; non-empty workdir/wintun.dll takes priority.
+    let workdir_dll = fletch::common::absolutize_path(tmp.path()).join("wintun.dll");
+    std::fs::write(&workdir_dll, b"").unwrap();
+    assert_ne!(
+        find_existing_wintun_dll(tmp.path()).as_deref(),
+        Some(workdir_dll.as_path()),
+        "0-byte wintun.dll in workdir must be ignored"
+    );
+    std::fs::write(&workdir_dll, b"MZ-dummy-wintun").unwrap();
+    assert_eq!(
+        find_existing_wintun_dll(tmp.path()).as_deref(),
+        Some(workdir_dll.as_path())
+    );
+
     #[cfg(windows)]
     {
-        let dll_path = ensure_extracted_wintun_dll(tmp.path()).unwrap();
-        let extracted = std::fs::read(&dll_path).unwrap();
-        assert_eq!(extracted.len(), EMBEDDED_WINTUN_DLL.len());
-        assert!(extracted.len() > 200_000);
-        assert_eq!(
-            Sha256::digest(&extracted),
-            Sha256::digest(EMBEDDED_WINTUN_DLL)
+        fn build_store_zip(name: &str, data: &[u8]) -> Vec<u8> {
+            let crc = crc32fast::hash(data);
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+            let cd_off = out.len() as u32;
+            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(nb);
+            let cd_sz = (out.len() as u32) - cd_off;
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let fake_dll = b"MZ-verified-wintun-test-payload-0.14.1";
+        let zip = build_store_zip("wintun/bin/amd64/wintun.dll", fake_dll);
+        let zip_sha = hex::encode(Sha256::digest(&zip));
+        let dll_sha = hex::encode(Sha256::digest(fake_dll));
+        let bad_sha = "0".repeat(64);
+
+        let zip_tmp = tempfile::tempdir().unwrap();
+        assert!(
+            install_wintun_dll_from_zip_bytes(zip_tmp.path(), &zip, "amd64", &bad_sha, &dll_sha)
+                .await
+                .is_err(),
+            "zip SHA-256 mismatch must be rejected"
         );
+        assert!(!zip_tmp.path().join("wintun.dll").exists());
+
+        assert!(
+            install_wintun_dll_from_zip_bytes(zip_tmp.path(), &zip, "amd64", &zip_sha, &bad_sha)
+                .await
+                .is_err(),
+            "dll SHA-256 mismatch must be rejected"
+        );
+        assert!(!zip_tmp.path().join("wintun.dll").exists());
+
+        let dst =
+            install_wintun_dll_from_zip_bytes(zip_tmp.path(), &zip, "amd64", &zip_sha, &dll_sha)
+                .await
+                .unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), fake_dll);
+        let remaining: Vec<_> = std::fs::read_dir(zip_tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["wintun.dll".to_string()]);
+
+        // Offline fast path: ensure_wintun_dll must return the existing workdir/wintun.dll immediately.
+        let resolved = ensure_wintun_dll(zip_tmp.path(), &tunnel.dns)
+            .await
+            .unwrap();
+        assert_eq!(resolved, dst);
     }
     #[cfg(not(windows))]
     {
-        assert!(ensure_extracted_wintun_dll(tmp.path()).is_err());
+        assert!(ensure_wintun_dll(tmp.path(), &tunnel.dns).await.is_err());
     }
 }
 
