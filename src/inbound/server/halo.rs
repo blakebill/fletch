@@ -740,8 +740,9 @@ async fn handle_halo_quic_conn(
                         }
                     }
                     (FRAME_OPEN_UDP, _) if c_ctx.udp => {
+                        let prio = PriorityQuicBiStream::new(send, recv, true, None);
                         let _ = run_halo_udp_stream(
-                            HaloOuter::Boxed(Box::new(QuicBiStream { send, recv })),
+                            HaloOuter::Boxed(Box::new(prio)),
                             BytesMut::from(&rem[..]),
                             peer,
                             user,

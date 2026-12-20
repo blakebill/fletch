@@ -338,6 +338,12 @@ pub(crate) trait TlsRecordEngine: Unpin {
     }
     fn on_record(&mut self, rl: usize, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool>;
     fn write_app(&mut self, buf: &[u8], out: &mut BytesMut) -> IoRes<usize>;
+    fn write_app_vectored(&mut self, bufs: &[io::IoSlice<'_>], out: &mut BytesMut) -> IoRes<usize> {
+        match bufs.iter().find(|b| !b.is_empty()) {
+            Some(b) => self.write_app(b, out),
+            None => Ok(0),
+        }
+    }
     fn close_notify(&mut self, out: &mut BytesMut) -> IoRes<()>;
 }
 pub struct TlsRecordStream<E, S> {
@@ -434,6 +440,26 @@ impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsRe
         let n = t.e.write_app(buf, &mut t.b.wb)?;
         let _ = poll_drain_tx(&mut t.s, &mut t.b.wb, cx)?;
         Ready(Ok(n))
+    }
+    fn poll_write_vectored(
+        self: Pn<&mut Self>,
+        cx: &mut Ctx<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> P<usize> {
+        let t = self.get_mut();
+        ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
+        if bufs.iter().all(|b| b.is_empty()) {
+            return Ready(Ok(0));
+        }
+        if t.b.tx_raw {
+            return Pn::new(&mut t.s).poll_write_vectored(cx, bufs);
+        }
+        let n = t.e.write_app_vectored(bufs, &mut t.b.wb)?;
+        let _ = poll_drain_tx(&mut t.s, &mut t.b.wb, cx)?;
+        Ready(Ok(n))
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn poll_flush(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
         let t = self.get_mut();

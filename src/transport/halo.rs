@@ -78,6 +78,7 @@ pub enum HaloFailKind {
     Target,
     SlowRace,
     MidStream,
+    Degraded,
 }
 
 const HIST_BOUNDS_US: [u64; 16] = [
@@ -184,6 +185,7 @@ pub struct CarrierMetrics {
     pub fail_target: AtomicU64,
     pub fail_slow_race: AtomicU64,
     pub fail_mid_stream: AtomicU64,
+    pub fail_degraded: AtomicU64,
     pub latency: LatencyHist,
 }
 
@@ -196,6 +198,7 @@ impl CarrierMetrics {
             HaloFailKind::Target => &self.fail_target,
             HaloFailKind::SlowRace => &self.fail_slow_race,
             HaloFailKind::MidStream => &self.fail_mid_stream,
+            HaloFailKind::Degraded => &self.fail_degraded,
         }
         .fetch_add(1, Relaxed);
     }
@@ -228,6 +231,7 @@ impl CarrierMetrics {
                 "target": self.fail_target.load(Relaxed),
                 "slowRace": self.fail_slow_race.load(Relaxed),
                 "midStream": self.fail_mid_stream.load(Relaxed),
+                "degraded": self.fail_degraded.load(Relaxed),
             },
             "latency": self.latency.snapshot_json(),
         })

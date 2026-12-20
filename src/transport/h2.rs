@@ -31,6 +31,8 @@ type P<T> = Poll<IoRes<T>>;
 pub const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 pub const H2_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 pub const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+pub const H2_MAX_SEND_BUF: usize = 1024 * 1024;
+const H2_BULK_THRESHOLD: u64 = 128 * 1024;
 
 pub async fn h2_client_handshake<T>(
     io: T,
@@ -47,7 +49,7 @@ where
     b.initial_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE)
-        .max_send_buffer_size(H2_STREAM_WINDOW as usize)
+        .max_send_buffer_size(H2_MAX_SEND_BUF)
         .enable_push(false);
     timed(to, b.handshake(io), err_ctx).await
 }
@@ -64,7 +66,7 @@ where
     b.initial_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE)
-        .max_send_buffer_size(H2_STREAM_WINDOW as usize)
+        .max_send_buffer_size(H2_MAX_SEND_BUF)
         .max_concurrent_streams(256);
     timed(to, b.handshake(io), err_ctx).await
 }
@@ -84,12 +86,41 @@ pub struct H2Stream {
     grpc: bool,
     srv_grpc: bool,
     acct: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
+    bulk: Option<(Arc<AtomicUsize>, u64, bool)>,
     cap_probe: Option<(&'static str, &'static str, Arc<AtomicU8>)>,
+}
+#[inline]
+fn note_io_bytes(
+    acct: &Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
+    bulk: &mut Option<(Arc<AtomicUsize>, u64, bool)>,
+    n: usize,
+) {
+    if n == 0 {
+        return;
+    }
+    let n = n as u64;
+    if let Some((b, _)) = acct {
+        b.fetch_add(n, Ordering::Relaxed);
+    }
+    if let Some((ctr, xfer, promoted)) = bulk {
+        if !*promoted {
+            *xfer = xfer.saturating_add(n);
+            if *xfer >= H2_BULK_THRESHOLD {
+                *promoted = true;
+                ctr.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
 }
 impl Drop for H2Stream {
     fn drop(&mut self) {
         if let Some((_, act)) = &self.acct {
             act.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Some((bulk, _, promoted)) = &self.bulk {
+            if *promoted {
+                bulk.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -110,6 +141,7 @@ impl H2Stream {
             grpc: false,
             srv_grpc: false,
             acct: Some((bytes, active)),
+            bulk: None,
             cap_probe: None,
         }
     }
@@ -120,6 +152,18 @@ impl H2Stream {
         slot: Arc<AtomicU8>,
     ) -> Self {
         self.cap_probe = Some((hdr, val, slot));
+        self
+    }
+    pub fn with_bulk_counter(mut self, bulk: Arc<AtomicUsize>, immediate_bulk: bool) -> Self {
+        if let Some((prev, _, promoted)) = self.bulk.take() {
+            if promoted {
+                prev.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if immediate_bulk {
+            bulk.fetch_add(1, Ordering::AcqRel);
+        }
+        self.bulk = Some((bulk, 0, immediate_bulk));
         self
     }
     pub fn from_server_parts(
@@ -137,6 +181,7 @@ impl H2Stream {
             grpc,
             srv_grpc: grpc,
             acct: None,
+            bulk: None,
             cap_probe: None,
         }
     }
@@ -167,6 +212,7 @@ impl H2Stream {
             grpc,
             srv_grpc: false,
             acct: None,
+            bulk: None,
             cap_probe: None,
         })
     }
@@ -192,9 +238,7 @@ impl H2Stream {
             self.send
                 .send_data(self.tx.split_to(n).freeze(), false)
                 .map_err(oth_err)?;
-            if let Some((b, _)) = &self.acct {
-                b.fetch_add(n as u64, Ordering::Relaxed);
-            }
+            note_io_bytes(&self.acct, &mut self.bulk, n);
         }
         Ready(Ok(()))
     }
@@ -311,11 +355,7 @@ impl AsyncRead for H2Stream {
                     Some(Err(e)) => return Ready(Err(oth_err(e))),
                     Some(Ok(c)) => {
                         let _ = recv.flow_control().release_capacity(c.len());
-                        if !c.is_empty() {
-                            if let Some((b, _)) = &t.acct {
-                                b.fetch_add(c.len() as u64, Ordering::Relaxed);
-                            }
-                        }
+                        note_io_bytes(&t.acct, &mut t.bulk, c.len());
                         if !t.grpc {
                             if !c.is_empty() {
                                 put_or_spill(&c, &mut t.out, buf);
@@ -369,9 +409,7 @@ impl AsyncWrite for H2Stream {
             t.tx.put_slice(&buf[..n]);
             let chunk = t.tx.split_to(n).freeze();
             t.send.send_data(chunk, false).map_err(oth_err)?;
-            if let Some((b, _)) = &t.acct {
-                b.fetch_add(n as u64, Ordering::Relaxed);
-            }
+            note_io_bytes(&t.acct, &mut t.bulk, n);
             return Ready(Ok(n));
         }
         let n = want;

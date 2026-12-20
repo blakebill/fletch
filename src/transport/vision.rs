@@ -9,7 +9,7 @@ use std::task::{
     Poll::{self, Pending, Ready},
 };
 use std::{
-    io::{Cursor, ErrorKind as K, Read, Result as IoRes, Write},
+    io::{Cursor, ErrorKind as K, IoSlice, Read, Result as IoRes, Write},
     pin::Pin as Pn,
     time::Duration,
 };
@@ -134,6 +134,11 @@ impl TlsRecordEngine for RustlsEngine {
     }
     fn write_app(&mut self, b: &[u8], o: &mut BytesMut) -> IoRes<usize> {
         let n = self.0.writer().write(b)?;
+        self.flush_tx(o)?;
+        Ok(n)
+    }
+    fn write_app_vectored(&mut self, bufs: &[IoSlice<'_>], o: &mut BytesMut) -> IoRes<usize> {
+        let n = self.0.writer().write_vectored(bufs)?;
         self.flush_tx(o)?;
         Ok(n)
     }

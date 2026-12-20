@@ -30,8 +30,6 @@ pub fn tcp_keepalive_config() -> (u64, u64) {
 #[inline]
 pub fn tune_tcp_socket(sock: &socket2::Socket) {
     let _ = sock.set_tcp_nodelay(true);
-    #[cfg(windows)]
-    let _ = sock.set_send_buffer_size(512 * 1024);
     let idle = KA_IDLE.load(Relaxed);
     if idle > 0 {
         let _ = sock.set_keepalive(true);
@@ -50,8 +48,6 @@ pub fn tune_tcp_socket(sock: &socket2::Socket) {
 pub fn tune_tcp_stream(s: &TcpStream) {
     let sr = socket2::SockRef::from(s);
     let _ = sr.set_tcp_nodelay(true);
-    #[cfg(windows)]
-    let _ = sr.set_send_buffer_size(512 * 1024);
 }
 #[inline]
 pub fn tune_quic_udp_socket(sock: &socket2::Socket) {

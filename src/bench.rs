@@ -219,6 +219,20 @@ fn pct_ms(sorted_us: &[u64], p: f64) -> f64 {
     r2(sorted_us[idx.min(sorted_us.len() - 1)] as f64 / 1000.0)
 }
 
+fn median_f64(mut vals: Vec<f64>) -> f64 {
+    vals.retain(|v| v.is_finite() && *v > 0.0);
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        r2(vals[mid])
+    } else {
+        r2((vals[mid - 1] + vals[mid]) * 0.5)
+    }
+}
+
 fn summarize_latencies(mut samples_us: Vec<u64>, total: usize) -> LatencySummary {
     samples_us.sort_unstable();
     let p50 = pct_ms(&samples_us, 0.50);
@@ -326,15 +340,28 @@ fn carrier_from_pool(pool: Option<&JsonValue>, fallback: &str) -> String {
         .get("quicGeneralConns")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let q_fast = p
+        .get("quicFastLane")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let h2_conns = p.get("h2Conns").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cd_rem = p.get("cooldownRemMs").and_then(|v| v.as_u64()).unwrap_or(0);
     let reason = p.get("lastReason").and_then(|v| v.as_str()).unwrap_or("");
     let carrier = p
         .get("carrier")
         .and_then(|v| v.as_str())
         .unwrap_or(fallback);
-    match (q_conns > 0, h2_conns > 0) {
+    let has_quic = q_conns > 0 || q_fast;
+    let demoted = cd_rem > 0
+        || reason.contains("cooldown")
+        || reason.contains("fallback")
+        || reason.contains("degraded");
+    match (has_quic, h2_conns > 0) {
+        (true, true) if demoted => "h2(demoted)".into(),
         (true, true) => "quic+h2".into(),
+        (true, false) if q_conns == 0 && q_fast => "quic(fast)".into(),
         (true, false) => "quic".into(),
+        (false, true) if carrier == "auto" && demoted => "h2(fb)".into(),
         (false, true) => "h2".into(),
         (false, false) if !reason.is_empty() && reason != "init" => format!("{carrier}({reason})"),
         _ => carrier.to_string(),
@@ -998,11 +1025,20 @@ async fn run_udp_probe(
         }
     }
 
-    // Wait up to 1.2s for trailing packets (early exit once all arrive).
-    let tail_deadline = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < tail_deadline {
+    // Drain trailing echoes: exit immediately once complete, extend up to 2.4s while packets
+    // are still arriving (absorbs TCP/H2 RTO retransmits on busy CI VMs), or stop after 900ms quiet.
+    let hard_deadline = Instant::now() + Duration::from_millis(2400);
+    let mut prev_got = rtts.lock().await.len();
+    let mut last_progress = Instant::now();
+    while Instant::now() < hard_deadline {
         let got = rtts.lock().await.len();
         if got >= count && (large_size == 0 || large_ok.load(Ordering::Relaxed)) {
+            break;
+        }
+        if got > prev_got {
+            prev_got = got;
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() >= Duration::from_millis(900) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1035,7 +1071,7 @@ async fn run_udp_probe(
     })
 }
 
-fn compute_row_score(row: &ModeBenchRow, max_dl4: f64) -> f64 {
+fn compute_row_score(row: &ModeBenchRow, max_dl4: f64, max_ul1: f64) -> f64 {
     if row.ttfb.ok == 0 && row.dl_4x_mbps <= 0.0 {
         return 0.0;
     }
@@ -1049,63 +1085,131 @@ fn compute_row_score(row: &ModeBenchRow, max_dl4: f64) -> f64 {
     } else {
         0.0
     };
+    let ul_norm = if max_ul1 > 0.0 {
+        (row.ul_1x_mbps / max_ul1).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let lat_norm = if row.ttfb.p50_ms > 0.0 {
         (1.0 / (1.0 + row.ttfb.p50_ms / 150.0)).clamp(0.0, 1.0)
     } else {
         0.0
     };
     let udp_rel = if row.udp_idle.supported && row.udp_idle.sent > 0 {
+        let mtu = if row.udp_idle.large_ok { 1.0 } else { 0.75 };
         (1.0 - row.udp_idle.loss_pct / 100.0).clamp(0.0, 1.0)
             * (1.0 - row.under_load.udp_loss_pct / 200.0).clamp(0.0, 1.0)
+            * mtu
     } else {
         0.8
     };
-    let bloat_norm = (1.0 / (1.0 + row.under_load.tcp_bloat_ms / 150.0)).clamp(0.0, 1.0);
-    r2(ok_ratio * (dl_norm * 35.0 + udp_rel * 30.0 + lat_norm * 20.0 + bloat_norm * 15.0))
+    let bloat_norm = (1.0 / (1.0 + row.under_load.tcp_bloat_ms / 120.0)).clamp(0.0, 1.0);
+    r2(ok_ratio
+        * (dl_norm * 30.0 + ul_norm * 10.0 + udp_rel * 25.0 + lat_norm * 20.0 + bloat_norm * 15.0))
+}
+
+fn score_impair_scenario_mode(
+    m: &ImpairModeMetrics,
+    max_dl1: f64,
+    max_dl4: f64,
+    max_ul1: f64,
+) -> f64 {
+    let dl1_norm = if max_dl1 > 0.0 {
+        (m.dl_mbps / max_dl1).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dl4_norm = if max_dl4 > 0.0 {
+        (m.dl_4x_mbps / max_dl4).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let scale_pen = if m.dl_mbps > 1.0 && m.dl_4x_mbps < m.dl_mbps {
+        (m.dl_4x_mbps / m.dl_mbps).clamp(0.5, 1.0)
+    } else {
+        1.0
+    };
+    let dl_score = (0.35 * dl1_norm + 0.65 * dl4_norm) * scale_pen;
+    let ul_norm = if max_ul1 > 0.0 {
+        (m.ul_1x_mbps / max_ul1).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lat_p50 = if m.ttfb_p50_ms > 0.0 {
+        (1.0 / (1.0 + m.ttfb_p50_ms / 150.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lat_p95 = if m.ttfb_p95_ms > 0.0 {
+        (1.0 / (1.0 + m.ttfb_p95_ms / 250.0)).clamp(0.0, 1.0)
+    } else {
+        lat_p50
+    };
+    let lat_norm = 0.55 * lat_p50 + 0.45 * lat_p95;
+    let idle_rel = (1.0 - m.udp_loss_pct / 100.0).clamp(0.0, 1.0);
+    let load_rel = (1.0 - m.loaded_udp_loss_pct / 100.0).clamp(0.0, 1.0);
+    let mtu_factor = if m.udp_large_ok { 1.0 } else { 0.75 };
+    let udp_rel = (0.55 * idle_rel + 0.45 * load_rel) * mtu_factor;
+    let bloat_norm = (1.0 / (1.0 + m.loaded_tcp_bloat_ms / 100.0)).clamp(0.0, 1.0);
+    m.tcp_ok_rate
+        * (dl_score * 24.0 + ul_norm * 10.0 + lat_norm * 18.0 + udp_rel * 30.0 + bloat_norm * 18.0)
+}
+
+fn compute_impairment_mode_scores(impairment: &[ImpairScenarioRow]) -> HashMap<String, f64> {
+    if impairment.is_empty() {
+        return HashMap::new();
+    }
+    let max_modes = impairment.iter().map(|s| s.modes.len()).max().unwrap_or(0);
+    let has_full_subset = max_modes > 0 && impairment.iter().any(|s| s.modes.len() == max_modes);
+    let mut full_totals: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut all_totals: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut fail_penalties: HashMap<String, f64> = HashMap::new();
+    for sc in impairment {
+        let max_dl1 = sc.modes.iter().map(|m| m.dl_mbps).fold(0.0f64, f64::max);
+        let max_dl4 = sc.modes.iter().map(|m| m.dl_4x_mbps).fold(0.0f64, f64::max);
+        let max_ul1 = sc.modes.iter().map(|m| m.ul_1x_mbps).fold(0.0f64, f64::max);
+        let is_full = !has_full_subset || sc.modes.len() == max_modes;
+        for m in &sc.modes {
+            let s = score_impair_scenario_mode(m, max_dl1, max_dl4, max_ul1);
+            let e_all = all_totals.entry(m.mode_tag.clone()).or_insert((0.0, 0));
+            e_all.0 += s;
+            e_all.1 += 1;
+            if is_full {
+                let e_full = full_totals.entry(m.mode_tag.clone()).or_insert((0.0, 0));
+                e_full.0 += s;
+                e_full.1 += 1;
+            } else if m.tcp_ok_rate < 0.99 {
+                let p = fail_penalties.entry(m.mode_tag.clone()).or_insert(0.0);
+                *p += (1.0 - m.tcp_ok_rate) * 20.0;
+            }
+        }
+    }
+    let source = if !full_totals.is_empty() {
+        &full_totals
+    } else {
+        &all_totals
+    };
+    let mut out = HashMap::with_capacity(source.len());
+    for (k, (sum, cnt)) in source {
+        if *cnt > 0 {
+            let pen = fail_penalties.get(k).copied().unwrap_or(0.0);
+            out.insert(k.clone(), r2((sum / *cnt as f64 - pen).max(0.0)));
+        }
+    }
+    for (k, (sum, cnt)) in &all_totals {
+        if !out.contains_key(k) && *cnt > 0 {
+            out.insert(k.clone(), r2(sum / *cnt as f64));
+        }
+    }
+    out
 }
 
 fn recommend_mode_from_impairment(impairment: &[ImpairScenarioRow]) -> Option<String> {
-    if impairment.is_empty() {
-        return None;
-    }
-    let mut totals: HashMap<&str, (f64, usize)> = HashMap::new();
-    for sc in impairment {
-        let max_dl4 = sc
-            .modes
-            .iter()
-            .map(|m| m.dl_4x_mbps.max(m.dl_mbps))
-            .fold(0.0f64, f64::max);
-        for m in &sc.modes {
-            let dl_val = m.dl_4x_mbps.max(m.dl_mbps);
-            let dl_norm = if max_dl4 > 0.0 {
-                (dl_val / max_dl4).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let lat_norm = if m.ttfb_p50_ms > 0.0 {
-                (1.0 / (1.0 + m.ttfb_p50_ms / 150.0)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let udp_rel = (1.0 - m.udp_loss_pct / 100.0).clamp(0.0, 1.0)
-                * (1.0 - m.loaded_udp_loss_pct / 200.0).clamp(0.0, 1.0);
-            let bloat_norm = (1.0 / (1.0 + m.loaded_tcp_bloat_ms / 150.0)).clamp(0.0, 1.0);
-            let s = m.tcp_ok_rate
-                * (dl_norm * 35.0 + udp_rel * 35.0 + lat_norm * 20.0 + bloat_norm * 10.0);
-            let e = totals.entry(m.mode_tag.as_str()).or_insert((0.0, 0));
-            e.0 += s;
-            e.1 += 1;
-        }
-    }
-    totals
+    let scores = compute_impairment_mode_scores(impairment);
+    scores
         .into_iter()
-        .filter(|(_, (_, cnt))| *cnt > 0)
-        .max_by(|(ka, (sa, ca)), (kb, (sb, cb))| {
-            (sa / *ca as f64)
-                .total_cmp(&(sb / *cb as f64))
-                .then_with(|| kb.cmp(ka))
-        })
-        .map(|(k, _)| k.to_string())
+        .max_by(|(ka, sa), (kb, sb)| sa.total_cmp(sb).then_with(|| kb.cmp(ka)))
+        .map(|(k, _)| k)
 }
 
 fn finalize_scores_and_diagnosis(
@@ -1113,17 +1217,37 @@ fn finalize_scores_and_diagnosis(
     impairment: &[ImpairScenarioRow],
 ) -> (Option<String>, Vec<String>) {
     let max_dl4 = rows.iter().map(|r| r.dl_4x_mbps).fold(0.0f64, f64::max);
+    let max_ul1 = rows.iter().map(|r| r.ul_1x_mbps).fold(0.0f64, f64::max);
     for r in rows.iter_mut() {
-        r.score = compute_row_score(r, max_dl4);
+        r.score = compute_row_score(r, max_dl4, max_ul1);
     }
     let mut diag = Vec::new();
-    let best = rows
-        .iter()
-        .filter(|r| r.status != "failed")
-        .max_by(|a, b| a.score.total_cmp(&b.score));
-    let recommended = best
-        .map(|r| r.mode_tag.clone())
-        .or_else(|| recommend_mode_from_impairment(impairment));
+    let imp_scores = compute_impairment_mode_scores(impairment);
+    let recommended = if rows.is_empty() {
+        recommend_mode_from_impairment(impairment)
+    } else if imp_scores.is_empty() {
+        rows.iter()
+            .filter(|r| r.status != "failed")
+            .max_by(|a, b| {
+                a.score
+                    .total_cmp(&b.score)
+                    .then_with(|| b.mode_tag.cmp(&a.mode_tag))
+            })
+            .map(|r| r.mode_tag.clone())
+    } else {
+        rows.iter()
+            .filter(|r| r.status != "failed")
+            .map(|r| {
+                let combined = match imp_scores.get(&r.mode_tag) {
+                    Some(&is) => 0.35 * r.score + 0.65 * is,
+                    None => r.score,
+                };
+                (r.mode_tag.as_str(), combined)
+            })
+            .max_by(|(ka, sa), (kb, sb)| sa.total_cmp(sb).then_with(|| kb.cmp(ka)))
+            .map(|(k, _)| k.to_string())
+            .or_else(|| recommend_mode_from_impairment(impairment))
+    };
 
     let find = |tag: &str| rows.iter().find(|r| r.mode_tag == tag);
     if let Some(q) = find("quic") {
@@ -1176,6 +1300,11 @@ fn finalize_scores_and_diagnosis(
     for sc in impairment {
         let q = sc.modes.iter().find(|m| m.mode_tag == "quic");
         let h = sc.modes.iter().find(|m| m.mode_tag == "hybrid");
+        let best_tcp = sc
+            .modes
+            .iter()
+            .filter(|m| matches!(m.mode_tag.as_str(), "h2" | "tcp"))
+            .max_by(|a, b| a.dl_4x_mbps.total_cmp(&b.dl_4x_mbps));
         if let (Some(q), Some(h)) = (q, h) {
             if sc.udp_blocked && q.tcp_ok_rate == 0.0 && h.tcp_ok_rate >= 0.99 {
                 diag.push(format!(
@@ -1202,11 +1331,6 @@ fn finalize_scores_and_diagnosis(
             }
         }
         if let Some(cap) = sc.udp_rate_cap_mbps {
-            let best_tcp = sc
-                .modes
-                .iter()
-                .filter(|m| matches!(m.mode_tag.as_str(), "h2" | "tcp"))
-                .max_by(|a, b| a.dl_4x_mbps.total_cmp(&b.dl_4x_mbps));
             if let (Some(q), Some(t)) = (q, best_tcp) {
                 if t.dl_mbps > q.dl_mbps * 1.25 || t.dl_4x_mbps > q.dl_4x_mbps * 1.25 {
                     diag.push(format!(
@@ -1223,26 +1347,67 @@ fn finalize_scores_and_diagnosis(
             }
         }
         if (sc.scenario == "CrossRegion-LongHaul" || sc.rtt_ms >= 140) && !sc.udp_blocked {
-            let best_1x = sc
+            if let Some(top) = sc
                 .modes
                 .iter()
-                .filter(|m| m.dl_mbps > 0.0)
-                .max_by(|a, b| a.dl_mbps.total_cmp(&b.dl_mbps));
-            let best_4x = sc
-                .modes
-                .iter()
-                .filter(|m| m.dl_4x_mbps > 0.0)
-                .max_by(|a, b| a.dl_4x_mbps.total_cmp(&b.dl_4x_mbps));
-            if let (Some(b1), Some(b4)) = (best_1x, best_4x) {
+                .filter(|m| m.dl_mbps > 0.0 && m.dl_4x_mbps > 0.0)
+                .max_by(|a, b| a.dl_4x_mbps.total_cmp(&b.dl_4x_mbps))
+            {
+                let ratio = top.dl_4x_mbps / top.dl_mbps.max(0.01);
                 diag.push(format!(
-                    "CrossRegion High-BDP [{}] (RTT {}ms): peak 1x DL {:.1} Mbps ({}) scaled to {:.1} Mbps ({}) at 4x concurrency ({:.2}x scaling).",
+                    "CrossRegion High-BDP [{}] (RTT {}ms): top mode '{}' achieved {:.1} Mbps (1x) -> {:.1} Mbps (4x, {:.2}x per-mode scaling).",
                     sc.scenario,
                     sc.rtt_ms,
-                    b1.dl_mbps,
-                    b1.mode_tag,
-                    b4.dl_4x_mbps,
-                    b4.mode_tag,
-                    b4.dl_4x_mbps / b1.dl_mbps.max(0.01)
+                    top.mode_tag,
+                    top.dl_mbps,
+                    top.dl_4x_mbps,
+                    ratio
+                ));
+            }
+        }
+        for m in &sc.modes {
+            if m.tcp_ok_rate > 0.0 && m.loaded_tcp_bloat_ms > 100.0 {
+                diag.push(format!(
+                    "Impairment [{} / {}]: under-load TCP P95 jumped +{:.1} ms over idle P95 (bufferbloat under 4x bulk load).",
+                    sc.scenario, m.mode_tag, m.loaded_tcp_bloat_ms
+                ));
+            }
+            if m.udp_loss_pct < 100.0 && !m.udp_large_ok {
+                diag.push(format!(
+                    "Impairment [{} / {}]: small UDP succeeded ({:.1}% loss) but 1200B large UDP probe failed (check MTU/fragmentation).",
+                    sc.scenario, m.mode_tag, m.udp_loss_pct
+                ));
+            }
+            if matches!(m.mode_tag.as_str(), "auto" | "hybrid")
+                && m.carrier_used.starts_with("quic")
+            {
+                if let Some(t) = best_tcp {
+                    if t.dl_4x_mbps > 0.0
+                        && (m.dl_4x_mbps < t.dl_4x_mbps * 0.5 || m.dl_mbps < t.dl_mbps * 0.5)
+                    {
+                        diag.push(format!(
+                            "Degraded-QUIC Trap [{} / {}]: stayed on '{}' ({:.1}/{:.1} Mbps 1x/4x, {:+.1} ms bloat) while {} reached {:.1}/{:.1} Mbps.",
+                            sc.scenario,
+                            m.mode_tag,
+                            m.carrier_used,
+                            m.dl_mbps,
+                            m.dl_4x_mbps,
+                            m.loaded_tcp_bloat_ms,
+                            t.mode_tag,
+                            t.dl_mbps,
+                            t.dl_4x_mbps
+                        ));
+                    }
+                }
+            }
+            if m.dl_mbps > 5.0 && m.dl_4x_mbps > 0.0 && m.dl_4x_mbps < m.dl_mbps * 0.85 {
+                diag.push(format!(
+                    "Negative 4x Scaling [{} / {}]: 4x DL ({:.1} Mbps) dropped to {:.2}x of 1x DL ({:.1} Mbps).",
+                    sc.scenario,
+                    m.mode_tag,
+                    m.dl_4x_mbps,
+                    m.dl_4x_mbps / m.dl_mbps,
+                    m.dl_mbps
                 ));
             }
         }
@@ -1512,7 +1677,21 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
 
 // ==================== Local Deterministic Loopback + L4 Impairment Suite ====================
 
-const UDP_BUCKET_CAPACITY_BYTES: f64 = 64.0 * 1024.0;
+const UDP_BUCKET_CAPACITY_BYTES: f64 = 16.0 * 1024.0;
+const TCP_MSS_BYTES: usize = 1460;
+
+#[inline]
+fn jittered_one_way_ms(ow: u64, jit: u64, prng: &mut u64) -> u64 {
+    if ow == 0 {
+        return 0;
+    }
+    if jit == 0 {
+        return ow;
+    }
+    let span = jit.saturating_mul(2).saturating_add(1);
+    let delta = xorshift64(prng) % span;
+    ow.saturating_add(delta).saturating_sub(jit).max(1)
+}
 
 struct LocalImpairCtrl {
     one_way_ms: AtomicU64,
@@ -1524,11 +1703,13 @@ struct LocalImpairCtrl {
     tcp_loss_bps: AtomicU64,
     udp_blackhole: AtomicBool,
     epoch: AtomicU64,
-    udp_bucket: SyncMutex<(Instant, f64)>,
+    udp_ul_bucket: SyncMutex<(Instant, f64)>,
+    udp_dl_bucket: SyncMutex<(Instant, f64)>,
 }
 
 impl LocalImpairCtrl {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             one_way_ms: AtomicU64::new(1),
             jitter_ms: AtomicU64::new(0),
@@ -1539,7 +1720,8 @@ impl LocalImpairCtrl {
             tcp_loss_bps: AtomicU64::new(0),
             udp_blackhole: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
-            udp_bucket: SyncMutex::new((Instant::now(), UDP_BUCKET_CAPACITY_BYTES)),
+            udp_ul_bucket: SyncMutex::new((now, UDP_BUCKET_CAPACITY_BYTES)),
+            udp_dl_bucket: SyncMutex::new((now, UDP_BUCKET_CAPACITY_BYTES)),
         }
     }
 
@@ -1561,12 +1743,13 @@ impl LocalImpairCtrl {
 
     fn reset_state(&self) {
         self.epoch.fetch_add(1, Ordering::Relaxed);
-        let mut g = self.udp_bucket.lock();
-        *g = (Instant::now(), UDP_BUCKET_CAPACITY_BYTES);
+        let now = Instant::now();
+        *self.udp_ul_bucket.lock() = (now, UDP_BUCKET_CAPACITY_BYTES);
+        *self.udp_dl_bucket.lock() = (now, UDP_BUCKET_CAPACITY_BYTES);
     }
 
     #[inline]
-    fn take_udp_tokens(&self, pkt_len: usize) -> bool {
+    fn take_bucket_tokens(&self, bucket: &SyncMutex<(Instant, f64)>, pkt_len: usize) -> bool {
         let rate_kbps = self.udp_rate_kbps.load(Ordering::Relaxed);
         if rate_kbps == 0 {
             return true;
@@ -1574,7 +1757,7 @@ impl LocalImpairCtrl {
         let refill_bps = rate_kbps as f64 * 1000.0 / 8.0;
         let cost = pkt_len as f64;
         let now = Instant::now();
-        let mut g = self.udp_bucket.lock();
+        let mut g = bucket.lock();
         let dt = now.saturating_duration_since(g.0).as_secs_f64();
         g.0 = now;
         g.1 = (g.1 + dt * refill_bps).min(UDP_BUCKET_CAPACITY_BYTES);
@@ -1585,9 +1768,19 @@ impl LocalImpairCtrl {
             false
         }
     }
+
+    #[inline]
+    fn take_udp_ul_tokens(&self, pkt_len: usize) -> bool {
+        self.take_bucket_tokens(&self.udp_ul_bucket, pkt_len)
+    }
+
+    #[inline]
+    fn take_udp_dl_tokens(&self, pkt_len: usize) -> bool {
+        self.take_bucket_tokens(&self.udp_dl_bucket, pkt_len)
+    }
 }
 
-const BURST_WINDOW_MS: u64 = 80;
+const BURST_WINDOW_MS: u64 = 500;
 
 #[derive(Default)]
 struct BurstPolicer {
@@ -1608,6 +1801,9 @@ impl BurstPolicer {
             self.reset();
             return false;
         }
+        if loss_bps >= 10_000 {
+            return true;
+        }
         if self.rem > 0 {
             if self.until.is_some_and(|u| now <= u) {
                 self.rem -= 1;
@@ -1619,7 +1815,13 @@ impl BurstPolicer {
             self.reset();
         }
         let bl = burst_len.max(1);
-        let trigger_bps = (loss_bps / bl).max(1);
+        // Compensate renewal-process drop dilution so steady-state burst loss matches nominal loss_bps:
+        // L = (B * p) / (1 + (B - 1) * p)  =>  p = L / (B - (B - 1) * L).
+        let denom = bl
+            .saturating_mul(10_000)
+            .saturating_sub(bl.saturating_sub(1).saturating_mul(loss_bps))
+            .max(1);
+        let trigger_bps = ((loss_bps.saturating_mul(10_000) + denom / 2) / denom).clamp(1, 10_000);
         if (xorshift64(prng) % 10_000) < trigger_bps {
             if bl > 1 {
                 self.rem = bl - 1;
@@ -1776,20 +1978,10 @@ async fn local_tcp_ttfb(
     Ok(us)
 }
 
-async fn local_tcp_download(
-    ob: &Arc<dyn OutboundHandler>,
-    dst: SocketAddr,
-    bytes: usize,
-) -> Result<(usize, f64)> {
-    let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(dst));
-    let mut s = timeout(Duration::from_secs(8), ob.dial_tcp(&meta))
-        .await
-        .map_err(|_| anyhow!("local dl dial timeout"))??
-        .stream;
+async fn local_tcp_download_on_stream(mut s: BoxedStream, bytes: usize) -> Result<usize> {
     let mut req = [0u8; 5];
     req[0] = b'D';
     req[1..5].copy_from_slice(&(bytes as u32).to_be_bytes());
-    let t0 = Instant::now();
     timeout(Duration::from_secs(10), s.write_all(&req))
         .await
         .map_err(|_| anyhow!("local dl req write timeout"))??;
@@ -1807,9 +1999,70 @@ async fn local_tcp_download(
         }
         got += n;
     }
-    let el = t0.elapsed().as_secs_f64().max(0.000_001);
     let _ = s.shutdown().await;
+    Ok(got)
+}
+
+async fn local_tcp_download(
+    ob: &Arc<dyn OutboundHandler>,
+    dst: SocketAddr,
+    bytes: usize,
+) -> Result<(usize, f64)> {
+    let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(dst));
+    let s = timeout(Duration::from_secs(8), ob.dial_tcp(&meta))
+        .await
+        .map_err(|_| anyhow!("local dl dial timeout"))??
+        .stream;
+    let t0 = Instant::now();
+    let got = local_tcp_download_on_stream(s, bytes).await?;
+    let el = t0.elapsed().as_secs_f64().max(0.000_001);
     Ok((got, el))
+}
+
+async fn local_tcp_download_4x(
+    ob: &Arc<dyn OutboundHandler>,
+    dst: SocketAddr,
+    streams_n: usize,
+    each_bytes: usize,
+) -> f64 {
+    // Dial all N streams concurrently first so DL 4x excludes cold dial setup identically to DL 1x.
+    let mut dial_tasks = Vec::with_capacity(streams_n);
+    for _ in 0..streams_n {
+        let obc = ob.clone();
+        dial_tasks.push(tokio::spawn(async move {
+            let meta = Metadata::from_target(Network::Tcp, "Bench", None, TargetAddr::Ip(dst));
+            timeout(Duration::from_secs(8), obc.dial_tcp(&meta))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|d| d.stream)
+        }));
+    }
+    let mut streams = Vec::with_capacity(streams_n);
+    for dt in dial_tasks {
+        if let Ok(Some(s)) = dt.await {
+            streams.push(s);
+        }
+    }
+    if streams.is_empty() {
+        return 0.0;
+    }
+    let acc = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+    let mut xfers = Vec::with_capacity(streams.len());
+    for s in streams {
+        let ac = acc.clone();
+        xfers.push(tokio::spawn(async move {
+            if let Ok(b) = local_tcp_download_on_stream(s, each_bytes).await {
+                ac.fetch_add(b as u64, Ordering::Relaxed);
+            }
+        }));
+    }
+    for x in xfers {
+        let _ = x.await;
+    }
+    let el = t0.elapsed().as_secs_f64().max(0.000_001);
+    r2((acc.load(Ordering::Relaxed) as f64 * 8.0) / (el * 1_000_000.0))
 }
 
 async fn local_tcp_upload(
@@ -1941,12 +2194,14 @@ async fn pump_tcp_delayed(
     sd: CancellationToken,
 ) {
     // Timestamped FIFO delay queue preserves full WAN BDP throughput while applying
-    // exact propagation latency, jitter, and in-order TCP retransmit HOL stalls.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(1024);
+    // symmetric propagation latency, jitter, and per-MSS coalesced per-RTT HOL stalls.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(512);
     let sdr = sd.clone();
     let reader = async move {
-        let mut b = vec![0u8; 16 * 1024];
+        let mut b = vec![0u8; 32 * 1024];
         let mut last_release = Instant::now();
+        let mut hol_window_end: Option<Instant> = None;
+        let mut mss_acc = (xorshift64(&mut p) as usize) % TCP_MSS_BYTES;
         loop {
             let n = tokio::select! {
                 biased;
@@ -1959,18 +2214,34 @@ async fn pump_tcp_delayed(
             let ow = ic.one_way_ms.load(Ordering::Relaxed);
             let jit = ic.jitter_ms.load(Ordering::Relaxed);
             let lbps = ic.tcp_loss_bps.load(Ordering::Relaxed);
-            let mut base_d = ow;
-            if jit > 0 {
-                base_d += xorshift64(&mut p) % (jit + 1);
+            let base_d = jittered_one_way_ms(ow, jit, &mut p);
+            let mut hit_loss = false;
+            if lbps > 0 {
+                mss_acc += n;
+                let segs = mss_acc / TCP_MSS_BYTES;
+                mss_acc %= TCP_MSS_BYTES;
+                for _ in 0..segs {
+                    if (xorshift64(&mut p) % 10_000) < lbps {
+                        hit_loss = true;
+                        break;
+                    }
+                }
             }
-            let hol = if lbps > 0 && (xorshift64(&mut p) % 10_000) < lbps {
+            let now = Instant::now();
+            let raw_release = (now + Duration::from_millis(base_d)).max(last_release);
+            let can_hol = match hol_window_end {
+                Some(end) => raw_release > end,
+                None => true,
+            };
+            let hol = if hit_loss && can_hol {
                 (ow * 2).max(15)
             } else {
                 0
             };
-            let now = Instant::now();
-            let release = (now + Duration::from_millis(base_d)).max(last_release)
-                + Duration::from_millis(hol);
+            let release = raw_release + Duration::from_millis(hol);
+            if hol > 0 {
+                hol_window_end = Some(release);
+            }
             last_release = release;
             if tx.send((release, b[..n].to_vec())).await.is_err() {
                 break;
@@ -2031,12 +2302,12 @@ async fn spawn_impairment_proxy(
                 let sdc = sdt.clone();
                 let seed = xorshift64(&mut prng) | 1;
                 tokio::spawn(async move {
-                    let ow = impc.one_way_ms.load(Ordering::Relaxed);
-                    if ow > 0 {
+                    let syn_rtt = impc.one_way_ms.load(Ordering::Relaxed).saturating_mul(2);
+                    if syn_rtt > 0 {
                         tokio::select! {
                             biased;
                             _ = sdc.cancelled() => return,
-                            _ = tokio::time::sleep(Duration::from_millis(ow)) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(syn_rtt)) => {}
                         }
                     }
                     let Ok(srv) = TcpStream::connect(target_halo).await else {
@@ -2055,7 +2326,7 @@ async fn spawn_impairment_proxy(
         });
     }
 
-    // UDP impairment relay (burst policer + UDP-only token-bucket cap + min-heap delay pacers)
+    // UDP impairment relay (burst policer + independent UL/DL token-bucket cap + monotonic min-heap pacers)
     {
         let (ul_tx, ul_rx) = tokio::sync::mpsc::channel::<DelayedUdp<Arc<UdpSocket>>>(16384);
         let (dl_tx, dl_rx) = tokio::sync::mpsc::channel::<DelayedUdp<SocketAddr>>(16384);
@@ -2079,13 +2350,15 @@ async fn spawn_impairment_proxy(
         let imp = ctrl.clone();
         let sdu = sd.clone();
         tokio::spawn(async move {
-            let peers: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
+            let mut peers: HashMap<SocketAddr, (Arc<UdpSocket>, CancellationToken)> =
+                HashMap::new();
+            let mut ul_last_at: HashMap<SocketAddr, Instant> = HashMap::new();
             let mut buf = vec![0u8; 65535];
             let mut last_ep = imp.epoch.load(Ordering::Relaxed);
             let mut ul_prng = mix_seed(0x1234_5678_9ABC_DEF3, last_ep);
             let mut ul_burst = BurstPolicer::default();
             let mut ul_seq = 0u64;
+            let mut peer_seq = 0u64;
             let dl_seq = Arc::new(AtomicU64::new(0));
             loop {
                 let rec = tokio::select! {
@@ -2101,6 +2374,11 @@ async fn spawn_impairment_proxy(
                     last_ep = cur_ep;
                     ul_prng = mix_seed(0x1234_5678_9ABC_DEF3, cur_ep);
                     ul_burst.reset();
+                    for (_, (_, peer_tok)) in peers.drain() {
+                        peer_tok.cancel();
+                    }
+                    ul_last_at.clear();
+                    peer_seq = 0;
                 }
                 let (n, src) = rec;
                 let now = Instant::now();
@@ -2109,104 +2387,112 @@ async fn spawn_impairment_proxy(
                 if ul_burst.should_drop(ul_lb, bl, &mut ul_prng, now) {
                     continue;
                 }
-                if !imp.take_udp_tokens(n) {
+                if !imp.take_udp_ul_tokens(n) {
                     continue;
                 }
-                let up = {
-                    let mut g = peers.lock().await;
-                    if let Some(u) = g.get(&src) {
-                        u.clone()
-                    } else {
-                        let Ok(u) = bind_tuned_udp(SocketAddr::from(([127, 0, 0, 1], 0))) else {
-                            continue;
-                        };
-                        let ua = Arc::new(u);
-                        g.insert(src, ua.clone());
-                        let ur = ua.clone();
-                        let fr = udp_front.clone();
-                        let ir = imp.clone();
-                        let sdr = sdu.clone();
-                        let dtx = dl_tx.clone();
-                        let dseq = dl_seq.clone();
-                        let init_ep = cur_ep;
-                        tokio::spawn(async move {
-                            let mut rb = vec![0u8; 65535];
-                            let mut peer_ep = init_ep;
-                            let mut rp = mix_seed(0xFEED_FACE_1357_2469, peer_ep);
-                            let mut dl_burst = BurstPolicer::default();
-                            loop {
-                                let rr = tokio::select! {
-                                    biased;
-                                    _ = sdr.cancelled() => break,
-                                    v = ur.recv_from(&mut rb) => match v {
-                                        Ok(x) => x,
-                                        Err(e) if crate::common::is_transient_udp_err(&e) => continue,
-                                        Err(_) => break,
-                                    }
-                                };
-                                if ir.udp_blackhole.load(Ordering::Relaxed) {
-                                    continue;
+                let up = if let Some((u, _)) = peers.get(&src) {
+                    u.clone()
+                } else {
+                    let Ok(u) = bind_tuned_udp(SocketAddr::from(([127, 0, 0, 1], 0))) else {
+                        continue;
+                    };
+                    let ua = Arc::new(u);
+                    let peer_tok = sdu.child_token();
+                    peers.insert(src, (ua.clone(), peer_tok.clone()));
+                    let ur = ua.clone();
+                    let fr = udp_front.clone();
+                    let ir = imp.clone();
+                    let dtx = dl_tx.clone();
+                    let dseq = dl_seq.clone();
+                    let init_ep = cur_ep;
+                    let peer_idx = peer_seq;
+                    peer_seq = peer_seq.wrapping_add(1);
+                    tokio::spawn(async move {
+                        let mut rb = vec![0u8; 65535];
+                        let port_mix = peer_idx.wrapping_add(1).wrapping_mul(0x517C_C1B7_2722_0A95);
+                        let mut rp = mix_seed(0xFEED_FACE_1357_2469 ^ port_mix, init_ep);
+                        let mut dl_burst = BurstPolicer::default();
+                        let mut dl_last_at: Option<Instant> = None;
+                        loop {
+                            let rr = tokio::select! {
+                                biased;
+                                _ = peer_tok.cancelled() => break,
+                                v = ur.recv_from(&mut rb) => match v {
+                                    Ok(x) => x,
+                                    Err(e) if crate::common::is_transient_udp_err(&e) => continue,
+                                    Err(_) => break,
                                 }
-                                let ep = ir.epoch.load(Ordering::Relaxed);
-                                if ep != peer_ep {
-                                    peer_ep = ep;
-                                    rp = mix_seed(0xFEED_FACE_1357_2469, ep);
-                                    dl_burst.reset();
-                                }
-                                let dl_now = Instant::now();
-                                let dl_lb = ir.udp_loss_bps.load(Ordering::Relaxed);
-                                let dl_bl = ir.udp_burst_len.load(Ordering::Relaxed);
-                                if dl_burst.should_drop(dl_lb, dl_bl, &mut rp, dl_now) {
-                                    continue;
-                                }
-                                if !ir.take_udp_tokens(rr.0) {
-                                    continue;
-                                }
-                                let ow = ir.one_way_ms.load(Ordering::Relaxed);
-                                let jit = ir.jitter_ms.load(Ordering::Relaxed);
-                                let d = ow
-                                    + if jit > 0 {
-                                        xorshift64(&mut rp) % (jit + 1)
-                                    } else {
-                                        0
-                                    };
-                                let pkt = rb[..rr.0].to_vec();
-                                if d == 0 {
-                                    let _ = fr.send_to(&pkt, src).await;
-                                } else {
-                                    let seq = dseq.fetch_add(1, Ordering::Relaxed);
-                                    let _ = dtx.try_send(DelayedUdp {
-                                        at: dl_now + Duration::from_millis(d),
-                                        seq,
-                                        pkt,
-                                        dst: src,
-                                    });
-                                }
+                            };
+                            if ir.udp_blackhole.load(Ordering::Relaxed) {
+                                continue;
                             }
-                        });
-                        ua
-                    }
+                            if ir.epoch.load(Ordering::Relaxed) != init_ep {
+                                break;
+                            }
+                            let dl_now = Instant::now();
+                            let dl_lb = ir.udp_loss_bps.load(Ordering::Relaxed);
+                            let dl_bl = ir.udp_burst_len.load(Ordering::Relaxed);
+                            if dl_burst.should_drop(dl_lb, dl_bl, &mut rp, dl_now) {
+                                continue;
+                            }
+                            if !ir.take_udp_dl_tokens(rr.0) {
+                                continue;
+                            }
+                            let ow = ir.one_way_ms.load(Ordering::Relaxed);
+                            let jit = ir.jitter_ms.load(Ordering::Relaxed);
+                            let d = jittered_one_way_ms(ow, jit, &mut rp);
+                            let pkt = rb[..rr.0].to_vec();
+                            if ow == 0 {
+                                let _ = fr.send_to(&pkt, src).await;
+                            } else {
+                                let raw_at = dl_now + Duration::from_millis(d);
+                                let at = match dl_last_at {
+                                    Some(prev) => raw_at.max(prev),
+                                    None => raw_at,
+                                };
+                                dl_last_at = Some(at);
+                                let seq = dseq.fetch_add(1, Ordering::Relaxed);
+                                let _ = dtx.try_send(DelayedUdp {
+                                    at,
+                                    seq,
+                                    pkt,
+                                    dst: src,
+                                });
+                            }
+                        }
+                    });
+                    ua
                 };
                 let ow = imp.one_way_ms.load(Ordering::Relaxed);
                 let jit = imp.jitter_ms.load(Ordering::Relaxed);
-                let d = ow
-                    + if jit > 0 {
-                        xorshift64(&mut ul_prng) % (jit + 1)
-                    } else {
-                        0
-                    };
+                let d = jittered_one_way_ms(ow, jit, &mut ul_prng);
                 let pkt = buf[..n].to_vec();
-                if d == 0 {
+                if ow == 0 {
                     let _ = up.send_to(&pkt, target_halo).await;
                 } else {
+                    let raw_at = now + Duration::from_millis(d);
+                    let at = match ul_last_at.get_mut(&src) {
+                        Some(prev) => {
+                            let clamped = raw_at.max(*prev);
+                            *prev = clamped;
+                            clamped
+                        }
+                        None => {
+                            ul_last_at.insert(src, raw_at);
+                            raw_at
+                        }
+                    };
                     ul_seq = ul_seq.wrapping_add(1);
                     let _ = ul_tx.try_send(DelayedUdp {
-                        at: now + Duration::from_millis(d),
+                        at,
                         seq: ul_seq,
                         pkt,
                         dst: up,
                     });
                 }
+            }
+            for (_, (_, peer_tok)) in peers.drain() {
+                peer_tok.cancel();
             }
         });
     }
@@ -2489,9 +2775,9 @@ impl LocalWorkload {
                     dl_4x_streams: 4,
                     dl_4x_each: 384 * 1024,
                     ul_bytes: 512 * 1024,
-                    udp_count: 80,
+                    udp_count: 160,
                     loaded_udp_count: 20,
-                    loaded_tcp_count: 4,
+                    loaded_tcp_count: 6,
                 }
             } else if opts.heavy {
                 Self {
@@ -2513,7 +2799,7 @@ impl LocalWorkload {
                     ul_bytes: 2 * 1024 * 1024,
                     udp_count: 200,
                     loaded_udp_count: 60,
-                    loaded_tcp_count: 8,
+                    loaded_tcp_count: 12,
                 }
             }
         } else if opts.quick {
@@ -2525,7 +2811,7 @@ impl LocalWorkload {
                 ul_bytes: 256 * 1024,
                 udp_count: 32,
                 loaded_udp_count: 12,
-                loaded_tcp_count: 3,
+                loaded_tcp_count: 4,
             }
         } else if opts.heavy {
             Self {
@@ -2536,7 +2822,7 @@ impl LocalWorkload {
                 ul_bytes: 3 * 1024 * 1024,
                 udp_count: 240,
                 loaded_udp_count: 64,
-                loaded_tcp_count: 10,
+                loaded_tcp_count: 16,
             }
         } else {
             Self {
@@ -2547,7 +2833,7 @@ impl LocalWorkload {
                 ul_bytes: 1024 * 1024,
                 udp_count: 100,
                 loaded_udp_count: 32,
-                loaded_tcp_count: 6,
+                loaded_tcp_count: 12,
             }
         };
         w.apply_overrides(opts);
@@ -2791,6 +3077,7 @@ async fn run_local_bench(opts: BenchLocalOpts) -> Result<BenchReport> {
             );
             impair_ctrl.apply_scenario(sc);
 
+            let bw_trials = if opts.quick { 1 } else { 3 };
             let mut mode_rows = Vec::with_capacity(mode_list.len());
             for mode_tag in mode_list {
                 impair_ctrl.reset_state();
@@ -2803,8 +3090,10 @@ async fn run_local_bench(opts: BenchLocalOpts) -> Result<BenchReport> {
                 } else {
                     Duration::from_secs(6)
                 };
+                // 1 uncounted warmup TTFB probe (Round 0) before recording warm TTFB P50/P95.
+                let warmup_failed = local_tcp_ttfb(&ob, tcp_dst, probe_to).await.is_err();
                 let mut lats = Vec::with_capacity(wl.ttfb_rounds);
-                let mut consec_fail = 0usize;
+                let mut consec_fail = usize::from(warmup_failed && sc.udp_blocked);
                 for _ in 0..wl.ttfb_rounds {
                     match local_tcp_ttfb(&ob, tcp_dst, probe_to).await {
                         Ok(us) => {
@@ -2858,54 +3147,98 @@ async fn run_local_bench(opts: BenchLocalOpts) -> Result<BenchReport> {
                     }
                 };
 
-                // Skip 1x DL, 4x DL, 1x UL, and under-load probes if carrier is dead (tcp_ok_rate == 0.0).
+                // Skip 1x DL, 1x UL, 4x DL, and under-load probes if carrier is dead (tcp_ok_rate == 0.0).
                 let (dl_mbps, ul_1x_mbps, dl_4x_mbps, loaded_udp_loss_pct, loaded_tcp_bloat_ms) =
                     if tcp_ok_rate == 0.0 {
                         (0.0, 0.0, 0.0, 100.0, 0.0)
                     } else {
-                        let dl1 = match local_tcp_download(&ob, tcp_dst, wl.dl_1x_bytes).await {
-                            Ok((b, el)) => r2((b as f64 * 8.0) / (el * 1_000_000.0)),
-                            Err(_) => local_tcp_download(&ob, tcp_dst, wl.dl_1x_bytes)
-                                .await
-                                .map_or(0.0, |(b, el)| r2((b as f64 * 8.0) / (el * 1_000_000.0))),
-                        };
-                        let ul1 = match local_tcp_upload(&ob, tcp_dst, wl.ul_bytes).await {
-                            Ok((b, el)) => r2((b as f64 * 8.0) / (el * 1_000_000.0)),
-                            Err(_) => local_tcp_upload(&ob, tcp_dst, wl.ul_bytes)
-                                .await
-                                .map_or(0.0, |(b, el)| r2((b as f64 * 8.0) / (el * 1_000_000.0))),
-                        };
+                        let mut dl1_samples = Vec::with_capacity(bw_trials);
+                        for _ in 0..bw_trials {
+                            let v = match local_tcp_download(&ob, tcp_dst, wl.dl_1x_bytes).await {
+                                Ok((b, el)) => r2((b as f64 * 8.0) / (el * 1_000_000.0)),
+                                Err(_) => local_tcp_download(&ob, tcp_dst, wl.dl_1x_bytes)
+                                    .await
+                                    .map_or(0.0, |(b, el)| {
+                                        r2((b as f64 * 8.0) / (el * 1_000_000.0))
+                                    }),
+                            };
+                            if v > 0.0 {
+                                dl1_samples.push(v);
+                            }
+                        }
+                        let dl1 = median_f64(dl1_samples);
 
-                        // 4x DL + concurrent under-load UDP & TCP bloat probes
-                        let dl4_acc = Arc::new(AtomicU64::new(0));
-                        let stop_l = Arc::new(AtomicBool::new(false));
-                        let t_dl4 = Instant::now();
-                        let mut dls = Vec::with_capacity(wl.dl_4x_streams);
+                        let mut ul1_samples = Vec::with_capacity(bw_trials);
+                        for _ in 0..bw_trials {
+                            let v = match local_tcp_upload(&ob, tcp_dst, wl.ul_bytes).await {
+                                Ok((b, el)) => r2((b as f64 * 8.0) / (el * 1_000_000.0)),
+                                Err(_) => local_tcp_upload(&ob, tcp_dst, wl.ul_bytes)
+                                    .await
+                                    .map_or(0.0, |(b, el)| {
+                                        r2((b as f64 * 8.0) / (el * 1_000_000.0))
+                                    }),
+                            };
+                            if v > 0.0 {
+                                ul1_samples.push(v);
+                            }
+                        }
+                        let ul1 = median_f64(ul1_samples);
+
+                        let mut dl4_samples = Vec::with_capacity(bw_trials);
+                        for _ in 0..bw_trials {
+                            let v = local_tcp_download_4x(
+                                &ob,
+                                tcp_dst,
+                                wl.dl_4x_streams,
+                                wl.dl_4x_each,
+                            )
+                            .await;
+                            if v > 0.0 {
+                                dl4_samples.push(v);
+                            }
+                        }
+                        let dl4 = median_f64(dl4_samples);
+
+                        // Continuous 4x bulk load held active until BOTH loaded TCP and UDP probes finish.
+                        let load_cancel = CancellationToken::new();
+                        let mut load_tasks = Vec::with_capacity(wl.dl_4x_streams);
                         for _ in 0..wl.dl_4x_streams {
                             let obc = ob.clone();
-                            let ac = dl4_acc.clone();
                             let each = wl.dl_4x_each;
-                            dls.push(tokio::spawn(async move {
-                                if let Ok((b, _)) = local_tcp_download(&obc, tcp_dst, each).await {
-                                    ac.fetch_add(b as u64, Ordering::Relaxed);
+                            let lc = load_cancel.clone();
+                            load_tasks.push(tokio::spawn(async move {
+                                while !lc.is_cancelled() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = lc.cancelled() => break,
+                                        res = local_tcp_download(&obc, tcp_dst, each) => {
+                                            if res.is_err() {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = lc.cancelled() => break,
+                                                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }));
                         }
                         tokio::time::sleep(Duration::from_millis(
-                            (sc.one_way_ms / 2).clamp(10, 40),
+                            sc.one_way_ms.saturating_mul(3).clamp(30, 300),
                         ))
                         .await;
                         let ob_t = ob.clone();
-                        let st_t = stop_l.clone();
                         let ltcp_n = wl.loaded_tcp_count;
                         let tcp_l = tokio::spawn(async move {
+                            let start = Instant::now();
                             let mut v = Vec::with_capacity(ltcp_n);
                             for _ in 0..ltcp_n {
-                                if st_t.load(Ordering::Relaxed) {
-                                    break;
-                                }
                                 if let Ok(us) = local_tcp_ttfb(&ob_t, tcp_dst, probe_to).await {
                                     v.push(us);
+                                }
+                                if v.len() >= 4 && start.elapsed() > Duration::from_secs(15) {
+                                    break;
                                 }
                             }
                             v
@@ -2928,24 +3261,20 @@ async fn run_local_bench(opts: BenchLocalOpts) -> Result<BenchReport> {
                             .await
                         });
 
-                        for d in dls {
+                        let (tcp_l_res, udp_l_res) = tokio::join!(tcp_l, udp_l);
+                        load_cancel.cancel();
+                        for d in load_tasks {
                             let _ = d.await;
                         }
-                        let dl4_el = t_dl4.elapsed().as_secs_f64().max(0.000_001);
-                        let dl4 =
-                            r2((dl4_acc.load(Ordering::Relaxed) as f64 * 8.0)
-                                / (dl4_el * 1_000_000.0));
-                        stop_l.store(true, Ordering::Relaxed);
-                        let mut ltcp = tcp_l.await.unwrap_or_default();
+                        let mut ltcp = tcp_l_res.unwrap_or_default();
                         ltcp.sort_unstable();
                         let lt_p95 = pct_ms(&ltcp, 0.95);
                         let bloat = if ltcp.is_empty() {
-                            0.0
+                            r2((probe_to.as_secs_f64() * 1000.0 - ttfb_sum.p95_ms).max(0.0))
                         } else {
-                            r2((lt_p95 - ttfb_sum.p50_ms).max(0.0))
+                            r2((lt_p95 - ttfb_sum.p95_ms).max(0.0))
                         };
-                        let lu_loss = udp_l
-                            .await
+                        let lu_loss = udp_l_res
                             .ok()
                             .and_then(Result::ok)
                             .map_or(100.0, |x| x.loss_pct);
@@ -3183,6 +3512,14 @@ pub fn compute_diff(base: &BenchReport, cand: &BenchReport) -> BenchDiffReport {
                     false,
                     10.0,
                     1.0,
+                ),
+                metric_delta(
+                    "loaded_tcp_bloat_ms",
+                    bm.loaded_tcp_bloat_ms,
+                    cm.loaded_tcp_bloat_ms,
+                    false,
+                    15.0,
+                    10.0,
                 ),
             ];
             for d in &deltas {
