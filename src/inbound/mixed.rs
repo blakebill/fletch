@@ -1,5 +1,5 @@
 use {
-    super::{canon_ip, FakeRev, UdpRelayPool},
+    super::{canon_ip, FakeRev, UdpRelayPool, UdpRelayPoolHandle},
     crate::{
         common::{
             stream::{tune_tcp_stream, AbortOnDropTcpStream, BoxedStream, PrefixedStream},
@@ -9,6 +9,7 @@ use {
         },
         klog_debug, klog_warn,
         log_store::LogLevel::Info,
+        proxy::OutboundHandler,
         transport::tls::accept_tls,
         tunnel::{ProxyHandshake, Tunnel},
     },
@@ -462,6 +463,89 @@ async fn handle_socks5(
     }
 }
 
+type Socks5PreRoutedUdp = (
+    Arc<dyn OutboundHandler>,
+    String,
+    String,
+    String,
+    Option<IpAddr>,
+);
+
+#[allow(clippy::too_many_arguments)]
+async fn socks5_dial_and_send_udp(
+    ph: UdpRelayPoolHandle,
+    udp: Arc<UdpSocket>,
+    fk: Arc<RwLock<FakeRev>>,
+    sweep: Arc<Notify>,
+    cli: SocketAddr,
+    mut meta: Metadata,
+    f_orig: Option<IpAddr>,
+    pre_routed: Option<Socks5PreRoutedUdp>,
+    payload: Vec<u8>,
+) {
+    let (ob, rt, rp, slot_key, pinned) = match pre_routed {
+        Some(v) => v,
+        None => {
+            let (ob, rt, rp) = ph.tun().resolve_route(&mut meta).await;
+            let name = ob.name();
+            if eq_ci(name, "REJECT") || eq_ci(name, "REJECT-DROP") {
+                return;
+            }
+            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
+                ph.tun().dns.lookup_cached_ips_any(&meta.dst_host)
+            } else {
+                Vec::new()
+            };
+            let (slot_key, pinned) = fk.write().plan_udp_slot(ob.name(), &meta, f_orig, &pre_ips);
+            (ob, rt, rp, slot_key, pinned)
+        }
+    };
+    let (us, fk_rx) = (udp.clone(), fk.clone());
+    let Ok(Some((ob_name, relay, act))) = ph
+        .get_or_dial(
+            slot_key,
+            pinned.is_some(),
+            ob,
+            rt,
+            rp,
+            &meta,
+            Some(sweep),
+            move |st, pkt| {
+                let (us, fk_rx) = (us.clone(), fk_rx.clone());
+                async move {
+                    let mut p = BytesMut::with_capacity(32 + pkt.len());
+                    p.put_slice(&[0, 0, 0]);
+                    if fk_rx
+                        .read()
+                        .rewrite_with_pin(st, pinned)
+                        .write_socks5(&mut p)
+                        .is_err()
+                    {
+                        return true;
+                    }
+                    p.put_slice(&pkt);
+                    us.send_to(&p, cli).await.is_ok()
+                }
+            },
+        )
+        .await
+    else {
+        return;
+    };
+    if ph
+        .send_payload(&ob_name, &relay, &act, &meta.target_addr(), &payload)
+        .await
+        .is_ok()
+    {
+        if let Some(fip) = f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty()) {
+            let ips = ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
+            if !ips.is_empty() {
+                fk.write().record_cached_ips(fip, meta.dst_port, &ips);
+            }
+        }
+    }
+}
+
 struct UdpAssoc {
     tcp: SocketAddr,
     udp: Arc<UdpSocket>,
@@ -514,147 +598,87 @@ impl UdpAssoc {
                 let eff_target = meta.target_addr();
                 if self.pool.is_outbound_target_fast(&ob, &eff_target) {
                     if let Some((relay, act)) = self.pool.try_get_warm(&slot_key, &ob) {
-                        if self
-                            .pool
-                            .send_payload(&slot_key, &relay, &act, &eff_target, data)
-                            .await
-                            .is_ok()
-                        {
-                            if let Some(fip) =
-                                f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
-                            {
-                                let ips = self.pool.tun.dns.lookup_cached_ips_any(&meta.dst_host);
-                                if !ips.is_empty() {
-                                    self.fake
-                                        .write()
-                                        .record_cached_ips(fip, meta.dst_port, &ips);
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                    if first {
-                        let (us, fk) = (self.udp.clone(), self.fake.clone());
-                        let dialed = match self
-                            .pool
-                            .get_or_dial(
-                                slot_key,
-                                pinned.is_some(),
-                                ob,
-                                rt,
-                                rp,
-                                &meta,
-                                Some(self.sweep.clone()),
-                                move |st, payload| {
-                                    let (us, fk) = (us.clone(), fk.clone());
-                                    async move {
-                                        let mut p = BytesMut::with_capacity(32 + payload.len());
-                                        p.put_slice(&[0, 0, 0]);
-                                        if fk
-                                            .read()
-                                            .rewrite_with_pin(st, pinned)
-                                            .write_socks5(&mut p)
-                                            .is_err()
-                                        {
-                                            return true;
-                                        }
-                                        p.put_slice(&payload);
-                                        us.send_to(&p, cli).await.is_ok()
+                        if let Some(res) = self.pool.try_send_payload_fast(
+                            &slot_key,
+                            &relay,
+                            &act,
+                            &eff_target,
+                            data,
+                        ) {
+                            if res.is_ok() {
+                                if let Some(fip) =
+                                    f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
+                                {
+                                    let ips =
+                                        self.pool.tun.dns.lookup_cached_ips_any(&meta.dst_host);
+                                    if !ips.is_empty() {
+                                        self.fake.write().record_cached_ips(
+                                            fip,
+                                            meta.dst_port,
+                                            &ips,
+                                        );
                                     }
-                                },
-                            )
-                            .await
-                        {
-                            Ok(Some(v)) => v,
-                            Ok(None) => return Ok(()),
-                            Err(e) => return e_if(first, e),
-                        };
-                        let (ob_name, relay, act) = dialed;
-                        if self
-                            .pool
-                            .send_payload(&ob_name, &relay, &act, &eff_target, data)
-                            .await
-                            .is_ok()
-                        {
-                            if let Some(fip) =
-                                f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
-                            {
-                                let ips = self.pool.tun.dns.lookup_cached_ips_any(&meta.dst_host);
-                                if !ips.is_empty() {
-                                    self.fake
-                                        .write()
-                                        .record_cached_ips(fip, meta.dst_port, &ips);
                                 }
                             }
+                            return Ok(());
                         }
+                        let ph = self.pool.handle();
+                        let fk = self.fake.clone();
+                        let payload = data.to_vec();
+                        self.pool
+                            .run_or_enqueue_slow(raw, payload.len(), async move {
+                                if ph
+                                    .send_payload(&slot_key, &relay, &act, &eff_target, &payload)
+                                    .await
+                                    .is_ok()
+                                {
+                                    if let Some(fip) = f_orig
+                                        .filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
+                                    {
+                                        let ips =
+                                            ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
+                                        if !ips.is_empty() {
+                                            fk.write().record_cached_ips(fip, meta.dst_port, &ips);
+                                        }
+                                    }
+                                }
+                            });
                         return Ok(());
                     }
                 }
+                self.pool.run_or_enqueue_slow(
+                    raw,
+                    data.len(),
+                    socks5_dial_and_send_udp(
+                        self.pool.handle(),
+                        self.udp.clone(),
+                        self.fake.clone(),
+                        self.sweep.clone(),
+                        cli,
+                        meta,
+                        f_orig,
+                        Some((ob, rt, rp, slot_key, pinned)),
+                        data.to_vec(),
+                    ),
+                );
+                return Ok(());
             }
         }
-        let ph = self.pool.handle();
-        let udp = self.udp.clone();
-        let fk = self.fake.clone();
-        let sweep = self.sweep.clone();
-        let payload = data.to_vec();
-        self.pool.enqueue_slow(raw, async move {
-            let (ob, rt, rp) = ph.tun().resolve_route(&mut meta).await;
-            let name = ob.name();
-            if eq_ci(name, "REJECT") || eq_ci(name, "REJECT-DROP") {
-                return;
-            }
-            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                ph.tun().dns.lookup_cached_ips_any(&meta.dst_host)
-            } else {
-                Vec::new()
-            };
-            let (slot_key, pinned) = fk.write().plan_udp_slot(ob.name(), &meta, f_orig, &pre_ips);
-            let (us, fk_rx) = (udp.clone(), fk.clone());
-            let Ok(Some((ob_name, relay, act))) = ph
-                .get_or_dial(
-                    slot_key,
-                    pinned.is_some(),
-                    ob,
-                    rt,
-                    rp,
-                    &meta,
-                    Some(sweep),
-                    move |st, pkt| {
-                        let (us, fk_rx) = (us.clone(), fk_rx.clone());
-                        async move {
-                            let mut p = BytesMut::with_capacity(32 + pkt.len());
-                            p.put_slice(&[0, 0, 0]);
-                            if fk_rx
-                                .read()
-                                .rewrite_with_pin(st, pinned)
-                                .write_socks5(&mut p)
-                                .is_err()
-                            {
-                                return true;
-                            }
-                            p.put_slice(&pkt);
-                            us.send_to(&p, cli).await.is_ok()
-                        }
-                    },
-                )
-                .await
-            else {
-                return;
-            };
-            if ph
-                .send_payload(&ob_name, &relay, &act, &meta.target_addr(), &payload)
-                .await
-                .is_ok()
-            {
-                if let Some(fip) = f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
-                {
-                    let ips = ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
-                    if !ips.is_empty() {
-                        fk.write().record_cached_ips(fip, meta.dst_port, &ips);
-                    }
-                }
-            }
-        });
+        self.pool.run_or_enqueue_slow(
+            raw,
+            data.len(),
+            socks5_dial_and_send_udp(
+                self.pool.handle(),
+                self.udp.clone(),
+                self.fake.clone(),
+                self.sweep.clone(),
+                cli,
+                meta,
+                f_orig,
+                None,
+                data.to_vec(),
+            ),
+        );
         Ok(())
     }
 }

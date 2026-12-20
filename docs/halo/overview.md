@@ -9,7 +9,7 @@
    - **HTTP/2** (TCP + TLS 1.3 ALPN `h2`, multiplexed `POST` streams, CDN-compatible when `flow: halo-cdn` is enabled).
    - **TCP + HTTP/1.1 Upgrade** (TCP + TLS 1.3 ALPN `http/1.1` `Upgrade: websocket` with zero-double-encryption TLS 1.3 raw record splicing).
 2. **Low Overhead Data Plane**:
-   - After initial connection authentication and brief polymorphic traffic morphing, streams transition to **FastStream** (`0xfe` header on negotiated `fast1` H2/H3 carriers), **Passthrough** (`FRAME_SWITCH_PASSTHROUGH`), or **RawSplice** (`FRAME_SWITCH_DIRECT` for inner TLS 1.3 over TCP).
+   - After initial connection authentication and brief polymorphic traffic morphing, streams transition to **FastStream** (`0xfe` header on authenticated QUIC carriers), **Passthrough** (`FRAME_SWITCH_PASSTHROUGH`), or **RawSplice** (`FRAME_SWITCH_DIRECT` for inner TLS 1.3 over TCP).
    - Measured steady-state wire-to-payload ratio in `v0.17.1` is **1.0011x** (`0.11%` framing overhead).
 3. **Active-Probe & Replay Resistance**:
    - Unauthenticated requests on TCP/H2/H3 receive realistic HTTP decoy responses (or bounded upstream reverse-proxy fallback) with zero protocol-specific error strings.
@@ -32,7 +32,7 @@
 | [transport-quic.md](transport-quic.md) | QUIC/HTTP3 carrier, `4 MiB` UDP buffers, configurable CC (`bbr`/`cubic`/`new_reno`), `fast_lane`, Auto policy |
 | [udp.md](udp.md) | Native QUIC DATAGRAM fragmentation (`FragAssembler`) and Stream-UDP fallback (`FLAG_UDP_COMPACT`) |
 | [security.md](security.md) | Threat model, handshake/decoy DoS bounds, EKM vs CDN tradeoffs, morphing limits |
-| [compatibility.md](compatibility.md) | Bidirectional `0.17.0 <-> 0.17.1` compatibility matrix and forward extension rules |
+| [compatibility.md](compatibility.md) | Halo `0.19.0+` wire baseline, breaking cleanup notes, and forward extension rules |
 | [test-vectors.md](test-vectors.md) | Deterministic byte-exact cryptographic and wire test vectors |
 | [benchmarks.md](benchmarks.md) | Reproducible 4-protocol, auth scaling, QoS, and L4 impairment benchmark methodology & `v0.17.1` results |
 

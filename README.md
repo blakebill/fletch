@@ -120,7 +120,7 @@ Additional installer options (see [scripts/install.sh](scripts/install.sh)):
 
 ```bash
 # Pin a specific release tag
-curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.18.1
+curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.19.0
 
 # Private repository (with GitHub PAT)
 curl -fsSL -H "Authorization: Bearer <TOKEN>" https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo GITHUB_TOKEN=<TOKEN> bash
@@ -333,14 +333,14 @@ Complete protocol specification, security analysis, test vectors, and benchmarks
 | [overview.md](docs/halo/overview.md) | Protocol design goals, carrier overview, and source mapping |
 | [specification-v1.md](docs/halo/specification-v1.md) | Normative Halo v1 protocol requirements and capability negotiation |
 | [authentication.md](docs/halo/authentication.md) | Master key KDF, polymorphic profile, EKM/CDN tokens, 16-shard replay cache |
-| [wire-format.md](docs/halo/wire-format.md) | Frame layout (`0x01..0x08`), flags, padding, and `0xfe` FastStream framing |
+| [wire-format.md](docs/halo/wire-format.md) | Frame layout, flags, padding, and `0xfe` FastStream framing |
 | [state-machine.md](docs/halo/state-machine.md) | Stream lifecycle (`Framed` -> `Passthrough` / `RawSplice` / `FastStream`) |
 | [transport-tcp.md](docs/halo/transport-tcp.md) | HTTP/1.1 Upgrade carrier and TLS 1.3 raw record splice |
 | [transport-h2.md](docs/halo/transport-h2.md) | HTTP/2 carrier pooling (`4 MiB`/`16 MiB` windows, `64 KiB` frames, CDN mode) |
 | [transport-quic.md](docs/halo/transport-quic.md) | QUIC / HTTP/3 carrier, CC selection, `fast_lane` QoS, and dynamic `auto` racing |
 | [udp.md](docs/halo/udp.md) | Native QUIC DATAGRAM fragmentation and Stream-UDP fallback |
 | [security.md](docs/halo/security.md) | Threat model, DoS bounds, decoy responses, and EKM vs CDN tradeoffs |
-| [compatibility.md](docs/halo/compatibility.md) | Bidirectional `0.17.0 <-> 0.17.1` interoperability matrix |
+| [compatibility.md](docs/halo/compatibility.md) | Halo `0.19.0+` wire baseline & forward extension rules |
 | [test-vectors.md](docs/halo/test-vectors.md) | Deterministic byte-exact cryptographic and wire test vectors |
 | [benchmarks.md](docs/halo/benchmarks.md) | Reproducible multi-protocol, auth scaling, QoS, and L4 impairment benchmarks |
 

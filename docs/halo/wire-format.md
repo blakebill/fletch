@@ -28,7 +28,7 @@ In `Framed` mode, every message consists of an 8-byte header followed by `payloa
 | `0x01` | `FRAME_OPEN_TCP` | Client -> Server | `[hint_flags:1][TargetAddr (SOCKS5)][initial_data...]` (may be padded) |
 | `0x02` | `FRAME_DATA` | Bidirectional | Raw application bytes (may be padded) |
 | `0x03` | `FRAME_FIN` | Bidirectional | Empty (`0` unpadded bytes). Half-close signal. |
-| `0x04` | `FRAME_WINDOW_UPDATE` | Bidirectional | Exactly `4` bytes (reserved credit / flow hint). **MUST NOT** set `FLAG_PADDED`. |
+| `0x04` | *(unassigned)* | — | Removed in `0.19.0`; receivers **MUST** reject `0x04` as `InvalidData`. |
 | `0x05` | `FRAME_SWITCH_DIRECT` | Bidirectional | Empty (`0` bytes, **MUST NOT** set `FLAG_PADDED`). Transitions sender TX -> `RawSplice`. |
 | `0x06` | `FRAME_OPEN_UDP` | Client -> Server | Empty (`0` bytes, may be padded). Opens a Stream-UDP session. |
 | `0x07` | `FRAME_UDP_DGRAM` | Bidirectional | `[TargetAddr?][udp_payload]`, `stream_id = assoc_id as u32`. |
@@ -42,9 +42,8 @@ In `Framed` mode, every message consists of an 8-byte header followed by `payloa
 | 1 | `0x02` | `FLAG_FIN` | Piggybacked half-close on `FRAME_DATA` or `FRAME_FIN`. |
 | 2 | `0x04` | `FLAG_SPLICE_CAP` | On `FRAME_OPEN_TCP`: client outer transport supports TLS 1.3 `RawSplice`. |
 | 3 | `0x08` | `FLAG_UDP_COMPACT` | On `FRAME_UDP_DGRAM`: omits `TargetAddr` (reuses sticky address for `assoc_id`). |
-| 4 | `0x10` | `FLAG_PASSTHROUGH_CAP` | On `FRAME_OPEN_TCP` / `FRAME_OPEN_UDP`: client supports `0.17.1+` `Passthrough` and `FLAG_UDP_COMPACT`. |
 
-Reserved bits (`0x20`, `0x40`, `0x80`) **MUST** be set to `0` by Halo v1 senders.
+Reserved bits (`0x10`, `0x20`, `0x40`, `0x80`) **MUST** be set to `0` by Halo `0.19.0+` senders.
 
 ## 4. Padding Format (`FLAG_PADDED`)
 
@@ -79,14 +78,16 @@ Followed by optional 0-RTT initial application bytes (coalesced on the client's 
 
 ## 6. FastStream Header (`0xfe` Unframed Mode)
 
-When a client opens a TCP stream over a pooled H2 or QUIC/H3 carrier whose peer advertised `x-halo-cap: fast1` (and splice is not needed), the client bypasses 8-byte framing completely by writing a `FAST_STREAM_MAGIC` header:
+After an authenticated QUIC/H3 connection completes its initial auth stream, every subsequent QUIC TCP or Stream-UDP proxy stream bypasses H3 `HEADERS` and 8-byte framing completely by writing a `FAST_STREAM_MAGIC` header:
 
 ```text
-+-------------+--------------+------------------------+-------------------+
-| 0xfe (1 B)  | hints (1 B)  | TargetAddr (SOCKS5)    | raw stream bytes  |
-+-------------+--------------+------------------------+-------------------+
++-------------+-------------------+------------------------+-------------------+
+| 0xfe (1 B)  | frame_type (1 B)  | [hints + TargetAddr]   | raw stream bytes  |
++-------------+-------------------+------------------------+-------------------+
 ```
 
-- Because `0xfe` has reserved bits set (`0xfe & 0xe0 != 0`), it is strictly disjoint from every valid framed-mode first byte (`flags` in `0x00..0x1f`).
+- `frame_type = 0x01` (`FRAME_OPEN_TCP`): followed by `hints (1 B)` + `TargetAddr (SOCKS5)` + raw TCP stream bytes.
+- `frame_type = 0x06` (`FRAME_OPEN_UDP`): followed immediately by `FRAME_UDP_DGRAM` Stream-UDP frames.
+- Because `0xfe` has reserved bits set (`0xfe & 0xf0 != 0`), it is strictly disjoint from every valid framed-mode first byte (`flags` in `0x00..=0x0f`).
 - Immediately after `TargetAddr`, both directions carry raw application bytes with **zero per-frame headers**, **zero padding**, and **zero `HaloStream` state machine overhead**.
 - Half-close uses the carrier's native FIN (`H2 END_STREAM` or `QUIC FIN`).

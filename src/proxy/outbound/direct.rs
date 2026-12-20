@@ -2,6 +2,7 @@ use super::prelude::*;
 use crate::{
     dns::create_udp_socket_for_ip as mk_udp,
     geodata::fgd::normalize_ip,
+    proxy::TrySendUdp,
     transport::{dial_ips_tcp, parse_ip_literal},
     tunnel::Tunnel,
 };
@@ -107,6 +108,18 @@ impl DirectUdpRelay {
         self.sock_added.notify_waiters();
         Ok(s)
     }
+    fn validate_udp_dst(&self, sa: SocketAddr) -> Result<()> {
+        if is_self_loop(&self.local_ports, sa.ip(), sa.port()) {
+            bail!("direct UDP self-loop {sa}");
+        }
+        if self.block_private && is_private_or_local(sa.ip()) {
+            bail!("blocked private/local UDP egress to {sa}");
+        }
+        if is_unroutable(&self.dns, sa.ip(), true) {
+            bail!("direct UDP unroutable/fake {sa}");
+        }
+        Ok(())
+    }
 }
 #[async_trait]
 impl PacketRelay for DirectUdpRelay {
@@ -125,19 +138,61 @@ impl PacketRelay for DirectUdpRelay {
                 *p,
             ),
         };
-        if is_self_loop(&self.local_ports, sa.ip(), sa.port()) {
-            bail!("direct UDP self-loop {sa}");
-        }
-        if self.block_private && is_private_or_local(sa.ip()) {
-            bail!("blocked private/local UDP egress to {sa}");
-        }
-        if is_unroutable(&self.dns, sa.ip(), true) {
-            bail!("direct UDP unroutable/fake {sa}");
-        }
+        self.validate_udp_dst(sa)?;
         Ok(self
             .get_or_open(sa.is_ipv6(), sa.ip().is_loopback())?
             .send_to(data, sa)
             .await?)
+    }
+    fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> TrySendUdp {
+        let cur = crate::dns::current_egress_generation();
+        let (sa, sock) = match target {
+            TargetAddr::Ip(sa) => {
+                let sa = SocketAddr::new(normalize_ip(sa.ip()), sa.port());
+                let lp = sa.ip().is_loopback();
+                if !lp && self.egress_gen.load(Ordering::Acquire) != cur {
+                    return TrySendUdp::NeedAsync;
+                }
+                let Some(sock) = self.socks[(sa.is_ipv6() as usize) * 2 + lp as usize]
+                    .read()
+                    .clone()
+                else {
+                    return TrySendUdp::NeedAsync;
+                };
+                (sa, sock)
+            }
+            TargetAddr::Domain(h, p) => {
+                let Some(ips) = self.dns.try_resolve_direct_cached(h) else {
+                    return TrySendUdp::NeedAsync;
+                };
+                let mut hit = None;
+                for ip in ips.into_iter().map(normalize_ip) {
+                    let lp = ip.is_loopback();
+                    if !lp && self.egress_gen.load(Ordering::Acquire) != cur {
+                        continue;
+                    }
+                    if let Some(sock) = self.socks[(ip.is_ipv6() as usize) * 2 + lp as usize]
+                        .read()
+                        .clone()
+                    {
+                        hit = Some((SocketAddr::new(ip, *p), sock));
+                        break;
+                    }
+                }
+                let Some(pair) = hit else {
+                    return TrySendUdp::NeedAsync;
+                };
+                pair
+            }
+        };
+        if let Err(e) = self.validate_udp_dst(sa) {
+            return TrySendUdp::Sent(Err(e));
+        }
+        match sock.try_send_to(data, sa) {
+            Ok(n) => TrySendUdp::Sent(Ok(n)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => TrySendUdp::NeedAsync,
+            Err(e) => TrySendUdp::Sent(Err(e.into())),
+        }
     }
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
         async fn rdy(s: &Option<Arc<UdpSocket>>) -> IoRes<()> {

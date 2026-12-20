@@ -7,7 +7,7 @@ pub mod tuic;
 pub mod vless;
 pub mod vmess;
 
-use super::{inbound_mono_ms, UdpRelayPool};
+use super::{inbound_mono_ms, UdpRelayPool, UdpRelayPoolHandle};
 use crate::{
     common::{
         stream::{tune_quic_udp_socket, tune_tcp_stream, tune_udp_socket, BoxedStream},
@@ -17,9 +17,12 @@ use crate::{
     inbound::mixed::{start_mixed_listener_with_opts, MixedListenerOptions},
     klog_debug, klog_warn,
     log_store::LogLevel::{Info, Warning},
-    proxy::outbound::{
-        anytls::{read_uot_addr, write_uot_addr},
-        hysteria2::SalamanderUdpSocket,
+    proxy::{
+        outbound::{
+            anytls::{read_uot_addr, write_uot_addr},
+            hysteria2::SalamanderUdpSocket,
+        },
+        OutboundHandler,
     },
     transport::{
         h2::{accept_h2_connection, accept_http_obfs, accept_http_upgrade},
@@ -622,6 +625,47 @@ impl ServerUdpDispatcher<()> {
     }
 }
 
+type ServerPreRoutedUdp = (Arc<dyn OutboundHandler>, String, String);
+
+#[allow(clippy::too_many_arguments)]
+async fn server_dial_and_send_udp<T: Copy + Send + 'static>(
+    ph: UdpRelayPoolHandle,
+    rtx: mpsc::Sender<(T, Vec<u8>, TargetAddr)>,
+    tag: T,
+    active_ts: Arc<AtomicU64>,
+    mut meta: Metadata,
+    pre_routed: Option<ServerPreRoutedUdp>,
+    payload: Vec<u8>,
+) {
+    let (ob, rt, rp) = match pre_routed {
+        Some(v) => v,
+        None => ph.tun().resolve_route(&mut meta).await,
+    };
+    let ob_name = ob.name().to_string();
+    if ob_name.eq_ignore_ascii_case("REJECT") || ob_name.eq_ignore_ascii_case("REJECT-DROP") {
+        return;
+    }
+    let Ok(Some((name, relay, act))) = ph
+        .get_or_dial(ob_name, false, ob, rt, rp, &meta, None, move |src, pkt| {
+            let rtx = rtx.clone();
+            let active_ts = active_ts.clone();
+            async move {
+                let ok = rtx.send((tag, pkt, src)).await.is_ok();
+                if ok {
+                    active_ts.store(inbound_mono_ms(), Relaxed);
+                }
+                ok
+            }
+        })
+        .await
+    else {
+        return;
+    };
+    let _ = ph
+        .send_payload(&name, &relay, &act, &meta.target_addr(), &payload)
+        .await;
+}
+
 impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_tx(
@@ -674,8 +718,8 @@ impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
             return Err(e);
         }
         if !self.pool.has_slow_queue(&target) {
-            if let Some((ob, _rt, _rp)) = self.pool.tun.try_resolve_route_fast(&mut meta) {
-                let ob_name = ob.name();
+            if let Some((ob, rt, rp)) = self.pool.tun.try_resolve_route_fast(&mut meta) {
+                let ob_name = ob.name().to_string();
                 if ob_name.eq_ignore_ascii_case("REJECT")
                     || ob_name.eq_ignore_ascii_case("REJECT-DROP")
                 {
@@ -683,47 +727,56 @@ impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
                 }
                 let eff_target = meta.target_addr();
                 if self.pool.is_outbound_target_fast(&ob, &eff_target) {
-                    if let Some((relay, act)) = self.pool.try_get_warm(ob_name, &ob) {
-                        return self
-                            .pool
-                            .send_payload(ob_name, &relay, &act, &eff_target, data)
-                            .await;
+                    if let Some((relay, act)) = self.pool.try_get_warm(&ob_name, &ob) {
+                        if let Some(res) = self.pool.try_send_payload_fast(
+                            &ob_name,
+                            &relay,
+                            &act,
+                            &eff_target,
+                            data,
+                        ) {
+                            return res;
+                        }
+                        let ph = self.pool.handle();
+                        let payload = data.to_vec();
+                        self.pool
+                            .run_or_enqueue_slow(target, payload.len(), async move {
+                                let _ = ph
+                                    .send_payload(&ob_name, &relay, &act, &eff_target, &payload)
+                                    .await;
+                            });
+                        return Ok(());
                     }
                 }
+                self.pool.run_or_enqueue_slow(
+                    target,
+                    data.len(),
+                    server_dial_and_send_udp(
+                        self.pool.handle(),
+                        self.resp_tx.clone(),
+                        self.tag,
+                        self.last_active_ms.clone(),
+                        meta,
+                        Some((ob, rt, rp)),
+                        data.to_vec(),
+                    ),
+                );
+                return Ok(());
             }
         }
-        let ph = self.pool.handle();
-        let payload = data.to_vec();
-        let rtx = self.resp_tx.clone();
-        let tag = self.tag;
-        let active_ts = self.last_active_ms.clone();
-        self.pool.enqueue_slow(target, async move {
-            let (ob, rt, rp) = ph.tun().resolve_route(&mut meta).await;
-            let ob_name = ob.name().to_string();
-            if ob_name.eq_ignore_ascii_case("REJECT") || ob_name.eq_ignore_ascii_case("REJECT-DROP")
-            {
-                return;
-            }
-            let Ok(Some((name, relay, act))) = ph
-                .get_or_dial(ob_name, false, ob, rt, rp, &meta, None, move |src, pkt| {
-                    let rtx = rtx.clone();
-                    let active_ts = active_ts.clone();
-                    async move {
-                        let ok = rtx.send((tag, pkt, src)).await.is_ok();
-                        if ok {
-                            active_ts.store(inbound_mono_ms(), Relaxed);
-                        }
-                        ok
-                    }
-                })
-                .await
-            else {
-                return;
-            };
-            let _ = ph
-                .send_payload(&name, &relay, &act, &meta.target_addr(), &payload)
-                .await;
-        });
+        self.pool.run_or_enqueue_slow(
+            target,
+            data.len(),
+            server_dial_and_send_udp(
+                self.pool.handle(),
+                self.resp_tx.clone(),
+                self.tag,
+                self.last_active_ms.clone(),
+                meta,
+                None,
+                data.to_vec(),
+            ),
+        );
         Ok(())
     }
 

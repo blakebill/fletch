@@ -10,6 +10,7 @@ pub mod inbound;
 pub mod log_store;
 pub mod provider;
 pub mod proxy;
+pub mod routing;
 pub mod rules;
 pub mod sniffer;
 pub mod transport;

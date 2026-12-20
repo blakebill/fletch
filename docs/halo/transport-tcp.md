@@ -25,11 +25,9 @@ On valid authentication:
 HTTP/1.1 101 Switching Protocols\r\n
 Upgrade: websocket\r\n
 Connection: Upgrade\r\n
-X-Halo-Cap: fast1\r\n
 \r\n
 ```
-- Client strips the response header via `RespStripMode::Http1Upgrade` (capped at `8,192` bytes) and verifies HTTP status `101`.
-- If `X-Halo-Cap: fast1` is present (`http1_has_fast1_cap`), client enables `passthrough_capable = true` for non-TLS inner streams.
+- Client strips the response header via `RespStripMode::Http1Upgrade` (capped at `8,192` bytes) and verifies HTTP status `101`. Non-TLS inner streams transition `Framed -> Passthrough` unconditionally once morphing completes.
 - On invalid or missing authentication, the server serves an HTTP/1.1 decoy response (or forwards to the configured `fallback` upstream) and supports up to `MAX_UNAUTHED_DECOY_DIRECT = 8` keep-alive decoy requests before closing.
 
 ## 2. TLS 1.3 Raw Record Splice (`RawSplice`)

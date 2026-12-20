@@ -12,8 +12,8 @@ use crate::{
     dns::DnsResolver,
     klog_debug,
     proxy::outbound::{
-        apply_quic_congestion, halo_quic_transport, open_h3_ctrl_uni, parse_salamander_pw_opt,
-        FragAssembler, PriorityQuicBiStream, QuicBiStream,
+        apply_quic_congestion, halo_quic_server_transport, open_h3_ctrl_uni,
+        parse_salamander_pw_opt, FragAssembler, PriorityQuicBiStream, QuicBiStream,
     },
     transport::{
         clean_path, dial_direct_tcp,
@@ -27,8 +27,8 @@ use crate::{
             for_each_halo_quic_dgram, parse_halo_stream_udp_frame, parse_http1_request_meta,
             read_initial_frame_buf, sanitize_hdr_val, HaloOuter, HaloProfile, HaloServerAuth,
             HaloStream, HaloTelemetry, StreamUdpFrame, AUTH_MODE_EKM, EKM_CTX, EKM_LABEL,
-            FAST_STREAM_MAGIC, FLAG_PASSTHROUGH_CAP, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP,
-            FRAME_OPEN_UDP, HALO_CAP_FAST1, HALO_CAP_HDR, HINT_LOW_LATENCY,
+            FAST_STREAM_MAGIC, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP,
+            HINT_LOW_LATENCY,
         },
         http_status, read_http_raw, relay_tcp_fallback, timed,
         vision::RustlsRecordStream,
@@ -352,7 +352,6 @@ async fn run_halo_udp_stream(
     mut rx_buf: BytesMut,
     peer: SocketAddr,
     user: String,
-    compact_ok: bool,
     cfg: ListenerConfig,
     tun: Arc<Tunnel>,
     cancel: CancellationToken,
@@ -405,7 +404,7 @@ async fn run_halo_udp_stream(
             let mut batch_cnt = 0u64;
             let mut cur = Some(first);
             while let Some((aid, data, src)) = cur.take() {
-                let omit_addr = compact_ok && same_assoc_target(&assoc_w, aid, &src);
+                let omit_addr = same_assoc_target(&assoc_w, aid, &src);
                 if encode_halo_stream_udp(&mut pkt, aid, (!omit_addr).then_some(&src), &data)
                     .is_err()
                 {
@@ -479,7 +478,6 @@ async fn dispatch_halo_stream(
                 rx_buf,
                 init_plain,
                 allow_splice && (flags & FLAG_SPLICE_CAP) != 0,
-                (flags & FLAG_PASSTHROUGH_CAP) != 0,
             );
             let meta = make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
             tun.handle_tcp_stream(Box::new(halo_stream), meta).await
@@ -488,8 +486,7 @@ async fn dispatch_halo_stream(
             if !udp_allowed {
                 bail!("HALO UDP disabled on '{}'", cfg.name);
             }
-            let compact_ok = (flags & FLAG_PASSTHROUGH_CAP) != 0;
-            run_halo_udp_stream(outer, rx_buf, peer, user, compact_ok, cfg, tun, cancel).await
+            run_halo_udp_stream(outer, rx_buf, peer, user, cfg, tun, cancel).await
         }
         other => bail!("HALO unexpected initial frame 0x{other:02x}"),
     }
@@ -746,7 +743,6 @@ async fn handle_halo_quic_conn(
                             BytesMut::from(&rem[..]),
                             peer,
                             user,
-                            true,
                             c_cfg,
                             c_tun,
                             c_cancel,
@@ -817,7 +813,6 @@ async fn handle_halo_quic_conn(
                 &[
                     ("content-type", "application/octet-stream"),
                     ("cache-control", "no-store"),
-                    (HALO_CAP_HDR, HALO_CAP_FAST1),
                 ],
             );
             if send.write_all(&resp).await.is_err() {
@@ -955,7 +950,6 @@ async fn handle_halo_tcp_conn(
                 .status(200)
                 .header("content-type", "application/octet-stream")
                 .header("cache-control", "no-store")
-                .header(HALO_CAP_HDR, HALO_CAP_FAST1)
                 .body(())
             else {
                 continue;
@@ -1014,7 +1008,7 @@ async fn handle_halo_tcp_conn(
     };
 
     tls.write_all(
-        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Halo-Cap: fast1\r\n\r\n",
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
     )
     .await?;
     tls.flush().await?;
@@ -1067,7 +1061,7 @@ pub async fn start_halo_listener(
     if enable_quic {
         let sal_obfs =
             parse_salamander_pw_opt(cfg.obfs.as_deref(), cfg.obfs_password.as_deref()).is_some();
-        let mut tr = halo_quic_transport(64, sal_obfs);
+        let mut tr = halo_quic_server_transport(64, sal_obfs);
         apply_quic_congestion(&mut tr, cfg.congestion_controller.as_deref());
         let (c_ctx, c_cfg, c_tun, c_sd) = (ctx.clone(), cfg.clone(), tun.clone(), cancel.clone());
         spawn_quic_server(

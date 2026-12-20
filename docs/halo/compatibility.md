@@ -1,30 +1,22 @@
-# Halo v1 Compatibility Matrix & Extension Policy
+# Halo v1 Compatibility Policy (`0.19.0+` Baseline)
 
-## 1. Bidirectional Version Compatibility (`0.17.0 <-> 0.17.1`)
+## 1. Breaking Wire Cleanup in `0.19.0`
 
-Fletch `0.17.1` preserves 100% bidirectional wire compatibility with legacy `0.17.0` Halo clients and servers across all three carriers (`quic`, `h2`, `tcp`) and both UDP relay modes (QUIC DATAGRAM and Stream-UDP):
+Starting in **Fletch `0.19.0`**, legacy `0.17.0` / `0.17.x` / `0.18.x` capability-probing compatibility is intentionally dropped in favor of a cleaner, lower-fingerprint baseline wire profile. **Both client and server must run `0.19.0+`.**
 
-| Client | Server | TCP Mode Negotiated | Stream-UDP Mode Negotiated | Automated Verification |
-| --- | --- | --- | --- | --- |
-| `0.17.1` | `0.17.1` | `FastStream` (`0xfe`) on pooled H2/QUIC (`x-halo-cap: fast1`); `Passthrough` / `RawSplice` on TCP/first stream | `FLAG_UDP_COMPACT` (`0x08`) enabled | `halo_tun_smoltcp_multi_segment_and_0170_0171_interop` |
-| `0.17.1` | `0.17.0` (Legacy) | No `x-halo-cap: fast1` -> client marks `PEER_CAP_LEGACY`; stays in `Framed` mode (never sends `0xfe` or `0x08`) | Full `TargetAddr` on every `FRAME_UDP_DGRAM` (`FLAG_UDP_COMPACT = 0`) | `halo_tun_smoltcp_multi_segment_and_0170_0171_interop` |
-| `0.17.0` (Legacy) | `0.17.1` | Client sends `FLAG_PASSTHROUGH_CAP = 0` -> server stays in `Framed` mode (never sends `FRAME_SWITCH_PASSTHROUGH`) | Server sees `FLAG_PASSTHROUGH_CAP = 0` on `FRAME_OPEN_UDP` -> always includes full `TargetAddr` | `halo_tun_smoltcp_multi_segment_and_0170_0171_interop` |
+| Item | Pre-`0.19.0` (`0.17.x` / `0.18.x`) | `0.19.0+` Baseline |
+| --- | --- | --- |
+| Server response header `x-halo-cap: fast1` | Emitted on HTTP/1.1 `101`, H2 `200`, H3 `200` and probed by `H2Stream::cap_probe` / `http1_has_fast1_cap` | **Removed** (zero custom `X-Halo-*` response headers) |
+| Client open flag `FLAG_PASSTHROUGH_CAP` (`0x10`) | Sent on `FRAME_OPEN_TCP` / `FRAME_OPEN_UDP` to gate `Passthrough` and `FLAG_UDP_COMPACT` | **Removed** (`0x10` returned to reserved bits `0x10..0x80`) |
+| `PEER_CAP_*` runtime fallback state machine | Per-connection `AtomicU8` probing (`UNKNOWN`/`LEGACY`/`FAST1`) and QUIC non-`FastStream` fallback | **Removed** (all peers unconditionally support `FastStream`, `Passthrough`, and `FLAG_UDP_COMPACT`) |
+| Unused frame `FRAME_WINDOW_UPDATE` (`0x04`) | Accepted as a 4-byte no-op | **Removed** (receivers reject `0x04` as `InvalidData`) |
 
-## 2. Why Capability Gating Exists (Root Cause Fixed in `0.17.1`)
+### Automated Verification (`0.19.0+`)
+- `halo_tun_smoltcp_multi_segment_all_carriers` (`tests/server_listeners.rs`): real `smoltcp` TUN Fake-IP + Sniffer + multi-segment TCP + UDP NAT across all 5 modes (`quic`, `h2`, `tcp`, `auto`, `hybrid`).
+- `halo_m1_to_m7_state_auth_qos_smart_api_and_1000x_reload`, `halo_v0182_*`, `halo_h1_*`..`halo_j1_*`: deterministic wire vectors, illegal control frame rejection (including removed `0x04`), adaptive UDP handoff/recovery, and N6 periodic `TargetAddr` refresh.
 
-In early `0.17.1` development, two unnegotiated optimizations caused `ERR_CONNECTION_RESET` against legacy `0.17.0` peers (especially noticeable in TUN mode where every TCP connection sends multi-segment HTTP/TLS payloads):
-1. Emitting `FRAME_SWITCH_PASSTHROUGH` (`0x08`) to a `0.17.0` server that did not recognize frame type `0x08` caused the server to reject the stream as an unexpected frame.
-2. Inverting `FLAG_UDP_ADDR` -> `FLAG_UDP_COMPACT` (`0x08`) without negotiating capability caused `0.17.0` peers to misparse Stream-UDP headers.
+## 2. Forward Extension Rules
 
-Both issues were permanently resolved by introducing:
-- Server advertisement header `x-halo-cap: fast1` on HTTP/1.1 `101`, HTTP/2 `200`, and HTTP/3 `200`.
-- Client capability bit `FLAG_PASSTHROUGH_CAP` (`0x10`) on `FRAME_OPEN_TCP` and `FRAME_OPEN_UDP`.
-- Full automated TUN `smoltcp` multi-segment bidirectional interop tests covering `0.17.1 -> 0.17.0`, `0.17.0 -> 0.17.1`, and `0.17.1 -> 0.17.1` across `quic`, `h2`, `tcp`, and `auto`.
-
-## 3. Forward Extension Rules (Halo v1.x)
-
-To prevent future regressions when adding new Halo v1.x capabilities:
-1. **Never send an unrecognized frame type or redefined flag bit without mutual capability negotiation.**
-2. **Header Capability Tokens**: Future capabilities **MAY** be appended as comma-separated tokens in `x-halo-cap` (e.g., `x-halo-cap: fast1,ext2`); receivers **MUST** match individual tokens case-insensitively.
-3. **Reserved Flag Bits (`0x20`, `0x40`, `0x80`)**: Senders **MUST** leave unused reserved bits as `0`.
-4. **Breaking Wire Changes**: Any change that alters the 8-byte frame header, token length (`49 B`), or master key KDF domain string (`"halo-v1 master key 2026"`) **MUST** bump the protocol identifier to `halo-v2` rather than overloading `halo-v1`.
+1. **Reserved Flag Bits (`0x10`, `0x20`, `0x40`, `0x80`)**: Senders **MUST** leave unused reserved bits as `0` (`flags & 0xf0 == 0`, keeping `FAST_STREAM_MAGIC = 0xfe` strictly disjoint).
+2. **Strict Rejection**: Unknown or unassigned frame types (including `0x04`) **MUST** terminate the stream immediately with `InvalidData`.
+3. **Future Breaking Changes**: Any future change that alters the 8-byte frame header, 49-byte token layout, or master key KDF domain string (`"halo-v1 master key 2026"`) **MUST** bump the protocol identifier to `halo-v2`.

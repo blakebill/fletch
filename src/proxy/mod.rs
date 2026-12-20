@@ -9,10 +9,18 @@ use {
     serde::Serialize,
 };
 
+pub enum TrySendUdp {
+    Sent(Result<usize>),
+    NeedAsync,
+}
+
 #[async_trait]
 pub trait PacketRelay: Send + Sync {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize>;
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)>;
+    fn try_send_to(&self, _data: &[u8], _target: &TargetAddr) -> TrySendUdp {
+        TrySendUdp::NeedAsync
+    }
 }
 pub struct DialedTcp {
     pub stream: BoxedStream,

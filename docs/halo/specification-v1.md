@@ -1,6 +1,6 @@
 # Halo Protocol Specification v1 (`halo-v1`)
 
-- **Protocol Version**: `halo-v1` (implemented in Fletch `0.17.0` / `0.17.1`)
+- **Protocol Version**: `halo-v1` (Fletch `0.19.0+` baseline wire profile)
 - **Status**: Production Normative Specification
 - **Conventions**: The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** are to be interpreted as described in RFC 2119 and RFC 8174.
 
@@ -15,7 +15,7 @@ Halo v1 operates strictly inside an authenticated encrypted transport:
 | Halo Stream Layer:                                                    |
 |   - Framed mode (8B header, morphing padding, control frames)         |
 |   - Passthrough mode (unframed bytes after FRAME_SWITCH_PASSTHROUGH)  |
-|   - FastStream mode (0xfe header + raw bytes, negotiated via fast1)   |
+|   - FastStream mode (0xfe header + raw bytes on authenticated QUIC)     |
 |   - RawSplice mode (outer TLS bypass for inner TLS 1.3 over TCP)      |
 +-----------------------------------------------------------------------+
 | Carrier Framing:                                                      |
@@ -38,23 +38,20 @@ Halo v1 **MUST NOT** run over plaintext TCP or unencrypted UDP without outer TLS
 - Servers **MUST** reject duplicate tokens within the active and previous replay epochs, and **MUST** fail closed when a replay shard reaches `REPLAY_SHARD_CAP` (`8,192` entries).
 - On authentication failure, servers **MUST NOT** emit Halo-specific error headers or status text; servers **MUST** serve a plausible HTTP decoy response (`200 OK` on `/` or `404 Not Found` on other paths, or forward to a configured decoy upstream).
 
-### 2.2 Capability Negotiation (`fast1`, `PASSTHROUGH`, `SPLICE`)
-Halo v1 uses explicit, backward-compatible capability advertisement so `0.17.0` and `0.17.1+` peers interoperate cleanly without desynchronization:
+### 2.2 Stream Mode Baseline & Splice Signaling (`0.19.0+`)
+Starting in Fletch `0.19.0`, legacy `0.17.x`/`0.18.x` capability probing (`x-halo-cap: fast1` headers and `FLAG_PASSTHROUGH_CAP = 0x10`) is removed. Both endpoints unconditionally support `FastStream` (`0xfe`), `Passthrough` (`FRAME_SWITCH_PASSTHROUGH = 0x08`), and `FLAG_UDP_COMPACT` (`0x08`):
 
-1. **Server-to-Client Header (`x-halo-cap: fast1`)**:
-   - Servers supporting `0.17.1+` fast paths **SHOULD** include the HTTP response header `x-halo-cap: fast1` on HTTP/1.1 `101 Switching Protocols`, HTTP/2 `200 OK`, and HTTP/3 `200` stream responses.
-   - Clients **MUST NOT** send `0xfe` FastStream headers or `FRAME_SWITCH_PASSTHROUGH` frames unless the peer has advertised `x-halo-cap: fast1` (on pooled H2/H3 connections or the HTTP/1.1 `101` response).
-   - If a response arrives without `x-halo-cap: fast1`, the client **MUST** mark the peer capability as `PEER_CAP_LEGACY` and remain in standard `0.17.0` framed mode for the lifetime of that pooled connection.
-2. **Client-to-Server Open Flags**:
-   - Clients advertising passthrough support **MUST** set `FLAG_PASSTHROUGH_CAP` (`0x10`) on `FRAME_OPEN_TCP` / `FRAME_OPEN_UDP`.
+1. **Zero Custom Capability Headers**:
+   - Servers **MUST NOT** emit `x-halo-cap` headers on HTTP/1.1 `101 Switching Protocols`, HTTP/2 `200 OK`, or HTTP/3 `200` responses.
+   - Authenticated QUIC proxy streams use `0xfe` `FastStream` directly; H2 and TCP HTTP/1.1 streams transition `Framed -> Passthrough` unconditionally once morphing completes (when not entering `RawSplice`).
+2. **TCP Raw Splice Signaling (`FLAG_SPLICE_CAP = 0x04`)**:
    - Clients advertising TCP TLS 1.3 raw splice support **MUST** set `FLAG_SPLICE_CAP` (`0x04`) on `FRAME_OPEN_TCP` only when the outer transport is a splice-capable `RustlsRecordStream`.
-   - Servers **MUST NOT** emit `FRAME_SWITCH_PASSTHROUGH` or `FLAG_UDP_COMPACT` (`0x08`) on streams where the client did not set `FLAG_PASSTHROUGH_CAP`.
-   - Servers **MUST NOT** emit `FRAME_SWITCH_DIRECT` unless both sides negotiated `FLAG_SPLICE_CAP` and the stream uses `AUTH_MODE_EKM` without CDN termination.
+   - Servers **MUST NOT** emit `FRAME_SWITCH_DIRECT` unless `FLAG_SPLICE_CAP` was set and the stream uses `AUTH_MODE_EKM` without CDN termination.
 
 ### 2.3 Frame Validation & Strict Error Handling
 - Receivers **MUST** reject any frame whose `payload_len > 16,384` (`MAX_FRAME_PAYLOAD`) with a fatal stream error (`InvalidData`).
-- Receivers **MUST** reject `FRAME_FIN` with non-zero unpadded payload, `FRAME_WINDOW_UPDATE` with `FLAG_PADDED` or `payload_len != 4`, duplicate or padded `FRAME_SWITCH_DIRECT` / `FRAME_SWITCH_PASSTHROUGH`, `FRAME_SWITCH_DIRECT` on non-splice transports, and unnegotiated `FRAME_SWITCH_PASSTHROUGH` from clients.
-- Unknown frame types **MUST** be rejected immediately as fatal protocol errors (`InvalidData`).
+- Receivers **MUST** reject `FRAME_FIN` with non-zero unpadded payload, duplicate/padded/non-empty `FRAME_SWITCH_DIRECT` / `FRAME_SWITCH_PASSTHROUGH`, and `FRAME_SWITCH_DIRECT` on non-splice transports.
+- Unknown or unassigned frame types (including removed `0x04`) **MUST** be rejected immediately as fatal protocol errors (`InvalidData`).
 
 ### 2.4 Transport & Resource Bounds
 - HTTP/2 servers **SHOULD** cap `SETTINGS_MAX_CONCURRENT_STREAMS` (default `256`).

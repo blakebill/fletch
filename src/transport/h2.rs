@@ -6,10 +6,10 @@ use std::{
     io::{ErrorKind as K, Result as IoRes},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use {
     crate::common::stream::{BoxedStream as BoxS, PrefixedStream},
@@ -29,10 +29,15 @@ use {
 };
 type P<T> = Poll<IoRes<T>>;
 pub const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+pub const H2_SERVER_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 pub const H2_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 pub const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 pub const H2_MAX_SEND_BUF: usize = 1024 * 1024;
-const H2_BULK_THRESHOLD: u64 = 128 * 1024;
+pub const H2_CLIENT_MAX_SEND_BUF: usize = 256 * 1024;
+const H2_BULK_WINDOW: Duration = Duration::from_millis(500);
+const H2_BULK_IDLE_DEMOTE: Duration = Duration::from_millis(1000);
+const H2_BULK_PROMOTE_BYTES: u64 = 128 * 1024;
+const H2_BULK_QUIET_BYTES: u64 = 32 * 1024;
 
 pub async fn h2_client_handshake<T>(
     io: T,
@@ -49,7 +54,7 @@ where
     b.initial_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE)
-        .max_send_buffer_size(H2_MAX_SEND_BUF)
+        .max_send_buffer_size(H2_CLIENT_MAX_SEND_BUF)
         .enable_push(false);
     timed(to, b.handshake(io), err_ctx).await
 }
@@ -63,7 +68,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let mut b = h2::server::Builder::new();
-    b.initial_window_size(H2_STREAM_WINDOW)
+    b.initial_window_size(H2_SERVER_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE)
         .max_send_buffer_size(H2_MAX_SEND_BUF)
@@ -76,6 +81,13 @@ enum Rx {
     Trailers(h2::RecvStream),
     Done,
 }
+struct H2BulkState {
+    ctr: Arc<AtomicUsize>,
+    win_start: Instant,
+    win_bytes: u64,
+    promoted: bool,
+    pinned: bool,
+}
 pub struct H2Stream {
     send: h2::SendStream<Bytes>,
     rx: Rx,
@@ -86,13 +98,12 @@ pub struct H2Stream {
     grpc: bool,
     srv_grpc: bool,
     acct: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
-    bulk: Option<(Arc<AtomicUsize>, u64, bool)>,
-    cap_probe: Option<(&'static str, &'static str, Arc<AtomicU8>)>,
+    bulk: Option<H2BulkState>,
 }
 #[inline]
 fn note_io_bytes(
     acct: &Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
-    bulk: &mut Option<(Arc<AtomicUsize>, u64, bool)>,
+    bulk: &mut Option<H2BulkState>,
     n: usize,
 ) {
     if n == 0 {
@@ -102,13 +113,25 @@ fn note_io_bytes(
     if let Some((b, _)) = acct {
         b.fetch_add(n, Ordering::Relaxed);
     }
-    if let Some((ctr, xfer, promoted)) = bulk {
-        if !*promoted {
-            *xfer = xfer.saturating_add(n);
-            if *xfer >= H2_BULK_THRESHOLD {
-                *promoted = true;
-                ctr.fetch_add(1, Ordering::AcqRel);
+    if let Some(st) = bulk {
+        if st.pinned {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(st.win_start);
+        if elapsed >= H2_BULK_WINDOW {
+            if st.promoted && (st.win_bytes < H2_BULK_QUIET_BYTES || elapsed >= H2_BULK_IDLE_DEMOTE)
+            {
+                st.promoted = false;
+                st.ctr.fetch_sub(1, Ordering::AcqRel);
             }
+            st.win_start = now;
+            st.win_bytes = 0;
+        }
+        st.win_bytes = st.win_bytes.saturating_add(n);
+        if !st.promoted && st.win_bytes >= H2_BULK_PROMOTE_BYTES {
+            st.promoted = true;
+            st.ctr.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -117,9 +140,9 @@ impl Drop for H2Stream {
         if let Some((_, act)) = &self.acct {
             act.fetch_sub(1, Ordering::AcqRel);
         }
-        if let Some((bulk, _, promoted)) = &self.bulk {
-            if *promoted {
-                bulk.fetch_sub(1, Ordering::AcqRel);
+        if let Some(st) = &self.bulk {
+            if st.promoted {
+                st.ctr.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
@@ -142,28 +165,24 @@ impl H2Stream {
             srv_grpc: false,
             acct: Some((bytes, active)),
             bulk: None,
-            cap_probe: None,
         }
     }
-    pub fn with_cap_probe(
-        mut self,
-        hdr: &'static str,
-        val: &'static str,
-        slot: Arc<AtomicU8>,
-    ) -> Self {
-        self.cap_probe = Some((hdr, val, slot));
-        self
-    }
-    pub fn with_bulk_counter(mut self, bulk: Arc<AtomicUsize>, immediate_bulk: bool) -> Self {
-        if let Some((prev, _, promoted)) = self.bulk.take() {
-            if promoted {
-                prev.fetch_sub(1, Ordering::AcqRel);
+    pub fn with_bulk_counter(mut self, ctr: Arc<AtomicUsize>, immediate: bool) -> Self {
+        if let Some(prev) = self.bulk.take() {
+            if prev.promoted {
+                prev.ctr.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        if immediate_bulk {
-            bulk.fetch_add(1, Ordering::AcqRel);
+        if immediate {
+            ctr.fetch_add(1, Ordering::AcqRel);
         }
-        self.bulk = Some((bulk, 0, immediate_bulk));
+        self.bulk = Some(H2BulkState {
+            ctr,
+            win_start: Instant::now(),
+            win_bytes: 0,
+            promoted: immediate,
+            pinned: immediate,
+        });
         self
     }
     pub fn from_server_parts(
@@ -182,7 +201,6 @@ impl H2Stream {
             srv_grpc: grpc,
             acct: None,
             bulk: None,
-            cap_probe: None,
         }
     }
     async fn connect(s: BoxS, uri: String, grpc: bool, to: Duration) -> Result<Self> {
@@ -213,7 +231,6 @@ impl H2Stream {
             srv_grpc: false,
             acct: None,
             bulk: None,
-            cap_probe: None,
         })
     }
     fn poll_cap(&mut self, cx: &mut Ctx<'_>, want: usize) -> P<usize> {
@@ -315,14 +332,6 @@ impl AsyncRead for H2Stream {
             match &mut t.rx {
                 Rx::Resp(f) => match ready!(Pin::new(f.get_mut()).poll(cx)) {
                     Ok(r) if r.status().is_success() => {
-                        if let Some((hk, hv, slot)) = t.cap_probe.take() {
-                            let ok = r
-                                .headers()
-                                .get(hk)
-                                .and_then(|v| v.to_str().ok())
-                                .is_some_and(|v| v.eq_ignore_ascii_case(hv));
-                            slot.store(if ok { 2 } else { 1 }, Ordering::Release);
-                        }
                         t.rx = Rx::Data(r.into_body());
                     }
                     Ok(r) => {

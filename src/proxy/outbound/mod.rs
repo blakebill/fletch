@@ -631,7 +631,11 @@ impl PacketRelay for FramedStreamUdpRelay {
 pub(crate) const PRIORITY_LOW_LAT: i32 = 20;
 const PRIORITY_INIT: i32 = 10;
 const PRIORITY_BULK: i32 = 0;
-const BULK_DEMOTE_BYTES: u64 = 64 * 1024;
+const BULK_RATE_WINDOW: Duration = Duration::from_millis(500);
+const BULK_IDLE_DEMOTE: Duration = Duration::from_millis(1000);
+const BULK_PROMOTE_BYTES: u64 = 128 * 1024;
+const BULK_QUIET_BYTES: u64 = 32 * 1024;
+const HEALTH_MIN_BULK_BYTES: u64 = 256 * 1024;
 pub struct QuicBiStream {
     pub send: SendStream,
     pub recv: RecvStream,
@@ -665,9 +669,11 @@ const HEALTH_WINDOW: Duration = Duration::from_millis(250);
 pub(crate) struct PriorityQuicBiStream {
     inner: QuicBiStream,
     counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
-    transferred: u64,
+    rate_win_start: Instant,
+    rate_win_bytes: u64,
     low_lat: bool,
     demoted: bool,
+    pinned_bulk: bool,
     health_sink: Option<Arc<dyn QuicStreamHealthSink>>,
     created_at: Option<Instant>,
     first_io_at: Option<Instant>,
@@ -695,9 +701,11 @@ impl PriorityQuicBiStream {
         Self {
             inner: QuicBiStream { send, recv },
             counters,
-            transferred: 0,
+            rate_win_start: Instant::now(),
+            rate_win_bytes: 0,
             low_lat,
             demoted: false,
+            pinned_bulk: false,
             health_sink: None,
             created_at: None,
             first_io_at: None,
@@ -709,11 +717,14 @@ impl PriorityQuicBiStream {
         }
     }
     pub(crate) fn with_immediate_bulk(mut self) -> Self {
-        if !self.low_lat && !self.demoted {
-            self.demoted = true;
-            let _ = self.inner.send.set_priority(PRIORITY_BULK);
-            if let Some((_, bulk)) = &self.counters {
-                bulk.fetch_add(1, AcqRel);
+        if !self.low_lat {
+            self.pinned_bulk = true;
+            if !self.demoted {
+                self.demoted = true;
+                let _ = self.inner.send.set_priority(PRIORITY_BULK);
+                if let Some((_, bulk)) = &self.counters {
+                    bulk.fetch_add(1, AcqRel);
+                }
             }
         }
         self
@@ -725,17 +736,39 @@ impl PriorityQuicBiStream {
     }
     #[inline]
     fn account_bytes(&mut self, n: usize) {
-        if self.low_lat || self.demoted || n == 0 {
+        if self.low_lat || self.pinned_bulk || n == 0 {
             return;
         }
-        self.transferred = self.transferred.saturating_add(n as u64);
-        if self.transferred >= BULK_DEMOTE_BYTES {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.rate_win_start);
+        if elapsed >= BULK_RATE_WINDOW {
+            if self.demoted
+                && (self.rate_win_bytes < BULK_QUIET_BYTES || elapsed >= BULK_IDLE_DEMOTE)
+            {
+                self.demoted = false;
+                let _ = self.inner.send.set_priority(PRIORITY_INIT);
+                if let Some((_, bulk)) = &self.counters {
+                    bulk.fetch_sub(1, AcqRel);
+                }
+            }
+            self.rate_win_start = now;
+            self.rate_win_bytes = 0;
+        }
+        self.rate_win_bytes = self.rate_win_bytes.saturating_add(n as u64);
+        if !self.demoted && self.rate_win_bytes >= BULK_PROMOTE_BYTES {
             self.demoted = true;
             let _ = self.inner.send.set_priority(PRIORITY_BULK);
             if let Some((_, bulk)) = &self.counters {
                 bulk.fetch_add(1, AcqRel);
             }
         }
+    }
+    #[inline]
+    fn reset_rx_health_window(&mut self) {
+        self.rx_bytes = 0;
+        self.window_start = None;
+        self.last_rx_at = None;
+        self.max_rx_gap_ms = 0;
     }
     fn record_rx_health(&mut self, n: usize) {
         if self.health_sink.is_none() {
@@ -750,6 +783,17 @@ impl PriorityQuicBiStream {
                 sink.on_first_rx(ttfb_ms);
             }
         }
+        if self
+            .last_rx_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(1500))
+            && self.rx_bytes < HEALTH_MIN_BULK_BYTES
+        {
+            self.rx_bytes = n as u64;
+            self.window_start = Some(now);
+            self.last_rx_at = Some(now);
+            self.max_rx_gap_ms = 0;
+            return;
+        }
         if let Some(prev) = self.last_rx_at {
             let gap = now.saturating_duration_since(prev).as_millis() as u64;
             if gap > self.max_rx_gap_ms {
@@ -761,7 +805,7 @@ impl PriorityQuicBiStream {
             self.window_start = Some(now);
         }
         self.rx_bytes = self.rx_bytes.saturating_add(n as u64);
-        if self.rx_bytes >= BULK_DEMOTE_BYTES {
+        if self.rx_bytes >= HEALTH_MIN_BULK_BYTES {
             if let Some(ws) = self.window_start {
                 let elapsed = now.saturating_duration_since(ws);
                 if elapsed >= HEALTH_WINDOW {
@@ -778,20 +822,28 @@ impl PriorityQuicBiStream {
         }
     }
     fn flush_rx_health(&mut self) {
-        if self.health_sink.is_none() || self.rx_bytes < BULK_DEMOTE_BYTES {
+        if self.health_sink.is_none() || self.rx_bytes < HEALTH_MIN_BULK_BYTES {
             return;
         }
         let now = Instant::now();
         let mut max_gap = self.max_rx_gap_ms;
-        if let Some(prev) = self.last_rx_at {
-            let gap = now.saturating_duration_since(prev).as_millis() as u64;
-            if gap > max_gap {
-                max_gap = gap;
+        let end = if let Some(prev) = self.last_rx_at {
+            let gap = now.saturating_duration_since(prev);
+            if gap < Duration::from_millis(500) {
+                let gap_ms = gap.as_millis() as u64;
+                if gap_ms > max_gap {
+                    max_gap = gap_ms;
+                }
+                now
+            } else {
+                prev
             }
-        }
+        } else {
+            now
+        };
         let elapsed_ms = self
             .window_start
-            .map(|ws| now.saturating_duration_since(ws).as_millis() as u64)
+            .map(|ws| end.saturating_duration_since(ws).as_millis() as u64)
             .unwrap_or(1)
             .max(1);
         if let Some(sink) = &self.health_sink {
@@ -837,6 +889,15 @@ impl AsyncWrite for PriorityQuicBiStream {
         let res = Pin::new(&mut self.inner).poll_write(cx, b);
         if let Ready(Ok(n)) = res {
             self.account_bytes(n);
+            if n > 0
+                && self.health_sink.is_some()
+                && (self
+                    .last_rx_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(80))
+                    || self.rx_bytes < HEALTH_MIN_BULK_BYTES)
+            {
+                self.reset_rx_health_window();
+            }
         }
         res
     }
@@ -866,6 +927,7 @@ struct QuicBbrController {
     bw_samples: [f64; BBR_BW_ROUNDS],
     bw_max_bps: f64,
     bdp_floor: u64,
+    bloat_cap: u64,
     persistent_cong: bool,
     bloated: bool,
 }
@@ -887,7 +949,11 @@ impl QuicBbrController {
     }
     #[inline]
     fn effective_window(&self) -> u64 {
-        self.b.window().max(self.bdp_floor).max(self.min)
+        self.b
+            .window()
+            .min(self.bloat_cap)
+            .max(self.bdp_floor)
+            .max(self.min)
     }
 }
 impl Controller for QuicBbrController {
@@ -910,12 +976,22 @@ impl Controller for QuicBbrController {
             self.min_rtt = rmin;
         }
         self.bloated = !self.min_rtt.is_zero()
-            && srtt >= Duration::from_millis(10)
-            && srtt.as_nanos() * 10 > self.min_rtt.as_nanos() * 22;
+            && self.min_rtt >= Duration::from_millis(5)
+            && srtt >= self.min_rtt + Duration::from_millis(20)
+            && srtt.as_nanos() * 10 > self.min_rtt.as_nanos() * 16;
+        self.update_min_window();
         if self.bloated {
             self.bdp_floor = 0;
+            if self.bw_max_bps > 0.0 {
+                let cap = (self.bw_max_bps * self.min_rtt.as_secs_f64() * 1.35)
+                    .clamp(0.0, BBR_MAX_BDP_FLOOR as f64) as u64;
+                self.bloat_cap = cap.max(self.min).max(16 * self.mtu as u64);
+            } else {
+                self.bloat_cap = u64::MAX;
+            }
+        } else {
+            self.bloat_cap = u64::MAX;
         }
-        self.update_min_window();
     }
     fn on_end_acks(&mut self, n: Instant, f: u64, al: bool, lg: Option<u64>) {
         self.b.on_end_acks(n, f, al, lg);
@@ -953,14 +1029,24 @@ impl Controller for QuicBbrController {
         }
         if self.bloated || self.persistent_cong || min_r.is_zero() {
             self.bdp_floor = 0;
+            if self.bloated && self.bw_max_bps > 0.0 && !min_r.is_zero() {
+                let cap = (self.bw_max_bps * min_r.as_secs_f64() * 1.35)
+                    .clamp(0.0, BBR_MAX_BDP_FLOOR as f64) as u64;
+                self.bloat_cap = cap.max(self.min).max(16 * self.mtu as u64);
+            } else {
+                self.bloat_cap = u64::MAX;
+            }
         } else {
+            self.bloat_cap = u64::MAX;
             let total = self.round_acked.saturating_add(self.round_lost);
             let loss_ratio = if total > 0 {
                 self.round_lost as f64 / total as f64
             } else {
                 0.0
             };
-            let gain = if loss_ratio <= 0.15 {
+            let gain = if loss_ratio <= 0.01 {
+                1.65
+            } else if loss_ratio <= 0.15 {
                 2.0
             } else if loss_ratio <= 0.30 {
                 1.75
@@ -981,6 +1067,7 @@ impl Controller for QuicBbrController {
         if p {
             self.persistent_cong = true;
             self.bdp_floor = 0;
+            self.bloat_cap = u64::MAX;
             self.bw_samples = [0.0; BBR_BW_ROUNDS];
             self.bw_max_bps = 0.0;
             self.update_min_window();
@@ -1028,6 +1115,7 @@ impl ControllerFactory for QuicBbrFactory {
             bw_samples: [0.0; BBR_BW_ROUNDS],
             bw_max_bps: 0.0,
             bdp_floor: 0,
+            bloat_cap: u64::MAX,
             persistent_cong: false,
             bloated: false,
         })
@@ -1040,26 +1128,50 @@ struct FragEntry {
     ts: Instant,
     bytes: usize,
 }
-#[derive(Default)]
 pub(crate) struct FragAssembler {
     map: HashMap<u16, FragEntry>,
     total: usize,
     inserts: u32,
+    expired_count: u64,
+    completed: [(u16, Option<Instant>); 64],
+    completed_idx: usize,
+}
+impl Default for FragAssembler {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            total: 0,
+            inserts: 0,
+            expired_count: 0,
+            completed: [(0, None); 64],
+            completed_idx: 0,
+        }
+    }
 }
 impl FragAssembler {
     fn drop_id(&mut self, k: u16) {
         if let Some(e) = self.map.remove(&k) {
             self.total = self.total.saturating_sub(e.bytes);
+            self.expired_count = self.expired_count.saturating_add(1);
         }
     }
     fn sweep_expired(&mut self, now: Instant) {
+        let mut expired = 0u64;
         self.map.retain(|_, e| {
             let ok = now.saturating_duration_since(e.ts) <= secs(5);
             if !ok {
                 self.total = self.total.saturating_sub(e.bytes);
+                expired += 1;
             }
             ok
         });
+        self.expired_count = self.expired_count.saturating_add(expired);
+    }
+    pub(crate) fn drain_expired(&mut self) -> u64 {
+        if !self.map.is_empty() {
+            self.sweep_expired(Instant::now());
+        }
+        std::mem::take(&mut self.expired_count)
     }
     fn evict(&mut self, keep: Option<u16>) -> bool {
         let Some(k) = self
@@ -1086,9 +1198,16 @@ impl FragAssembler {
         if fid >= ft as usize || pl.len() > MAX_B {
             return None;
         }
-        self.inserts = self.inserts.wrapping_add(1);
         let mut now_opt = None;
         let get_now = |slot: &mut Option<Instant>| *slot.get_or_insert_with(Instant::now);
+        for &(cpid, ts) in &self.completed {
+            if cpid == pid
+                && ts.is_some_and(|t| get_now(&mut now_opt).saturating_duration_since(t) <= secs(5))
+            {
+                return None;
+            }
+        }
+        self.inserts = self.inserts.wrapping_add(1);
         if !self.map.is_empty() && (self.map.len() > 16 || (self.inserts & 31) == 0) {
             let now = get_now(&mut now_opt);
             self.sweep_expired(now);
@@ -1140,6 +1259,9 @@ impl FragAssembler {
         }
         let e = self.map.remove(&pid)?;
         self.total = self.total.saturating_sub(e.bytes);
+        let now = get_now(&mut now_opt);
+        self.completed[self.completed_idx] = (pid, Some(now));
+        self.completed_idx = (self.completed_idx + 1) & 63;
         let mut out = Vec::with_capacity(e.bytes);
         for f in e.frags.into_iter().flatten() {
             out.extend_from_slice(&f);
@@ -1235,12 +1357,16 @@ pub(crate) fn parse_salamander_pw_opt(obfs: Option<&str>, pw: Option<&str>) -> O
 pub(crate) fn parse_salamander_pw(cfg: &ProxyConfig) -> Option<Vec<u8>> {
     parse_salamander_pw_opt(cfg.obfs.as_deref(), cfg.obfs_password.as_deref())
 }
+#[allow(clippy::too_many_arguments)]
 fn quic_transport(
     max_uni: u32,
     init_win: u64,
     fair: bool,
     dgram_buf: usize,
     sal_obfs: bool,
+    stream_rwnd: u32,
+    conn_rwnd: u32,
+    send_win: u64,
 ) -> TransportConfig {
     let (mut tr, mut b) = (TransportConfig::default(), BbrConfig::default());
     b.initial_window(init_win);
@@ -1248,15 +1374,15 @@ fn quic_transport(
     tr.keep_alive_interval(Some(secs(10)));
     tr.max_concurrent_bidi_streams(512u32.into());
     tr.max_concurrent_uni_streams(max_uni.into());
-    tr.stream_receive_window((8u32 << 20).into());
-    tr.receive_window((32u32 << 20).into());
-    tr.send_window(32 << 20);
-    tr.initial_rtt(Duration::from_millis(100));
+    tr.stream_receive_window(stream_rwnd.into());
+    tr.receive_window(conn_rwnd.into());
+    tr.send_window(send_win);
+    tr.initial_rtt(Duration::from_millis(65));
     tr.packet_threshold(8);
     tr.time_threshold(1.25);
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
     ack_cfg
-        .ack_eliciting_threshold(2u32.into())
+        .ack_eliciting_threshold(1u32.into())
         .reordering_threshold(6u32.into());
     tr.ack_frequency_config(Some(ack_cfg));
     tr.send_fairness(fair);
@@ -1276,16 +1402,46 @@ fn quic_transport(
     tr
 }
 pub(crate) fn base_quic_transport(max_uni: u32) -> TransportConfig {
-    quic_transport(max_uni, 256 * 1024, false, 2 << 20, false)
+    quic_transport(
+        max_uni,
+        256 * 1024,
+        false,
+        2 << 20,
+        false,
+        8 << 20,
+        32 << 20,
+        16 << 20,
+    )
 }
 pub(crate) fn halo_quic_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
-    quic_transport(max_uni, 128 * 1024, true, 4 << 20, sal_obfs)
+    quic_transport(
+        max_uni,
+        256 * 1024,
+        true,
+        4 << 20,
+        sal_obfs,
+        8 << 20,
+        32 << 20,
+        8 << 20,
+    )
+}
+pub(crate) fn halo_quic_server_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
+    quic_transport(
+        max_uni,
+        256 * 1024,
+        true,
+        4 << 20,
+        sal_obfs,
+        2 << 20,
+        16 << 20,
+        32 << 20,
+    )
 }
 pub(crate) fn apply_quic_congestion(tr: &mut TransportConfig, cc: Option<&str>) {
     match cc.unwrap_or("bbr").trim().to_ascii_lowercase().as_str() {
         "cubic" => {
             let mut c = CubicConfig::default();
-            c.initial_window(128 * 1024);
+            c.initial_window(256 * 1024);
             tr.congestion_controller_factory(Arc::new(c));
         }
         "new_reno" | "newreno" => {

@@ -17,17 +17,9 @@ The Halo QUIC carrier runs over QUIC v1 (`quinn` + `rustls/ring`, `ALPN: ["h3"]`
 ## 2. HTTP/3 Extended CONNECT Handshake
 
 1. On connection establishment, client opens the unidirectional HTTP/3 control stream (`open_h3_ctrl_uni`) sending `SETTINGS` with `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` and `SETTINGS_H3_DATAGRAM = 1`.
-2. Each TCP or Stream-UDP proxy stream opens a QUIC bidirectional stream and writes an HTTP/3 `HEADERS` frame (type `0x01`):
-   - `:method = CONNECT`
-   - `:protocol = webtransport`
-   - `:scheme = https`
-   - `:authority = <sni>`
-   - `:path = <path>`
-   - `authorization = Bearer <66-char EKM Halo token>`
-3. Server responds with an HTTP/3 `HEADERS` frame:
-   - `:status = 200`
-   - `x-halo-cap = fast1`
-4. **FastStream on QUIC**: Once a pooled `QuicConn` learns `PEER_CAP_FAST1` from the first stream's H3 `200` response, subsequent TCP streams write `0xfe + hints + TargetAddr` immediately after the H3 `HEADERS` frame and stream raw bytes directly through `PriorityQuicBiStream`!
+2. Client opens an initial QUIC bidirectional auth stream writing an HTTP/3 `HEADERS` frame (`:method = POST`, `:scheme = https`, `:authority = <sni>`, `:path = <path>`, `authorization = Bearer <66-char EKM Halo token>`) followed by `FRAME_FIN`.
+3. Server responds with an HTTP/3 `HEADERS` frame (`:status = 200`, `content-type = application/octet-stream`, `cache-control = no-store` — no `x-halo-cap` header).
+4. **Unconditional FastStream on QUIC (`0.19.0+`)**: Once authenticated, every TCP or Stream-UDP proxy stream opens a QUIC bidirectional stream and writes `0xfe + FRAME_OPEN_TCP + hints + TargetAddr` (or `0xfe + FRAME_OPEN_UDP`) directly, streaming raw bytes through `PriorityQuicBiStream` with zero HTTP/3 `HEADERS` or 8-byte Halo framing overhead!
 
 ## 3. Connection Pool, `fast_lane` & 3-Tier QoS
 

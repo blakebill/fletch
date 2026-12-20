@@ -20,7 +20,6 @@ The Halo HTTP/2 carrier multiplexes proxy streams as full-duplex HTTP/2 `POST` s
   - `:status: 200`
   - `content-type: application/octet-stream`
   - `cache-control: no-store`
-  - `x-halo-cap: fast1`
   - Optional `alt-svc: h3=":<port>"; ma=86400` when QUIC is also active on the same port.
 - On authentication failure:
   - Standard decoy HTTP/2 response (`200` on `/` or `404` on other paths, or proxied from `fallback`), with per-connection unauthenticated decoy limit (`8` direct, `64` in `halo-cdn` mode).
@@ -37,12 +36,10 @@ The Halo HTTP/2 carrier multiplexes proxy streams as full-duplex HTTP/2 `POST` s
 | Idle Connection Eviction | `180 s` (`POOL_IDLE_TIMEOUT_MS`) | Reclaims idle H2 sockets and memory automatically |
 | Egress Generation Invalidation | `current_egress_generation()` | Immediately retires stale pools on network interface/route changes |
 
-## 3. FastStream Optimization (`x-halo-cap: fast1`)
+## 3. Unconditional Passthrough Transition (`0.19.0+`)
 
-1. The first stream on a newly established H2 connection probes `x-halo-cap: fast1` via `H2Stream::with_cap_probe(cap_atomic)`.
-2. Once the server responds with `x-halo-cap: fast1`, the pooled `H2ConnEntry::cap` transitions from `PEER_CAP_UNKNOWN` (`0`) to `PEER_CAP_FAST1` (`2`).
-3. All subsequent TCP streams on that pooled H2 connection use **FastStream** (`0xfe` + `hints` + `TargetAddr` + raw H2 `DATA` bytes), eliminating 8-byte Halo framing completely.
-4. If the server is a legacy `0.17.0` peer (no `x-halo-cap: fast1` header), `cap` transitions to `PEER_CAP_LEGACY` (`1`) and the client stays in `0.17.0`-compatible framed mode.
+1. Starting in `0.19.0`, HTTP/2 responses carry no custom `x-halo-cap` header and clients perform zero capability probing (`H2Stream` has no `cap_probe`).
+2. Each HTTP/2 TCP stream performs brief initial polymorphic morphing in `Framed` mode and then transitions directly via `FRAME_SWITCH_PASSTHROUGH` (`0x08`) into raw H2 `DATA` byte streaming without waiting for a prior response round trip.
 
 ## 4. Measured `v0.17.1` Performance
 - Warm TTFB P50 / P99: **0.36 ms / 0.41 ms** (`100%` pool hit rate)

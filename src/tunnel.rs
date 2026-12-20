@@ -5,26 +5,19 @@ use crate::common::{
         ConnCounters, PrefixedStream, TrackedStream, TrafficCounters,
         DEFAULT_HALF_CLOSE_IDLE_TIMEOUT,
     },
-    Metadata, Network, TargetAddr,
+    Metadata, Network,
 };
 use crate::proxy::{
-    group::{
-        enter_sync_group_depth, run_with_group_depth, smart::SmartGroup, DynamicProviderLookup,
-        GroupBase, GroupKind, MemberSource, PolicyGroup,
-    },
-    outbound::{
-        build_outbound,
-        direct::{DirectOutbound, MissingOutbound, RejectOutbound},
-    },
-    DialedTcp, DialedUdp, OutboundHandler, PacketRelay, ProxyInfoJson,
+    group::DynamicProviderLookup, DialedTcp, DialedUdp, PacketRelay, ProxyInfoJson,
 };
+use crate::routing::{parse_target_hp, strip_brackets, Handler, ProxyRegistry, DEFAULT_TEST_URL};
+pub use crate::routing::{RouteDecision, RoutingSnapshot, TunnelMode};
 use crate::{
     config::{normalize_tun_mtu, ProxyGroupConfig, RawConfig},
     dns::{resolver::DnsDetourDialer, DnsResolver},
     geodata::{fgd::normalize_ip, GeoDatabase},
     log_store::{LogHub, LogLevel},
-    rules::{RuleEngine, RuleSetLookup, RuleSummary},
-    sniffer::Sniffer,
+    rules::{RuleSetLookup, RuleSummary},
     transport::{
         http_status,
         tls::{connect_tls, TlsOptions},
@@ -37,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{
-            AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+            AtomicBool, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         Arc, Weak,
@@ -46,19 +39,15 @@ use std::{
 };
 use {
     anyhow::{anyhow, bail, Result},
-    arc_swap::{ArcSwap, ArcSwapOption},
+    arc_swap::ArcSwap,
     async_trait::async_trait,
     dashmap::DashMap,
     parking_lot::RwLock,
-    regex::Regex,
     serde::Serialize,
     tokio::io::{AsyncReadExt, AsyncWriteExt},
     tokio_util::sync::CancellationToken,
 };
-type Handler = Arc<dyn OutboundHandler>;
-type RegMap = HashMap<String, Handler>;
 type Waker = tokio::sync::mpsc::UnboundedSender<()>;
-const TEST_URL: &str = "http://www.gstatic.com/generate_204";
 #[async_trait]
 pub trait InboundRebinder: Send + Sync {
     async fn rebind(
@@ -75,23 +64,6 @@ pub trait InboundRebinder: Send + Sync {
         false
     }
     fn sync_tun_mtu(&self, _mtu: u32) {}
-}
-fn canonical_builtin_proxy(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("DIRECT") {
-        Some("DIRECT")
-    } else if name.eq_ignore_ascii_case("REJECT") {
-        Some("REJECT")
-    } else if name.eq_ignore_ascii_case("REJECT-DROP") {
-        Some("REJECT-DROP")
-    } else if name.eq_ignore_ascii_case("PASS") {
-        Some("PASS")
-    } else if name.eq_ignore_ascii_case("COMPATIBLE") {
-        Some("COMPATIBLE")
-    } else if name.eq_ignore_ascii_case("GLOBAL") {
-        Some("GLOBAL")
-    } else {
-        None
-    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyHandshake {
@@ -159,93 +131,6 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         (a, b) => a.or(b),
     }
 }
-pub struct SharedRuleSets(pub Arc<dyn RuleSetLookup>);
-struct LazyNamedFallback {
-    name: String,
-    reg: Arc<RwLock<RegMap>>,
-    dyn_p: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
-}
-impl LazyNamedFallback {
-    fn res(&self) -> Handler {
-        let from_reg = {
-            let reg = self.reg.read();
-            reg.get(&self.name)
-                .or_else(|| canonical_builtin_proxy(&self.name).and_then(|c| reg.get(c)))
-                .cloned()
-        };
-        from_reg
-            .or_else(|| {
-                self.dyn_p
-                    .read()
-                    .as_ref()
-                    .and_then(|p| p.find_proxy(&self.name))
-            })
-            .unwrap_or_else(|| MissingOutbound::not_found(&self.name))
-    }
-}
-#[async_trait]
-impl OutboundHandler for LazyNamedFallback {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn proto_type(&self) -> &str {
-        "FallbackRef"
-    }
-    fn support_udp(&self) -> bool {
-        enter_sync_group_depth().is_some_and(|_g| self.res().support_udp())
-    }
-    fn relay_endpoint(&self, m: &Metadata) -> Option<(String, u16)> {
-        let _g = enter_sync_group_depth()?;
-        self.res().relay_endpoint(m)
-    }
-    fn select_relay_member(&self, _: &Metadata) -> Option<Handler> {
-        Some(self.res())
-    }
-    async fn dial_tcp(&self, m: &Metadata) -> Result<DialedTcp> {
-        run_with_group_depth(&self.name, async { self.res().dial_tcp(m).await }).await
-    }
-    async fn dial_tcp_over(&self, s: BoxedStream, m: &Metadata) -> Result<DialedTcp> {
-        run_with_group_depth(&self.name, async { self.res().dial_tcp_over(s, m).await }).await
-    }
-    async fn dial_udp(&self, m: &Metadata) -> Result<DialedUdp> {
-        run_with_group_depth(&self.name, async { self.res().dial_udp(m).await }).await
-    }
-}
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TunnelMode {
-    #[default]
-    Rule = 0,
-    Global = 1,
-    Direct = 2,
-}
-impl TunnelMode {
-    #[inline]
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Global,
-            2 => Self::Direct,
-            _ => Self::Rule,
-        }
-    }
-    pub fn parse(s: &str) -> Self {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("global") {
-            Self::Global
-        } else if t.eq_ignore_ascii_case("direct") {
-            Self::Direct
-        } else {
-            Self::Rule
-        }
-    }
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Rule => "rule",
-            Self::Global => "global",
-            Self::Direct => "direct",
-        }
-    }
-}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionMetadataJson {
@@ -272,6 +157,7 @@ pub struct ConnectionItemJson {
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
+    pub config_generation: u64,
     pub metadata: ConnectionMetadataJson,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +170,7 @@ pub struct ConnectionsSnapshotJson {
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 pub struct ActiveConnection {
     pub id: u64,
+    pub config_gen: u64,
     pub stats: Arc<ConnCounters>,
     pub rule: String,
     pub rule_payload: String,
@@ -312,6 +199,7 @@ impl ActiveConnection {
             rule: self.rule.clone(),
             rule_payload: self.rule_payload.clone(),
             chains: self.chains.clone(),
+            config_generation: self.config_gen,
             metadata: ConnectionMetadataJson {
                 host: self.host.clone(),
                 destination_ip: self.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
@@ -344,9 +232,20 @@ impl ConnectionManager {
         rp: String,
         chains: Vec<String>,
     ) -> Arc<ActiveConnection> {
+        self.register_with_gen(m, rule, rp, chains, 0)
+    }
+    pub fn register_with_gen(
+        &self,
+        m: &Metadata,
+        rule: String,
+        rp: String,
+        chains: Vec<String>,
+        config_gen: u64,
+    ) -> Arc<ActiveConnection> {
         let id = NEXT_CONN_ID.fetch_add(1, Relaxed);
         let conn = Arc::new(ActiveConnection {
             id,
+            config_gen,
             stats: Arc::new(ConnCounters::new()),
             rule,
             rule_payload: rp,
@@ -391,17 +290,11 @@ impl ConnectionManager {
 }
 pub struct Tunnel {
     pub config: RwLock<RawConfig>,
-    mode: AtomicU8,
     pub geo: Arc<GeoDatabase>,
     pub dns: Arc<DnsResolver>,
-    pub sniffer: ArcSwap<Sniffer>,
-    pub rules: ArcSwap<RuleEngine>,
-    pub proxies: Arc<RwLock<RegMap>>,
-    pub dynamic_providers: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
-    pub rule_providers: ArcSwapOption<SharedRuleSets>,
+    routing: ArcSwap<RoutingSnapshot>,
+    pub proxies: Arc<RwLock<ProxyRegistry>>,
     pub connections: Arc<ConnectionManager>,
-    pub find_process: AtomicBool,
-    pub unified_delay: AtomicBool,
     pub tun_active: AtomicBool,
     pub tun_mtu: Arc<AtomicU32>,
     tun_stack: RwLock<String>,
@@ -413,11 +306,8 @@ pub struct Tunnel {
     hc_cancel: RwLock<CancellationToken>,
     self_weak: RwLock<Weak<Self>>,
     hc_ms: AtomicU64,
-    config_gen: AtomicU64,
     reload_lock: tokio::sync::Mutex<()>,
-}
-fn strip_brackets(s: &str) -> &str {
-    s.trim().trim_start_matches('[').trim_end_matches(']')
+    commit_lock: tokio::sync::Mutex<()>,
 }
 pub(crate) fn normalize_stack_name(raw: &str) -> String {
     let t = raw.trim();
@@ -444,12 +334,6 @@ fn collect_local_ports(cfg: &RawConfig) -> HashSet<u16> {
         ps.insert(p);
     }
     ps
-}
-fn parse_target_hp(host: &str, port: u16) -> TargetAddr {
-    let c = strip_brackets(host);
-    c.parse::<IpAddr>()
-        .map(|ip| TargetAddr::Ip(SocketAddr::new(ip, port)))
-        .unwrap_or_else(|_| TargetAddr::Domain(c.into(), port))
 }
 fn needs_more_sniff_bytes(buf: &[u8]) -> bool {
     let Some(&first) = buf.first() else {
@@ -503,184 +387,6 @@ fn needs_more_sniff_bytes(buf: &[u8]) -> bool {
         && !buf.windows(2).any(|w| w == b"\n\n")
 }
 impl Tunnel {
-    fn rebuild_proxies(&self, cfg: &RawConfig) {
-        let dir: Handler = DirectOutbound::with_local_ports(
-            "DIRECT",
-            self.dns.clone(),
-            cfg.tcp_concurrent,
-            self.local_ports.clone(),
-        );
-        let (mut staged, rej) = (
-            HashMap::with_capacity(6 + cfg.proxies.len() + cfg.proxy_groups.len()),
-            |n| -> Handler { RejectOutbound::new(n) },
-        );
-        for (k, v) in [
-            ("DIRECT", dir.clone()),
-            ("REJECT", rej("REJECT")),
-            ("REJECT-DROP", rej("REJECT-DROP")),
-            ("PASS", dir.clone()),
-            ("COMPATIBLE", dir.clone()),
-        ] {
-            staged.insert(k.into(), v);
-        }
-        let mut sn = Vec::new();
-        for p in &cfg.proxies {
-            match build_outbound(p, self.dns.clone(), cfg.tcp_concurrent) {
-                Ok(h) => {
-                    sn.push(p.name.clone());
-                    staged.insert(p.name.clone(), h);
-                }
-                Err(e) => crate::klog_warn!("skipping proxy '{}': {e:#}", p.name),
-            }
-        }
-        let cre = |o: &Option<String>| {
-            o.as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|p| Regex::new(p).ok())
-        };
-        let (mut has_global, rw, pm, dp) = (
-            false,
-            || RwLock::new(String::new()),
-            &self.proxies,
-            &self.dynamic_providers,
-        );
-        for g in &cfg.proxy_groups {
-            has_global |= g.name == "GLOBAL";
-            let inc = g.include_all.unwrap_or(false);
-            let src = MemberSource::new(
-                g.proxies.clone(),
-                g.use_providers.clone(),
-                inc || g.include_all_proxies.unwrap_or(false),
-                inc || g.include_all_providers.unwrap_or(false),
-                sn.clone(),
-                cre(&g.filter),
-                cre(&g.exclude_filter),
-                g.exclude_type.as_deref(),
-                pm.clone(),
-                dp.clone(),
-            );
-            let fb: Handler = g
-                .empty_fallback
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || MissingOutbound::empty_group(&g.name) as Handler,
-                    |n| {
-                        staged
-                            .get(n)
-                            .or_else(|| canonical_builtin_proxy(n).and_then(|c| staged.get(c)))
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                Arc::new(LazyNamedFallback {
-                                    name: n.into(),
-                                    reg: pm.clone(),
-                                    dyn_p: dp.clone(),
-                                })
-                            })
-                    },
-                );
-            let (du, hid, icon) = (
-                g.disable_udp.unwrap_or(false),
-                g.hidden.unwrap_or(false),
-                g.icon.clone(),
-            );
-            let (url, gt) = (
-                g.url.clone().unwrap_or_else(|| TEST_URL.into()),
-                g.group_type.trim().to_ascii_lowercase(),
-            );
-            let group: Handler = match gt.as_str() {
-                "smart" => SmartGroup::new(
-                    g.name.clone(),
-                    g.mode.clone().unwrap_or_else(|| "balanced".into()),
-                    url,
-                    du,
-                    hid,
-                    icon,
-                    src,
-                    fb,
-                ),
-                s => {
-                    let kind = match s {
-                        "url-test" => GroupKind::UrlTest {
-                            url,
-                            tolerance: g.tolerance.unwrap_or(150),
-                            current: rw(),
-                        },
-                        "fallback" => GroupKind::Fallback { url, current: rw() },
-                        "relay" => GroupKind::Relay,
-                        "load-balance" => GroupKind::LoadBalance {
-                            round_robin: g
-                                .strategy
-                                .as_deref()
-                                .is_some_and(|x| x.eq_ignore_ascii_case("round-robin")),
-                            rr: AtomicUsize::new(0),
-                        },
-                        _ => GroupKind::Selector(rw()),
-                    };
-                    PolicyGroup::new(
-                        GroupBase::new(g.name.clone(), du || s == "relay", hid, icon, src, fb),
-                        kind,
-                    )
-                }
-            };
-            staged.insert(g.name.clone(), group);
-        }
-        if !has_global {
-            let mut ms: Vec<_> = cfg
-                .proxy_groups
-                .iter()
-                .map(|g| g.name.clone())
-                .chain(sn.iter().cloned())
-                .collect();
-            ms.push("DIRECT".into());
-            let src = MemberSource::new(
-                ms,
-                vec![],
-                false,
-                true,
-                sn,
-                None,
-                None,
-                None,
-                pm.clone(),
-                dp.clone(),
-            );
-            staged.insert(
-                "GLOBAL".into(),
-                PolicyGroup::new(
-                    GroupBase::new("GLOBAL".into(), false, false, None, src, dir),
-                    GroupKind::Selector(rw()),
-                ),
-            );
-        }
-        *self.proxies.write() = staged;
-    }
-    fn commit_config(&self, mut cfg: RawConfig, apply_mtu: bool) {
-        let (mtu, mode, stack) = (
-            cfg.tun.mtu,
-            TunnelMode::parse(&cfg.mode),
-            normalize_stack_name(&cfg.tun.stack),
-        );
-        self.rebuild_proxies(&cfg);
-        self.sync_all_groups();
-        self.find_process
-            .store(!cfg.find_process_mode.eq_ignore_ascii_case("off"), Relaxed);
-        self.unified_delay.store(cfg.unified_delay, Relaxed);
-        set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
-        if self.tun_active.load(Acquire) {
-            cfg.tun.stack = self.tun_stack.read().clone();
-        } else {
-            *self.tun_stack.write() = stack;
-        }
-        *self.config.write() = cfg;
-        self.mode.store(mode as u8, Release);
-        if apply_mtu {
-            self.set_tun_mtu(mtu);
-        }
-        self.config_gen.fetch_add(1, AcqRel);
-        self.restart_health_checks(&self.config.read().proxy_groups);
-    }
     pub fn from_config(mut cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
         crate::init_crypto_provider();
         let (mtu, geo) = (
@@ -690,43 +396,51 @@ impl Tunnel {
         cfg.tun.mtu = mtu;
         let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
         let dns = DnsResolver::new(&cfg.dns, &cfg.hosts, geo.clone(), store_fake);
-        let (sniffer, rules) = (
-            ArcSwap::from_pointee(Sniffer::from_config(&cfg.sniffer)),
-            ArcSwap::from_pointee(RuleEngine::compile(&cfg.rules, geo.clone())),
+        let local_ports = Arc::new(RwLock::new(collect_local_ports(&cfg)));
+        let initial_snap = RoutingSnapshot::from_config(
+            1,
+            &cfg,
+            geo.clone(),
+            dns.clone(),
+            local_ports.clone(),
+            None,
+            None,
         );
+        let proxies = initial_snap.proxies.clone();
         cfg.rules.clear();
+        set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
+        let stack = normalize_stack_name(&cfg.tun.stack);
+        let groups = cfg.proxy_groups.clone();
         let tun = Arc::new(Self {
-            config: RwLock::default(),
-            mode: AtomicU8::new(TunnelMode::Rule as u8),
+            config: RwLock::new(cfg),
             geo,
             dns,
-            sniffer,
-            rules,
-            proxies: Arc::default(),
-            dynamic_providers: Arc::default(),
-            rule_providers: ArcSwapOption::empty(),
+            routing: ArcSwap::from_pointee(initial_snap),
+            proxies,
             connections: Arc::new(ConnectionManager::new()),
-            find_process: AtomicBool::default(),
-            unified_delay: AtomicBool::default(),
             tun_active: AtomicBool::default(),
             tun_mtu: Arc::new(AtomicU32::new(mtu)),
-            tun_stack: RwLock::default(),
+            tun_stack: RwLock::new(stack),
             tun_iface: RwLock::default(),
             wakers: RwLock::default(),
-            local_ports: Arc::new(RwLock::new(collect_local_ports(&cfg))),
+            local_ports,
             cfg_path: RwLock::default(),
             rebinder: RwLock::default(),
             hc_cancel: RwLock::default(),
             self_weak: RwLock::default(),
             hc_ms: AtomicU64::new(DEFAULT_HALF_CLOSE_IDLE_TIMEOUT.as_millis() as u64),
-            config_gen: AtomicU64::new(0),
             reload_lock: tokio::sync::Mutex::new(()),
+            commit_lock: tokio::sync::Mutex::new(()),
         });
         *tun.self_weak.write() = Arc::downgrade(&tun);
         tun.dns
             .set_detour_dialer(Arc::downgrade(&tun) as Weak<dyn DnsDetourDialer>);
-        tun.commit_config(cfg, false);
+        tun.restart_health_checks(&groups);
         Ok(tun)
+    }
+    #[inline]
+    pub fn routing_snapshot(&self) -> Arc<RoutingSnapshot> {
+        self.routing.load_full()
     }
     pub async fn lock_config_op(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reload_lock.lock().await
@@ -740,8 +454,9 @@ impl Tunnel {
     pub fn config_path(&self) -> Option<PathBuf> {
         self.cfg_path.read().clone()
     }
+    #[inline]
     pub fn config_generation(&self) -> u64 {
-        self.config_gen.load(Acquire)
+        self.routing.load().generation
     }
     pub fn set_inbound_rebinder(&self, rb: Arc<dyn InboundRebinder>) {
         *self.rebinder.write() = Some(rb);
@@ -811,14 +526,14 @@ impl Tunnel {
     }
     #[inline]
     pub fn get_mode(&self) -> TunnelMode {
-        TunnelMode::from_u8(self.mode.load(Acquire))
+        self.routing.load().mode
     }
     pub fn set_mode(&self, m: TunnelMode) {
         self.config.write().mode = m.as_str().into();
-        self.mode.store(m as u8, Release);
+        self.routing.rcu(|cur| cur.with_mode(m));
     }
     pub fn rules_summary(&self) -> Vec<RuleSummary> {
-        self.rules.load().summaries()
+        self.routing.load().rules.summaries()
     }
     pub fn set_half_close_timeout(&self, t: Duration) {
         self.hc_ms
@@ -861,15 +576,23 @@ impl Tunnel {
         rb.rebind(lan, addr, v6, ps).await
     }
     pub async fn reload_config(&self, mut cfg: RawConfig) -> Result<()> {
+        let _commit = self.commit_lock.lock().await;
         if !cfg.tun.mtu_explicit.0 && cfg.tun.mtu == crate::config::DEFAULT_TUN_MTU {
             cfg.tun.mtu = self.get_tun_mtu();
         } else {
             cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
         }
-        let (sn, rl) = (
-            Arc::new(Sniffer::from_config(&cfg.sniffer)),
-            Arc::new(RuleEngine::compile(&cfg.rules, self.geo.clone())),
-        );
+        let prev_snap = self.routing_snapshot();
+        let next_gen = prev_snap.generation + 1;
+        let next_snap = Arc::new(RoutingSnapshot::from_config(
+            next_gen,
+            &cfg,
+            self.geo.clone(),
+            self.dns.clone(),
+            self.local_ports.clone(),
+            prev_snap.dynamic_providers.clone(),
+            prev_snap.rule_providers.clone(),
+        ));
         cfg.rules.clear();
         let (log, np, pp) = (
             LogLevel::parse(&cfg.log_level),
@@ -888,117 +611,95 @@ impl Tunnel {
         let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
         self.dns
             .reload_from_config(&cfg.dns, &cfg.hosts, store_fake);
-        self.sniffer.store(sn);
-        self.rules.store(rl);
         LogHub::global().set_level(log);
-        self.commit_config(cfg, true);
-        crate::klog_info!("[config] applied snapshot gen={}", self.config_generation());
+        let (mtu, stack, groups) = (
+            cfg.tun.mtu,
+            normalize_stack_name(&cfg.tun.stack),
+            cfg.proxy_groups.clone(),
+        );
+        set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
+        if self.tun_active.load(Acquire) {
+            cfg.tun.stack = self.tun_stack.read().clone();
+        } else {
+            *self.tun_stack.write() = stack;
+        }
+        *self.config.write() = cfg;
+        let prev_dp_ptr = prev_snap
+            .dynamic_providers
+            .as_ref()
+            .map(|p| Arc::as_ptr(p) as *const () as usize);
+        let prev_rp_ptr = prev_snap
+            .rule_providers
+            .as_ref()
+            .map(|p| Arc::as_ptr(p) as *const () as usize);
+        self.routing.rcu(|cur| {
+            let cur_dp_ptr = cur
+                .dynamic_providers
+                .as_ref()
+                .map(|p| Arc::as_ptr(p) as *const () as usize);
+            let cur_rp_ptr = cur
+                .rule_providers
+                .as_ref()
+                .map(|p| Arc::as_ptr(p) as *const () as usize);
+            if cur_dp_ptr == prev_dp_ptr && cur_rp_ptr == prev_rp_ptr {
+                return next_snap.clone();
+            }
+            let mut merged = (*next_snap).clone();
+            if cur_dp_ptr != prev_dp_ptr {
+                *merged.dynamic_provider_slot.write() = cur.dynamic_providers.clone();
+                merged.dynamic_providers = cur.dynamic_providers.clone();
+                merged.sync_all_groups();
+            }
+            if cur_rp_ptr != prev_rp_ptr {
+                merged.rule_providers = cur.rule_providers.clone();
+            }
+            Arc::new(merged)
+        });
+        self.set_tun_mtu(mtu);
+        self.restart_health_checks(&groups);
+        crate::klog_info!("[config] applied snapshot gen={next_gen}");
         Ok(())
     }
     pub fn set_providers(&self, pp: Arc<dyn DynamicProviderLookup>, rp: Arc<dyn RuleSetLookup>) {
-        *self.dynamic_providers.write() = Some(pp);
-        self.rule_providers
-            .store(Some(Arc::new(SharedRuleSets(rp.clone()))));
+        self.routing
+            .rcu(|cur| cur.with_providers(pp.clone(), rp.clone()));
         self.dns.set_rule_sets(Some(rp));
         self.sync_all_groups();
     }
     pub fn sync_all_groups(&self) {
-        for h in self.proxies.read().values().cloned().collect::<Vec<_>>() {
-            h.sync_dynamic_members();
-        }
+        self.routing_snapshot().sync_all_groups();
     }
     pub fn get_proxy(&self, name: &str) -> Option<Handler> {
-        let from_reg = {
-            let reg = self.proxies.read();
-            reg.get(name)
-                .or_else(|| canonical_builtin_proxy(name).and_then(|c| reg.get(c)))
-                .cloned()
-        };
-        from_reg.or_else(|| {
-            self.dynamic_providers
-                .read()
-                .as_ref()
-                .and_then(|p| p.find_proxy(name))
-        })
+        self.routing_snapshot().get_proxy(name)
     }
     pub fn all_proxies_json(&self) -> HashMap<String, ProxyInfoJson> {
-        let mut map: HashMap<_, _> = self
-            .proxies
-            .read()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|(k, v)| (k, v.info_json()))
-            .collect();
-        if let Some(prov) = self.dynamic_providers.read().as_ref() {
-            for p in prov.all_provider_proxies() {
-                map.entry(p.name().into()).or_insert_with(|| p.info_json());
-            }
-        }
-        map
+        self.routing_snapshot().all_proxies_json()
+    }
+    pub fn try_resolve_route_decision_fast(
+        &self,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+    ) -> Option<RouteDecision> {
+        snap.try_resolve_route_decision_fast(&self.dns, meta)
+    }
+    pub async fn resolve_route_decision(
+        &self,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+    ) -> RouteDecision {
+        snap.resolve_route_decision(&self.dns, meta).await
     }
     pub fn try_resolve_route_fast(&self, meta: &mut Metadata) -> Option<(Handler, String, String)> {
-        if let Some(sp) = meta
-            .special_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some((
-                self.get_proxy(sp)
-                    .unwrap_or_else(|| MissingOutbound::not_found(sp)),
-                "LISTENER".into(),
-                meta.inbound_name.clone(),
-            ));
-        }
-        let (target, rt, rp) = match self.get_mode() {
-            TunnelMode::Direct => ("DIRECT".into(), "DIRECT".into(), String::new()),
-            TunnelMode::Global => ("GLOBAL".into(), "GLOBAL".into(), String::new()),
-            TunnelMode::Rule => {
-                let (rp, rules) = (self.rule_providers.load_full(), self.rules.load_full());
-                rules.try_match_rule_fast(meta, &self.dns, rp.as_ref().map(|s| s.0.as_ref()))?
-            }
-        };
-        Some((
-            self.get_proxy(&target)
-                .unwrap_or_else(|| MissingOutbound::not_found(&target)),
-            rt,
-            rp,
-        ))
+        let snap = self.routing_snapshot();
+        let d = self.try_resolve_route_decision_fast(&snap, meta)?;
+        Some((d.handler, d.rule_type, d.rule_payload))
     }
     pub async fn resolve_route(&self, meta: &mut Metadata) -> (Handler, String, String) {
-        if let Some(sp) = meta
-            .special_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return (
-                self.get_proxy(sp)
-                    .unwrap_or_else(|| MissingOutbound::not_found(sp)),
-                "LISTENER".into(),
-                meta.inbound_name.clone(),
-            );
-        }
-        let (target, rt, rp) = match self.get_mode() {
-            TunnelMode::Direct => ("DIRECT".into(), "DIRECT".into(), String::new()),
-            TunnelMode::Global => ("GLOBAL".into(), "GLOBAL".into(), String::new()),
-            TunnelMode::Rule => {
-                let (rp, rules) = (self.rule_providers.load_full(), self.rules.load_full());
-                rules
-                    .match_rule(meta, &self.dns, rp.as_ref().map(|s| s.0.as_ref()))
-                    .await
-            }
-        };
-        (
-            self.get_proxy(&target)
-                .unwrap_or_else(|| MissingOutbound::not_found(&target)),
-            rt,
-            rp,
-        )
+        let snap = self.routing_snapshot();
+        let d = self.resolve_route_decision(&snap, meta).await;
+        (d.handler, d.rule_type, d.rule_payload)
     }
-    fn enrich_metadata(&self, m: &mut Metadata) {
+    fn enrich_metadata(&self, snap: &RoutingSnapshot, m: &mut Metadata) {
         if m.dst_ip.is_none() && !m.dst_host.is_empty() {
             if let Ok(ip) = strip_brackets(&m.dst_host).parse::<IpAddr>() {
                 (m.dst_ip, m.dst_host) = (Some(ip), String::new());
@@ -1007,7 +708,7 @@ impl Tunnel {
         if let Some(host) = m.dst_ip.and_then(|ip| self.dns.fakeip.lookup(ip)) {
             (m.dst_host, m.is_fake_ip, m.dst_ip) = (host, true, None);
         }
-        if self.find_process.load(Relaxed) && m.process_name.is_none() {
+        if snap.find_process && m.process_name.is_none() {
             if let Some(p) = m
                 .src_addr
                 .and_then(|s| find_process_for_socket(m.network, s))
@@ -1036,8 +737,13 @@ impl Tunnel {
             || h.eq_ignore_ascii_case("localhost")
             || h.eq_ignore_ascii_case("ip6-localhost")
     }
-    fn pre_route(&self, m: &mut Metadata, proto: &str) -> Result<(Arc<Sniffer>, bool, bool)> {
-        self.enrich_metadata(m);
+    fn pre_route(
+        &self,
+        snap: &RoutingSnapshot,
+        m: &mut Metadata,
+        proto: &str,
+    ) -> Result<(bool, bool)> {
+        self.enrich_metadata(snap, m);
         if self.is_self_loop_target(m) {
             crate::klog_debug!(
                 "[{proto}] blocked loopback self-dial to port {}",
@@ -1048,14 +754,12 @@ impl Tunnel {
                 m.dst_port
             );
         }
-        let (sn, in_fake) = (
-            self.sniffer.load_full(),
-            m.is_fake_ip || m.dst_ip.is_some_and(|ip| self.dns.fakeip.is_fake_ip(ip)),
-        );
+        let sn = &snap.sniffer;
+        let in_fake = m.is_fake_ip || m.dst_ip.is_some_and(|ip| self.dns.fakeip.is_fake_ip(ip));
         let can = (in_fake || !m.dst_ip.is_some_and(|ip| sn.should_skip_ip(ip)))
             && (!(m.dst_host.is_empty() && !in_fake) || sn.parse_pure_ip)
             && (m.dst_host.is_empty() || m.is_fake_ip || in_fake || sn.force_dns_mapping);
-        Ok((sn, in_fake, can))
+        Ok((in_fake, can))
     }
     fn apply_sniffed(tag: &str, m: &mut Metadata, in_fake: bool, host: String, ovr: bool) {
         crate::klog_debug!(
@@ -1187,48 +891,6 @@ impl Tunnel {
         };
         self.handle_tcp_stream_with_abort(c, m, Some(&af)).await
     }
-    fn sniff_can_change_outcome(&self, meta: &Metadata, sn: &Sniffer, in_fake: bool) -> bool {
-        let is_terminal = |target: &str| {
-            target.eq_ignore_ascii_case("REJECT")
-                || target.eq_ignore_ascii_case("REJECT-DROP")
-                || self
-                    .get_proxy(target)
-                    .is_none_or(|h| h.proto_type() == "Missing")
-        };
-        if let Some(sp) = meta
-            .special_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if is_terminal(sp) {
-                return false;
-            }
-            return sn.override_destination || (in_fake && meta.dst_host.is_empty());
-        }
-        match self.get_mode() {
-            TunnelMode::Direct | TunnelMode::Global => {
-                sn.override_destination || (in_fake && meta.dst_host.is_empty())
-            }
-            TunnelMode::Rule => {
-                let (rp, rules) = (self.rule_providers.load_full(), self.rules.load_full());
-                match rules.try_match_host_independent(
-                    meta,
-                    in_fake,
-                    rp.as_ref().map(|s| s.0.as_ref()),
-                ) {
-                    Some((target, _, _)) => {
-                        if is_terminal(target) {
-                            false
-                        } else {
-                            sn.override_destination || (in_fake && meta.dst_host.is_empty())
-                        }
-                    }
-                    None => true,
-                }
-            }
-        }
-    }
     pub async fn handle_proxy_tcp_stream(
         &self,
         mut client: BoxedStream,
@@ -1238,13 +900,15 @@ impl Tunnel {
         abort: Option<&AtomicBool>,
         sd: &CancellationToken,
     ) -> Result<()> {
-        let (sn, in_fake, can_sniff) = match self.pre_route(&mut meta, "TCP") {
+        let snap = self.routing_snapshot();
+        let (in_fake, can_sniff) = match self.pre_route(&snap, &mut meta, "TCP") {
             Ok(v) => v,
             Err(e) => {
                 write_proxy_err(&mut client, hs, "").await;
                 return Err(e);
             }
         };
+        let sn = &snap.sniffer;
         let mut peek = left;
         let mut sniff_done = false;
         if can_sniff && sn.should_sniff_tcp_port(meta.dst_port) && !peek.is_empty() {
@@ -1259,7 +923,7 @@ impl Tunnel {
             && can_sniff
             && sn.should_sniff_tcp_port(meta.dst_port)
             && !sniff_done
-            && self.sniff_can_change_outcome(&meta, &sn, in_fake);
+            && snap.sniff_can_change_outcome(&meta, in_fake);
         let mut ack_sent = false;
         if need_pre_ack_sniff {
             if sd.is_cancelled() {
@@ -1298,7 +962,8 @@ impl Tunnel {
             }
             return Err(e);
         }
-        let (ob, rt, rp) = self.resolve_route(&mut meta).await;
+        let decision = self.resolve_route_decision(&snap, &mut meta).await;
+        let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = match ob.dial_tcp(&meta).await {
             Ok(d) => d,
             Err(e) => {
@@ -1319,9 +984,10 @@ impl Tunnel {
         if !peek.is_empty() {
             client = Box::new(PrefixedStream::new(peek, client));
         }
-        self.relay_dialed_tcp(client, dialed, &meta, rt, rp, abort)
+        self.relay_dialed_tcp(client, dialed, &meta, rt, rp, decision.generation, abort)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
     async fn relay_dialed_tcp(
         &self,
         mut client: BoxedStream,
@@ -1329,11 +995,13 @@ impl Tunnel {
         meta: &Metadata,
         rt: String,
         rp: String,
+        config_gen: u64,
         abort: Option<&AtomicBool>,
     ) -> Result<()> {
         let (hc, active) = (
             Duration::from_millis(self.hc_ms.load(Relaxed)),
-            self.connections.register(meta, rt, rp, dialed.chain),
+            self.connections
+                .register_with_gen(meta, rt, rp, dialed.chain, config_gen),
         );
         struct Unreg<'a>(&'a ConnectionManager, u64);
         impl Drop for Unreg<'_> {
@@ -1369,7 +1037,9 @@ impl Tunnel {
         mut meta: Metadata,
         abort: Option<&AtomicBool>,
     ) -> Result<()> {
-        let (sn, in_fake, can_sniff) = self.pre_route(&mut meta, "TCP")?;
+        let snap = self.routing_snapshot();
+        let (in_fake, can_sniff) = self.pre_route(&snap, &mut meta, "TCP")?;
+        let sn = &snap.sniffer;
         if can_sniff && sn.should_sniff_tcp_port(meta.dst_port) {
             let (mut peek, mut chunk, dl) = (
                 Vec::with_capacity(2048),
@@ -1401,17 +1071,24 @@ impl Tunnel {
             }
         }
         Self::finalize_fake_ip(&mut meta, in_fake, "TCP")?;
-        let (ob, rt, rp) = self.resolve_route(&mut meta).await;
+        let decision = self.resolve_route_decision(&snap, &mut meta).await;
+        let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = ob
             .dial_tcp(&meta)
             .await
             .inspect_err(|e| Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Err(e)))?;
         Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Ok(&dialed.chain));
-        self.relay_dialed_tcp(client, dialed, &meta, rt, rp, abort)
+        self.relay_dialed_tcp(client, dialed, &meta, rt, rp, decision.generation, abort)
             .await
     }
-    pub fn prepare_udp_meta(&self, meta: &mut Metadata, first_pkt: Option<&[u8]>) -> Result<()> {
-        let (sn, in_fake, can) = self.pre_route(meta, "UDP")?;
+    fn prepare_udp_meta_with_snap(
+        &self,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+        first_pkt: Option<&[u8]>,
+    ) -> Result<()> {
+        let (in_fake, can) = self.pre_route(snap, meta, "UDP")?;
+        let sn = &snap.sniffer;
         if let Some((h, o)) = first_pkt
             .filter(|_| can && sn.should_sniff_quic_port(meta.dst_port))
             .and_then(|p| sn.sniff_quic(meta.dst_port, p))
@@ -1420,21 +1097,31 @@ impl Tunnel {
         }
         Self::finalize_fake_ip(meta, in_fake, "UDP")
     }
+    pub fn prepare_udp_meta(&self, meta: &mut Metadata, first_pkt: Option<&[u8]>) -> Result<()> {
+        let snap = self.routing_snapshot();
+        self.prepare_udp_meta_with_snap(&snap, meta, first_pkt)
+    }
     pub async fn dial_udp_for_meta(
         &self,
         meta: &mut Metadata,
         first_pkt: Option<&[u8]>,
     ) -> Result<(DialedUdp, Arc<ActiveConnection>)> {
-        self.prepare_udp_meta(meta, first_pkt)?;
-        let (ob, rt, rp) = self.resolve_route(meta).await;
+        let snap = self.routing_snapshot();
+        self.prepare_udp_meta_with_snap(&snap, meta, first_pkt)?;
+        let decision = self.resolve_route_decision(&snap, meta).await;
+        let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = ob
             .dial_udp(meta)
             .await
             .inspect_err(|e| Self::log_dial("UDP", meta, &rt, &rp, ob.name(), Err(e)))?;
         Self::log_dial("UDP", meta, &rt, &rp, ob.name(), Ok(&dialed.chain));
-        let active = self
-            .connections
-            .register(meta, rt, rp, dialed.chain.clone());
+        let active = self.connections.register_with_gen(
+            meta,
+            rt,
+            rp,
+            dialed.chain.clone(),
+            decision.generation,
+        );
         Ok((dialed, active))
     }
     pub async fn probe_proxy_delay(
@@ -1443,7 +1130,8 @@ impl Tunnel {
         test_url: &str,
         timeout_ms: u64,
     ) -> Result<u16> {
-        let proxy = self
+        let snap = self.routing_snapshot();
+        let proxy = snap
             .get_proxy(name)
             .ok_or_else(|| anyhow!("proxy '{name}' not found"))?;
         let u = url::Url::parse(test_url)
@@ -1480,7 +1168,7 @@ impl Tunnel {
                 parse_target_hp(bare, port),
             ),
             Duration::from_millis(timeout_ms.clamp(500, 60_000)),
-            self.unified_delay.load(Relaxed),
+            snap.unified_delay,
             Instant::now(),
             anyhow!("delay probe failed"),
         );
@@ -1613,7 +1301,7 @@ impl Tunnel {
             };
             let (name, url, wt, ct) = (
                 g.name.clone(),
-                g.url.clone().unwrap_or_else(|| TEST_URL.into()),
+                g.url.clone().unwrap_or_else(|| DEFAULT_TEST_URL.into()),
                 weak.clone(),
                 next.clone(),
             );
@@ -1645,12 +1333,13 @@ impl Tunnel {
         host: &str,
         port: u16,
     ) -> Result<(Handler, Metadata)> {
-        let eff = if self.get_mode() == TunnelMode::Direct && name.eq_ignore_ascii_case("GLOBAL") {
+        let snap = self.routing_snapshot();
+        let eff = if snap.mode == TunnelMode::Direct && name.eq_ignore_ascii_case("GLOBAL") {
             "DIRECT"
         } else {
             name
         };
-        let ob = self
+        let ob = snap
             .get_proxy(eff)
             .ok_or_else(|| anyhow!("DNS detour proxy '{eff}' not found"))?;
         Ok((
@@ -1667,27 +1356,8 @@ impl Drop for Tunnel {
 #[async_trait]
 impl DnsDetourDialer for Tunnel {
     fn resolve_dns_detour(&self, net: Network, host: &str, port: u16) -> Option<String> {
-        match self.get_mode() {
-            TunnelMode::Direct => None,
-            TunnelMode::Global => Some("GLOBAL".into()),
-            TunnelMode::Rule => {
-                let clean = strip_brackets(host).trim_end_matches('.');
-                let mut m = Metadata::from_target(net, "DNS", None, parse_target_hp(clean, port));
-                if m.dst_ip.is_none() {
-                    m.dst_ip = self
-                        .dns
-                        .lookup_cached_ips_any(clean)
-                        .into_iter()
-                        .find(|&ip| !self.dns.fakeip.is_fake_ip(ip));
-                }
-                let (rp, rules) = (self.rule_providers.load(), self.rules.load());
-                let (t, _, _) = rules.match_rule_sync(&m, (*rp).as_ref().map(|s| s.0.as_ref()));
-                (!t.eq_ignore_ascii_case("DIRECT")
-                    && !t.eq_ignore_ascii_case("PASS")
-                    && !t.eq_ignore_ascii_case("COMPATIBLE"))
-                .then(|| t.into())
-            }
-        }
+        let snap = self.routing_snapshot();
+        snap.resolve_dns_detour(net, host, port, &self.dns)
     }
     async fn dial_dns_tcp(&self, p: &str, h: &str, port: u16) -> Result<BoxedStream> {
         let (ob, m) = self.resolve_dns_detour_ob(Network::Tcp, p, h, port)?;

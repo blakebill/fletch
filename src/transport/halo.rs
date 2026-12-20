@@ -1,6 +1,6 @@
 use super::{
     arr, be16, clean_path, copy_buf, eof_err, format_uri_host,
-    h2::{decode_h3_headers, encode_h3_headers_frame, read_quic_varint_slice},
+    h2::encode_h3_headers_frame,
     http_status, inv_err, io_err, poll_drain_tx, put_or_spill, rand_bytes, unix_secs,
     vision::{detect_tls13_server_hello, is_tls_client_hello, xorshift64, RustlsRecordStream},
     ReadFlushTimer,
@@ -19,7 +19,7 @@ use std::{
     io::{ErrorKind as K, Result as IoRes},
     pin::Pin as Pn,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering::*},
+        atomic::{AtomicU64, Ordering::*},
         Arc, OnceLock, Weak,
     },
     task::{
@@ -47,23 +47,16 @@ pub const FLAG_PADDED: u8 = 0x01;
 pub const FLAG_FIN: u8 = 0x02;
 pub const FLAG_SPLICE_CAP: u8 = 0x04;
 pub const FLAG_UDP_COMPACT: u8 = 0x08;
-pub const FLAG_PASSTHROUGH_CAP: u8 = 0x10;
 
 pub const FRAME_OPEN_TCP: u8 = 0x01;
 pub const FRAME_DATA: u8 = 0x02;
 pub const FRAME_FIN: u8 = 0x03;
-pub const FRAME_WINDOW_UPDATE: u8 = 0x04;
 pub const FRAME_SWITCH_DIRECT: u8 = 0x05;
 pub const FRAME_OPEN_UDP: u8 = 0x06;
 pub const FRAME_UDP_DGRAM: u8 = 0x07;
 pub const FRAME_SWITCH_PASSTHROUGH: u8 = 0x08;
 
 pub const FAST_STREAM_MAGIC: u8 = 0xfe;
-pub const HALO_CAP_HDR: &str = "x-halo-cap";
-pub const HALO_CAP_FAST1: &str = "fast1";
-pub const PEER_CAP_UNKNOWN: u8 = 0;
-pub const PEER_CAP_LEGACY: u8 = 1;
-pub const PEER_CAP_FAST1: u8 = 2;
 
 pub const CARRIER_QUIC: usize = 0;
 pub const CARRIER_H2: usize = 1;
@@ -252,7 +245,6 @@ pub struct HaloTelemetry {
     pub passthrough_switches: AtomicU64,
     pub raw_splice_switches: AtomicU64,
     pub fast_streams: AtomicU64,
-    pub window_update_frames: AtomicU64,
     pub illegal_frame_rejects: AtomicU64,
     pub bytes_framed: AtomicU64,
     pub bytes_passthrough: AtomicU64,
@@ -263,7 +255,10 @@ pub struct HaloTelemetry {
     pub udp_sessions_active: AtomicU64,
     pub udp_dgrams_tx: AtomicU64,
     pub udp_dgrams_rx: AtomicU64,
+    pub udp_pids_seen: AtomicU64,
     pub udp_frags_reassembled: AtomicU64,
+    pub udp_frag_timeouts: AtomicU64,
+    pub udp_dgrams_delivered: AtomicU64,
     pub udp_queue_drops: AtomicU64,
     pub udp_oversize_drops: AtomicU64,
     pub udp_queued_bytes: AtomicU64,
@@ -338,7 +333,6 @@ impl HaloTelemetry {
                 "passthroughSwitches": self.passthrough_switches.load(Relaxed),
                 "rawSpliceSwitches": self.raw_splice_switches.load(Relaxed),
                 "fastStreams": self.fast_streams.load(Relaxed),
-                "windowUpdateFrames": self.window_update_frames.load(Relaxed),
                 "illegalFrameRejects": self.illegal_frame_rejects.load(Relaxed),
             },
             "bytes": {
@@ -415,7 +409,10 @@ impl HaloTelemetry {
                 "active": self.udp_sessions_active.load(Relaxed),
                 "dgramsTx": self.udp_dgrams_tx.load(Relaxed),
                 "dgramsRx": self.udp_dgrams_rx.load(Relaxed),
+                "pidsSeen": self.udp_pids_seen.load(Relaxed),
                 "fragsReassembled": self.udp_frags_reassembled.load(Relaxed),
+                "fragTimeouts": self.udp_frag_timeouts.load(Relaxed),
+                "dgramsDelivered": self.udp_dgrams_delivered.load(Relaxed),
                 "queueDrops": self.udp_queue_drops.load(Relaxed),
                 "oversizeDrops": self.udp_oversize_drops.load(Relaxed),
                 "queuedBytes": self.udp_queued_bytes.load(Relaxed),
@@ -899,19 +896,6 @@ pub fn parse_http1_request_meta(raw: &[u8]) -> (String, String, Option<String>, 
     (method, path, auth, cookie)
 }
 
-pub fn http1_has_fast1_cap(hdr: &[u8]) -> bool {
-    std::str::from_utf8(hdr)
-        .unwrap_or("")
-        .split("\r\n")
-        .skip(1)
-        .any(|line| {
-            line.split_once(':').is_some_and(|(k, v)| {
-                k.trim().eq_ignore_ascii_case(HALO_CAP_HDR)
-                    && v.trim().eq_ignore_ascii_case(HALO_CAP_FAST1)
-            })
-        })
-}
-
 pub fn build_http1_decoy_response(method: &str, path: &str, alt_svc_port: Option<u16>) -> Vec<u8> {
     let (_, status, body) = decoy_status_and_body(method, path);
     let mut hdr = format!(
@@ -929,7 +913,7 @@ pub fn build_http1_decoy_response(method: &str, path: &str, alt_svc_port: Option
     out
 }
 
-pub fn encode_h3_halo_headers(host: &str, path: &str, token: &str, fast_cap: bool) -> BytesMut {
+pub fn encode_h3_halo_headers(host: &str, path: &str, token: &str) -> BytesMut {
     let bearer = format!("Bearer {}", sanitize_hdr_val(token));
     let p = sanitize_hdr_val(&clean_path(path));
     let h = sanitize_hdr_val(&format_uri_host(host));
@@ -941,9 +925,8 @@ pub fn encode_h3_halo_headers(host: &str, path: &str, token: &str, fast_cap: boo
         ("content-type", "application/octet-stream"),
         ("user-agent", "Mozilla/5.0"),
         ("authorization", &bearer),
-        (HALO_CAP_HDR, HALO_CAP_FAST1),
     ];
-    encode_h3_headers_frame(&[0, 0], if fast_cap { &hdrs[..] } else { &hdrs[..7] })
+    encode_h3_headers_frame(&[0, 0], &hdrs)
 }
 
 #[inline]
@@ -1333,7 +1316,6 @@ impl AsyncWrite for HaloOuter {
 pub enum RespStripMode {
     None,
     Http1Upgrade,
-    H3Headers,
 }
 
 const HRR_RANDOM: [u8; 32] = [
@@ -1581,8 +1563,6 @@ pub struct HaloStream {
     tx_morph_rem: usize,
     tx_morph_frames: u8,
     splice_capable: bool,
-    passthrough_capable: bool,
-    peer_cap: Option<Arc<AtomicU8>>,
     server_saw_client_byte: bool,
     tls_scan: InnerTlsScanner,
     srv_tx_rec: TlsRecordTracker,
@@ -1607,7 +1587,6 @@ impl HaloStream {
         rx_buf: BytesMut,
         plain_out: BytesMut,
         splice_capable: bool,
-        passthrough_capable: bool,
     ) -> Self {
         let tx_morph_rem = profile.morph_budget;
         let mut tls_scan = InnerTlsScanner::new();
@@ -1618,8 +1597,6 @@ impl HaloStream {
         HaloTelemetry::global().framed_streams.fetch_add(1, Relaxed);
         Self {
             splice_capable: splice_capable && outer.is_splice(),
-            passthrough_capable,
-            peer_cap: None,
             outer,
             is_client,
             stream_id,
@@ -1658,10 +1635,11 @@ impl HaloStream {
         target: TargetAddr,
         splice_capable: bool,
     ) -> Self {
-        let mut open_flags = FLAG_PASSTHROUGH_CAP;
-        if splice_capable && outer.is_splice() {
-            open_flags |= FLAG_SPLICE_CAP;
-        }
+        let open_flags = if splice_capable && outer.is_splice() {
+            FLAG_SPLICE_CAP
+        } else {
+            0
+        };
         Self::new_inner(
             outer,
             true,
@@ -1673,16 +1651,7 @@ impl HaloStream {
             BytesMut::with_capacity(4096),
             BytesMut::new(),
             splice_capable,
-            false,
         )
-    }
-
-    pub fn with_peer_cap(mut self, cap: Arc<AtomicU8>) -> Self {
-        if cap.load(Acquire) == PEER_CAP_FAST1 {
-            self.passthrough_capable = true;
-        }
-        self.peer_cap = Some(cap);
-        self
     }
 
     pub(crate) fn new_server_buf(
@@ -1692,7 +1661,6 @@ impl HaloStream {
         initial_rx_raw: BytesMut,
         plain_out: BytesMut,
         splice_negotiated: bool,
-        passthrough_negotiated: bool,
     ) -> Self {
         Self::new_inner(
             outer,
@@ -1705,7 +1673,6 @@ impl HaloStream {
             initial_rx_raw,
             plain_out,
             splice_negotiated,
-            passthrough_negotiated,
         )
     }
 
@@ -1716,7 +1683,6 @@ impl HaloStream {
         initial_rx_raw: BytesMut,
         initial_plain: Vec<u8>,
         splice_negotiated: bool,
-        passthrough_negotiated: bool,
     ) -> Self {
         let plain_out = if initial_plain.is_empty() {
             BytesMut::new()
@@ -1730,7 +1696,6 @@ impl HaloStream {
             initial_rx_raw,
             plain_out,
             splice_negotiated,
-            passthrough_negotiated,
         )
     }
 
@@ -1817,18 +1782,6 @@ impl HaloStream {
     }
 
     #[inline]
-    fn can_passthrough(&mut self) -> bool {
-        if !self.passthrough_capable {
-            if let Some(ref c) = self.peer_cap {
-                if c.load(Acquire) == PEER_CAP_FAST1 {
-                    self.passthrough_capable = true;
-                }
-            }
-        }
-        self.passthrough_capable
-    }
-
-    #[inline]
     fn maybe_enable_batch_records(&mut self) {
         if !self.splice_capable
             && self.tx_mode == StreamMode::Passthrough
@@ -1851,7 +1804,6 @@ impl HaloStream {
     fn maybe_queue_passthrough(&mut self) {
         if self.tx_mode == StreamMode::Framed
             && self.tx_switch_pending.is_none()
-            && self.can_passthrough()
             && self.tx_morph_rem == 0
             && (!self.splice_capable || self.tls_scan.not_tls13)
         {
@@ -1962,9 +1914,6 @@ impl HaloStream {
                             format!("HALO upgrade rejected: {status_line}"),
                         ));
                     }
-                    if http1_has_fast1_cap(&hdr) {
-                        self.passthrough_capable = true;
-                    }
                     self.resp_strip = RespStripMode::None;
                     Ok(true)
                 } else if self.rx_buf.len() >= 8192 {
@@ -1973,42 +1922,6 @@ impl HaloStream {
                     Ok(false)
                 }
             }
-            RespStripMode::H3Headers => loop {
-                let Some((ft, tl)) = read_quic_varint_slice(&self.rx_buf) else {
-                    return Ok(false);
-                };
-                let Some((fl, ll)) = read_quic_varint_slice(&self.rx_buf[tl..]) else {
-                    return Ok(false);
-                };
-                let fl_usize = fl as usize;
-                if fl_usize > 16_384 {
-                    return Err(inv_err("HALO H3 response frame > 16KiB"));
-                }
-                let total = tl + ll + fl_usize;
-                if self.rx_buf.len() < total {
-                    return Ok(false);
-                }
-                if ft == 1 {
-                    let map = decode_h3_headers(&self.rx_buf[tl + ll..total]);
-                    let st = map.get(":status").map(String::as_str).unwrap_or("");
-                    if st != "200" {
-                        return Err(io_err(
-                            K::ConnectionRefused,
-                            format!("HALO H3 auth/stream rejected: status '{st}'"),
-                        ));
-                    }
-                    if map
-                        .get(HALO_CAP_HDR)
-                        .is_some_and(|v| v.eq_ignore_ascii_case(HALO_CAP_FAST1))
-                    {
-                        self.passthrough_capable = true;
-                    }
-                    self.rx_buf.advance(total);
-                    self.resp_strip = RespStripMode::None;
-                    return Ok(true);
-                }
-                self.rx_buf.advance(total);
-            },
         }
     }
 
@@ -2052,15 +1965,6 @@ impl HaloStream {
                     self.rx_eof = true;
                     break;
                 }
-                FRAME_WINDOW_UPDATE => {
-                    if plen != 4 || (flags & FLAG_PADDED) != 0 {
-                        return Err(Self::reject_illegal("HALO WINDOW_UPDATE invalid"));
-                    }
-                    HaloTelemetry::global()
-                        .window_update_frames
-                        .fetch_add(1, Relaxed);
-                    self.rx_buf.advance(total);
-                }
                 FRAME_SWITCH_DIRECT => {
                     if plen != 0
                         || (flags & FLAG_PADDED) != 0
@@ -2086,15 +1990,11 @@ impl HaloStream {
                     break;
                 }
                 FRAME_SWITCH_PASSTHROUGH => {
-                    if plen != 0
-                        || (flags & FLAG_PADDED) != 0
-                        || self.rx_mode != StreamMode::Framed
-                        || (!self.is_client && !self.passthrough_capable)
+                    if plen != 0 || (flags & FLAG_PADDED) != 0 || self.rx_mode != StreamMode::Framed
                     {
                         return Err(Self::reject_illegal("HALO illegal SWITCH_PASSTHROUGH"));
                     }
                     self.rx_buf.advance(total);
-                    self.passthrough_capable = true;
                     self.rx_mode = StreamMode::Passthrough;
                     HaloTelemetry::global()
                         .passthrough_switches
