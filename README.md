@@ -120,7 +120,7 @@ Additional installer options (see [scripts/install.sh](scripts/install.sh)):
 
 ```bash
 # Pin a specific release tag
-curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.17.3
+curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.18.0
 
 # Private repository (with GitHub PAT)
 curl -fsSL -H "Authorization: Bearer <TOKEN>" https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo GITHUB_TOKEN=<TOKEN> bash
@@ -307,6 +307,7 @@ fletch -c config.yaml
 Usage: fletch [OPTIONS] [CONFIG_FILE]
        fletch geodata <compile|build-raw|inspect|unpack|verify-asn> [OPTIONS]
        fletch keygen <halo|reality|uuid|ss2022-128|ss2022-256>
+       fletch bench <live|local|diff> [OPTIONS]
 
 Options:
   -h, --help                 Show help message

@@ -57,6 +57,64 @@ pub enum KeygenCommand {
     Ss2022_256,
     Help,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchLiveOpts {
+    pub config: Option<PathBuf>,
+    pub url: Option<String>,
+    pub node: Option<String>,
+    pub all_nodes: bool,
+    pub matrix: Option<String>,
+    pub quick: bool,
+    pub heavy: bool,
+    pub verbose: bool,
+    pub dl_url: String,
+    pub ul_url: String,
+    pub ping_url: String,
+    pub udp_target: String,
+    pub dl_bytes: Option<usize>,
+    pub ul_bytes: Option<usize>,
+    pub udp_count: Option<usize>,
+    pub rounds: Option<usize>,
+    pub json_out: Option<PathBuf>,
+    pub md_out: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BenchLocalOpts {
+    pub quick: bool,
+    pub heavy: bool,
+    pub verbose: bool,
+    pub scenario: Option<String>,
+    pub matrix: Option<String>,
+    pub dl_bytes: Option<usize>,
+    pub ul_bytes: Option<usize>,
+    pub udp_count: Option<usize>,
+    pub rounds: Option<usize>,
+    pub custom_rtt_ms: Option<u64>,
+    pub custom_jitter_ms: Option<u64>,
+    pub custom_udp_loss_pct: Option<f64>,
+    pub custom_tcp_loss_pct: Option<f64>,
+    pub custom_udp_rate_mbps: Option<u64>,
+    pub custom_udp_burst: Option<u64>,
+    pub json_out: Option<PathBuf>,
+    pub md_out: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BenchCommand {
+    Help,
+    Live(BenchLiveOpts),
+    Local(BenchLocalOpts),
+    Diff {
+        baseline: PathBuf,
+        candidate: PathBuf,
+        json_out: Option<PathBuf>,
+        md_out: Option<PathBuf>,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CliArgs {
     pub show_help: bool,
@@ -71,6 +129,7 @@ pub struct CliArgs {
     pub graceful_stdin: bool,
     pub geodata_cmd: Option<GeodataCommand>,
     pub keygen_cmd: Option<KeygenCommand>,
+    pub bench_cmd: Option<BenchCommand>,
 }
 
 fn next_val<I: Iterator<Item = S>, S: AsRef<str>>(it: &mut I, arg: &str) -> Result<String, String> {
@@ -106,6 +165,14 @@ impl CliArgs {
             args.keygen_cmd = Some(parse_keygen(it)?);
             return Ok(args);
         }
+        if it
+            .peek()
+            .is_some_and(|f| f.as_ref().eq_ignore_ascii_case("bench"))
+        {
+            it.next();
+            args.bench_cmd = Some(parse_bench(it)?);
+            return Ok(args);
+        }
         while let Some(raw) = it.next() {
             match raw.as_ref() {
                 "-h" | "--help" => args.show_help = true,
@@ -139,7 +206,8 @@ impl CliArgs {
         concat!(
             "Usage: fletch [OPTIONS] [CONFIG_FILE]\n",
             "       fletch geodata <compile|build-raw|inspect|unpack|verify-asn> [OPTIONS]\n",
-            "       fletch keygen <halo|reality|uuid|ss2022-128|ss2022-256>\n\nOptions:\n",
+            "       fletch keygen <halo|reality|uuid|ss2022-128|ss2022-256>\n",
+            "       fletch bench <live|local|diff> [OPTIONS]\n\nOptions:\n",
             "  -h, --help                 Show this help message\n",
             "  -v, -V, --version          Show version banner\n",
             "  -t, --test, --check        Validate configuration and exit\n",
@@ -300,4 +368,240 @@ pub fn generate_keygen_output(cmd: KeygenCommand) -> String {
             format!("{}\n", b64::STANDARD.encode(k))
         }
     }
+}
+
+pub fn bench_help_text() -> &'static str {
+    concat!(
+        "Fletch Quantitative Benchmark CLI:\n",
+        "  fletch bench live <-c config.yaml | -u halo://... | FILE_OR_URI> [OPTIONS]\n",
+        "  fletch bench local [OPTIONS]\n",
+        "  fletch bench diff <baseline.json> <candidate.json> [-o diff.json] [--md diff.md]\n\n",
+        "Live Options:\n",
+        "  -c, --config <FILE>        YAML config, proxy list, or single-node snippet\n",
+        "  -u, --url <URI>            Share link (halo://, vless://, hy2://, tuic://, ss://, ...)\n",
+        "  -n, --node <NAME>          Target node name (default: first non-direct node)\n",
+        "  --all-nodes                Benchmark every supported node in config/subscription\n",
+        "  --matrix <MODES>           HALO A/B modes (default: auto,hybrid,quic,h2,tcp; 'none' = as-is)\n",
+        "  --quick                    Fast sweep (smaller payload & fewer probe rounds)\n",
+        "  --heavy                    Heavy sweep (32 MiB DL, 4 MiB UL, 100 UDP probes, 32 rounds)\n",
+        "  --dl-url <URL>             Download URL (default: https://speed.cloudflare.com/__down?bytes=...)\n",
+        "  --ul-url <URL>             Upload URL   (default: https://speed.cloudflare.com/__up)\n",
+        "  --ping-url <URL>           TTFB URL     (default: http://cp.cloudflare.com/generate_204)\n",
+        "  --udp-target <HOST:PORT>   UDP DNS probe target (default: 1.1.1.1:53)\n",
+        "  --dl-bytes <BYTES>         Per-stream download bytes (default: 8388608; --quick: 2097152; --heavy: 33554432)\n",
+        "  --ul-bytes <BYTES>         Upload bytes (default: 2097152; --quick: 524288; --heavy: 4194304)\n",
+        "  --udp-count <N>            UDP probe packets (default: 40; --quick: 20; --heavy: 100)\n",
+        "  --rounds <N>               Warm TTFB probe rounds (default: 16; --quick: 8; --heavy: 32)\n",
+        "  -o, --output <FILE.json>   Write structured JSON report atomically\n",
+        "  --md <FILE.md>             Write Markdown summary report atomically\n",
+        "  --baseline <FILE.json>     Compare results against a baseline JSON report (Δ%)\n",
+        "  -v, --verbose              Show info-level kernel logs during benchmark\n\n",
+        "Local Options:\n",
+        "  --quick                    Fast loopback & impairment sweep (smaller payloads & probes)\n",
+        "  --heavy                    Heavy soak sweep (larger payloads & 500 CrossRegion UDP probes)\n",
+        "  -s, --scenario <FILTER>    Comma-separated scenario filter (e.g. crossregion,qos,longhaul,custom,all)\n",
+        "  --matrix <MODES>           HALO modes (default: quic,auto,hybrid,h2,tcp for CrossRegion)\n",
+        "  --dl-bytes <BYTES>         Override per-stream 1x download payload bytes\n",
+        "  --ul-bytes <BYTES>         Override 1x upload payload bytes\n",
+        "  --udp-count <N>            Override idle UDP probe packet count\n",
+        "  --rounds <N>               Override warm TTFB probe rounds\n",
+        "  --rtt <MS>                 Custom CrossRegion round-trip delay in ms (enables CrossRegion-Custom)\n",
+        "  --jitter <MS>              Custom CrossRegion one-way jitter in ms\n",
+        "  --udp-loss <PCT>           Custom CrossRegion downlink UDP loss percentage (0..=100)\n",
+        "  --tcp-loss <PCT>           Custom CrossRegion TCP HOL stall loss percentage (0..=100)\n",
+        "  --udp-rate-mbps <MBPS>     Custom CrossRegion UDP token-bucket rate cap in Mbps (0 = uncapped)\n",
+        "  --udp-burst <LEN>          Custom CrossRegion UDP burst drop length (>= 1)\n",
+        "  -o, --output <FILE.json>   Write structured JSON report atomically\n",
+        "  --md <FILE.md>             Write Markdown summary report atomically\n",
+        "  --baseline <FILE.json>     Compare results against a baseline JSON report (Δ%)\n",
+        "  -v, --verbose              Show info-level kernel logs during benchmark\n"
+    )
+}
+
+fn next_usize<I: Iterator<Item = S>, S: AsRef<str>>(
+    it: &mut I,
+    arg: &str,
+) -> Result<usize, String> {
+    let raw = next_val(it, arg)?;
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid integer for {arg}: {raw}"))
+}
+
+fn next_u64<I: Iterator<Item = S>, S: AsRef<str>>(it: &mut I, arg: &str) -> Result<u64, String> {
+    let raw = next_val(it, arg)?;
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid integer for {arg}: {raw}"))
+}
+
+fn next_pct<I: Iterator<Item = S>, S: AsRef<str>>(it: &mut I, arg: &str) -> Result<f64, String> {
+    let raw = next_val(it, arg)?;
+    let val = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("invalid percentage for {arg}: {raw}"))?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return Err(format!(
+            "percentage for {arg} must be between 0 and 100: {raw}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_bench<I: Iterator<Item = S>, S: AsRef<str>>(
+    mut it: std::iter::Peekable<I>,
+) -> Result<BenchCommand, String> {
+    let Some(first) = it.peek().map(|s| s.as_ref().to_string()) else {
+        return Ok(BenchCommand::Help);
+    };
+    let lower = first.to_ascii_lowercase();
+    if matches!(lower.as_str(), "-h" | "--help" | "help") {
+        return Ok(BenchCommand::Help);
+    }
+    if lower == "local" {
+        it.next();
+        let mut opts = BenchLocalOpts::default();
+        while let Some(raw) = it.next() {
+            match raw.as_ref() {
+                "-h" | "--help" => return Ok(BenchCommand::Help),
+                "--quick" => {
+                    opts.quick = true;
+                    opts.heavy = false;
+                }
+                "--heavy" => {
+                    opts.heavy = true;
+                    opts.quick = false;
+                }
+                "-v" | "--verbose" => opts.verbose = true,
+                a @ ("-s" | "--scenario") => opts.scenario = Some(next_val(&mut it, a)?),
+                a @ "--matrix" => opts.matrix = Some(next_val(&mut it, a)?),
+                a @ "--dl-bytes" => opts.dl_bytes = Some(next_usize(&mut it, a)?),
+                a @ "--ul-bytes" => opts.ul_bytes = Some(next_usize(&mut it, a)?),
+                a @ "--udp-count" => opts.udp_count = Some(next_usize(&mut it, a)?),
+                a @ "--rounds" => opts.rounds = Some(next_usize(&mut it, a)?),
+                a @ "--rtt" => opts.custom_rtt_ms = Some(next_u64(&mut it, a)?),
+                a @ "--jitter" => opts.custom_jitter_ms = Some(next_u64(&mut it, a)?),
+                a @ "--udp-loss" => opts.custom_udp_loss_pct = Some(next_pct(&mut it, a)?),
+                a @ "--tcp-loss" => opts.custom_tcp_loss_pct = Some(next_pct(&mut it, a)?),
+                a @ "--udp-rate-mbps" => opts.custom_udp_rate_mbps = Some(next_u64(&mut it, a)?),
+                a @ "--udp-burst" => {
+                    let n = next_u64(&mut it, a)?;
+                    if n == 0 {
+                        return Err(format!("{a} must be >= 1: {n}"));
+                    }
+                    opts.custom_udp_burst = Some(n);
+                }
+                a @ ("-o" | "--output") => opts.json_out = Some(next_path(&mut it, a)?),
+                a @ "--md" => opts.md_out = Some(next_path(&mut it, a)?),
+                a @ "--baseline" => opts.baseline = Some(next_path(&mut it, a)?),
+                other => return Err(format!("unknown bench local argument: {other}")),
+            }
+        }
+        return Ok(BenchCommand::Local(opts));
+    }
+    if lower == "diff" {
+        it.next();
+        let (mut base, mut cand, mut json_out, mut md_out) = (None, None, None, None);
+        while let Some(raw) = it.next() {
+            match raw.as_ref() {
+                "-h" | "--help" => return Ok(BenchCommand::Help),
+                a @ ("-o" | "--output") => json_out = Some(next_path(&mut it, a)?),
+                a @ "--md" => md_out = Some(next_path(&mut it, a)?),
+                s if s.starts_with('-') => return Err(format!("unknown bench diff flag: {s}")),
+                pos if base.is_none() => base = Some(PathBuf::from(pos)),
+                pos if cand.is_none() => cand = Some(PathBuf::from(pos)),
+                pos => return Err(format!("unexpected bench diff argument: {pos}")),
+            }
+        }
+        let baseline =
+            base.ok_or_else(|| "bench diff requires <baseline.json> <candidate.json>".to_string())?;
+        let candidate =
+            cand.ok_or_else(|| "bench diff requires <baseline.json> <candidate.json>".to_string())?;
+        return Ok(BenchCommand::Diff {
+            baseline,
+            candidate,
+            json_out,
+            md_out,
+        });
+    }
+    if lower == "live" {
+        it.next();
+    }
+    let mut dl_url_override = false;
+    let mut opts = BenchLiveOpts {
+        config: None,
+        url: None,
+        node: None,
+        all_nodes: false,
+        matrix: None,
+        quick: false,
+        heavy: false,
+        verbose: false,
+        dl_url: "https://speed.cloudflare.com/__down?bytes=8388608".into(),
+        ul_url: "https://speed.cloudflare.com/__up".into(),
+        ping_url: "http://cp.cloudflare.com/generate_204".into(),
+        udp_target: "1.1.1.1:53".into(),
+        dl_bytes: None,
+        ul_bytes: None,
+        udp_count: None,
+        rounds: None,
+        json_out: None,
+        md_out: None,
+        baseline: None,
+    };
+    while let Some(raw) = it.next() {
+        match raw.as_ref() {
+            "-h" | "--help" => return Ok(BenchCommand::Help),
+            a @ ("-c" | "--config" | "-f" | "--file") => opts.config = Some(next_path(&mut it, a)?),
+            a @ ("-u" | "--url" | "--link") => opts.url = Some(next_val(&mut it, a)?),
+            a @ ("-n" | "--node") => opts.node = Some(next_val(&mut it, a)?),
+            "--all-nodes" => opts.all_nodes = true,
+            a @ "--matrix" => opts.matrix = Some(next_val(&mut it, a)?),
+            "--quick" => {
+                opts.quick = true;
+                opts.heavy = false;
+            }
+            "--heavy" => {
+                opts.heavy = true;
+                opts.quick = false;
+            }
+            "-v" | "--verbose" => opts.verbose = true,
+            a @ "--dl-url" => {
+                opts.dl_url = next_val(&mut it, a)?;
+                dl_url_override = true;
+            }
+            a @ "--ul-url" => opts.ul_url = next_val(&mut it, a)?,
+            a @ "--ping-url" => opts.ping_url = next_val(&mut it, a)?,
+            a @ "--udp-target" => opts.udp_target = next_val(&mut it, a)?,
+            a @ "--dl-bytes" => opts.dl_bytes = Some(next_usize(&mut it, a)?),
+            a @ "--ul-bytes" => opts.ul_bytes = Some(next_usize(&mut it, a)?),
+            a @ "--udp-count" => opts.udp_count = Some(next_usize(&mut it, a)?),
+            a @ "--rounds" => opts.rounds = Some(next_usize(&mut it, a)?),
+            a @ ("-o" | "--output") => opts.json_out = Some(next_path(&mut it, a)?),
+            a @ "--md" => opts.md_out = Some(next_path(&mut it, a)?),
+            a @ "--baseline" => opts.baseline = Some(next_path(&mut it, a)?),
+            s if s.starts_with('-') => return Err(format!("unknown bench live flag: {s}")),
+            pos if pos.contains("://") && opts.url.is_none() => opts.url = Some(pos.to_string()),
+            pos if opts.config.is_none() => opts.config = Some(PathBuf::from(pos)),
+            pos => return Err(format!("unexpected bench live argument: {pos}")),
+        }
+    }
+    if opts.config.is_none() && opts.url.is_none() {
+        return Err(
+            "bench live requires -c <config.yaml>, -u <share-link>, or a file/URI positional argument"
+                .to_string(),
+        );
+    }
+    if !dl_url_override {
+        let bytes = opts.dl_bytes.unwrap_or(if opts.quick {
+            2_097_152
+        } else if opts.heavy {
+            33_554_432
+        } else {
+            8_388_608
+        });
+        opts.dl_url = format!("https://speed.cloudflare.com/__down?bytes={bytes}");
+    }
+    Ok(BenchCommand::Live(opts))
 }

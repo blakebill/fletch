@@ -130,6 +130,13 @@ async fn main() {
         print!("{}", generate_keygen_output(cmd));
         return;
     }
+    if let Some(cmd) = args.bench_cmd {
+        if let Err(e) = fletch::bench::run_bench_cmd(cmd).await {
+            eprintln!("bench failed: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let res_cfg = args.config_file.as_deref().map(absolutize_path);
     let workdir = args
