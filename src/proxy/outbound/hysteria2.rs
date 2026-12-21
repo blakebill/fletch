@@ -123,6 +123,31 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         self.inner.clone().create_io_poller()
     }
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
+        if let Some(seg_sz) = t.segment_size.filter(|&s| s > 0 && t.contents.len() > s) {
+            let num_segs = t.contents.len().div_ceil(seg_sz);
+            let tot = t.contents.len() + num_segs * 8;
+            let (mut stack, mut heap);
+            let obf: &mut [u8] = if tot <= 4096 {
+                stack = [0u8; 4096];
+                &mut stack[..tot]
+            } else {
+                heap = vec![0u8; tot];
+                &mut heap
+            };
+            let mut off = 0usize;
+            for seg in t.contents.chunks(seg_sz) {
+                let out_len = seg.len() + 8;
+                obf_into(&self.password, seg, &mut obf[off..off + out_len]);
+                off += out_len;
+            }
+            return self.inner.try_send(&Transmit {
+                destination: t.destination,
+                ecn: t.ecn,
+                contents: obf,
+                segment_size: Some(seg_sz + 8),
+                src_ip: t.src_ip,
+            });
+        }
         let (tot, mut stack, mut heap) = (8 + t.contents.len(), [0u8; 2048], Vec::new());
         let obf: &[u8] = if tot <= 2048 {
             obf_into(&self.password, t.contents, &mut stack[..tot]);
@@ -205,10 +230,10 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         self.inner.local_addr()
     }
     fn max_transmit_segments(&self) -> usize {
-        1
+        self.inner.max_transmit_segments()
     }
     fn max_receive_segments(&self) -> usize {
-        1
+        self.inner.max_receive_segments()
     }
     fn may_fragment(&self) -> bool {
         true

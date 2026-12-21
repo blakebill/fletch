@@ -38,6 +38,7 @@ pub const EKM_LABEL: &[u8] = b"EXPORTER-halo-v1";
 pub const EKM_CTX: &[u8] = b"halo-v1";
 pub const AUTH_MODE_EKM: u8 = 0x01;
 pub const AUTH_MODE_CDN: u8 = 0x02;
+pub const AUTH_MODE_0RTT: u8 = 0x03;
 pub const MAX_AUTH_SKEW_SECS: u64 = 120;
 
 pub const FRAME_HDR_LEN: usize = 8;
@@ -300,6 +301,7 @@ pub struct HaloTelemetry {
     pub auth_fail_replay: AtomicU64,
     pub auth_fail_cap: AtomicU64,
     pub auth_active_tasks: AtomicU64,
+    pub zero_rtt_accepted: AtomicU64,
     pub auth_hist: LatencyHist,
     auths: Mutex<Vec<Weak<HaloServerAuth>>>,
     pools: Mutex<Vec<Weak<dyn HaloPoolInspect>>>,
@@ -459,6 +461,7 @@ impl HaloTelemetry {
             "h2Dial": self.carriers[CARRIER_H2].latency.snapshot_json(),
             "tcpSpliceDial": self.carriers[CARRIER_TCP].latency.snapshot_json(),
             "serverAuth": self.auth_hist.snapshot_json(),
+            "quicZeroRttAccepted": self.zero_rtt_accepted.load(Relaxed),
         })
     }
 
@@ -514,6 +517,11 @@ pub fn derive_master_key(secret: &str) -> [u8; 32] {
     let decoded = decode_base64_flex(trimmed).ok().filter(|v| v.len() == 32);
     let ikm: &[u8] = decoded.as_deref().unwrap_or(trimmed.as_bytes());
     blake3::derive_key("halo-v1 master key 2026", ikm)
+}
+
+pub fn derive_0rtt_bind_key(sni_or_authority: &str) -> [u8; 32] {
+    let host = crate::transport::tls::normalize_tls_sni(sni_or_authority).to_ascii_lowercase();
+    blake3::derive_key("halo-v1 0rtt sni bind 2026", host.as_bytes())
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +593,25 @@ fn build_auth_msg(mode: u8, bind_ekm: &[u8; 32], ts_be: &[u8; 8], nonce: &[u8; 8
 }
 
 #[inline]
+fn pack_auth_token_raw(
+    mode: u8,
+    master_key: &[u8; 32],
+    bind_key: &[u8; 32],
+    ts_secs: u64,
+    nonce: [u8; 8],
+) -> [u8; 49] {
+    let ts_be = ts_secs.to_be_bytes();
+    let msg = build_auth_msg(mode, bind_key, &ts_be, &nonce);
+    let mac = blake3::keyed_hash(master_key, &msg);
+    let mut raw = [0u8; 49];
+    raw[0] = mode;
+    raw[1..9].copy_from_slice(&ts_be);
+    raw[9..17].copy_from_slice(&nonce);
+    raw[17..49].copy_from_slice(mac.as_bytes());
+    raw
+}
+
+#[inline]
 fn encode_auth_token_raw(
     master_key: &[u8; 32],
     conn_ekm: &[u8; 32],
@@ -597,15 +624,7 @@ fn encode_auth_token_raw(
     } else {
         (AUTH_MODE_EKM, conn_ekm)
     };
-    let ts_be = ts_secs.to_be_bytes();
-    let msg = build_auth_msg(mode, bind_ekm, &ts_be, &nonce);
-    let mac = blake3::keyed_hash(master_key, &msg);
-    let mut raw = [0u8; 49];
-    raw[0] = mode;
-    raw[1..9].copy_from_slice(&ts_be);
-    raw[9..17].copy_from_slice(&nonce);
-    raw[17..49].copy_from_slice(mac.as_bytes());
-    raw
+    pack_auth_token_raw(mode, master_key, bind_ekm, ts_secs, nonce)
 }
 
 pub fn encode_auth_token_at(
@@ -618,6 +637,27 @@ pub fn encode_auth_token_at(
     b64::URL_SAFE_NO_PAD.encode(encode_auth_token_raw(
         master_key, conn_ekm, cdn_mode, ts_secs, nonce,
     ))
+}
+
+pub fn encode_0rtt_auth_token_at(
+    master_key: &[u8; 32],
+    sni_bind: &[u8; 32],
+    ts_secs: u64,
+    nonce: [u8; 8],
+) -> String {
+    b64::URL_SAFE_NO_PAD.encode(pack_auth_token_raw(
+        AUTH_MODE_0RTT,
+        master_key,
+        sni_bind,
+        ts_secs,
+        nonce,
+    ))
+}
+
+pub fn encode_0rtt_auth_token(master_key: &[u8; 32], sni_bind: &[u8; 32]) -> String {
+    let mut nonce = [0u8; 8];
+    rand_bytes(&mut nonce);
+    encode_0rtt_auth_token_at(master_key, sni_bind, unix_secs(), nonce)
 }
 
 pub(crate) fn encode_bearer_token_stack(
@@ -728,6 +768,17 @@ impl ReplayShard {
     }
 }
 
+enum AuthBindPolicy<'a> {
+    Http {
+        conn_ekm: &'a [u8; 32],
+        allow_cdn: bool,
+    },
+    Quic {
+        conn_ekm: Option<&'a [u8; 32]>,
+        sni_bind: &'a [u8; 32],
+    },
+}
+
 pub struct HaloServerAuth {
     users: Vec<(String, [u8; 32], HaloProfile)>,
     allow_cdn: bool,
@@ -781,19 +832,54 @@ impl HaloServerAuth {
         conn_ekm: &[u8; 32],
         now: u64,
     ) -> Option<(String, HaloProfile, u8)> {
+        self.verify_timed(
+            token,
+            AuthBindPolicy::Http {
+                conn_ekm,
+                allow_cdn: self.allow_cdn,
+            },
+            now,
+        )
+    }
+
+    pub fn verify_quic_token(
+        &self,
+        token: &str,
+        conn_ekm: Option<&[u8; 32]>,
+        sni_bind: &[u8; 32],
+    ) -> Option<(String, HaloProfile, u8)> {
+        self.verify_quic_token_at(token, conn_ekm, sni_bind, unix_secs())
+    }
+
+    pub fn verify_quic_token_at(
+        &self,
+        token: &str,
+        conn_ekm: Option<&[u8; 32]>,
+        sni_bind: &[u8; 32],
+        now: u64,
+    ) -> Option<(String, HaloProfile, u8)> {
+        self.verify_timed(token, AuthBindPolicy::Quic { conn_ekm, sni_bind }, now)
+    }
+
+    fn verify_timed(
+        &self,
+        token: &str,
+        policy: AuthBindPolicy<'_>,
+        now: u64,
+    ) -> Option<(String, HaloProfile, u8)> {
         let t0 = Instant::now();
         let tel = HaloTelemetry::global();
         tel.auth_active_tasks.fetch_add(1, Relaxed);
-        let res = self.verify_at_inner(token, conn_ekm, now, tel);
+        let res = self.verify_inner(token, policy, now, tel);
         tel.auth_active_tasks.fetch_sub(1, Relaxed);
         tel.auth_hist.record_us(t0.elapsed().as_micros() as u64);
         res
     }
 
-    fn verify_at_inner(
+    fn verify_inner(
         &self,
         token: &str,
-        conn_ekm: &[u8; 32],
+        policy: AuthBindPolicy<'_>,
         now: u64,
         tel: &HaloTelemetry,
     ) -> Option<(String, HaloProfile, u8)> {
@@ -812,9 +898,22 @@ impl HaloServerAuth {
             return None;
         }
         let mode = raw[0];
-        let bind_ekm: &[u8; 32] = match mode {
-            AUTH_MODE_EKM => conn_ekm,
-            AUTH_MODE_CDN if self.allow_cdn => &[0u8; 32],
+        let bind_key: &[u8; 32] = match (policy, mode) {
+            (AuthBindPolicy::Http { conn_ekm, .. }, AUTH_MODE_EKM) => conn_ekm,
+            (
+                AuthBindPolicy::Http {
+                    allow_cdn: true, ..
+                },
+                AUTH_MODE_CDN,
+            ) => &[0u8; 32],
+            (
+                AuthBindPolicy::Quic {
+                    conn_ekm: Some(ekm),
+                    ..
+                },
+                AUTH_MODE_EKM,
+            ) => ekm,
+            (AuthBindPolicy::Quic { sni_bind, .. }, AUTH_MODE_0RTT) => sni_bind,
             _ => {
                 tel.auth_fail_malformed.fetch_add(1, Relaxed);
                 return None;
@@ -823,7 +922,7 @@ impl HaloServerAuth {
         let ts_be: [u8; 8] = arr(&raw[1..9]);
         let nonce: [u8; 8] = arr(&raw[9..17]);
         let got_mac = blake3::Hash::from_bytes(arr(&raw[17..49]));
-        let msg = build_auth_msg(mode, bind_ekm, &ts_be, &nonce);
+        let msg = build_auth_msg(mode, bind_key, &ts_be, &nonce);
         let mut matched_idx: Option<usize> = None;
         for (idx, (_, key, _)) in self.users.iter().enumerate() {
             if blake3::keyed_hash(key, &msg) == got_mac {
@@ -853,10 +952,14 @@ impl HaloServerAuth {
                 return None;
             }
         }
-        if mode == AUTH_MODE_EKM {
-            tel.auth_ok_ekm.fetch_add(1, Relaxed);
-        } else {
-            tel.auth_ok_cdn.fetch_add(1, Relaxed);
+        match mode {
+            AUTH_MODE_EKM => {
+                tel.auth_ok_ekm.fetch_add(1, Relaxed);
+            }
+            AUTH_MODE_CDN => {
+                tel.auth_ok_cdn.fetch_add(1, Relaxed);
+            }
+            _ => {}
         }
         let (name, _, prof) = &self.users[idx];
         Some((name.clone(), prof.clone(), mode))

@@ -1,20 +1,21 @@
 use super::{
-    apply_quic_congestion, build_quic_client_config, dial_quic_connection, halo_quic_transport,
-    hysteria2::SalamanderUdpSocket, mono_ms, new_quic_client_udp, open_h3_ctrl_uni,
-    parse_salamander_pw, prelude::*, FragAssembler, PriorityQuicBiStream, QuicConn,
-    QuicStreamHealthSink, PRIORITY_LOW_LAT,
+    apply_quic_congestion, build_quic_client_config, dial_quic_connection_0rtt,
+    halo_quic_transport, hysteria2::SalamanderUdpSocket, mono_ms, new_quic_client_udp,
+    open_h3_ctrl_uni, parse_salamander_pw, prelude::*, FragAssembler, PriorityQuicBiStream,
+    QuicConn, QuicStreamHealthSink, PRIORITY_LOW_LAT,
 };
 use crate::transport::{
     clean_path, format_uri_host,
     h2::{h2_client_handshake, read_h3_headers_map, H2Stream},
     halo::{
-        build_http1_upgrade_request, decode_halo_quic_dgram, derive_master_key, encode_auth_token,
-        encode_bearer_token_stack, encode_h3_halo_headers, encode_halo_stream_udp,
-        encode_plain_frame, for_each_halo_quic_dgram, parse_halo_stream_udp_frame,
-        peer_cap_from_http1_hdrs, CarrierMetrics, HaloFailKind, HaloOuter, HaloPoolInspect,
-        HaloProfile, HaloStream, HaloTelemetry, RespStripMode, StreamUdpFrame, CARRIER_H2,
-        CARRIER_QUIC, CARRIER_TCP, EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_FIN, FRAME_FIN,
-        FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_ENCRYPTED, HINT_LOW_LATENCY,
+        build_http1_upgrade_request, decode_halo_quic_dgram, derive_0rtt_bind_key,
+        derive_master_key, encode_0rtt_auth_token, encode_auth_token, encode_bearer_token_stack,
+        encode_h3_halo_headers, encode_halo_stream_udp, encode_plain_frame,
+        for_each_halo_quic_dgram, parse_halo_stream_udp_frame, peer_cap_from_http1_hdrs,
+        CarrierMetrics, HaloFailKind, HaloOuter, HaloPoolInspect, HaloProfile, HaloStream,
+        HaloTelemetry, RespStripMode, StreamUdpFrame, CARRIER_H2, CARRIER_QUIC, CARRIER_TCP,
+        EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_FIN, FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP,
+        HALO_ECHO_TARGET, HINT_ENCRYPTED, HINT_LOW_LATENCY,
     },
     http_status,
     tls::{connect_tls, TlsOptions},
@@ -28,8 +29,9 @@ use rand::Rng;
 use serde_json::{json, Value as JsonValue};
 use std::{
     cmp::Reverse,
-    collections::{HashMap, VecDeque},
+    collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     future::Future,
+    hash::{Hash, Hasher},
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*},
         Weak,
@@ -41,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 const H2_POOL_WIDTH: usize = 4;
 const QUIC_POOL_WIDTH: usize = 4;
+const QUIC_UDP_STREAM_SHARDS: usize = 4;
 const QUIC_COOLDOWN_MS: u64 = 30_000;
 const QUIC_DEMOTE_MAX_MS: u64 = 300_000;
 const AUTO_QUIC_HEADSTART_MS: u64 = 90;
@@ -693,6 +696,7 @@ struct HaloQuicExtra {
     conn_id: u64,
     ekm: [u8; 32],
     auth_gate: Arc<QuicClientAuthGate>,
+    min_rtt_ms: AtomicU64,
     last_used_ms: AtomicU64,
     next_assoc: AtomicU16,
     active_streams: Arc<AtomicUsize>,
@@ -710,6 +714,83 @@ struct HaloQuicExtra {
     stats_cursor: SyncMutex<QuicStatsCursor>,
     _ctrl_uni: Option<quinn::SendStream>,
     cancel: CancellationToken,
+}
+
+#[inline]
+fn rtt_dur_ms(d: Duration) -> u64 {
+    if d.is_zero() {
+        0
+    } else {
+        (d.as_millis() as u64).max(1)
+    }
+}
+
+#[inline]
+fn refresh_conn_min_rtt(c: &QuicConn<HaloQuicExtra>) -> u64 {
+    let mut s_min = rtt_dur_ms(c.conn.stats().path.min_rtt);
+    if s_min == 0 {
+        s_min = rtt_dur_ms(c.conn.rtt());
+    }
+    if s_min > 0 {
+        let prev = c.extra.min_rtt_ms.load(Relaxed);
+        let next = if prev == 0 || s_min < prev {
+            s_min
+        } else {
+            (prev.saturating_mul(7) + s_min.saturating_mul(3)) / 10
+        };
+        c.extra.min_rtt_ms.store(next, Relaxed);
+    }
+    c.extra.min_rtt_ms.load(Relaxed)
+}
+
+async fn wait_quic_auth_gate(
+    st: &QuicConn<HaloQuicExtra>,
+    timeout: Duration,
+    shutdown: Option<&CancellationToken>,
+) -> u8 {
+    let cur = st.extra.auth_gate.state.load(Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        let notif = st.extra.auth_gate.notify.notified();
+        tokio::pin!(notif);
+        notif.as_mut().enable();
+        let s = st.extra.auth_gate.state.load(Acquire);
+        if s != 0 {
+            return s;
+        }
+        tokio::select! {
+            biased;
+            _ = st.extra.cancel.cancelled() => return st.extra.auth_gate.state.load(Acquire),
+            _ = async {
+                if let Some(sd) = shutdown {
+                    sd.cancelled().await;
+                }
+            }, if shutdown.is_some() => return st.extra.auth_gate.state.load(Acquire),
+            _ = &mut notif => {}
+            _ = &mut deadline => return st.extra.auth_gate.state.load(Acquire),
+        }
+    }
+}
+
+async fn open_1rtt_quic_auth(
+    conn: &quinn::Connection,
+    mk: &[u8; 32],
+    ekm: &[u8; 32],
+    sni: &str,
+    path: &str,
+) -> Result<quinn::RecvStream> {
+    let (mut asend, arecv) = conn.open_bi().await?;
+    let _ = asend.set_priority(PRIORITY_LOW_LAT);
+    let token = encode_auth_token(mk, ekm, false);
+    let mut auth_buf = encode_h3_halo_headers(sni, path, &token);
+    encode_plain_frame(&mut auth_buf, FLAG_FIN, FRAME_FIN, 0, &[]);
+    asend.write_all(&auth_buf).await?;
+    let _ = asend.finish();
+    Ok(arecv)
 }
 
 impl Drop for HaloQuicExtra {
@@ -773,6 +854,10 @@ struct HaloQuicPool {
     dialing: AtomicUsize,
     fast_prewarming: Arc<AtomicBool>,
     bg_harvesting: Arc<AtomicBool>,
+    ecmp_rerolls: AtomicU8,
+    ecmp_rerolls_gen: AtomicU64,
+    ecmp_rerolling: Arc<AtomicBool>,
+    ecmp_swaps: AtomicU64,
     init_lock: Mutex<()>,
     fast_lock: Mutex<()>,
 }
@@ -785,6 +870,10 @@ impl HaloQuicPool {
             dialing: AtomicUsize::new(0),
             fast_prewarming: Arc::new(AtomicBool::new(false)),
             bg_harvesting: Arc::new(AtomicBool::new(false)),
+            ecmp_rerolls: AtomicU8::new(0),
+            ecmp_rerolls_gen: AtomicU64::new(crate::dns::current_egress_generation()),
+            ecmp_rerolling: Arc::new(AtomicBool::new(false)),
+            ecmp_swaps: AtomicU64::new(0),
             init_lock: Mutex::new(()),
             fast_lock: Mutex::new(()),
         }
@@ -858,6 +947,182 @@ impl HaloQuicPool {
         }
     }
 
+    fn best_live_rtt_ms(&self) -> u64 {
+        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut best = u64::MAX;
+        {
+            let mut g = self.general.lock();
+            g.retain(|e| Self::is_live(e, gen, now_ms));
+            for (c, _) in g.iter() {
+                let r = refresh_conn_min_rtt(c);
+                if r > 0 && r < best {
+                    best = r;
+                }
+            }
+        }
+        {
+            let mut f = self.fast_lane.lock();
+            if let Some(e) = f.as_ref() {
+                if Self::is_live(e, gen, now_ms) {
+                    let r = refresh_conn_min_rtt(&e.0);
+                    if r > 0 && r < best {
+                        best = r;
+                    }
+                } else {
+                    *f = None;
+                }
+            }
+        }
+        if best == u64::MAX {
+            0
+        } else {
+            best
+        }
+    }
+
+    fn fast_lane_rtt_ms(&self) -> u64 {
+        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut f = self.fast_lane.lock();
+        if let Some(e) = f.as_ref() {
+            if Self::is_live(e, gen, now_ms) {
+                return refresh_conn_min_rtt(&e.0);
+            }
+            *f = None;
+        }
+        0
+    }
+
+    fn maybe_promote_fastest_to_fast_lane(&self) {
+        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut g = self.general.lock();
+        g.retain(|e| Self::is_live(e, gen, now_ms));
+        if g.is_empty() {
+            return;
+        }
+        let mut f = self.fast_lane.lock();
+        let Some(fe) = f.as_ref() else {
+            return;
+        };
+        if !Self::is_live(fe, gen, now_ms) {
+            *f = None;
+            return;
+        }
+        if fe.0.extra.bulk_streams.load(Acquire) != 0 {
+            return;
+        }
+        let fast_rtt = refresh_conn_min_rtt(&fe.0);
+        if fast_rtt == 0 {
+            return;
+        }
+        let mut best_idx: Option<(usize, u64)> = None;
+        for (idx, (c, _)) in g.iter().enumerate() {
+            if c.extra.bulk_streams.load(Acquire) != 0 {
+                continue;
+            }
+            let r = refresh_conn_min_rtt(c);
+            if r > 0 && fast_rtt >= r.saturating_add(10) && best_idx.is_none_or(|(_, br)| r < br) {
+                best_idx = Some((idx, r));
+            }
+        }
+        if let Some((idx, _)) = best_idx {
+            if let Some(old_fast) = f.take() {
+                let faster = std::mem::replace(&mut g[idx], old_fast);
+                *f = Some(faster);
+                self.ecmp_swaps.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn find_slow_ecmp_candidate(&self) -> Option<(u64, u64, bool)> {
+        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut g = self.general.lock();
+        g.retain(|e| Self::is_live(e, gen, now_ms));
+        let mut f = self.fast_lane.lock();
+        if f.as_ref().is_some_and(|e| !Self::is_live(e, gen, now_ms)) {
+            *f = None;
+        }
+        let mut best_rtt = u64::MAX;
+        if let Some((c, _)) = f.as_ref() {
+            let r = refresh_conn_min_rtt(c);
+            if r > 0 && r < best_rtt {
+                best_rtt = r;
+            }
+        }
+        for (c, _) in g.iter() {
+            let r = refresh_conn_min_rtt(c);
+            if r > 0 && r < best_rtt {
+                best_rtt = r;
+            }
+        }
+        if best_rtt == u64::MAX {
+            return None;
+        }
+        let min_slow = if best_rtt < 5 {
+            30
+        } else {
+            best_rtt
+                .saturating_add(12)
+                .max(best_rtt.saturating_mul(5) / 4)
+        };
+        if let Some((c, _)) = f.as_ref() {
+            if c.extra.bulk_streams.load(Acquire) == 0 {
+                let r = c.extra.min_rtt_ms.load(Relaxed);
+                if r >= min_slow {
+                    return Some((c.extra.conn_id, r, true));
+                }
+            }
+        }
+        let mut slowest: Option<(u64, u64)> = None;
+        for (c, _) in g.iter() {
+            if c.extra.bulk_streams.load(Acquire) != 0 {
+                continue;
+            }
+            let r = c.extra.min_rtt_ms.load(Relaxed);
+            if r >= min_slow && slowest.is_none_or(|(_, sr)| r > sr) {
+                slowest = Some((c.extra.conn_id, r));
+            }
+        }
+        slowest.map(|(id, r)| (id, r, false))
+    }
+
+    fn replace_slow_conn(
+        &self,
+        old_id: u64,
+        is_fast_lane: bool,
+        fresh: Arc<QuicConn<HaloQuicExtra>>,
+        gen: u64,
+    ) -> bool {
+        let evicted = {
+            let mut g = self.general.lock();
+            let mut f = self.fast_lane.lock();
+            if is_fast_lane {
+                if f.as_ref().is_some_and(|(c, _)| c.extra.conn_id == old_id) {
+                    f.replace((fresh, gen))
+                } else if let Some(idx) = g.iter().position(|(c, _)| c.extra.conn_id == old_id) {
+                    Some(std::mem::replace(&mut g[idx], (fresh, gen)))
+                } else {
+                    None
+                }
+            } else if let Some(idx) = g.iter().position(|(c, _)| c.extra.conn_id == old_id) {
+                Some(std::mem::replace(&mut g[idx], (fresh, gen)))
+            } else if f.as_ref().is_some_and(|(c, _)| c.extra.conn_id == old_id) {
+                f.replace((fresh, gen))
+            } else {
+                None
+            }
+        };
+        if let Some((old, _)) = evicted {
+            old.extra.draining.store(true, Release);
+            if old.extra.active_streams.load(Relaxed) == 0 && old.extra.udp_demux.is_empty() {
+                old.conn.close(0u32.into(), b"ecmp-reroll");
+            }
+            self.ecmp_swaps.fetch_add(1, Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     fn pick_general(&self) -> Option<(Arc<QuicConn<HaloQuicExtra>>, usize, usize, usize)> {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut g = self.general.lock();
@@ -866,13 +1131,41 @@ impl HaloQuicPool {
         if len == 0 {
             return None;
         }
+        let mut best_rtt = u64::MAX;
+        for (c, _) in g.iter() {
+            let r = refresh_conn_min_rtt(c);
+            if r > 0 && r < best_rtt {
+                best_rtt = r;
+            }
+        }
+        {
+            let mut f = self.fast_lane.lock();
+            if let Some(e) = f.as_ref() {
+                if Self::is_live(e, gen, now_ms) {
+                    let r = refresh_conn_min_rtt(&e.0);
+                    if r > 0 && r < best_rtt {
+                        best_rtt = r;
+                    }
+                } else {
+                    *f = None;
+                }
+            }
+        }
+        let best_rtt = if best_rtt == u64::MAX { 0 } else { best_rtt };
         let best = g
             .iter()
             .min_by_key(|(c, _)| {
-                (
-                    c.extra.bulk_streams.load(Relaxed),
-                    c.extra.active_streams.load(Relaxed),
-                )
+                let bulk = c.extra.bulk_streams.load(Relaxed);
+                let active = c.extra.active_streams.load(Relaxed);
+                let rtt = c.extra.min_rtt_ms.load(Relaxed);
+                let rtt_pen = if best_rtt > 0 && rtt > best_rtt.saturating_add(10) {
+                    ((rtt - best_rtt) / 10) as usize * 2
+                } else {
+                    0
+                };
+                let eff_active = active.saturating_add(rtt_pen);
+                let rtt_bucket = if rtt == 0 { u64::MAX / 2 } else { rtt / 4 };
+                (bulk, eff_active, rtt_bucket)
             })
             .map(|(c, _)| c.clone())?;
         best.extra.last_used_ms.store(now_ms, Relaxed);
@@ -882,17 +1175,43 @@ impl HaloQuicPool {
     }
 
     fn pick_fast_lane(&self) -> Option<Arc<QuicConn<HaloQuicExtra>>> {
+        self.maybe_promote_fastest_to_fast_lane();
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
-        let mut f = self.fast_lane.lock();
-        if let Some(e) = f.as_ref() {
-            if Self::is_live(e, gen, now_ms) {
-                if e.0.extra.bulk_streams.load(Relaxed) == 0 {
-                    e.0.extra.last_used_ms.store(now_ms, Relaxed);
-                    return Some(e.0.clone());
+        let poisoned = {
+            let mut f = self.fast_lane.lock();
+            if let Some(e) = f.as_ref() {
+                if Self::is_live(e, gen, now_ms) {
+                    if e.0.extra.bulk_streams.load(Acquire) == 0 {
+                        e.0.extra.last_used_ms.store(now_ms, Relaxed);
+                        return Some(e.0.clone());
+                    }
+                    f.take()
+                } else {
+                    *f = None;
+                    None
                 }
-                return None;
+            } else {
+                None
             }
-            *f = None;
+        };
+        if let Some(e) = poisoned {
+            let replaced = {
+                let mut g = self.general.lock();
+                g.retain(|x| Self::is_live(x, gen, now_ms));
+                if g.len() < QUIC_POOL_WIDTH {
+                    g.push(e);
+                    None
+                } else if let Some(idx) = g.iter().position(|(c, _)| {
+                    c.extra.active_streams.load(Relaxed) == 0
+                        && c.extra.bulk_streams.load(Relaxed) == 0
+                        && c.extra.udp_demux.is_empty()
+                }) {
+                    Some(std::mem::replace(&mut g[idx], e))
+                } else {
+                    None
+                }
+            };
+            drop(replaced);
         }
         None
     }
@@ -1304,6 +1623,7 @@ impl QuicHealthMonitor {
         };
 
         let min_ms = s.path.min_rtt.as_millis() as u64;
+        let _ = refresh_conn_min_rtt(st);
         if min_ms > 0 {
             let prev = self.min_rtt_ms.load(Relaxed);
             if prev == 0 || min_ms < prev {
@@ -1442,12 +1762,15 @@ impl QuicHealthMonitor {
 struct QuicConnHealthSink {
     health: Arc<QuicHealthMonitor>,
     conn: Arc<QuicConn<HaloQuicExtra>>,
+    opened_with_bulk: bool,
 }
 
 impl QuicStreamHealthSink for QuicConnHealthSink {
     fn on_first_rx(&self, ttfb_ms: u64) {
         self.health.sample_conn(&self.conn);
-        self.health.record_first_rx(ttfb_ms);
+        if !self.opened_with_bulk && self.conn.extra.bulk_streams.load(Relaxed) == 0 {
+            self.health.record_first_rx(ttfb_ms);
+        }
     }
 
     fn on_bulk_sample(&self, rx_bytes: u64, elapsed_ms: u64, max_rx_gap_ms: u64) {
@@ -2931,6 +3254,84 @@ impl PacketRelay for HaloStreamUdpRelay {
     }
 }
 
+struct ShardedQuicStreamUdpRelay {
+    shards: Vec<Arc<dyn PacketRelay>>,
+    rr: AtomicUsize,
+    rx: Mutex<mpsc::Receiver<(Bytes, TargetAddr)>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for ShardedQuicStreamUdpRelay {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl ShardedQuicStreamUdpRelay {
+    async fn new(dial: &HaloDial, st: &Arc<QuicConn<HaloQuicExtra>>) -> Result<Self> {
+        let first = dial.open_single_quic_stream_udp(st).await?;
+        let mut shards = Vec::with_capacity(QUIC_UDP_STREAM_SHARDS);
+        shards.push(first);
+        for _ in 1..QUIC_UDP_STREAM_SHARDS {
+            match dial.open_single_quic_stream_udp(st).await {
+                Ok(s) => shards.push(s),
+                Err(_) => break,
+            }
+        }
+        let (tx, rx) = mpsc::channel(512);
+        let cancel = CancellationToken::new();
+        for s in &shards {
+            let s = s.clone();
+            let tx = tx.clone();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = c.cancelled() => break,
+                        r = s.recv_from(&mut buf) => match r {
+                            Ok((n, addr)) => {
+                                if tx.send((Bytes::copy_from_slice(&buf[..n]), addr)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            shards,
+            rr: AtomicUsize::new(0),
+            rx: Mutex::new(rx),
+            cancel,
+        })
+    }
+}
+
+#[async_trait]
+impl PacketRelay for ShardedQuicStreamUdpRelay {
+    async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        let idx = if target.port() == 0 {
+            self.rr.fetch_add(1, Relaxed) % self.shards.len()
+        } else {
+            let mut h = DefaultHasher::new();
+            target.hash(&mut h);
+            (h.finish() as usize) % self.shards.len()
+        };
+        self.shards[idx].send_to(data, target).await
+    }
+
+    async fn recv_from(&self, out: &mut [u8]) -> Result<(usize, TargetAddr)> {
+        let Some((pkt, addr)) = self.rx.lock().await.recv().await else {
+            bail!("HALO sharded QUIC stream UDP closed");
+        };
+        Ok((copy_out(&pkt, out), addr))
+    }
+}
+
 struct HybridStreamUdpRelay {
     dial: Arc<HaloDial>,
     qconn: Arc<QuicConn<HaloQuicExtra>>,
@@ -3093,6 +3494,7 @@ impl PacketRelay for HybridStreamUdpRelay {
 struct HaloDial {
     core: OutboundCore,
     master_key: [u8; 32],
+    sni_bind: [u8; 32],
     profile: HaloProfile,
     carrier: HaloCarrier,
     flow: HaloFlow,
@@ -3122,6 +3524,7 @@ struct HaloDial {
     next_stream_id: AtomicU32,
     quic_ewma_ms: AtomicU64,
     h2_ewma_ms: AtomicU64,
+    zero_rtt_conns: Arc<AtomicU64>,
     peer_v20: Arc<AtomicU8>,
     auth_rejected_gen: Arc<AtomicU64>,
     last_reason: Arc<SyncMutex<&'static str>>,
@@ -3167,6 +3570,10 @@ impl HaloPoolInspect for HaloDial {
             "quicFastLane": qfast,
             "quicActiveStreams": qact,
             "quicBulkStreams": qbulk,
+            "quicMinRttMs": self.quic_pool.best_live_rtt_ms(),
+            "quicFastLaneRttMs": self.quic_pool.fast_lane_rtt_ms(),
+            "quicEcmpSwaps": self.quic_pool.ecmp_swaps.load(Relaxed),
+            "quicZeroRttConns": self.zero_rtt_conns.load(Relaxed),
             "quicHealthState": self.quic_health.state_str_ro(now_ms, eg),
             "quicDemoteReason": self.quic_health.reason_str_ro(eg),
             "quicTxLossPct": (self.quic_health.tx_loss_bps_ro(eg) as f64) / 100.0,
@@ -3634,9 +4041,9 @@ impl HaloDial {
         } else {
             secs(10)
         };
-        let (ep, conn) = timed(
+        let (ep, conn, zr_opt) = timed(
             dial_to,
-            dial_quic_connection(
+            dial_quic_connection_0rtt(
                 &self.dns,
                 &self.core,
                 &self.sni,
@@ -3647,24 +4054,81 @@ impl HaloDial {
             "HALO QUIC dial timeout",
         )
         .await?;
-        let mut ekm = [0u8; 32];
-        conn.export_keying_material(&mut ekm, EKM_LABEL, EKM_CTX)
-            .map_err(|_| anyhow!("HALO QUIC export_keying_material failed"))?;
 
-        let ctrl_uni = open_h3_ctrl_uni(&conn).await;
+        let (ctrl_uni, ekm, mut arecv) = if let Some(zr_accepted) = zr_opt {
+            let zr_ctrl = open_h3_ctrl_uni(&conn).await;
+            let zr_auth_recv =
+                match timed(dial_to, conn.open_bi(), "HALO 0-RTT open_bi timeout").await {
+                    Ok((mut asend, arecv)) => {
+                        let _ = asend.set_priority(PRIORITY_LOW_LAT);
+                        let token = encode_0rtt_auth_token(&self.master_key, &self.sni_bind);
+                        let mut auth_buf = encode_h3_halo_headers(&self.sni, &self.path, &token);
+                        encode_plain_frame(&mut auth_buf, FLAG_FIN, FRAME_FIN, 0, &[]);
+                        if asend.write_all(&auth_buf).await.is_ok() {
+                            let _ = asend.finish();
+                            Some(arecv)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) if conn.close_reason().is_none() => None,
+                    Err(e) => return Err(e),
+                };
+            let accepted = tokio::time::timeout(dial_to, zr_accepted)
+                .await
+                .map_err(|_| anyhow!("HALO QUIC 0-RTT timeout"))?;
+            if let Some(reason) = conn.close_reason() {
+                return Err(anyhow!("HALO QUIC handshake closed: {reason}"));
+            }
+            let mut raw_ekm = [0u8; 32];
+            conn.export_keying_material(&mut raw_ekm, EKM_LABEL, EKM_CTX)
+                .map_err(|_| anyhow!("HALO QUIC export_keying_material failed"))?;
+            if accepted {
+                self.zero_rtt_conns.fetch_add(1, Relaxed);
+                let arecv = match zr_auth_recv {
+                    Some(r) => r,
+                    None => {
+                        open_1rtt_quic_auth(
+                            &conn,
+                            &self.master_key,
+                            &raw_ekm,
+                            &self.sni,
+                            &self.path,
+                        )
+                        .await?
+                    }
+                };
+                (zr_ctrl, raw_ekm, arecv)
+            } else {
+                let ctrl = open_h3_ctrl_uni(&conn).await;
+                let arecv =
+                    open_1rtt_quic_auth(&conn, &self.master_key, &raw_ekm, &self.sni, &self.path)
+                        .await?;
+                (ctrl, raw_ekm, arecv)
+            }
+        } else {
+            let ctrl = open_h3_ctrl_uni(&conn).await;
+            let mut raw_ekm = [0u8; 32];
+            conn.export_keying_material(&mut raw_ekm, EKM_LABEL, EKM_CTX)
+                .map_err(|_| anyhow!("HALO QUIC export_keying_material failed"))?;
+            let arecv =
+                open_1rtt_quic_auth(&conn, &self.master_key, &raw_ekm, &self.sni, &self.path)
+                    .await?;
+            (ctrl, raw_ekm, arecv)
+        };
 
-        let (mut asend, mut arecv) = conn.open_bi().await?;
-        let _ = asend.set_priority(PRIORITY_LOW_LAT);
-        let token = encode_auth_token(&self.master_key, &ekm, false);
-        let mut auth_buf = encode_h3_halo_headers(&self.sni, &self.path, &token);
-        encode_plain_frame(&mut auth_buf, FLAG_FIN, FRAME_FIN, 0, &[]);
-        asend.write_all(&auth_buf).await?;
-        let _ = asend.finish();
-
-        let init_min_rtt = conn.stats().path.min_rtt.as_millis() as u64;
-        if init_min_rtt > 0 && self.quic_health.min_rtt_ms.load(Relaxed) == 0 {
-            self.quic_health.min_rtt_ms.store(init_min_rtt, Relaxed);
+        let health_mr = conn.stats().path.min_rtt.as_millis() as u64;
+        if health_mr > 0 && self.quic_health.min_rtt_ms.load(Relaxed) == 0 {
+            self.quic_health.min_rtt_ms.store(health_mr, Relaxed);
         }
+        let init_min_rtt = {
+            let r = rtt_dur_ms(conn.stats().path.min_rtt);
+            if r > 0 {
+                r
+            } else {
+                rtt_dur_ms(conn.rtt())
+            }
+        };
 
         let cancel = CancellationToken::new();
         let auth_gate = Arc::new(QuicClientAuthGate::new());
@@ -3705,7 +4169,10 @@ impl HaloDial {
                             };
                             pv.store(v, Release);
                             if let Some(h) = health_w.upgrade() {
-                                let mr = ac.stats().path.min_rtt.as_millis() as u64;
+                                let mut mr = ac.stats().path.min_rtt.as_millis() as u64;
+                                if mr == 0 {
+                                    mr = ac.rtt().as_millis() as u64;
+                                }
                                 if mr > 0 && h.min_rtt_ms.load(Relaxed) == 0 {
                                     h.min_rtt_ms.store(mr, Relaxed);
                                 }
@@ -3938,6 +4405,7 @@ impl HaloDial {
                 conn_id: NEXT_HALO_QUIC_CONN_ID.fetch_add(1, Relaxed),
                 ekm,
                 auth_gate,
+                min_rtt_ms: AtomicU64::new(init_min_rtt),
                 last_used_ms: AtomicU64::new(now_ms),
                 next_assoc: AtomicU16::new(1),
                 active_streams: Arc::new(AtomicUsize::new(0)),
@@ -4037,6 +4505,87 @@ impl HaloDial {
         }
     }
 
+    fn maybe_reroll_slow_ecmp(self: &Arc<Self>) {
+        if self.shutdown.is_cancelled() || self.quic_health.is_suspect_or_demoted() {
+            return;
+        }
+        let eg = crate::dns::current_egress_generation();
+        if self.quic_pool.ecmp_rerolls_gen.load(Acquire) != eg
+            && self.quic_pool.ecmp_rerolls_gen.swap(eg, AcqRel) != eg
+        {
+            self.quic_pool.ecmp_rerolls.store(0, Release);
+        }
+        if self.quic_pool.ecmp_rerolls.load(Acquire) >= 6
+            || self.quic_pool.ecmp_rerolling.load(Relaxed)
+        {
+            return;
+        }
+        if self
+            .quic_pool
+            .ecmp_rerolling
+            .compare_exchange(false, true, AcqRel, Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = OwnedFlagGuard(self.quic_pool.ecmp_rerolling.clone());
+        let Some((old_id, slow_rtt, is_fast)) = self.quic_pool.find_slow_ecmp_candidate() else {
+            drop(guard);
+            return;
+        };
+        self.quic_pool.ecmp_rerolls.fetch_add(1, AcqRel);
+        let weak = Arc::downgrade(self);
+        let sd = self.shutdown.clone();
+        tokio::spawn(async move {
+            let _flag = guard;
+            let Some(dial) = weak.upgrade() else {
+                return;
+            };
+            if sd.is_cancelled()
+                || dial.quic_health.is_suspect_or_demoted()
+                || crate::dns::current_egress_generation() != eg
+            {
+                return;
+            }
+            let res = tokio::select! {
+                biased;
+                _ = sd.cancelled() => return,
+                r = timed(
+                    Duration::from_millis(2500),
+                    dial.dial_quic(),
+                    "HALO ECMP reroll dial timeout",
+                ) => r,
+            };
+            let Ok(c) = res else {
+                return;
+            };
+            let fresh = Arc::new(c);
+            let auth_st = wait_quic_auth_gate(&fresh, Duration::from_millis(1500), Some(&sd)).await;
+            if sd.is_cancelled()
+                || dial.quic_health.is_suspect_or_demoted()
+                || crate::dns::current_egress_generation() != eg
+                || auth_st != 1
+                || fresh.conn.close_reason().is_some()
+            {
+                fresh.conn.close(0u32.into(), b"ecmp-discard");
+                return;
+            }
+            let fresh_rtt = refresh_conn_min_rtt(&fresh);
+            if fresh_rtt > 0 && fresh_rtt.saturating_add(6) < slow_rtt {
+                if dial
+                    .quic_pool
+                    .replace_slow_conn(old_id, is_fast, fresh.clone(), eg)
+                {
+                    dial.quic_pool.maybe_promote_fastest_to_fast_lane();
+                } else {
+                    fresh.conn.close(0u32.into(), b"ecmp-stale");
+                }
+            } else {
+                fresh.conn.close(0u32.into(), b"ecmp-not-faster");
+            }
+        });
+    }
+
     async fn get_quic_conn(
         self: &Arc<Self>,
         prefer_fast_lane: bool,
@@ -4044,33 +4593,41 @@ impl HaloDial {
     ) -> Result<(Arc<QuicConn<HaloQuicExtra>>, bool)> {
         if prefer_fast_lane && !never_fast_lane {
             if let Some(fast) = self.quic_pool.pick_fast_lane() {
+                self.maybe_reroll_slow_ecmp();
                 return Ok((fast, true));
             }
             if let Some((best, _len, _bulk, _active)) = self.quic_pool.pick_general() {
                 self.spawn_prewarm_quic_fast_lane();
+                self.maybe_reroll_slow_ecmp();
                 return Ok((best, true));
             }
         } else if let Some((best, len, bulk, active)) = self.quic_pool.pick_general() {
-            self.spawn_prewarm_quic_fast_lane();
-            if bulk == 0 {
-                if !prefer_fast_lane && active >= 1 && len < QUIC_POOL_WIDTH {
-                    if let Some(arc) = self.try_scale_general(len).await {
-                        return Ok((arc, false));
-                    }
-                }
+            if bulk == 0 && active == 0 {
+                self.spawn_prewarm_quic_fast_lane();
+                self.maybe_reroll_slow_ecmp();
                 return Ok((best, true));
             }
-            if len < QUIC_POOL_WIDTH {
+            if (bulk > 0 || (!prefer_fast_lane && active >= 1)) && len < QUIC_POOL_WIDTH {
                 if let Some(arc) = self.try_scale_general(len).await {
+                    self.spawn_prewarm_quic_fast_lane();
                     return Ok((arc, false));
                 }
             }
-            // Never synchronously cold-dial fast_lane or overflow Standard bulk streams onto it.
+            if !never_fast_lane && (bulk > 0 || (len >= QUIC_POOL_WIDTH && active > 0)) {
+                if let Some(fast) = self.quic_pool.pick_fast_lane() {
+                    self.spawn_prewarm_quic_fast_lane();
+                    self.maybe_reroll_slow_ecmp();
+                    return Ok((fast, true));
+                }
+            }
+            self.spawn_prewarm_quic_fast_lane();
+            self.maybe_reroll_slow_ecmp();
             return Ok((best, true));
         }
 
         let _ig = self.quic_pool.init_lock.lock().await;
         if let Some((best, _, _, _)) = self.quic_pool.pick_general() {
+            self.maybe_reroll_slow_ecmp();
             return Ok((best, true));
         }
         let gen = crate::dns::current_egress_generation();
@@ -4097,6 +4654,15 @@ impl HaloDial {
         }
         st.extra.last_used_ms.store(mono_ms(), Relaxed);
         let (send, recv) = st.conn.open_bi().await?;
+        let auth_st = st.extra.auth_gate.state.load(Acquire);
+        if self.is_auth_rejected() || auth_st == 2 {
+            self.mark_auth_rejected();
+            bail!("HALO QUIC auth rejected");
+        }
+        if auth_st == 3 {
+            bail!("HALO QUIC auth stream closed");
+        }
+        let opened_with_bulk = st.extra.bulk_streams.load(Relaxed) > 0;
         let low_lat = (hints & HINT_LOW_LATENCY) != 0;
         let mut prio = PriorityQuicBiStream::new(
             send,
@@ -4115,6 +4681,7 @@ impl HaloDial {
             prio = prio.with_health_sink(Arc::new(QuicConnHealthSink {
                 health: self.quic_health.clone(),
                 conn: st.clone(),
+                opened_with_bulk,
             }));
         }
         if auth_st == 1 {
@@ -4211,9 +4778,9 @@ impl HaloDial {
         }))
     }
 
-    async fn dial_quic_stream_udp(
+    async fn open_single_quic_stream_udp(
         &self,
-        st: Arc<QuicConn<HaloQuicExtra>>,
+        st: &Arc<QuicConn<HaloQuicExtra>>,
     ) -> Result<Arc<dyn PacketRelay>> {
         let auth_st = st.extra.auth_gate.state.load(Acquire);
         if self.is_auth_rejected() || auth_st == 2 {
@@ -4246,6 +4813,13 @@ impl HaloDial {
             self.udp_addr_refresh_ms,
             None,
         ))
+    }
+
+    async fn dial_quic_stream_udp(
+        &self,
+        st: Arc<QuicConn<HaloQuicExtra>>,
+    ) -> Result<Arc<dyn PacketRelay>> {
+        Ok(Arc::new(ShardedQuicStreamUdpRelay::new(self, &st).await?))
     }
 
     async fn connect_h2_transport(
@@ -4882,6 +5456,7 @@ impl HaloOutbound {
             .filter(|&v| v > 0)
             .unwrap_or(UDP_FALLBACK_REPROBE_MS);
         let sni = cfg.effective_sni();
+        let sni_bind = derive_0rtt_bind_key(&sni);
         let h2_uri = format!("https://{}{}", format_uri_host(&sni), clean_path(&path))
             .parse::<Uri>()
             .ok();
@@ -4908,6 +5483,7 @@ impl HaloOutbound {
         let p = Arc::new(HaloDial {
             core: OutboundCore::from_config(cfg, true),
             master_key,
+            sni_bind,
             profile,
             carrier,
             flow,
@@ -4937,6 +5513,7 @@ impl HaloOutbound {
             next_stream_id: AtomicU32::new(1),
             quic_ewma_ms: AtomicU64::new(0),
             h2_ewma_ms: AtomicU64::new(0),
+            zero_rtt_conns: Arc::new(AtomicU64::new(0)),
             peer_v20: Arc::new(AtomicU8::new(0)),
             auth_rejected_gen: Arc::new(AtomicU64::new(u64::MAX)),
             last_reason: Arc::new(SyncMutex::new("init")),

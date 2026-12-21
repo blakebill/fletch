@@ -23,19 +23,20 @@ use crate::{
         },
         halo::{
             build_http1_decoy_response, decode_halo_quic_dgram, decoy_status_and_body,
-            encode_halo_stream_udp, extract_bearer_or_cookie_token, extract_h2_token,
-            for_each_halo_quic_dgram, parse_halo_stream_udp_frame, parse_http1_request_meta,
-            read_initial_frame_buf, sanitize_hdr_val, FastStreamAccount, HaloOuter, HaloProfile,
-            HaloServerAuth, HaloStream, HaloTelemetry, StreamUdpFrame, AUTH_MODE_EKM, EKM_CTX,
-            EKM_LABEL, FAST_STREAM_MAGIC, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP,
-            FRAME_OPEN_UDP, HALO_BENCH_TCP_TARGET, HALO_ECHO_TARGET, HINT_LOW_LATENCY,
+            derive_0rtt_bind_key, encode_halo_stream_udp, extract_bearer_or_cookie_token,
+            extract_h2_token, for_each_halo_quic_dgram, parse_halo_stream_udp_frame,
+            parse_http1_request_meta, read_initial_frame_buf, sanitize_hdr_val, FastStreamAccount,
+            HaloOuter, HaloProfile, HaloServerAuth, HaloStream, HaloTelemetry, StreamUdpFrame,
+            AUTH_MODE_0RTT, AUTH_MODE_EKM, EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_SPLICE_CAP,
+            FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_BENCH_TCP_TARGET, HALO_ECHO_TARGET,
+            HINT_LOW_LATENCY,
         },
         http_status, read_http_raw, relay_tcp_fallback, timed,
         vision::RustlsRecordStream,
     },
     tunnel::Tunnel,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
 use std::{
@@ -941,24 +942,39 @@ async fn handle_halo_quic_conn(
     let Some(hs_permit) = ctx.try_acquire_hs() else {
         return Ok(());
     };
-    let conn = timed(
-        HS_TIMEOUT,
-        async { incoming.await },
-        "HALO QUIC handshake timeout",
-    )
-    .await?;
-    drop(hs_permit);
+    let connecting = incoming.accept()?;
+    let (conn, zr_opt) = match connecting.into_0rtt() {
+        Ok((c, z)) => (c, Some(z)),
+        Err(c) => (
+            timed(HS_TIMEOUT, c, "HALO QUIC handshake timeout").await?,
+            None,
+        ),
+    };
     let peer = conn.remote_address();
-    let mut ekm = [0u8; 32];
-    conn.export_keying_material(&mut ekm, EKM_LABEL, EKM_CTX)
-        .map_err(|_| anyhow!("HALO server QUIC export_keying_material failed"))?;
-
-    let _srv_ctrl = open_h3_ctrl_uni(&conn).await;
 
     let conn_cancel = cancel.child_token();
     let conn_auth = Arc::new(HaloQuicConnAuth::new());
     let udp_started = Arc::new(AtomicBool::new(false));
     let unauthed_count = Arc::new(AtomicUsize::new(0));
+
+    if let Some(zr) = zr_opt {
+        let (wc, wcan) = (conn.clone(), conn_cancel.clone());
+        tokio::spawn(async move {
+            let _permit = hs_permit;
+            tokio::select! {
+                biased;
+                _ = wcan.cancelled() => {}
+                res = tokio::time::timeout(HS_TIMEOUT, zr) => {
+                    if res.is_err() {
+                        wc.close(0x100u32.into(), b"");
+                        wcan.cancel();
+                    }
+                }
+            }
+        });
+    } else {
+        drop(hs_permit);
+    }
 
     // Close unauthenticated QUIC connections cleanly after HS_TIMEOUT (H3_NO_ERROR).
     {
@@ -976,6 +992,8 @@ async fn handle_halo_quic_conn(
             }
         });
     }
+
+    let _srv_ctrl = open_h3_ctrl_uni(&conn).await;
 
     loop {
         let bi = tokio::select! {
@@ -1126,14 +1144,19 @@ async fn handle_halo_quic_conn(
                 hdrs.get("authorization").map(String::as_str),
                 hdrs.get("cookie").map(String::as_str),
             );
-            let authed = token
-                .and_then(|t| c_ctx.auth.verify_with_mode(t, &ekm))
-                .filter(|(_, _, mode)| *mode == AUTH_MODE_EKM);
-            let Some((user, profile, _)) = authed else {
+            let host = hdrs.get(":authority").map(String::as_str).unwrap_or("");
+            let mut ekm_buf = [0u8; 32];
+            let ekm_opt = c_conn
+                .export_keying_material(&mut ekm_buf, EKM_LABEL, EKM_CTX)
+                .ok()
+                .map(|()| ekm_buf);
+            let sni_bind = derive_0rtt_bind_key(host);
+            let authed =
+                token.and_then(|t| c_ctx.auth.verify_quic_token(t, ekm_opt.as_ref(), &sni_bind));
+            let Some((user, profile, mode)) = authed else {
                 c_auth.mark_rejected();
                 let method = hdrs.get(":method").map(String::as_str).unwrap_or("GET");
                 let path = hdrs.get(":path").map(String::as_str).unwrap_or("/");
-                let host = hdrs.get(":authority").map(String::as_str).unwrap_or("");
                 let (code, ct, body, is_builtin) =
                     resolve_decoy_response(&c_ctx, &c_tun.dns, method, host, path).await;
                 let (st, cl) = (code.to_string(), body.len().to_string());
@@ -1153,6 +1176,11 @@ async fn handle_halo_quic_conn(
                 note_unauth_reject(&c_auth.authed, &c_unauth, &c_conn, &c_cancel);
                 return;
             };
+            if mode == AUTH_MODE_0RTT {
+                HaloTelemetry::global()
+                    .zero_rtt_accepted
+                    .fetch_add(1, Relaxed);
+            }
 
             c_auth.set_ok((user.clone(), profile.clone()));
             if c_ctx.udp && c_udp.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {

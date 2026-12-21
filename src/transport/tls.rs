@@ -65,12 +65,16 @@ impl ServerCertVerifier for NoVerify {
             .supported_schemes()
     }
 }
-pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
+type ClientCfgCache = DashMap<(bool, Vec<Vec<u8>>), Arc<ClientConfig>>;
+static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+
+fn build_client_config_cached(
+    opts: &TlsOptions,
+    cache_slot: &OnceLock<ClientCfgCache>,
+    enable_early_data: bool,
+) -> Arc<ClientConfig> {
     crate::init_crypto_provider();
-    type ClientCfgCache = DashMap<(bool, Vec<Vec<u8>>), Arc<ClientConfig>>;
-    static CACHE: OnceLock<ClientCfgCache> = OnceLock::new();
-    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
-    let cache = CACHE.get_or_init(DashMap::new);
+    let cache = cache_slot.get_or_init(DashMap::new);
     let alpn: Vec<Vec<u8>> = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     let key = (opts.skip_cert_verify, alpn.clone());
     if let Some(e) = cache.get(&key) {
@@ -92,6 +96,9 @@ pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
             .with_no_client_auth()
     };
     cfg.resumption = Resumption::in_memory_sessions(1024);
+    if enable_early_data {
+        cfg.enable_early_data = true;
+    }
     if !alpn.is_empty() {
         cfg.alpn_protocols = alpn;
     }
@@ -101,6 +108,16 @@ pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
     } else {
         arc
     }
+}
+
+pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
+    static CACHE: OnceLock<ClientCfgCache> = OnceLock::new();
+    build_client_config_cached(opts, &CACHE, false)
+}
+
+pub fn build_quic_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
+    static QUIC_CACHE: OnceLock<ClientCfgCache> = OnceLock::new();
+    build_client_config_cached(opts, &QUIC_CACHE, true)
 }
 pub fn normalize_tls_sni(raw: &str) -> String {
     let s = raw.trim();
@@ -344,7 +361,10 @@ impl ResolvesServerCert for HotReloadCertResolver {
     }
 }
 
-pub fn build_rustls_server_config(opts: &ServerTlsOptions) -> Result<Arc<ServerConfig>> {
+fn build_server_config_inner(
+    opts: &ServerTlsOptions,
+    max_early_data_size: u32,
+) -> Result<Arc<ServerConfig>> {
     crate::init_crypto_provider();
     let resolver = Arc::new(HotReloadCertResolver::from_options(opts)?);
     let mut cfg = ServerConfig::builder()
@@ -352,10 +372,21 @@ pub fn build_rustls_server_config(opts: &ServerTlsOptions) -> Result<Arc<ServerC
         .with_cert_resolver(resolver);
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(2048);
     cfg.send_tls13_tickets = 4;
+    if max_early_data_size > 0 {
+        cfg.max_early_data_size = max_early_data_size;
+    }
     if !opts.alpn.is_empty() {
         cfg.alpn_protocols = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     }
     Ok(Arc::new(cfg))
+}
+
+pub fn build_rustls_server_config(opts: &ServerTlsOptions) -> Result<Arc<ServerConfig>> {
+    build_server_config_inner(opts, 0)
+}
+
+pub fn build_quic_rustls_server_config(opts: &ServerTlsOptions) -> Result<Arc<ServerConfig>> {
+    build_server_config_inner(opts, u32::MAX)
 }
 
 pub async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(

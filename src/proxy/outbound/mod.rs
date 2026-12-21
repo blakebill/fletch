@@ -51,7 +51,7 @@ pub(crate) mod prelude {
         }
     }
 }
-use crate::transport::tls::{build_rustls_client_config, normalize_tls_sni, TlsOptions};
+use crate::transport::tls::{normalize_tls_sni, TlsOptions};
 use crate::transport::{dial_stream_transport, wrap_stream_transport, StreamTransportOptions};
 use crate::{dns::create_std_udp_socket_for_ip, proxy::DelayHistory};
 use prelude::ext::*;
@@ -1019,7 +1019,7 @@ impl AsyncWrite for PriorityQuicBiStream {
     }
 }
 const BBR_BW_ROUNDS: usize = 8;
-const BBR_MAX_BDP_FLOOR: u64 = 16 << 20;
+const BBR_MAX_BDP_FLOOR: u64 = 32 << 20;
 pub(crate) struct QuicBbrFactory(pub(crate) Arc<BbrConfig>);
 #[derive(Clone)]
 struct QuicBbrController {
@@ -1528,9 +1528,11 @@ fn quic_transport(
     tr.initial_rtt(Duration::from_millis(65));
     tr.packet_threshold(8);
     tr.time_threshold(1.25);
+    tr.enable_segmentation_offload(true);
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
     ack_cfg
-        .ack_eliciting_threshold(1u32.into())
+        .ack_eliciting_threshold(7u32.into())
+        .max_ack_delay(Some(Duration::from_millis(8)))
         .reordering_threshold(6u32.into());
     tr.ack_frequency_config(Some(ack_cfg));
     tr.send_fairness(fair);
@@ -1564,25 +1566,25 @@ pub(crate) fn base_quic_transport(max_uni: u32) -> TransportConfig {
 pub(crate) fn halo_quic_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
     quic_transport(
         max_uni,
-        256 * 1024,
+        384 * 1024,
         true,
         4 << 20,
         sal_obfs,
-        8 << 20,
-        32 << 20,
         24 << 20,
+        64 << 20,
+        48 << 20,
     )
 }
 pub(crate) fn halo_quic_server_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
     quic_transport(
         max_uni,
-        256 * 1024,
+        384 * 1024,
         true,
         4 << 20,
         sal_obfs,
-        8 << 20,
-        32 << 20,
-        32 << 20,
+        24 << 20,
+        64 << 20,
+        64 << 20,
     )
 }
 pub(crate) fn apply_quic_congestion(tr: &mut TransportConfig, cc: Option<&str>) {
@@ -1604,7 +1606,7 @@ pub(crate) fn build_quic_client_config(
     skip: bool,
     tr: TransportConfig,
 ) -> Result<quinn::ClientConfig> {
-    let tls = build_rustls_client_config(&TlsOptions {
+    let tls = crate::transport::tls::build_quic_rustls_client_config(&TlsOptions {
         sni: sni.into(),
         alpn: alpn.to_vec(),
         skip_cert_verify: skip,
@@ -1630,14 +1632,14 @@ pub(crate) async fn open_h3_ctrl_uni(conn: &quinn::Connection) -> Option<SendStr
         _ => None,
     }
 }
-pub(crate) async fn dial_quic_connection(
+async fn dial_quic_connecting(
     dns: &DnsResolver,
     core: &OutboundCore,
     sni: &str,
     cfg: quinn::ClientConfig,
     sal_pw: Option<&[u8]>,
     lbl: &str,
-) -> Result<(Endpoint, quinn::Connection)> {
+) -> Result<(Endpoint, quinn::Connecting)> {
     let remote = core.resolve_first(dns, lbl).await?;
     let udp = new_quic_client_udp(remote)?;
     let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
@@ -1650,11 +1652,35 @@ pub(crate) async fn dial_quic_connection(
     } else {
         Endpoint::new(EndpointConfig::default(), None, udp, rt)?
     };
-    let conn = timed(
-        secs(10),
-        ep.connect_with(cfg, remote, &normalize_tls_sni(sni))?,
-        &format!("{lbl} QUIC timeout"),
-    )
-    .await?;
+    let connecting = ep.connect_with(cfg, remote, &normalize_tls_sni(sni))?;
+    Ok((ep, connecting))
+}
+pub(crate) async fn dial_quic_connection(
+    dns: &DnsResolver,
+    core: &OutboundCore,
+    sni: &str,
+    cfg: quinn::ClientConfig,
+    sal_pw: Option<&[u8]>,
+    lbl: &str,
+) -> Result<(Endpoint, quinn::Connection)> {
+    let (ep, connecting) = dial_quic_connecting(dns, core, sni, cfg, sal_pw, lbl).await?;
+    let conn = timed(secs(10), connecting, &format!("{lbl} QUIC timeout")).await?;
     Ok((ep, conn))
+}
+pub(crate) async fn dial_quic_connection_0rtt(
+    dns: &DnsResolver,
+    core: &OutboundCore,
+    sni: &str,
+    cfg: quinn::ClientConfig,
+    sal_pw: Option<&[u8]>,
+    lbl: &str,
+) -> Result<(Endpoint, quinn::Connection, Option<quinn::ZeroRttAccepted>)> {
+    let (ep, connecting) = dial_quic_connecting(dns, core, sni, cfg, sal_pw, lbl).await?;
+    match connecting.into_0rtt() {
+        Ok((conn, accepted)) => Ok((ep, conn, Some(accepted))),
+        Err(connecting) => {
+            let conn = timed(secs(10), connecting, &format!("{lbl} QUIC timeout")).await?;
+            Ok((ep, conn, None))
+        }
+    }
 }

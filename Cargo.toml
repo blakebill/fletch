@@ -1,6 +1,6 @@
 [package]
 name = "fletch"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Fletch: independent, lightweight clean-room Rust proxy kernel with Smart adaptive routing and Windows Wintun TUN"

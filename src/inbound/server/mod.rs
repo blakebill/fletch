@@ -23,7 +23,10 @@ use crate::{
     },
     transport::{
         h2::{accept_h2_connection, accept_http_obfs, accept_http_upgrade},
-        tls::{accept_tls, build_rustls_server_config, ServerTlsOptions},
+        tls::{
+            accept_tls, build_quic_rustls_server_config, build_rustls_server_config,
+            ServerTlsOptions,
+        },
         ws::accept_ws,
     },
     tunnel::Tunnel,
@@ -126,16 +129,16 @@ pub(crate) fn bind_server_udp(addr: SocketAddr, buf_4m: bool) -> Result<std::net
     Ok(sock.into())
 }
 
-pub(crate) fn build_listener_tls(
+fn listener_tls_options(
     cfg: &ListenerConfig,
     workdir: &Path,
     default_alpn: &[&str],
-) -> Result<Arc<rustls::ServerConfig>> {
+) -> ServerTlsOptions {
     let mut alpn = cfg.alpn.clone().unwrap_or_default();
     if alpn.is_empty() {
         alpn = default_alpn.iter().map(|s| (*s).to_string()).collect();
     }
-    build_rustls_server_config(&ServerTlsOptions {
+    ServerTlsOptions {
         cert: cfg.certificate.clone(),
         key: cfg.private_key.clone(),
         self_signed: cfg.self_signed.unwrap_or(false),
@@ -143,7 +146,23 @@ pub(crate) fn build_listener_tls(
         alpn,
         workdir: workdir.to_path_buf(),
         reload_interval_secs: 5,
-    })
+    }
+}
+
+pub(crate) fn build_listener_tls(
+    cfg: &ListenerConfig,
+    workdir: &Path,
+    default_alpn: &[&str],
+) -> Result<Arc<rustls::ServerConfig>> {
+    build_rustls_server_config(&listener_tls_options(cfg, workdir, default_alpn))
+}
+
+pub(crate) fn build_quic_listener_tls(
+    cfg: &ListenerConfig,
+    workdir: &Path,
+    default_alpn: &[&str],
+) -> Result<Arc<rustls::ServerConfig>> {
+    build_quic_rustls_server_config(&listener_tls_options(cfg, workdir, default_alpn))
 }
 
 pub(crate) fn make_server_meta(
@@ -529,7 +548,11 @@ where
     F: Fn(quinn::Incoming) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let tls_cfg = build_listener_tls(cfg, workdir, &["h3"])?;
+    let tls_cfg = if label == "HALO" {
+        build_quic_listener_tls(cfg, workdir, &["h3"])?
+    } else {
+        build_listener_tls(cfg, workdir, &["h3"])?
+    };
     let quic_tls =
         QuicServerConfig::try_from(tls_cfg).map_err(|e| anyhow!("{label} QUIC TLS config: {e}"))?;
     let mut srv_cfg = ServerConfig::with_crypto(Arc::new(quic_tls));
