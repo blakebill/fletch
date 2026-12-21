@@ -18,7 +18,7 @@ use crate::{
     provider::proxy_provider::{parse_proxy_provider_payload, parse_single_share_link},
     proxy::{outbound::build_outbound, OutboundHandler},
     transport::{
-        halo::HaloTelemetry,
+        halo::{HaloTelemetry, HALO_ECHO_TARGET},
         tls::{connect_tls, TlsOptions},
     },
     tunnel::Tunnel,
@@ -822,9 +822,42 @@ async fn http_upload_probe(
     Ok((ul_bytes, elapsed))
 }
 
-fn build_dns_query(tx_id: u16, pad_to: Option<usize>) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(pad_to.unwrap_or(48));
-    let arcount: u8 = if pad_to.is_some() { 1 } else { 0 };
+fn build_dns_query(tx_id: u16, large_probe: Option<usize>) -> Vec<u8> {
+    if large_probe.is_some() {
+        // Standard RFC 6891 EDNS0 (bufsize=1400, DO=1) root DNSKEY query without RFC 7830
+        // option-12 padding (which public resolvers drop on unencrypted UDP/53).
+        return vec![
+            (tx_id >> 8) as u8,
+            tx_id as u8,
+            0x01,
+            0x00, // RD=1
+            0x00,
+            0x01, // QDCOUNT=1
+            0x00,
+            0x00, // ANCOUNT=0
+            0x00,
+            0x00, // NSCOUNT=0
+            0x00,
+            0x01, // ARCOUNT=1 (EDNS0 OPT)
+            0x00, // QNAME = "." (root)
+            0x00,
+            0x30, // QTYPE = DNSKEY (48)
+            0x00,
+            0x01, // QCLASS = IN (1)
+            0x00, // OPT root name
+            0x00,
+            0x29, // TYPE = OPT (41)
+            0x05,
+            0x78, // UDP payload size = 1400
+            0x00, // Extended RCODE
+            0x00, // EDNS version
+            0x80,
+            0x00, // DO=1 (DNSSEC OK)
+            0x00,
+            0x00, // RDLEN = 0
+        ];
+    }
+    let mut pkt = Vec::with_capacity(48);
     pkt.extend_from_slice(&[
         (tx_id >> 8) as u8,
         tx_id as u8,
@@ -837,7 +870,7 @@ fn build_dns_query(tx_id: u16, pad_to: Option<usize>) -> Vec<u8> {
         0x00,
         0x00,
         0x00,
-        arcount,
+        0x00,
     ]);
     // cloudflare.com A IN
     pkt.push(10);
@@ -845,29 +878,6 @@ fn build_dns_query(tx_id: u16, pad_to: Option<usize>) -> Vec<u8> {
     pkt.push(3);
     pkt.extend_from_slice(b"com");
     pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
-    if let Some(target_len) = pad_to {
-        // EDNS0 OPT RR (11B header) + RFC 7830 Padding option (4B header + N zero bytes)
-        let pad_len = target_len.saturating_sub(pkt.len() + 15);
-        let rdlen = (4 + pad_len) as u16;
-        pkt.extend_from_slice(&[
-            0x00,
-            0x00,
-            0x29, // TYPE = OPT
-            0x10,
-            0x00, // UDP payload size = 4096
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            (rdlen >> 8) as u8,
-            rdlen as u8,
-            0x00,
-            0x0C, // Option code 12 = Padding (RFC 7830)
-            (pad_len >> 8) as u8,
-            pad_len as u8,
-        ]);
-        pkt.resize(pkt.len() + pad_len, 0u8);
-    }
     pkt
 }
 
@@ -956,7 +966,7 @@ async fn run_udp_probe(
             }
             let id = u16::from_be_bytes([buf[0], buf[1]]);
             if id == large_id {
-                if is_dns_wire || n == large_size {
+                if (is_dns_wire && n >= 512) || (!is_dns_wire && n == large_size) {
                     rx_large.store(true, Ordering::Relaxed);
                 }
                 continue;
@@ -1525,14 +1535,24 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
             }
             row.ttfb = summarize_latencies(warm_us, warm_rounds);
 
-            // 2. Idle UDP loss / OOO / RTT / 1200B EDNS0 MTU probe
+            // 2. Idle UDP loss / OOO / RTT / 1200B PMTU probe (native aid=0 echo on Halo 0.20+ servers)
+            let use_halo_echo = opts.udp_target.trim() == "1.1.1.1:53"
+                && snapshot_halo_pool(&cfg.name)
+                    .and_then(|p| p.get("peerV20").and_then(|v| v.as_bool()))
+                    == Some(true);
+            let effective_udp_target = if use_halo_echo {
+                TargetAddr::Ip(HALO_ECHO_TARGET)
+            } else {
+                udp_target.clone()
+            };
+            let use_dns_wire = !use_halo_echo;
             match run_udp_probe(
                 &ob,
-                &udp_target,
+                &effective_udp_target,
                 UdpProbeCfg {
                     count: udp_count,
                     pace_ms: 15,
-                    is_dns_wire: true,
+                    is_dns_wire: use_dns_wire,
                     large_size: 1200,
                     micro_burst: false,
                 },
@@ -1611,7 +1631,7 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
                     v
                 });
                 let ob_u = ob.clone();
-                let ut_l = udp_target.clone();
+                let ut_l = effective_udp_target.clone();
                 let udp_load_fut = tokio::spawn(async move {
                     run_udp_probe(
                         &ob_u,
@@ -1619,7 +1639,7 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
                         UdpProbeCfg {
                             count: load_udp_n,
                             pace_ms: 20,
-                            is_dns_wire: true,
+                            is_dns_wire: use_dns_wire,
                             large_size: 0,
                             micro_burst: false,
                         },

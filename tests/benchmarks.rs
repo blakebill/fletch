@@ -3482,8 +3482,8 @@ async fn bench_h4_fast_lane_bulk_recovery_and_shared_h2_validation() {
     use tokio::sync::Mutex;
 
     init_crypto_provider();
-    assert_eq!(H2_CLIENT_MAX_SEND_BUF, 256 * 1024);
-    assert_eq!(H2_SERVER_STREAM_WINDOW, 2 * 1024 * 1024);
+    assert_eq!(H2_CLIENT_MAX_SEND_BUF, 512 * 1024);
+    assert_eq!(H2_SERVER_STREAM_WINDOW, 4 * 1024 * 1024);
 
     fn free_dual_port(used: &mut Vec<u16>) -> u16 {
         for _ in 0..256 {

@@ -763,6 +763,7 @@ pub(crate) struct PriorityQuicBiStream {
     low_lat: bool,
     demoted: bool,
     pinned_bulk: bool,
+    halo_fast_bytes: bool,
     health_sink: Option<Arc<dyn QuicStreamHealthSink>>,
     created_at: Option<Instant>,
     first_io_at: Option<Instant>,
@@ -796,6 +797,7 @@ impl PriorityQuicBiStream {
             low_lat,
             demoted: false,
             pinned_bulk: false,
+            halo_fast_bytes: false,
             health_sink: None,
             created_at: None,
             first_io_at: None,
@@ -826,6 +828,10 @@ impl PriorityQuicBiStream {
     pub(crate) fn with_health_sink(mut self, sink: Arc<dyn QuicStreamHealthSink>) -> Self {
         self.health_sink = Some(sink);
         self.created_at = Some(Instant::now());
+        self
+    }
+    pub(crate) fn with_halo_fast_bytes(mut self) -> Self {
+        self.halo_fast_bytes = true;
         self
     }
     #[inline]
@@ -966,6 +972,11 @@ impl AsyncRead for PriorityQuicBiStream {
         if matches!(res, Ready(Ok(()))) {
             let n = b.filled().len().saturating_sub(before);
             if n > 0 {
+                if self.halo_fast_bytes {
+                    crate::transport::halo::HaloTelemetry::global()
+                        .bytes_fast_stream
+                        .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.account_bytes(n);
                 self.record_rx_health(n);
             } else if had_cap {
@@ -982,6 +993,11 @@ impl AsyncWrite for PriorityQuicBiStream {
         }
         let res = Pin::new(&mut self.inner).poll_write(cx, b);
         if let Ready(Ok(n)) = res {
+            if n > 0 && self.halo_fast_bytes {
+                crate::transport::halo::HaloTelemetry::global()
+                    .bytes_fast_stream
+                    .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             self.account_bytes(n);
             if n > 0
                 && self.health_sink.is_some()
@@ -1525,7 +1541,7 @@ pub(crate) fn halo_quic_transport(max_uni: u32, sal_obfs: bool) -> TransportConf
         sal_obfs,
         8 << 20,
         32 << 20,
-        8 << 20,
+        24 << 20,
     )
 }
 pub(crate) fn halo_quic_server_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
@@ -1535,8 +1551,8 @@ pub(crate) fn halo_quic_server_transport(max_uni: u32, sal_obfs: bool) -> Transp
         true,
         4 << 20,
         sal_obfs,
-        2 << 20,
-        16 << 20,
+        8 << 20,
+        32 << 20,
         32 << 20,
     )
 }

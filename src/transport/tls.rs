@@ -91,7 +91,7 @@ pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
             .with_root_certificates(r.clone())
             .with_no_client_auth()
     };
-    cfg.resumption = Resumption::in_memory_sessions(512);
+    cfg.resumption = Resumption::in_memory_sessions(1024);
     if !alpn.is_empty() {
         cfg.alpn_protocols = alpn;
     }
@@ -350,6 +350,8 @@ pub fn build_rustls_server_config(opts: &ServerTlsOptions) -> Result<Arc<ServerC
     let mut cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
+    cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(2048);
+    cfg.send_tls13_tickets = 4;
     if !opts.alpn.is_empty() {
         cfg.alpn_protocols = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     }

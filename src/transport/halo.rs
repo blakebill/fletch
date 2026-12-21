@@ -1,6 +1,6 @@
 use super::{
     arr, be16, clean_path, copy_buf, eof_err, format_uri_host,
-    h2::encode_h3_headers_frame,
+    h2::{decode_h3_headers, encode_h3_headers_frame, read_quic_varint_slice},
     http_status, inv_err, io_err, poll_drain_tx, put_or_spill, rand_bytes, unix_secs,
     vision::{detect_tls13_server_hello, is_tls_client_hello, xorshift64, RustlsRecordStream},
     ReadFlushTimer,
@@ -17,9 +17,10 @@ use serde_json::{json, Value as JsonValue};
 use std::{
     collections::HashSet,
     io::{ErrorKind as K, Result as IoRes},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin as Pn,
     sync::{
-        atomic::{AtomicU64, Ordering::*},
+        atomic::{AtomicU64, AtomicU8, Ordering::*},
         Arc, OnceLock, Weak,
     },
     task::{
@@ -57,6 +58,16 @@ pub const FRAME_UDP_DGRAM: u8 = 0x07;
 pub const FRAME_SWITCH_PASSTHROUGH: u8 = 0x08;
 
 pub const FAST_STREAM_MAGIC: u8 = 0xfe;
+
+pub const HALO_ECHO_TARGET: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)), 0);
+
+pub(crate) fn has_accept_ranges_hdr(raw: &[u8]) -> bool {
+    raw.split(|&b| b == b'\n').any(|line| {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case(b"accept-ranges:")
+    })
+}
 
 pub const CARRIER_QUIC: usize = 0;
 pub const CARRIER_H2: usize = 1;
@@ -1310,10 +1321,51 @@ impl AsyncWrite for HaloOuter {
     }
 }
 
+pub(crate) struct FastStreamAccount<S>(pub(crate) S);
+
+impl<S: AsyncRead + Unpin> AsyncRead for FastStreamAccount<S> {
+    fn poll_read(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &mut ReadBuf<'_>) -> P<()> {
+        let before = buf.filled().len();
+        let res = Pn::new(&mut self.get_mut().0).poll_read(cx, buf);
+        if matches!(res, Ready(Ok(()))) {
+            let n = buf.filled().len() - before;
+            if n > 0 {
+                HaloTelemetry::global()
+                    .bytes_fast_stream
+                    .fetch_add(n as u64, Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FastStreamAccount<S> {
+    fn poll_write(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
+        let res = Pn::new(&mut self.get_mut().0).poll_write(cx, buf);
+        if let Ready(Ok(n)) = res {
+            if n > 0 {
+                HaloTelemetry::global()
+                    .bytes_fast_stream
+                    .fetch_add(n as u64, Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        Pn::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        Pn::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RespStripMode {
     None,
     Http1Upgrade,
+    H3Headers(u8),
 }
 
 const HRR_RANDOM: [u8; 32] = [
@@ -1555,6 +1607,8 @@ pub struct HaloStream {
     read_timer: ReadFlushTimer,
     need_flush: bool,
     resp_strip: RespStripMode,
+    peer_cap: Option<Arc<AtomicU8>>,
+    auth_reject_on_h3: Option<(Arc<AtomicU64>, u64)>,
     tx_buf: BytesMut,
     rx_buf: BytesMut,
     plain_out: BytesMut,
@@ -1605,6 +1659,8 @@ impl HaloStream {
             read_timer: ReadFlushTimer::new(),
             need_flush: false,
             resp_strip,
+            peer_cap: None,
+            auth_reject_on_h3: None,
             tx_buf: BytesMut::with_capacity(4096),
             rx_buf,
             plain_out,
@@ -1650,6 +1706,20 @@ impl HaloStream {
             BytesMut::new(),
             splice_capable,
         )
+    }
+
+    pub fn with_peer_cap_probe(mut self, slot: Arc<AtomicU8>) -> Self {
+        self.peer_cap = Some(slot);
+        self
+    }
+
+    pub(crate) fn with_h3_auth_reject(
+        mut self,
+        rejected_gen: Arc<AtomicU64>,
+        egress_gen: u64,
+    ) -> Self {
+        self.auth_reject_on_h3 = Some((rejected_gen, egress_gen));
+        self
     }
 
     pub(crate) fn new_server_buf(
@@ -1912,6 +1982,10 @@ impl HaloStream {
                             format!("HALO upgrade rejected: {status_line}"),
                         ));
                     }
+                    if let Some(slot) = self.peer_cap.take() {
+                        let v = if has_accept_ranges_hdr(&hdr) { 2 } else { 1 };
+                        slot.store(v, Release);
+                    }
                     self.resp_strip = RespStripMode::None;
                     Ok(true)
                 } else if self.rx_buf.len() >= 8192 {
@@ -1920,6 +1994,63 @@ impl HaloStream {
                     Ok(false)
                 }
             }
+            RespStripMode::H3Headers(mut skipped) => loop {
+                let Some((ft, tl)) = read_quic_varint_slice(&self.rx_buf) else {
+                    if self.rx_buf.len() >= 16 {
+                        return Err(inv_err("HALO H3 malformed frame type varint"));
+                    }
+                    self.resp_strip = RespStripMode::H3Headers(skipped);
+                    return Ok(false);
+                };
+                let Some((fl, ll)) = read_quic_varint_slice(&self.rx_buf[tl..]) else {
+                    if self.rx_buf.len() >= tl + 16 {
+                        return Err(inv_err("HALO H3 malformed frame len varint"));
+                    }
+                    self.resp_strip = RespStripMode::H3Headers(skipped);
+                    return Ok(false);
+                };
+                if fl > 16_384 {
+                    return Err(inv_err("HALO H3 response frame > 16KiB"));
+                }
+                let hdr_off = tl + ll;
+                let total = hdr_off + fl as usize;
+                if self.rx_buf.len() < total {
+                    self.resp_strip = RespStripMode::H3Headers(skipped);
+                    return Ok(false);
+                }
+                let frame = self.rx_buf.split_to(total);
+                if ft != 1 {
+                    skipped = skipped.saturating_add(1);
+                    if skipped >= 8 {
+                        return Err(inv_err("HALO H3 missing HEADERS"));
+                    }
+                    continue;
+                }
+                let hdrs = decode_h3_headers(&frame[hdr_off..]);
+                let st = hdrs.get(":status").map(String::as_str).unwrap_or("");
+                if st != "200" {
+                    if let Some((rej_gen, eg)) = self.auth_reject_on_h3.take() {
+                        if rej_gen.swap(eg, AcqRel) != eg {
+                            HaloTelemetry::global().carriers[CARRIER_QUIC]
+                                .record_fail(HaloFailKind::Auth);
+                        }
+                    }
+                    return Err(io_err(
+                        K::PermissionDenied,
+                        format!("HALO QUIC auth rejected (status '{st}')"),
+                    ));
+                }
+                if let Some(slot) = self.peer_cap.take() {
+                    let v = if hdrs.contains_key("accept-ranges") {
+                        2
+                    } else {
+                        1
+                    };
+                    slot.store(v, Release);
+                }
+                self.resp_strip = RespStripMode::None;
+                return Ok(true);
+            },
         }
     }
 

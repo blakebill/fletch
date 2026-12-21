@@ -25,10 +25,10 @@ use crate::{
             build_http1_decoy_response, decode_halo_quic_dgram, decoy_status_and_body,
             encode_halo_stream_udp, extract_bearer_or_cookie_token, extract_h2_token,
             for_each_halo_quic_dgram, parse_halo_stream_udp_frame, parse_http1_request_meta,
-            read_initial_frame_buf, sanitize_hdr_val, HaloOuter, HaloProfile, HaloServerAuth,
-            HaloStream, HaloTelemetry, StreamUdpFrame, AUTH_MODE_EKM, EKM_CTX, EKM_LABEL,
-            FAST_STREAM_MAGIC, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP,
-            HINT_LOW_LATENCY,
+            read_initial_frame_buf, sanitize_hdr_val, FastStreamAccount, HaloOuter, HaloProfile,
+            HaloServerAuth, HaloStream, HaloTelemetry, StreamUdpFrame, AUTH_MODE_EKM, EKM_CTX,
+            EKM_LABEL, FAST_STREAM_MAGIC, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP,
+            FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_LOW_LATENCY,
         },
         http_status, read_http_raw, relay_tcp_fallback, timed,
         vision::RustlsRecordStream,
@@ -50,7 +50,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -209,6 +209,7 @@ const HALO_STREAM_FALLBACK_AID: u16 = 1;
 
 struct HaloUdpSessions {
     sessions: FastMap<u16, (ServerUdpDispatcher<u16>, FragAssembler, Option<TargetAddr>)>,
+    echo_reasm: FragAssembler,
     assoc_targets: Arc<DashMap<u16, Option<TargetAddr>>>,
     never_compact_aid: Option<u16>,
     resp_tx: mpsc::Sender<(u16, Vec<u8>, TargetAddr)>,
@@ -239,6 +240,7 @@ impl HaloUdpSessions {
         let assoc_targets = Arc::new(DashMap::new());
         let me = Self {
             sessions: FastMap::default(),
+            echo_reasm: FragAssembler::default(),
             assoc_targets: assoc_targets.clone(),
             never_compact_aid,
             resp_tx,
@@ -262,6 +264,26 @@ impl HaloUdpSessions {
     ) {
         let tel = HaloTelemetry::global();
         tel.udp_dgrams_rx.fetch_add(1, Relaxed);
+        if aid == 0 {
+            if fc <= 1 {
+                let _ =
+                    self.resp_tx
+                        .try_send((0, payload.to_vec(), TargetAddr::Ip(HALO_ECHO_TARGET)));
+            } else {
+                let assembled = self.echo_reasm.insert(pid, fid, fc, None, payload);
+                let exp = self.echo_reasm.drain_expired();
+                if exp > 0 {
+                    tel.udp_frag_timeouts.fetch_add(exp, Relaxed);
+                }
+                if let Some((full, _)) = assembled {
+                    tel.udp_frags_reassembled.fetch_add(1, Relaxed);
+                    let _ = self
+                        .resp_tx
+                        .try_send((0, full, TargetAddr::Ip(HALO_ECHO_TARGET)));
+                }
+            }
+            return;
+        }
         let (disp, reasm, addr) = if let Some((disp, reasm, cached)) = self.sessions.get_mut(&aid) {
             let addr = match opt_addr {
                 Some(a) => {
@@ -332,7 +354,7 @@ impl HaloUdpSessions {
     }
 
     fn sweep_idle(&mut self) {
-        let mut frag_exp = 0u64;
+        let mut frag_exp = self.echo_reasm.drain_expired();
         let expired: Vec<u16> = self
             .sessions
             .iter_mut()
@@ -357,9 +379,9 @@ impl HaloUdpSessions {
         }
     }
 
-    fn teardown_all(self) {
+    fn teardown_all(mut self) {
         let n = self.sessions.len() as u64;
-        let mut frag_exp = 0u64;
+        let mut frag_exp = self.echo_reasm.drain_expired();
         for (_, (d, mut reasm, _)) in self.sessions {
             frag_exp += reasm.drain_expired();
             d.teardown();
@@ -441,7 +463,7 @@ async fn run_halo_udp_stream(
             let mut batch_cnt = 0u64;
             let mut cur = Some(first);
             while let Some((aid, data, src)) = cur.take() {
-                let omit_addr = same_assoc_target(&assoc_w, aid, &src);
+                let omit_addr = aid == 0 || same_assoc_target(&assoc_w, aid, &src);
                 if encode_halo_stream_udp(&mut pkt, aid, (!omit_addr).then_some(&src), &data)
                     .is_err()
                 {
@@ -491,6 +513,77 @@ async fn dispatch_halo_stream(
     tun: Arc<Tunnel>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    if !allow_splice {
+        if rx_buf.is_empty() {
+            let n = timed(
+                HS_TIMEOUT,
+                outer.read_buf(&mut rx_buf),
+                "HALO initial frame timeout",
+            )
+            .await?;
+            if n == 0 {
+                return Ok(());
+            }
+        }
+        if rx_buf[0] == FAST_STREAM_MAGIC {
+            let sync_parsed = (rx_buf.len() >= 2).then(|| match rx_buf[1] {
+                FRAME_OPEN_TCP if rx_buf.len() >= 4 => TargetAddr::parse_socks5_slice(&rx_buf[3..])
+                    .ok()
+                    .map(|(target, alen)| (FRAME_OPEN_TCP, Some((rx_buf[2], target)), 3 + alen)),
+                FRAME_OPEN_TCP => None,
+                ft => Some((ft, None, 2)),
+            });
+            let (ftype, tcp_info, rx_buf, outer) = if let Some(Some((ft, info, off))) = sync_parsed
+            {
+                rx_buf.advance(off);
+                (ft, info, rx_buf, outer)
+            } else {
+                let mut pr = PrefixedStream::new(rx_buf[1..].to_vec(), outer);
+                let (ft, info) = timed(
+                    HS_TIMEOUT,
+                    async {
+                        let ftype = pr.read_u8().await?;
+                        let tcp_info = if ftype == FRAME_OPEN_TCP {
+                            let hints = pr.read_u8().await?;
+                            let target = TargetAddr::read_socks5(&mut pr).await?;
+                            Some((hints, target))
+                        } else {
+                            None
+                        };
+                        Ok::<_, anyhow::Error>((ftype, tcp_info))
+                    },
+                    "HALO fast header timeout",
+                )
+                .await?;
+                let (rem, outer) = pr.into_parts();
+                (ft, info, BytesMut::from(&rem[..]), outer)
+            };
+            return match (ftype, tcp_info) {
+                (FRAME_OPEN_TCP, Some((_hints, target))) => {
+                    if target.port() == 0 {
+                        bail!("HALO target port 0");
+                    }
+                    HaloTelemetry::global().fast_streams.fetch_add(1, Relaxed);
+                    let accounted = FastStreamAccount(outer);
+                    let fast_stream: BoxedStream = if rx_buf.is_empty() {
+                        Box::new(accounted)
+                    } else {
+                        Box::new(PrefixedStream::new(rx_buf.to_vec(), accounted))
+                    };
+                    let meta =
+                        make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
+                    tun.handle_tcp_stream(fast_stream, meta).await
+                }
+                (FRAME_OPEN_UDP, _) => {
+                    if !udp_allowed {
+                        bail!("HALO UDP disabled on '{}'", cfg.name);
+                    }
+                    run_halo_udp_stream(outer, rx_buf, peer, user, cfg, tun, cancel).await
+                }
+                (other, _) => bail!("HALO unexpected fast frame 0x{other:02x}"),
+            };
+        }
+    }
     let (flags, ftype, sid, mut payload) = timed(
         HS_TIMEOUT,
         read_initial_frame_buf(&mut outer, &mut rx_buf),
@@ -554,7 +647,7 @@ fn spawn_halo_quic_udp(
                         None => break,
                     }
                 };
-                let omit_addr = same_assoc_target(&tx_assocs, aid, &src);
+                let omit_addr = aid == 0 || same_assoc_target(&tx_assocs, aid, &src);
                 let pid = next_pid;
                 next_pid = next_pid.wrapping_add(1);
                 let max_d = dc.max_datagram_size().unwrap_or(1200);
@@ -609,6 +702,60 @@ fn spawn_halo_quic_udp(
     });
 }
 
+struct HaloQuicConnAuth {
+    authed: OnceLock<(String, HaloProfile)>,
+    rejected: AtomicBool,
+    notify: Notify,
+}
+
+impl HaloQuicConnAuth {
+    fn new() -> Self {
+        Self {
+            authed: OnceLock::new(),
+            rejected: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&(String, HaloProfile)> {
+        self.authed.get()
+    }
+
+    fn set_ok(&self, val: (String, HaloProfile)) {
+        let _ = self.authed.set(val);
+        self.notify.notify_waiters();
+    }
+
+    fn mark_rejected(&self) {
+        self.rejected.store(true, Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_authed(
+        &self,
+        unauth_cnt: &AtomicUsize,
+        to: Duration,
+    ) -> Option<(String, HaloProfile)> {
+        if let Some(v) = self.authed.get() {
+            return Some(v.clone());
+        }
+        if self.rejected.load(Acquire) || unauth_cnt.load(Acquire) > 0 {
+            return None;
+        }
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if let Some(v) = self.authed.get() {
+            return Some(v.clone());
+        }
+        if self.rejected.load(Acquire) || unauth_cnt.load(Acquire) > 0 {
+            return None;
+        }
+        let _ = tokio::time::timeout(to, fut).await;
+        self.authed.get().cloned()
+    }
+}
+
 fn note_unauth_reject(
     authed: &OnceLock<(String, HaloProfile)>,
     count: &AtomicUsize,
@@ -646,13 +793,13 @@ async fn handle_halo_quic_conn(
     let _srv_ctrl = open_h3_ctrl_uni(&conn).await;
 
     let conn_cancel = cancel.child_token();
-    let conn_authed: Arc<OnceLock<(String, HaloProfile)>> = Arc::new(OnceLock::new());
+    let conn_auth = Arc::new(HaloQuicConnAuth::new());
     let udp_started = Arc::new(AtomicBool::new(false));
     let unauthed_count = Arc::new(AtomicUsize::new(0));
 
     // Close unauthenticated QUIC connections cleanly after HS_TIMEOUT (H3_NO_ERROR).
     {
-        let (wc, wa, wcan) = (conn.clone(), conn_authed.clone(), conn_cancel.clone());
+        let (wc, wa, wcan) = (conn.clone(), conn_auth.clone(), conn_cancel.clone());
         tokio::spawn(async move {
             tokio::select! {
                 biased;
@@ -676,13 +823,13 @@ async fn handle_halo_quic_conn(
                 Err(_) => break,
             }
         };
-        let (c_conn, c_ctx, c_cfg, c_tun, c_cancel, c_authed, c_udp, c_unauth) = (
+        let (c_conn, c_ctx, c_cfg, c_tun, c_cancel, c_auth, c_udp, c_unauth) = (
             conn.clone(),
             ctx.clone(),
             cfg.clone(),
             tun.clone(),
             conn_cancel.clone(),
-            conn_authed.clone(),
+            conn_auth.clone(),
             udp_started.clone(),
             unauthed_count.clone(),
         );
@@ -703,8 +850,11 @@ async fn handle_halo_quic_conn(
             }
 
             if pre[0] == FAST_STREAM_MAGIC {
-                let Some((user, _)) = c_authed.get().cloned() else {
-                    note_unauth_reject(&c_authed, &c_unauth, &c_conn, &c_cancel);
+                let Some((user, _)) = c_auth
+                    .wait_authed(&c_unauth, HS_TIMEOUT.min(Duration::from_secs(2)))
+                    .await
+                else {
+                    note_unauth_reject(&c_auth.authed, &c_unauth, &c_conn, &c_cancel);
                     return;
                 };
                 let sync_parsed = (pre.len() >= 2).then(|| match pre[1] {
@@ -755,7 +905,8 @@ async fn handle_halo_quic_conn(
                     (FRAME_OPEN_TCP, Some((hints, target))) if target.port() != 0 => {
                         HaloTelemetry::global().fast_streams.fetch_add(1, Relaxed);
                         let low_lat = (hints & HINT_LOW_LATENCY) != 0;
-                        let prio = PriorityQuicBiStream::new(send, recv, low_lat, None);
+                        let prio = PriorityQuicBiStream::new(send, recv, low_lat, None)
+                            .with_halo_fast_bytes();
                         let fast_stream: BoxedStream = if rem.is_empty() {
                             Box::new(prio)
                         } else {
@@ -810,6 +961,7 @@ async fn handle_halo_quic_conn(
                 .and_then(|t| c_ctx.auth.verify_with_mode(t, &ekm))
                 .filter(|(_, _, mode)| *mode == AUTH_MODE_EKM);
             let Some((user, profile, _)) = authed else {
+                c_auth.mark_rejected();
                 let method = hdrs.get(":method").map(String::as_str).unwrap_or("GET");
                 let path = hdrs.get(":path").map(String::as_str).unwrap_or("/");
                 let host = hdrs.get(":authority").map(String::as_str).unwrap_or("");
@@ -829,11 +981,11 @@ async fn handle_halo_quic_conn(
                 }
                 let _ = send.write_all(&decoy_bytes).await;
                 let _ = send.finish();
-                note_unauth_reject(&c_authed, &c_unauth, &c_conn, &c_cancel);
+                note_unauth_reject(&c_auth.authed, &c_unauth, &c_conn, &c_cancel);
                 return;
             };
 
-            let _ = c_authed.set((user.clone(), profile.clone()));
+            c_auth.set_ok((user.clone(), profile.clone()));
             if c_ctx.udp && c_udp.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
                 spawn_halo_quic_udp(
                     c_conn.clone(),
@@ -850,6 +1002,7 @@ async fn handle_halo_quic_conn(
                 &[
                     ("content-type", "application/octet-stream"),
                     ("cache-control", "no-store"),
+                    ("accept-ranges", "bytes"),
                 ],
             );
             if send.write_all(&resp).await.is_err() {
@@ -987,6 +1140,7 @@ async fn handle_halo_tcp_conn(
                 .status(200)
                 .header("content-type", "application/octet-stream")
                 .header("cache-control", "no-store")
+                .header("accept-ranges", "bytes")
                 .body(())
             else {
                 continue;
@@ -1045,7 +1199,7 @@ async fn handle_halo_tcp_conn(
     };
 
     tls.write_all(
-        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAccept-Ranges: bytes\r\n\r\n",
     )
     .await?;
     tls.flush().await?;

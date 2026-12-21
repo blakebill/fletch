@@ -6,7 +6,7 @@ use std::{
     io::{ErrorKind as K, Result as IoRes},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -28,12 +28,12 @@ use {
     tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
 };
 type P<T> = Poll<IoRes<T>>;
-pub const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
-pub const H2_SERVER_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-pub const H2_CONN_WINDOW: u32 = 32 * 1024 * 1024;
+pub const H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+pub const H2_SERVER_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+pub const H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 pub const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 pub const H2_MAX_SEND_BUF: usize = 1024 * 1024;
-pub const H2_CLIENT_MAX_SEND_BUF: usize = 256 * 1024;
+pub const H2_CLIENT_MAX_SEND_BUF: usize = 512 * 1024;
 const H2_BULK_WINDOW: Duration = Duration::from_millis(500);
 const H2_BULK_IDLE_DEMOTE: Duration = Duration::from_millis(1000);
 const H2_BULK_PROMOTE_BYTES: u64 = 128 * 1024;
@@ -99,17 +99,25 @@ pub struct H2Stream {
     srv_grpc: bool,
     acct: Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
     bulk: Option<H2BulkState>,
+    peer_cap: Option<Arc<AtomicU8>>,
+    fast_bytes: bool,
 }
 #[inline]
 fn note_io_bytes(
     acct: &Option<(Arc<AtomicU64>, Arc<AtomicUsize>)>,
     bulk: &mut Option<H2BulkState>,
+    fast_bytes: bool,
     n: usize,
 ) {
     if n == 0 {
         return;
     }
     let n = n as u64;
+    if fast_bytes {
+        crate::transport::halo::HaloTelemetry::global()
+            .bytes_fast_stream
+            .fetch_add(n, Ordering::Relaxed);
+    }
     if let Some((b, _)) = acct {
         b.fetch_add(n, Ordering::Relaxed);
     }
@@ -165,7 +173,17 @@ impl H2Stream {
             srv_grpc: false,
             acct: Some((bytes, active)),
             bulk: None,
+            peer_cap: None,
+            fast_bytes: false,
         }
+    }
+    pub fn with_peer_cap_probe(mut self, slot: Arc<AtomicU8>) -> Self {
+        self.peer_cap = Some(slot);
+        self
+    }
+    pub fn with_fast_stream_bytes(mut self) -> Self {
+        self.fast_bytes = true;
+        self
     }
     pub fn with_bulk_counter(mut self, ctr: Arc<AtomicUsize>, immediate: bool) -> Self {
         if let Some(prev) = self.bulk.take() {
@@ -201,6 +219,8 @@ impl H2Stream {
             srv_grpc: grpc,
             acct: None,
             bulk: None,
+            peer_cap: None,
+            fast_bytes: false,
         }
     }
     async fn connect(s: BoxS, uri: String, grpc: bool, to: Duration) -> Result<Self> {
@@ -231,11 +251,18 @@ impl H2Stream {
             srv_grpc: false,
             acct: None,
             bulk: None,
+            peer_cap: None,
+            fast_bytes: false,
         })
     }
     fn poll_cap(&mut self, cx: &mut Ctx<'_>, want: usize) -> P<usize> {
-        if self.send.capacity() < want {
-            self.send.reserve_capacity(want);
+        let target_cap = if want >= 16 * 1024 {
+            (want * 2).min(128 * 1024)
+        } else {
+            want
+        };
+        if self.send.capacity() < target_cap {
+            self.send.reserve_capacity(target_cap);
         }
         loop {
             if self.send.capacity() > 0 {
@@ -255,7 +282,7 @@ impl H2Stream {
             self.send
                 .send_data(self.tx.split_to(n).freeze(), false)
                 .map_err(oth_err)?;
-            note_io_bytes(&self.acct, &mut self.bulk, n);
+            note_io_bytes(&self.acct, &mut self.bulk, self.fast_bytes, n);
         }
         Ready(Ok(()))
     }
@@ -332,6 +359,14 @@ impl AsyncRead for H2Stream {
             match &mut t.rx {
                 Rx::Resp(f) => match ready!(Pin::new(f.get_mut()).poll(cx)) {
                     Ok(r) if r.status().is_success() => {
+                        if let Some(slot) = t.peer_cap.take() {
+                            let v = if r.headers().contains_key("accept-ranges") {
+                                2
+                            } else {
+                                1
+                            };
+                            slot.store(v, Ordering::Release);
+                        }
                         t.rx = Rx::Data(r.into_body());
                     }
                     Ok(r) => {
@@ -364,7 +399,7 @@ impl AsyncRead for H2Stream {
                     Some(Err(e)) => return Ready(Err(oth_err(e))),
                     Some(Ok(c)) => {
                         let _ = recv.flow_control().release_capacity(c.len());
-                        note_io_bytes(&t.acct, &mut t.bulk, c.len());
+                        note_io_bytes(&t.acct, &mut t.bulk, t.fast_bytes, c.len());
                         if !t.grpc {
                             if !c.is_empty() {
                                 put_or_spill(&c, &mut t.out, buf);
@@ -418,7 +453,7 @@ impl AsyncWrite for H2Stream {
             t.tx.put_slice(&buf[..n]);
             let chunk = t.tx.split_to(n).freeze();
             t.send.send_data(chunk, false).map_err(oth_err)?;
-            note_io_bytes(&t.acct, &mut t.bulk, n);
+            note_io_bytes(&t.acct, &mut t.bulk, t.fast_bytes, n);
             return Ready(Ok(n));
         }
         let n = want;
