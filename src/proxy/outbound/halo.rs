@@ -10,8 +10,8 @@ use crate::transport::{
     halo::{
         build_http1_upgrade_request, decode_halo_quic_dgram, derive_master_key, encode_auth_token,
         encode_bearer_token_stack, encode_h3_halo_headers, encode_halo_stream_udp,
-        encode_plain_frame, for_each_halo_quic_dgram, has_accept_ranges_hdr,
-        parse_halo_stream_udp_frame, CarrierMetrics, HaloFailKind, HaloOuter, HaloPoolInspect,
+        encode_plain_frame, for_each_halo_quic_dgram, parse_halo_stream_udp_frame,
+        peer_cap_from_http1_hdrs, CarrierMetrics, HaloFailKind, HaloOuter, HaloPoolInspect,
         HaloProfile, HaloStream, HaloTelemetry, RespStripMode, StreamUdpFrame, CARRIER_H2,
         CARRIER_QUIC, CARRIER_TCP, EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_FIN, FRAME_FIN,
         FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_ENCRYPTED, HINT_LOW_LATENCY,
@@ -58,7 +58,8 @@ const UDP_TARGET_ADDR_REFRESH_MS: u64 = 15_000;
 const UDP_TRANSITION_LOG_CAP: usize = 32;
 const QUIC_STATS_SAMPLE_MS: u64 = 250;
 const QUIC_STRIKE_DECAY_MS: u64 = 10_000;
-const TCP_STANDBY_MAX: usize = 3;
+const TCP_STANDBY_MAX: usize = 6;
+const TCP_STANDBY_LOW_WATERMARK: usize = 4;
 const TCP_STANDBY_TTL_MS: u64 = 8_000;
 
 static NEXT_HALO_QUIC_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -530,6 +531,9 @@ struct QuicStatsCursor {
     rx_base_ms: u64,
     rx_base_dgrams: u64,
     rx_base_acks: u64,
+    tx_base_ms: u64,
+    tx_base_bytes: u64,
+    loss_base_rx_dgrams: u64,
 }
 
 impl QuicStatsCursor {
@@ -542,6 +546,9 @@ impl QuicStatsCursor {
             rx_base_ms: now_ms,
             rx_base_dgrams: 0,
             rx_base_acks: 0,
+            tx_base_ms: now_ms,
+            tx_base_bytes: 0,
+            loss_base_rx_dgrams: 0,
         }
     }
 }
@@ -647,7 +654,7 @@ impl UdpPidLossTracker {
             let seen = ((self.bitmap >> UDP_PID_REORDER_MARGIN) & mask).count_ones();
             let lost = matured_span.saturating_sub(seen);
             let loss_bps = (lost.saturating_mul(10_000)) / matured_span;
-            if loss_bps >= 800 {
+            if loss_bps >= 500 {
                 self.bad_windows = self.bad_windows.saturating_add(1);
             } else if loss_bps < 300 {
                 self.bad_windows = 0;
@@ -765,6 +772,7 @@ struct HaloQuicPool {
     fast_lane: SyncMutex<Option<(Arc<QuicConn<HaloQuicExtra>>, u64)>>,
     dialing: AtomicUsize,
     fast_prewarming: Arc<AtomicBool>,
+    bg_harvesting: Arc<AtomicBool>,
     init_lock: Mutex<()>,
     fast_lock: Mutex<()>,
 }
@@ -776,6 +784,7 @@ impl HaloQuicPool {
             fast_lane: SyncMutex::new(None),
             dialing: AtomicUsize::new(0),
             fast_prewarming: Arc::new(AtomicBool::new(false)),
+            bg_harvesting: Arc::new(AtomicBool::new(false)),
             init_lock: Mutex::new(()),
             fast_lock: Mutex::new(()),
         }
@@ -1260,9 +1269,17 @@ impl QuicHealthMonitor {
             let d_sent = s.path.sent_packets.saturating_sub(cur.loss_base_sent);
             let tx_loss_opt = if d_sent >= 20 {
                 let d_lost = s.path.lost_packets.saturating_sub(cur.loss_base_lost);
+                let tx_dt_ms = now_ms.saturating_sub(cur.tx_base_ms).max(1);
+                let d_tx_bytes = s.udp_tx.bytes.saturating_sub(cur.tx_base_bytes);
+                let d_rx_since_loss = s.udp_rx.datagrams.saturating_sub(cur.loss_base_rx_dgrams);
                 cur.loss_base_sent = s.path.sent_packets;
                 cur.loss_base_lost = s.path.lost_packets;
-                Some(((d_lost.saturating_mul(10_000)) / d_sent).min(10_000) as u32)
+                cur.tx_base_ms = now_ms;
+                cur.tx_base_bytes = s.udp_tx.bytes;
+                cur.loss_base_rx_dgrams = s.udp_rx.datagrams;
+                let loss_bps = ((d_lost.saturating_mul(10_000)) / d_sent).min(10_000) as u32;
+                let tx_kbps = d_tx_bytes.saturating_mul(8) / tx_dt_ms;
+                Some((loss_bps, tx_kbps, d_rx_since_loss))
             } else {
                 None
             };
@@ -1305,22 +1322,28 @@ impl QuicHealthMonitor {
             self.demote("quic-blackhole");
             return;
         }
-        if let Some(loss_bps) = tx_loss_opt {
+        if let Some((loss_bps, tx_kbps, d_rx_since_loss)) = tx_loss_opt {
             self.last_tx_loss_bps.store(loss_bps, Relaxed);
-            if loss_bps >= 1_000 {
-                self.demote("quic-tx-loss-severe");
-                return;
-            } else if loss_bps >= 400 {
-                self.decay_stale_strikes(now_ms);
-                self.last_strike_ms.store(now_ms, Relaxed);
-                let w = self.tx_loss_windows.fetch_add(1, AcqRel) + 1;
-                if w >= 2 {
-                    self.demote("quic-tx-loss-sustained");
-                    return;
-                }
-                self.mark_suspect(now_ms, "quic-tx-loss-suspect");
-            } else if loss_bps < 200 {
+            let uplink_policer_saturated = tx_kbps >= 3_000
+                && d_rx_since_loss > 0
+                && d_bh == 0
+                && self.last_udp_loss_bps.load(Relaxed) < 1_000;
+            if loss_bps < 200 {
                 self.tx_loss_windows.store(0, Relaxed);
+            } else if !uplink_policer_saturated {
+                if loss_bps >= 1_000 {
+                    self.demote("quic-tx-loss-severe");
+                    return;
+                } else if loss_bps >= 400 {
+                    self.decay_stale_strikes(now_ms);
+                    self.last_strike_ms.store(now_ms, Relaxed);
+                    let w = self.tx_loss_windows.fetch_add(1, AcqRel) + 1;
+                    if w >= 2 {
+                        self.demote("quic-tx-loss-sustained");
+                        return;
+                    }
+                    self.mark_suspect(now_ms, "quic-tx-loss-suspect");
+                }
             }
         }
         let rtt_ms = s.path.rtt.as_millis() as u64;
@@ -1347,13 +1370,18 @@ impl QuicHealthMonitor {
         if min_rtt == 0 {
             return;
         }
-        let thresh = (min_rtt.saturating_mul(5) / 2 + 80).max(300);
+        let thresh = if min_rtt >= 150 {
+            min_rtt.saturating_mul(3) + 180
+        } else {
+            (min_rtt.saturating_mul(5) / 2 + 80).max(300)
+        };
         if ttfb_ms >= thresh {
             let now_ms = mono_ms();
             self.decay_stale_strikes(now_ms);
             self.last_strike_ms.store(now_ms, Relaxed);
             let n = self.high_ttfb_streams.fetch_add(1, AcqRel) + 1;
-            if n >= 2 {
+            let need = if min_rtt >= 150 { 3 } else { 2 };
+            if n >= need {
                 self.demote("quic-high-ttfb");
             } else {
                 self.mark_suspect(now_ms, "quic-high-ttfb-suspect");
@@ -1383,8 +1411,7 @@ impl QuicHealthMonitor {
         let gap_thresh = (min_rtt.saturating_mul(3) / 2).max(100);
         let tx_loss_bps = self.last_tx_loss_bps.load(Relaxed);
         let udp_loss_bps = self.last_udp_loss_bps.load(Relaxed);
-        let ack_pct = self.last_ack_ratio_pct.load(Relaxed);
-        if tx_loss_bps >= 200 || ack_pct >= 65 {
+        if tx_loss_bps >= 400 && udp_loss_bps >= 800 {
             self.demote("quic-bulk-collapse");
         } else if max_rx_gap_ms >= gap_thresh {
             let clean_loss = tx_loss_bps < 100 && udp_loss_bps < 200;
@@ -1406,7 +1433,7 @@ impl QuicHealthMonitor {
 
     fn record_udp_pid_loss(&self, loss_bps: u32, span: u32, auto_demote: bool) {
         self.last_udp_loss_bps.store(loss_bps, Relaxed);
-        if auto_demote && span >= 16 && loss_bps >= 800 {
+        if auto_demote && span >= 16 && loss_bps >= 1_200 {
             self.demote("quic-udp-pid-loss");
         }
     }
@@ -2841,12 +2868,7 @@ impl PacketRelay for HaloStreamUdpRelay {
                         bail!("HALO UDP upgrade rejected: {line}");
                     }
                     if let Some(slot) = peer_cap.take() {
-                        let v = if has_accept_ranges_hdr(&buf[..end]) {
-                            2
-                        } else {
-                            1
-                        };
-                        slot.store(v, Release);
+                        slot.store(peer_cap_from_http1_hdrs(&buf[..end]), Release);
                     }
                     buf.advance(end);
                     *strip_http1 = false;
@@ -2904,6 +2926,165 @@ impl PacketRelay for HaloStreamUdpRelay {
             buf.reserve(16 * 1024);
             if r.read_buf(buf).await? == 0 {
                 bail!("HALO stream UDP closed");
+            }
+        }
+    }
+}
+
+struct HybridStreamUdpRelay {
+    dial: Arc<HaloDial>,
+    qconn: Arc<QuicConn<HaloQuicExtra>>,
+    quic_relay: Arc<dyn PacketRelay>,
+    quic_dead: AtomicBool,
+    h2_fb: SyncMutex<Option<Arc<dyn PacketRelay>>>,
+    h2_init: Mutex<()>,
+    switched_ms: AtomicU64,
+    switch_notify: Notify,
+}
+
+impl HybridStreamUdpRelay {
+    fn new(
+        dial: Arc<HaloDial>,
+        qconn: Arc<QuicConn<HaloQuicExtra>>,
+        quic_relay: Arc<dyn PacketRelay>,
+    ) -> Self {
+        Self {
+            dial,
+            qconn,
+            quic_relay,
+            quic_dead: AtomicBool::new(false),
+            h2_fb: SyncMutex::new(None),
+            h2_init: Mutex::new(()),
+            switched_ms: AtomicU64::new(0),
+            switch_notify: Notify::new(),
+        }
+    }
+
+    #[inline]
+    fn quic_usable(&self) -> bool {
+        !self.quic_dead.load(Acquire)
+            && !self.dial.quic_health.is_demoted()
+            && !is_quic_conn_dead(&self.qconn)
+    }
+
+    async fn ensure_h2_fb(&self) -> Result<Arc<dyn PacketRelay>> {
+        let existing = self.h2_fb.lock().clone();
+        if let Some(fb) = existing {
+            return Ok(fb);
+        }
+        let _g = self.h2_init.lock().await;
+        let existing = self.h2_fb.lock().clone();
+        if let Some(fb) = existing {
+            return Ok(fb);
+        }
+        if self.dial.shutdown.is_cancelled() {
+            bail!("HALO outbound shutdown");
+        }
+        if self.dial.is_auth_rejected() {
+            bail!("HALO QUIC auth rejected");
+        }
+        let fb = self.dial.dial_h2_udp().await?;
+        self.dial.spawn_prewarm_h2_pool();
+        let now_ms = mono_ms().max(1);
+        let _ = self
+            .switched_ms
+            .compare_exchange(0, now_ms, AcqRel, Acquire);
+        *self.h2_fb.lock() = Some(fb.clone());
+        self.switch_notify.notify_waiters();
+        Ok(fb)
+    }
+}
+
+#[async_trait]
+impl PacketRelay for HybridStreamUdpRelay {
+    async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
+        let existing = self.h2_fb.lock().clone();
+        if let Some(fb) = existing {
+            return fb.send_to(data, target).await;
+        }
+        if !is_quic_conn_dead(&self.qconn) {
+            self.dial.quic_health.sample_conn(&self.qconn);
+        }
+        if self.quic_usable() {
+            match self.quic_relay.send_to(data, target).await {
+                Ok(n) => return Ok(n),
+                Err(_) => {
+                    self.quic_dead.store(true, Release);
+                }
+            }
+        } else if is_quic_conn_dead(&self.qconn) {
+            self.quic_dead.store(true, Release);
+        }
+        let fb = self.ensure_h2_fb().await?;
+        fb.send_to(data, target).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
+        let drain_ms = self.dial.udp_handoff_drain_ms;
+        let mut drain_buf: Option<Vec<u8>> = None;
+        loop {
+            let fb_opt = self.h2_fb.lock().clone();
+            if let Some(fb) = fb_opt {
+                let sw = self.switched_ms.load(Acquire);
+                let elapsed = if sw > 0 {
+                    mono_ms().saturating_sub(sw)
+                } else {
+                    drain_ms
+                };
+                let can_drain = !self.quic_dead.load(Acquire)
+                    && !is_quic_conn_dead(&self.qconn)
+                    && elapsed < drain_ms;
+                if can_drain {
+                    let rem = Duration::from_millis(drain_ms - elapsed);
+                    let qbuf = drain_buf.get_or_insert_with(|| vec![0u8; buf.len()]);
+                    tokio::select! {
+                        biased;
+                        r = fb.recv_from(buf) => return r,
+                        r = self.quic_relay.recv_from(qbuf) => match r {
+                            Ok((n, addr)) => return Ok((copy_out(&qbuf[..n], buf), addr)),
+                            Err(_) => {
+                                self.quic_dead.store(true, Release);
+                                continue;
+                            }
+                        },
+                        _ = tokio::time::sleep(rem) => continue,
+                    }
+                }
+                return fb.recv_from(buf).await;
+            }
+
+            if !self.quic_usable() {
+                if is_quic_conn_dead(&self.qconn) {
+                    self.quic_dead.store(true, Release);
+                }
+                let _ = self.ensure_h2_fb().await?;
+                continue;
+            }
+
+            let notif = self.switch_notify.notified();
+            tokio::pin!(notif);
+            notif.as_mut().enable();
+            let has_fb = self.h2_fb.lock().is_some();
+            if has_fb {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                r = self.quic_relay.recv_from(buf) => match r {
+                    Ok(pkt) => return Ok(pkt),
+                    Err(e) => {
+                        self.quic_dead.store(true, Release);
+                        let has_fb = self.h2_fb.lock().is_some();
+                        if has_fb {
+                            continue;
+                        }
+                        if self.ensure_h2_fb().await.is_ok() {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                },
+                _ = &mut notif => continue,
             }
         }
     }
@@ -3000,7 +3181,8 @@ impl HaloPoolInspect for HaloDial {
             "headstartMs": self.effective_headstart_ms(),
             "cooldownRemMs": cd_rem,
             "consecQuicFails": self.quic_health.consec_fails_ro(eg),
-            "peerV20": self.peer_v20.load(Relaxed) == 2,
+            "peerV20": self.peer_v20.load(Relaxed) >= 2,
+            "peerV21": self.peer_v20.load(Relaxed) >= 3,
             "lastReason": *self.last_reason.lock(),
             "udpSessions": udp_sessions,
         })
@@ -3178,9 +3360,9 @@ impl HaloDial {
         let min_rtt = self.quic_health.min_rtt_ms.load(Relaxed);
         let base = if q > 0 { q } else { min_rtt };
         if base > 0 {
-            (base.saturating_mul(9) / 5).clamp(75, 350)
+            (base.saturating_mul(9) / 5).clamp(75, 800)
         } else {
-            180
+            220
         }
     }
 
@@ -3253,7 +3435,7 @@ impl HaloDial {
         }
     }
 
-    async fn try_quic_or<T, Q, F>(&self, quic_fut: Q, fb_fut: F) -> Result<T>
+    async fn try_quic_or<T, Q, F>(self: &Arc<Self>, quic_fut: Q, fb_fut: F) -> Result<T>
     where
         Q: Future<Output = Result<T>>,
         F: Future<Output = Result<T>>,
@@ -3274,8 +3456,12 @@ impl HaloDial {
             return fb_fut.await;
         }
         if self.quic_health.is_suspect() && self.h2_pool.has_live(&self.profile) {
-            *self.last_reason.lock() = "quic-suspect-warm-h2";
-            return fb_fut.await;
+            let q_ms = self.quic_ewma_ms.load(Relaxed);
+            let h_ms = self.h2_ewma_ms.load(Relaxed);
+            if q_ms == 0 || h_ms == 0 || h_ms <= q_ms.saturating_mul(5) / 4 {
+                *self.last_reason.lock() = "quic-suspect-warm-h2";
+                return fb_fut.await;
+            }
         }
 
         // Single non-disruptive canary probe when demotion cooldown expires
@@ -3333,6 +3519,7 @@ impl HaloDial {
         }
 
         let hs = self.effective_headstart_ms();
+        let race_start = Instant::now();
         tokio::pin!(quic_fut);
         if hs > 0 {
             tokio::select! {
@@ -3357,7 +3544,74 @@ impl HaloDial {
             }
             res = &mut fb_fut => match res {
                 Ok(v) => {
-                    self.note_quic_cooldown_kind(HaloFailKind::SlowRace, "fallback-race-win");
+                    *self.last_reason.lock() = "fallback-race-win";
+                    let fb_ms = race_start.elapsed().as_millis() as u64;
+                    if !self.shutdown.is_cancelled()
+                        && !self.quic_health.is_demoted()
+                        && self
+                            .quic_pool
+                            .bg_harvesting
+                            .compare_exchange(false, true, AcqRel, Acquire)
+                            .is_ok()
+                    {
+                        let guard = OwnedFlagGuard(self.quic_pool.bg_harvesting.clone());
+                        let weak = Arc::downgrade(self);
+                        let sd = self.shutdown.clone();
+                        let eg = crate::dns::current_egress_generation();
+                        tokio::spawn(async move {
+                            let _flag = guard;
+                            let Some(dial) = weak.upgrade() else {
+                                return;
+                            };
+                            if sd.is_cancelled() || dial.quic_health.is_demoted() {
+                                return;
+                            }
+                            let ht0 = Instant::now();
+                            let res = tokio::select! {
+                                biased;
+                                _ = sd.cancelled() => return,
+                                r = timed(
+                                    Duration::from_millis(2500),
+                                    dial.dial_quic(),
+                                    "HALO QUIC harvest timeout",
+                                ) => r,
+                            };
+                            match res {
+                                Ok(c) => {
+                                    if sd.is_cancelled() || dial.quic_health.is_demoted() {
+                                        c.conn.close(0u32.into(), b"demote");
+                                    } else {
+                                        let dial_ms = ht0.elapsed().as_millis() as u64;
+                                        let arc = Arc::new(c);
+                                        dial.quic_pool.push_general(arc, eg);
+                                        if dial.quic_ewma_ms.load(Relaxed) == 0 {
+                                            update_ewma_ms(&dial.quic_ewma_ms, dial_ms);
+                                        }
+                                        if race_start.elapsed().as_millis() as u64
+                                            <= fb_ms.saturating_mul(2).max(1200)
+                                        {
+                                            dial.quic_health.note_dial_success();
+                                        } else {
+                                            dial.note_quic_cooldown_kind(
+                                                HaloFailKind::SlowRace,
+                                                "fallback-race-win",
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    if classify_halo_err(&e) == HaloFailKind::Auth {
+                                        dial.mark_auth_rejected();
+                                    } else {
+                                        dial.note_quic_cooldown_kind(
+                                            HaloFailKind::SlowRace,
+                                            "fallback-race-win",
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
                     Ok(v)
                 }
                 Err(e) => match quic_fut.await {
@@ -3441,7 +3695,11 @@ impl HaloDial {
                         let st = hdrs.get(":status").map(String::as_str).unwrap_or("");
                         if st == "200" {
                             let v = if hdrs.contains_key("accept-ranges") {
-                                2
+                                if hdrs.contains_key("x-content-type-options") {
+                                    3
+                                } else {
+                                    2
+                                }
                             } else {
                                 1
                             };
@@ -3584,7 +3842,7 @@ impl HaloDial {
                             if let Some(h) = health.upgrade() {
                                 h.record_udp_pid_loss(loss_bps, span, auto_demote);
                             }
-                        } else if deg_flag.load(Acquire) && loss_bps >= 800 {
+                        } else if deg_flag.load(Acquire) && loss_bps >= 500 {
                             loss_epoch.fetch_add(1, AcqRel);
                             if let Some(h) = health.upgrade() {
                                 h.record_udp_pid_loss(loss_bps, span, auto_demote);
@@ -3957,6 +4215,14 @@ impl HaloDial {
         &self,
         st: Arc<QuicConn<HaloQuicExtra>>,
     ) -> Result<Arc<dyn PacketRelay>> {
+        let auth_st = st.extra.auth_gate.state.load(Acquire);
+        if self.is_auth_rejected() || auth_st == 2 {
+            self.mark_auth_rejected();
+            bail!("HALO QUIC auth rejected");
+        }
+        if auth_st == 3 {
+            bail!("HALO QUIC auth stream closed");
+        }
         st.extra.last_used_ms.store(mono_ms(), Relaxed);
         let (send, recv) = st.conn.open_bi().await?;
         let prio = PriorityQuicBiStream::new(
@@ -4265,7 +4531,7 @@ impl HaloDial {
         let cls = self.effective_class(meta);
         let (prefer_fast, never_fast) =
             (cls == TrafficClass::Interactive, cls == TrafficClass::Bulk);
-        let use_fast = self.peer_v20.load(Acquire) == 2;
+        let use_fast = self.peer_v20.load(Acquire) >= 2;
         let raw = self
             .open_h2_raw_stream(
                 prefer_fast,
@@ -4298,7 +4564,7 @@ impl HaloDial {
     }
 
     async fn dial_h2_udp(self: &Arc<Self>) -> Result<Arc<dyn PacketRelay>> {
-        let use_fast = self.peer_v20.load(Acquire) == 2;
+        let use_fast = self.peer_v20.load(Acquire) >= 2;
         let raw = self
             .open_h2_raw_stream(true, false, false, false, false)
             .await?;
@@ -4325,7 +4591,7 @@ impl HaloDial {
         let (sender, ekm, _) = self.connect_h2_transport(base).await?;
         let mut cli = timed(secs(8), sender.ready(), "HALO H2 relay ready timeout").await?;
         let slot = H2SlotGuard::claim(Arc::new(AtomicUsize::new(0)));
-        let use_fast = self.peer_v20.load(Acquire) == 2;
+        let use_fast = self.peer_v20.load(Acquire) >= 2;
         let raw = self.send_h2_halo_request(
             &mut cli,
             &ekm,
@@ -4375,7 +4641,7 @@ impl HaloDial {
             return;
         }
         let cur = self.tcp_standby.len_live();
-        if cur >= TCP_STANDBY_MAX {
+        if cur > TCP_STANDBY_LOW_WATERMARK || cur >= TCP_STANDBY_MAX {
             return;
         }
         if self
@@ -4394,31 +4660,42 @@ impl HaloDial {
             let Some(dial) = weak.upgrade() else {
                 return;
             };
-            let need = TCP_STANDBY_MAX.saturating_sub(dial.tcp_standby.len_live());
-            if need == 0 || sd.is_cancelled() {
-                return;
-            }
-            let futs = (0..need).map(|_| {
-                let d = dial.clone();
-                let sdc = sd.clone();
-                async move {
-                    let eg = crate::dns::current_egress_generation();
-                    let res = tokio::select! {
-                        biased;
-                        _ = sdc.cancelled() => return,
-                        r = d.dial_raw_tls_http1() => r,
-                    };
-                    if let Ok((tls, ekm)) = res {
-                        d.tcp_standby.push(TcpStandbyEntry {
-                            tls,
-                            ekm,
-                            created_ms: mono_ms(),
-                            egress_gen: eg,
-                        });
-                    }
+            for _ in 0..2 {
+                if sd.is_cancelled() {
+                    break;
                 }
-            });
-            let _ = join_all(futs).await;
+                let need = TCP_STANDBY_MAX.saturating_sub(dial.tcp_standby.len_live());
+                if need == 0 {
+                    break;
+                }
+                let mut handles = Vec::with_capacity(need);
+                for _ in 0..need {
+                    let d = dial.clone();
+                    let sdc = sd.clone();
+                    handles.push(tokio::spawn(async move {
+                        let eg = crate::dns::current_egress_generation();
+                        let res = tokio::select! {
+                            biased;
+                            _ = sdc.cancelled() => return,
+                            r = d.dial_raw_tls_http1() => r,
+                        };
+                        if let Ok((tls, ekm)) = res {
+                            d.tcp_standby.push(TcpStandbyEntry {
+                                tls,
+                                ekm,
+                                created_ms: mono_ms(),
+                                egress_gen: eg,
+                            });
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
+                if dial.tcp_standby.len_live() > TCP_STANDBY_LOW_WATERMARK {
+                    break;
+                }
+            }
         });
     }
 
@@ -4712,6 +4989,34 @@ impl OutboundHandler for HaloOutbound {
             UdpRelayMode::Stream => {
                 if self.p.carrier == HaloCarrier::TcpSplice || self.p.flow == HaloFlow::Splice {
                     self.p.dial_tcp_splice_udp().await?
+                } else if self.p.carrier == HaloCarrier::Auto {
+                    self.p.sample_quic_pool_health();
+                    let live_quic =
+                        if !self.p.quic_health.is_demoted() && !self.p.in_quic_cooldown() {
+                            self.p
+                                .quic_pool
+                                .pick_fast_lane()
+                                .or_else(|| self.p.quic_pool.pick_general().map(|(c, ..)| c))
+                        } else {
+                            None
+                        };
+                    if let Some(qconn) = live_quic {
+                        self.p.spawn_prewarm_quic_fast_lane();
+                        match self.p.dial_quic_stream_udp(qconn.clone()).await {
+                            Ok(qr) => {
+                                Arc::new(HybridStreamUdpRelay::new(self.p.clone(), qconn, qr))
+                            }
+                            Err(_) => {
+                                let r = self.p.dial_h2_udp().await?;
+                                self.p.spawn_prewarm_h2_pool();
+                                r
+                            }
+                        }
+                    } else {
+                        let r = self.p.dial_h2_udp().await?;
+                        self.p.spawn_prewarm_h2_pool();
+                        r
+                    }
                 } else {
                     self.p.dial_h2_udp().await?
                 }

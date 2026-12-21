@@ -1019,7 +1019,7 @@ impl AsyncWrite for PriorityQuicBiStream {
     }
 }
 const BBR_BW_ROUNDS: usize = 8;
-const BBR_MAX_BDP_FLOOR: u64 = 8 << 20;
+const BBR_MAX_BDP_FLOOR: u64 = 16 << 20;
 pub(crate) struct QuicBbrFactory(pub(crate) Arc<BbrConfig>);
 #[derive(Clone)]
 struct QuicBbrController {
@@ -1036,6 +1036,7 @@ struct QuicBbrController {
     round_idx: usize,
     bw_samples: [f64; BBR_BW_ROUNDS],
     bw_max_bps: f64,
+    plateau_loss_rounds: u8,
     bdp_floor: u64,
     bloat_cap: u64,
     persistent_cong: bool,
@@ -1053,6 +1054,8 @@ impl QuicBbrController {
             24 * m
         } else if self.bloated || self.persistent_cong {
             8 * m
+        } else if self.srtt >= Duration::from_millis(150) {
+            48 * m
         } else {
             24 * m
         };
@@ -1118,9 +1121,12 @@ impl Controller for QuicBbrController {
             self.min_rtt
         };
         let min_sample_dt = (min_r / 2).max(Duration::from_millis(1));
+        let prev_max = self.bw_max_bps;
+        let mut sampled_bw: Option<f64> = None;
         if dt >= min_sample_dt {
             let eff_dt = dt.max(min_r).max(Duration::from_millis(1));
             let bw = self.round_acked as f64 / eff_dt.as_secs_f64();
+            sampled_bw = Some(bw);
             if !al || bw >= self.bw_max_bps {
                 self.bw_samples[self.round_idx] = bw;
                 self.round_idx = (self.round_idx + 1) % BBR_BW_ROUNDS;
@@ -1131,6 +1137,19 @@ impl Controller for QuicBbrController {
                     }
                 }
                 self.bw_max_bps = mx;
+            }
+        }
+        let total = self.round_acked.saturating_add(self.round_lost);
+        let loss_ratio = if total > 0 {
+            self.round_lost as f64 / total as f64
+        } else {
+            0.0
+        };
+        if let Some(bw) = sampled_bw {
+            if loss_ratio >= 0.08 && prev_max > 0.0 && bw <= prev_max * 1.05 {
+                self.plateau_loss_rounds = self.plateau_loss_rounds.saturating_add(1).min(8);
+            } else if loss_ratio < 0.04 || (prev_max > 0.0 && bw > prev_max * 1.08) {
+                self.plateau_loss_rounds = 0;
             }
         }
         if self.persistent_cong && !self.bloated {
@@ -1148,13 +1167,21 @@ impl Controller for QuicBbrController {
             }
         } else {
             self.bloat_cap = u64::MAX;
-            let total = self.round_acked.saturating_add(self.round_lost);
-            let loss_ratio = if total > 0 {
-                self.round_lost as f64 / total as f64
-            } else {
-                0.0
-            };
-            let gain = if loss_ratio <= 0.01 {
+            let gain = if self.plateau_loss_rounds >= 3 {
+                1.08
+            } else if self.plateau_loss_rounds >= 2 {
+                1.15
+            } else if self.srtt >= Duration::from_millis(150) {
+                if loss_ratio <= 0.01 {
+                    1.95
+                } else if loss_ratio <= 0.15 {
+                    2.35
+                } else if loss_ratio <= 0.30 {
+                    1.85
+                } else {
+                    1.30
+                }
+            } else if loss_ratio <= 0.01 {
                 1.65
             } else if loss_ratio <= 0.15 {
                 2.0
@@ -1180,6 +1207,7 @@ impl Controller for QuicBbrController {
             self.bloat_cap = u64::MAX;
             self.bw_samples = [0.0; BBR_BW_ROUNDS];
             self.bw_max_bps = 0.0;
+            self.plateau_loss_rounds = 0;
             self.update_min_window();
         }
     }
@@ -1224,6 +1252,7 @@ impl ControllerFactory for QuicBbrFactory {
             round_idx: 0,
             bw_samples: [0.0; BBR_BW_ROUNDS],
             bw_max_bps: 0.0,
+            plateau_loss_rounds: 0,
             bdp_floor: 0,
             bloat_cap: u64::MAX,
             persistent_cong: false,

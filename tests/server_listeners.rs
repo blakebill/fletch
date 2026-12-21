@@ -9652,8 +9652,8 @@ listeners:
         let snap0 = find_halo_pool_snap(auto_name).expect("auto pool registered");
         assert_eq!(
             snap0["headstartMs"].as_u64(),
-            Some(180),
-            "cold dynamic headstart must start at 180ms: {snap0}"
+            Some(220),
+            "cold dynamic headstart must start at 220ms: {snap0}"
         );
 
         // Cold QUIC TCP (1-RTT inline H3 auth) + warm QUIC TCP (0xFE fast stream)
@@ -9664,9 +9664,14 @@ listeners:
             snap1["peerV20"], true,
             "QUIC auth 200 must discover peerV20=true: {snap1}"
         );
+        assert_eq!(
+            snap1["peerV21"], true,
+            "QUIC auth 200 must discover peerV21=true: {snap1}"
+        );
+        let hs1 = snap1["headstartMs"].as_u64().unwrap_or(0);
         assert!(
-            snap1["headstartMs"].as_u64().unwrap_or(0) >= 75,
-            "sampled headstart must stay in [75, 350]: {snap1}"
+            (75..=800).contains(&hs1),
+            "sampled headstart must stay in [75, 800]: {snap1}"
         );
         let fs_before = HaloTelemetry::global().fast_streams.load(Ordering::Relaxed);
         let fs_bytes_before = HaloTelemetry::global()
@@ -10034,5 +10039,898 @@ listeners:
         }
     }
 
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0201_bbr_policer_health_gating_hybrid_quic_udp_standby_and_bench_stream() {
+    use bytes::BytesMut;
+    use fletch::bench::run_bench_cmd;
+    use fletch::cli::{BenchCommand, BenchLiveOpts};
+    use fletch::common::stream::PrefixedStream;
+    use fletch::transport::h2::{
+        encode_h3_headers_frame, h2_client_handshake, h2_server_handshake, read_h3_headers_map,
+        H2Stream,
+    };
+    use fletch::transport::halo::{
+        derive_master_key, read_initial_frame, HaloOuter, HaloProfile, HaloStream,
+        FAST_STREAM_MAGIC, FRAME_OPEN_TCP, HALO_BENCH_TCP_TARGET,
+    };
+    use fletch::transport::tls::{
+        build_rustls_client_config, build_rustls_server_config, connect_tls, ServerTlsOptions,
+        TlsOptions,
+    };
+    use quinn::crypto::rustls::QuicClientConfig;
+    use std::collections::HashMap;
+    use std::time::Instant;
+    use tokio::net::UdpSocket;
+
+    async fn start_delayed_dual_proxy(
+        up_port: u16,
+        udp_one_way_ms: u64,
+        tcp_connect_delay_ms: u64,
+        sd: CancellationToken,
+    ) -> u16 {
+        let port = free_port();
+        let tcp_ln = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let up_addr: SocketAddr = ([127, 0, 0, 1], up_port).into();
+        {
+            let sd_t = sd.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut cli, _) = tokio::select! {
+                        _ = sd_t.cancelled() => break,
+                        r = tcp_ln.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let sd_c = sd_t.clone();
+                    tokio::spawn(async move {
+                        if tcp_connect_delay_ms > 0 {
+                            tokio::select! {
+                                _ = sd_c.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(tcp_connect_delay_ms)) => {}
+                            }
+                        }
+                        let Ok(mut srv) = TcpStream::connect(up_addr).await else {
+                            return;
+                        };
+                        tokio::select! {
+                            _ = sd_c.cancelled() => {}
+                            _ = tokio::io::copy_bidirectional(&mut cli, &mut srv) => {}
+                        }
+                    });
+                }
+            });
+        }
+
+        let cli_sock = Arc::new(UdpSocket::bind(("127.0.0.1", port)).await.unwrap());
+        {
+            let sd_u = sd.clone();
+            tokio::spawn(async move {
+                let mut peers: HashMap<
+                    SocketAddr,
+                    tokio::sync::mpsc::UnboundedSender<(Instant, Vec<u8>)>,
+                > = HashMap::new();
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    let (n, peer) = tokio::select! {
+                        _ = sd_u.cancelled() => break,
+                        r = cli_sock.recv_from(&mut buf) => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let tx = if let Some(tx) = peers.get(&peer) {
+                        tx.clone()
+                    } else {
+                        let up_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        up_sock.connect(up_addr).await.unwrap();
+                        let (c2s_tx, mut c2s_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                        let (s2c_tx, mut s2c_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                        peers.insert(peer, c2s_tx.clone());
+
+                        let (up_send, sd_c2s) = (up_sock.clone(), sd_u.clone());
+                        tokio::spawn(async move {
+                            loop {
+                                let (rel, pkt) = tokio::select! {
+                                    _ = sd_c2s.cancelled() => break,
+                                    r = c2s_rx.recv() => match r {
+                                        Some(v) => v,
+                                        None => break,
+                                    }
+                                };
+                                let now = Instant::now();
+                                if rel > now {
+                                    tokio::select! {
+                                        _ = sd_c2s.cancelled() => break,
+                                        _ = tokio::time::sleep(rel - now) => {}
+                                    }
+                                }
+                                let _ = up_send.send(&pkt).await;
+                            }
+                        });
+
+                        let (cli_send, sd_s2c) = (cli_sock.clone(), sd_u.clone());
+                        tokio::spawn(async move {
+                            loop {
+                                let (rel, pkt) = tokio::select! {
+                                    _ = sd_s2c.cancelled() => break,
+                                    r = s2c_rx.recv() => match r {
+                                        Some(v) => v,
+                                        None => break,
+                                    }
+                                };
+                                let now = Instant::now();
+                                if rel > now {
+                                    tokio::select! {
+                                        _ = sd_s2c.cancelled() => break,
+                                        _ = tokio::time::sleep(rel - now) => {}
+                                    }
+                                }
+                                let _ = cli_send.send_to(&pkt, peer).await;
+                            }
+                        });
+
+                        let (up_rx, sd_rx) = (up_sock.clone(), sd_u.clone());
+                        tokio::spawn(async move {
+                            let mut rbuf = vec![0u8; 65535];
+                            loop {
+                                let rn = tokio::select! {
+                                    _ = sd_rx.cancelled() => break,
+                                    r = up_rx.recv(&mut rbuf) => match r {
+                                        Ok(v) => v,
+                                        Err(_) => break,
+                                    }
+                                };
+                                let rel = Instant::now() + Duration::from_millis(udp_one_way_ms);
+                                if s2c_tx.send((rel, rbuf[..rn].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+
+                        c2s_tx
+                    };
+                    let rel = Instant::now() + Duration::from_millis(udp_one_way_ms);
+                    let _ = tx.send((rel, buf[..n].to_vec()));
+                }
+            });
+        }
+        port
+    }
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let mk = derive_master_key(&halo_pw);
+    let profile = HaloProfile::from_master_key(&mk);
+
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+    let p_halo = free_port();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: halo-v0201
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo}
+    password: "{halo_pw}"
+    self-signed: true
+"#
+    ))
+    .await;
+
+    // ==================== 1. peerV20/peerV21 Discovery, Decoy Stealth & 0.20.0 H2 Compat ====================
+    {
+        for (tag, extra) in [
+            ("quic", "network: quic"),
+            ("h2", "network: h2"),
+            ("tcp", "network: tcp\nflow: halo-splice"),
+        ] {
+            let name = format!("halo-v0201-cap-{tag}");
+            let ob = h.outbound(&format!(
+                "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nsni: localhost\nskip-cert-verify: true\n{extra}\n"
+            ));
+            assert_tcp_echo(&ob, tcp_echo, format!("v0201-cap-{tag}").as_bytes()).await;
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut snap = find_halo_pool_snap(&name).expect("pool registered");
+            while Instant::now() < dl && snap["peerV21"] != true {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                snap = find_halo_pool_snap(&name).expect("pool registered");
+            }
+            assert_eq!(
+                snap["peerV20"], true,
+                "carrier {tag} must report peerV20=true: {snap}"
+            );
+            assert_eq!(
+                snap["peerV21"], true,
+                "carrier {tag} must report peerV21=true: {snap}"
+            );
+        }
+
+        // Unauthenticated HTTP/1.1 decoy omits accept-ranges & x-content-type-options
+        {
+            let tcp = TcpStream::connect(("127.0.0.1", p_halo)).await.unwrap();
+            let mut tls = connect_tls(
+                tcp,
+                &TlsOptions {
+                    sni: "localhost".into(),
+                    alpn: vec!["http/1.1".into()],
+                    skip_cert_verify: true,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            let head_end = resp
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP/1.1 decoy headers");
+            let hdr_lc = String::from_utf8_lossy(&resp[..head_end]).to_ascii_lowercase();
+            assert!(
+                hdr_lc.starts_with("http/1.1 200"),
+                "expected 200 decoy, got: {hdr_lc}"
+            );
+            assert!(
+                !hdr_lc.contains("accept-ranges"),
+                "HTTP/1.1 decoy must omit accept-ranges: {hdr_lc}"
+            );
+            assert!(
+                !hdr_lc.contains("x-content-type-options"),
+                "HTTP/1.1 decoy must omit x-content-type-options: {hdr_lc}"
+            );
+        }
+
+        // Unauthenticated H2 decoy omits accept-ranges & x-content-type-options
+        {
+            let tcp = TcpStream::connect(("127.0.0.1", p_halo)).await.unwrap();
+            let tls = connect_tls(
+                tcp,
+                &TlsOptions {
+                    sni: "localhost".into(),
+                    alpn: vec!["h2".into()],
+                    skip_cert_verify: true,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let (sender, h2_conn) = h2_client_handshake(tls, Duration::from_secs(5), "decoy h2")
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = h2_conn.await;
+            });
+            let mut cli = sender.ready().await.unwrap();
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri("https://localhost/")
+                .body(())
+                .unwrap();
+            let (resp_fut, _send) = cli.send_request(req, true).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(3), resp_fut)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            assert!(
+                !resp.headers().contains_key("accept-ranges"),
+                "H2 decoy must omit accept-ranges: {:?}",
+                resp.headers()
+            );
+            assert!(
+                !resp.headers().contains_key("x-content-type-options"),
+                "H2 decoy must omit x-content-type-options: {:?}",
+                resp.headers()
+            );
+        }
+
+        // Unauthenticated H3 decoy omits accept-ranges & x-content-type-options
+        {
+            let tls_cli = build_rustls_client_config(&TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["h3".into()],
+                skip_cert_verify: true,
+            });
+            let qcfg =
+                quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_cli).unwrap()));
+            let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            ep.set_default_client_config(qcfg);
+            let conn = ep
+                .connect(SocketAddr::from(([127, 0, 0, 1], p_halo)), "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let req = encode_h3_headers_frame(
+                &[0, 0],
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "localhost"),
+                    (":path", "/"),
+                ],
+            );
+            send.write_all(&req).await.unwrap();
+            send.finish().unwrap();
+            let hdrs = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_h3_headers_map(&mut recv, "decoy-h3"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(hdrs.get(":status").map(String::as_str), Some("200"));
+            assert!(
+                !hdrs.contains_key("accept-ranges"),
+                "H3 decoy must omit accept-ranges: {hdrs:?}"
+            );
+            assert!(
+                !hdrs.contains_key("x-content-type-options"),
+                "H3 decoy must omit x-content-type-options: {hdrs:?}"
+            );
+            conn.close(0u32.into(), b"done");
+            ep.close(0u32.into(), b"done");
+        }
+
+        // Backward compatibility: mock 0.20.0 H2 server (accept-ranges only, no x-content-type-options)
+        {
+            let srv_cfg = build_rustls_server_config(&ServerTlsOptions {
+                cert: None,
+                key: None,
+                self_signed: true,
+                sni_hint: Some("localhost".into()),
+                alpn: vec!["h2".into()],
+                workdir: h._sdir.path().to_path_buf(),
+                reload_interval_secs: 60,
+            })
+            .unwrap();
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_port = ln.local_addr().unwrap().port();
+            let acc = TlsAcceptor::from(srv_cfg);
+            let sd_m = bg_sd.clone();
+            let prof_m = profile.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (tcp, _) = tokio::select! {
+                        _ = sd_m.cancelled() => break,
+                        r = ln.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let (acc_c, prof_c) = (acc.clone(), prof_m.clone());
+                    tokio::spawn(async move {
+                        let Ok(tls) = acc_c.accept(tcp).await else {
+                            return;
+                        };
+                        let Ok(mut h2_conn) =
+                            h2_server_handshake(tls, Duration::from_secs(5), "mock v20 h2").await
+                        else {
+                            return;
+                        };
+                        while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/octet-stream")
+                                .header("cache-control", "no-store")
+                                .header("accept-ranges", "bytes")
+                                .body(())
+                                .unwrap();
+                            let Ok(send) = respond.send_response(resp, false) else {
+                                continue;
+                            };
+                            let mut h2s = H2Stream::from_server_parts(send, req.into_body(), false);
+                            let p = prof_c.clone();
+                            tokio::spawn(async move {
+                                let mut pre = BytesMut::with_capacity(256);
+                                if h2s.read_buf(&mut pre).await.unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                if pre[0] == FAST_STREAM_MAGIC {
+                                    let mut pr = PrefixedStream::new(pre[1..].to_vec(), h2s);
+                                    if pr.read_u8().await.ok() != Some(FRAME_OPEN_TCP) {
+                                        return;
+                                    }
+                                    if pr.read_u8().await.is_err()
+                                        || TargetAddr::read_socks5(&mut pr).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                    let mut buf = [0u8; 1024];
+                                    while let Ok(n) = pr.read(&mut buf).await {
+                                        if n == 0
+                                            || pr.write_all(&buf[..n]).await.is_err()
+                                            || pr.flush().await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let Ok((_fl, ft, sid, body)) =
+                                        read_initial_frame(&mut h2s, &mut pre).await
+                                    else {
+                                        return;
+                                    };
+                                    if ft != FRAME_OPEN_TCP || body.len() < 2 {
+                                        return;
+                                    }
+                                    let Ok((_, alen)) = TargetAddr::parse_socks5_slice(&body[1..])
+                                    else {
+                                        return;
+                                    };
+                                    let mut hs = HaloStream::new_server(
+                                        HaloOuter::Boxed(Box::new(h2s)),
+                                        sid,
+                                        p,
+                                        pre,
+                                        body[1 + alen..].to_vec(),
+                                        false,
+                                    );
+                                    let mut buf = [0u8; 1024];
+                                    while let Ok(n) = hs.read(&mut buf).await {
+                                        if n == 0
+                                            || hs.write_all(&buf[..n]).await.is_err()
+                                            || hs.flush().await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+
+            let compat_name = "halo-v0201-compat-v20";
+            let ob_compat = h.outbound(&format!(
+                "name: {compat_name}\ntype: halo\nserver: 127.0.0.1\nport: {mock_port}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: localhost\nskip-cert-verify: true\n"
+            ));
+            assert_tcp_echo(&ob_compat, tcp_echo, b"v20-compat-framed-1").await;
+            let snap_c1 = find_halo_pool_snap(compat_name).unwrap();
+            assert_eq!(
+                snap_c1["peerV20"], true,
+                "mock 0.20.0 H2 peer must set peerV20=true: {snap_c1}"
+            );
+            assert_eq!(
+                snap_c1["peerV21"], false,
+                "mock 0.20.0 H2 peer without x-content-type-options must keep peerV21=false: {snap_c1}"
+            );
+            assert_tcp_echo(&ob_compat, tcp_echo, b"v20-compat-fast-2").await;
+            let snap_c2 = find_halo_pool_snap(compat_name).unwrap();
+            assert_eq!(snap_c2["peerV20"], true);
+            assert_eq!(snap_c2["peerV21"], false);
+        }
+    }
+
+    // ==================== 2. Authenticated HALO_BENCH_TCP_TARGET & Offline BenchCommand::Live ====================
+    {
+        let p_offline = free_port();
+        let h_offline = ServerTestHarness::start(&format!(
+            r#"
+log-level: silent
+listeners:
+  - name: halo-v0201-offline
+    type: halo
+    listen: 127.0.0.1
+    port: {p_offline}
+    password: "{halo_pw}"
+    self-signed: true
+rules:
+  - MATCH,REJECT
+"#
+        ))
+        .await;
+
+        let meta_bench = Metadata::from_target(
+            Network::Tcp,
+            "BenchTest",
+            None,
+            TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
+        );
+        for (tag, extra) in [
+            ("quic", "network: quic"),
+            ("h2", "network: h2"),
+            ("tcp", "network: tcp\nflow: halo-splice"),
+        ] {
+            let ob = h_offline.outbound(&format!(
+                "name: halo-v0201-bench-{tag}\ntype: halo\nserver: 127.0.0.1\nport: {p_offline}\npassword: \"{halo_pw}\"\nsni: localhost\nskip-cert-verify: true\n{extra}\n"
+            ));
+
+            // GET /generate_204 -> 204
+            let mut s204 = ob.dial_tcp(&meta_bench).await.unwrap().stream;
+            s204.write_all(
+                b"GET /generate_204 HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s204.flush().await.unwrap();
+            let mut r204 = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s204.read_to_end(&mut r204))
+                .await
+                .unwrap()
+                .unwrap();
+            let e204 = r204
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("204 header");
+            assert!(
+                r204[..e204].starts_with(b"HTTP/1.1 204"),
+                "carrier {tag}: expected 204, got {:?}",
+                String::from_utf8_lossy(&r204[..e204])
+            );
+            assert!(
+                r204[e204 + 4..].is_empty(),
+                "carrier {tag}: 204 body must be empty"
+            );
+
+            // GET /__down?bytes=262144 -> 200 + exact 262,144 bytes
+            let mut sdl = ob.dial_tcp(&meta_bench).await.unwrap().stream;
+            sdl.write_all(
+                b"GET /__down?bytes=262144 HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sdl.flush().await.unwrap();
+            let mut rdl = Vec::with_capacity(262_144 + 256);
+            tokio::time::timeout(Duration::from_secs(5), sdl.read_to_end(&mut rdl))
+                .await
+                .unwrap()
+                .unwrap();
+            let edl = rdl
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("DL header");
+            assert!(
+                rdl[..edl].starts_with(b"HTTP/1.1 200"),
+                "carrier {tag}: expected 200 for /__down"
+            );
+            assert_eq!(
+                rdl.len() - (edl + 4),
+                262_144,
+                "carrier {tag}: /__down body length mismatch"
+            );
+
+            // POST /__up (131,072 bytes) -> 200 "ok"
+            let mut sul = ob.dial_tcp(&meta_bench).await.unwrap().stream;
+            sul.write_all(
+                b"POST /__up HTTP/1.1\r\nHost: 198.18.0.0:1\r\nContent-Length: 131072\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let body = vec![0x5Au8; 131_072];
+            sul.write_all(&body).await.unwrap();
+            sul.flush().await.unwrap();
+            let mut rul = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), sul.read_to_end(&mut rul))
+                .await
+                .unwrap()
+                .unwrap();
+            let eul = rul
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("UL header");
+            assert!(
+                rul[..eul].starts_with(b"HTTP/1.1 200"),
+                "carrier {tag}: expected 200 for /__up"
+            );
+            assert_eq!(
+                &rul[eul + 4..],
+                b"ok",
+                "carrier {tag}: /__up body must be 'ok'"
+            );
+        }
+
+        // Offline BenchCommand::Live (quick: true) across all 5 modes via default Cloudflare URLs -> 198.18.0.0:1 / :0
+        let live_url = format!(
+            "halo://{halo_pw}@127.0.0.1:{p_offline}?sni=localhost&insecure=1#offline-v0201"
+        );
+        let rep = run_bench_cmd(BenchCommand::Live(BenchLiveOpts {
+            config: None,
+            url: Some(live_url),
+            node: None,
+            all_nodes: false,
+            matrix: None,
+            quick: true,
+            heavy: false,
+            verbose: false,
+            dl_url: "https://speed.cloudflare.com/__down?bytes=2097152".into(),
+            ul_url: "https://speed.cloudflare.com/__up".into(),
+            ping_url: "http://cp.cloudflare.com/generate_204".into(),
+            udp_target: "1.1.1.1:53".into(),
+            dl_bytes: None,
+            ul_bytes: None,
+            udp_count: None,
+            rounds: None,
+            json_out: None,
+            md_out: None,
+            baseline: None,
+        }))
+        .await
+        .expect("offline BenchCommand::Live must succeed")
+        .expect("BenchCommand::Live must return BenchReport");
+
+        let expected_modes = ["auto", "hybrid", "quic", "h2", "tcp"];
+        assert_eq!(
+            rep.rows.len(),
+            expected_modes.len(),
+            "expected all 5 modes in live report: {:?}",
+            rep.rows.iter().map(|r| &r.mode_tag).collect::<Vec<_>>()
+        );
+        for mode in expected_modes {
+            let r = rep
+                .rows
+                .iter()
+                .find(|r| r.mode_tag == mode)
+                .unwrap_or_else(|| panic!("missing mode '{mode}' in live report"));
+            assert_eq!(
+                r.status, "ok",
+                "offline mode '{mode}' must finish ok, errors={:?}",
+                r.errors
+            );
+            assert!(
+                r.errors.is_empty(),
+                "offline mode '{mode}' had unexpected errors: {:?}",
+                r.errors
+            );
+            assert!(
+                r.cold_ttfb_ms.is_some(),
+                "offline mode '{mode}' missing cold_ttfb_ms"
+            );
+            assert!(
+                r.dl_1x_mbps > 0.0,
+                "offline mode '{mode}' dl_1x_mbps must be > 0"
+            );
+            assert!(
+                r.dl_4x_mbps > 0.0,
+                "offline mode '{mode}' dl_4x_mbps must be > 0"
+            );
+            assert!(
+                r.ul_1x_mbps > 0.0,
+                "offline mode '{mode}' ul_1x_mbps must be > 0"
+            );
+            assert!(
+                r.udp_idle.large_ok,
+                "offline mode '{mode}' udp_idle.large_ok must be true"
+            );
+            assert_eq!(
+                r.halo_pool.as_ref().and_then(|p| p["peerV21"].as_bool()),
+                Some(true),
+                "offline mode '{mode}' must detect peerV21=true"
+            );
+        }
+
+        h_offline.shutdown().await;
+    }
+
+    // ==================== 3. High-RTT Dynamic Headstart (<=800ms) & Background QUIC Harvest ====================
+    {
+        // (3a) ~360ms UDP RTT + 500ms delayed TCP connect -> QUIC wins at ~360ms, scaling headstartMs into (350, 800]
+        let p_hirtt = start_delayed_dual_proxy(p_halo, 180, 500, bg_sd.clone()).await;
+        let hirtt_name = "halo-v0201-hirtt";
+        let ob_hirtt = h.outbound(&format!(
+            "name: {hirtt_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_hirtt}\npassword: \"{halo_pw}\"\nnetwork: auto\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        let snap0 = find_halo_pool_snap(hirtt_name).unwrap();
+        assert_eq!(snap0["headstartMs"].as_u64(), Some(220));
+        assert_tcp_echo(&ob_hirtt, tcp_echo, b"v0201-hi-rtt-1").await;
+        let snap1 = find_halo_pool_snap(hirtt_name).unwrap();
+        let q_ewma = snap1["quicEwmaMs"].as_u64().unwrap_or(0);
+        let hs = snap1["headstartMs"].as_u64().unwrap_or(0);
+        assert!(
+            q_ewma >= 250,
+            "expected quicEwmaMs >= 250 under ~360ms RTT: {snap1}"
+        );
+        assert!(
+            hs > 350 && hs <= 800,
+            "high-RTT dynamic headstartMs must scale into (350, 800], got {hs}: {snap1}"
+        );
+        assert_eq!(snap1["cooldownRemMs"].as_u64(), Some(0));
+
+        // (3b) Cold-race H2 win (~230ms) while QUIC (~320ms) finishes in background harvest -> quicGeneralConns >= 1 & cooldownRemMs == 0
+        let p_harvest = start_delayed_dual_proxy(p_halo, 160, 0, bg_sd.clone()).await;
+        let harv_name = "halo-v0201-harvest";
+        let ob_harv = h.outbound(&format!(
+            "name: {harv_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_harvest}\npassword: \"{halo_pw}\"\nnetwork: auto\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        assert_tcp_echo(&ob_harv, tcp_echo, b"v0201-harvest-1").await;
+        let snap_h0 = find_halo_pool_snap(harv_name).unwrap();
+        assert_eq!(
+            snap_h0["lastReason"], "fallback-race-win",
+            "H2 must win cold race when QUIC RTT (~320ms) exceeds 220ms headstart: {snap_h0}"
+        );
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut harvested = false;
+        while Instant::now() < dl {
+            if let Some(s) = find_halo_pool_snap(harv_name) {
+                if s["quicGeneralConns"].as_u64().unwrap_or(0) >= 1 {
+                    harvested = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap_h1 = find_halo_pool_snap(harv_name).unwrap();
+        assert!(
+            harvested,
+            "background QUIC harvest must populate quicGeneralConns >= 1: {snap_h1}"
+        );
+        assert_eq!(
+            snap_h1["cooldownRemMs"].as_u64(),
+            Some(0),
+            "timely background QUIC harvest must NOT impose 10s SlowRace cooldown: {snap_h1}"
+        );
+        assert_eq!(snap_h1["consecQuicFails"].as_u64(), Some(0));
+        assert_tcp_echo(&ob_harv, tcp_echo, b"v0201-harvest-2").await;
+        let snap_h2 = find_halo_pool_snap(harv_name).unwrap();
+        assert_eq!(
+            snap_h2["lastReason"], "quic-live-pool",
+            "subsequent dial must reuse harvested QUIC pool: {snap_h2}"
+        );
+    }
+
+    // ==================== 4. Hybrid QUIC Stream-UDP + Clean H2 fast_lane Failover ====================
+    {
+        let (p_q, p_h2) = (free_port(), free_port());
+        let h_q = start_halo_single_listener(p_q, &halo_pw, "quic").await;
+        let h_h2 = start_halo_single_listener(p_h2, &halo_pw, "h2").await;
+        let proxy = SplitHaloFaultProxy::start(p_q, p_h2).await;
+
+        let hyb_name = "halo-v0201-hybrid";
+        let ob_hyb = h_h2.outbound(&format!(
+            "name: {hyb_name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{halo_pw}\"\nnetwork: auto\nudp-relay-mode: stream\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+
+        // Warm QUIC pool via TCP; verify 0 H2 connections opened
+        assert_tcp_echo(&ob_hyb, tcp_echo, b"v0201-hybrid-warm").await;
+        let snap_w = find_halo_pool_snap(hyb_name).unwrap();
+        assert!(
+            snap_w["quicGeneralConns"].as_u64().unwrap_or(0) >= 1,
+            "hybrid must warm QUIC pool: {snap_w}"
+        );
+        assert_eq!(snap_w["h2Conns"].as_u64(), Some(0));
+
+        // Dial Stream-UDP while QUIC is healthy -> stays on QUIC Stream-UDP with 0 H2 dials & 0% loss
+        let target = TargetAddr::Ip(udp_echo);
+        let udp_meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+        let h2_before = halo_h2_dials_count();
+        let relay = ob_hyb.dial_udp(&udp_meta).await.unwrap().conn;
+        let mut ubuf = [0u8; 2048];
+        for i in 0u32..10 {
+            let msg = format!("HYB-QUIC-STREAM:{i:02}");
+            relay.send_to(msg.as_bytes(), &target).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("hybrid QUIC stream-UDP echo timeout")
+                    .unwrap();
+            assert_eq!(from, target);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        assert_eq!(
+            halo_h2_dials_count(),
+            h2_before,
+            "warm healthy hybrid stream-UDP must open 0 H2 connections"
+        );
+        assert_eq!(
+            find_halo_pool_snap(hyb_name).unwrap()["h2Conns"].as_u64(),
+            Some(0)
+        );
+
+        // Shut down QUIC listener & block UDP -> same HybridStreamUdpRelay fails over cleanly to H2 fast_lane
+        h_q.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        proxy.set_udp_mode(TEST_UDP_DROP_ALL);
+        for i in 0u32..5 {
+            let msg = format!("HYB-H2-FAILOVER:{i:02}");
+            relay.send_to(msg.as_bytes(), &target).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("hybrid H2 failover echo timeout")
+                    .unwrap();
+            assert_eq!(from, target);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        let snap_fb = find_halo_pool_snap(hyb_name).unwrap();
+        assert!(
+            halo_h2_dials_count() > h2_before,
+            "hybrid failover must dial H2: {snap_fb}"
+        );
+        assert_eq!(
+            snap_fb["h2FastLane"], true,
+            "hybrid failover must populate H2 fast_lane: {snap_fb}"
+        );
+        assert!(snap_fb["h2Conns"].as_u64().unwrap_or(0) >= 1);
+
+        // Mode 4 cold stream-UDP while UDP is blocked still immediately dials H2
+        let h2_cold_before = halo_h2_dials_count();
+        let ob_cold = h_h2.outbound(&format!(
+            "name: halo-v0201-hybrid-cold\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{halo_pw}\"\nnetwork: auto\nudp-relay-mode: stream\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r_cold = ob_cold.dial_udp(&udp_meta).await.unwrap().conn;
+        assert!(
+            halo_h2_dials_count() > h2_cold_before,
+            "cold hybrid stream-UDP with UDP blocked must immediately dial H2"
+        );
+        r_cold.send_to(b"HYB-COLD-H2", &target).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), r_cold.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..n], b"HYB-COLD-H2");
+
+        drop(relay);
+        drop(r_cold);
+        proxy.stop();
+        h_h2.shutdown().await;
+    }
+
+    // ==================== 5. [tcp] (halo-splice) Standby Pool Proactive Replenishment (Max=6) ====================
+    {
+        let tcp_name = "halo-v0201-tcp-standby";
+        let ob_tcp = h.outbound(&format!(
+            "name: {tcp_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: tcp\nflow: halo-splice\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        assert_tcp_echo(&ob_tcp, tcp_echo, b"v0201-standby-warm").await;
+        let dl = Instant::now() + Duration::from_secs(4);
+        let mut standby = 0u64;
+        while Instant::now() < dl {
+            if let Some(s) = find_halo_pool_snap(tcp_name) {
+                standby = s["tcpStandbyConns"].as_u64().unwrap_or(0);
+                if standby >= 5 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap_sb1 = find_halo_pool_snap(tcp_name).unwrap();
+        assert!(
+            (5..=6).contains(&standby),
+            "tcp standby pool must proactively replenish to [5, 6] (TCP_STANDBY_MAX=6): {snap_sb1}"
+        );
+
+        // Consume 2 standby conns (dropping to <= TCP_STANDBY_LOW_WATERMARK=4) and confirm re-replenishment
+        assert_tcp_echo(&ob_tcp, tcp_echo, b"v0201-standby-use-1").await;
+        assert_tcp_echo(&ob_tcp, tcp_echo, b"v0201-standby-use-2").await;
+        let dl2 = Instant::now() + Duration::from_secs(4);
+        let mut standby2 = 0u64;
+        while Instant::now() < dl2 {
+            if let Some(s) = find_halo_pool_snap(tcp_name) {
+                standby2 = s["tcpStandbyConns"].as_u64().unwrap_or(0);
+                if standby2 >= 5 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap_sb2 = find_halo_pool_snap(tcp_name).unwrap();
+        assert!(
+            (5..=6).contains(&standby2),
+            "tcp standby pool must replenish back to [5, 6] after dropping <= low watermark 4: {snap_sb2}"
+        );
+    }
+
+    bg_sd.cancel();
     h.shutdown().await;
 }

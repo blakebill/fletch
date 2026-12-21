@@ -28,7 +28,7 @@ use {
     tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
 };
 type P<T> = Poll<IoRes<T>>;
-pub const H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+pub const H2_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub const H2_SERVER_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub const H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 pub const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
@@ -361,7 +361,11 @@ impl AsyncRead for H2Stream {
                     Ok(r) if r.status().is_success() => {
                         if let Some(slot) = t.peer_cap.take() {
                             let v = if r.headers().contains_key("accept-ranges") {
-                                2
+                                if r.headers().contains_key("x-content-type-options") {
+                                    3
+                                } else {
+                                    2
+                                }
                             } else {
                                 1
                             };

@@ -28,7 +28,7 @@ use crate::{
             read_initial_frame_buf, sanitize_hdr_val, FastStreamAccount, HaloOuter, HaloProfile,
             HaloServerAuth, HaloStream, HaloTelemetry, StreamUdpFrame, AUTH_MODE_EKM, EKM_CTX,
             EKM_LABEL, FAST_STREAM_MAGIC, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP,
-            FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_LOW_LATENCY,
+            FRAME_OPEN_UDP, HALO_BENCH_TCP_TARGET, HALO_ECHO_TARGET, HINT_LOW_LATENCY,
         },
         http_status, read_http_raw, relay_tcp_fallback, timed,
         vision::RustlsRecordStream,
@@ -500,6 +500,163 @@ async fn run_halo_udp_stream(
     Ok(())
 }
 
+static BENCH_DOWN_BLOCK: [u8; 65536] = [0x42; 65536];
+const MAX_BENCH_BYTES: usize = 256 * 1024 * 1024;
+
+async fn serve_halo_bench_tcp_stream(mut s: BoxedStream) -> Result<()> {
+    let mut buf = BytesMut::with_capacity(2048);
+    let hdr_end = timed(
+        Duration::from_secs(10),
+        async {
+            loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok::<_, anyhow::Error>(pos + 4);
+                }
+                if buf.len() >= 8192 {
+                    bail!("HALO bench HTTP header > 8192B");
+                }
+                if buf.len() == buf.capacity() {
+                    buf.reserve(2048);
+                }
+                if s.read_buf(&mut buf).await? == 0 {
+                    bail!("EOF before HALO bench HTTP header");
+                }
+            }
+        },
+        "HALO bench HTTP header timeout",
+    )
+    .await?;
+    let already_body = buf.len().saturating_sub(hdr_end);
+    let hdr_str = std::str::from_utf8(&buf[..hdr_end - 4]).unwrap_or("");
+    let mut lines = hdr_str.split("\r\n");
+    let mut parts = lines.next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path_query = parts.next().unwrap_or("/");
+    let (path, query) = match path_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_query, None),
+    };
+    let mut content_len: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    content_len = n;
+                }
+            }
+        }
+    }
+    match (method, path) {
+        ("GET", "/generate_204" | "/ping") => {
+            timed(
+                Duration::from_secs(10),
+                s.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                ),
+                "HALO bench 204 write timeout",
+            )
+            .await?;
+            timed(
+                Duration::from_secs(10),
+                s.flush(),
+                "HALO bench 204 flush timeout",
+            )
+            .await?;
+            let _ = s.shutdown().await;
+        }
+        ("GET", "/__down") => {
+            let n = query
+                .and_then(|q| {
+                    q.split('&').find_map(|kv| {
+                        kv.strip_prefix("bytes=")
+                            .and_then(|v| v.parse::<usize>().ok())
+                    })
+                })
+                .unwrap_or(8_388_608)
+                .min(MAX_BENCH_BYTES);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            );
+            timed(
+                Duration::from_secs(15),
+                s.write_all(hdr.as_bytes()),
+                "HALO bench DL header write timeout",
+            )
+            .await?;
+            let mut rem = n;
+            while rem > 0 {
+                let chunk = rem.min(BENCH_DOWN_BLOCK.len());
+                timed(
+                    Duration::from_secs(15),
+                    s.write_all(&BENCH_DOWN_BLOCK[..chunk]),
+                    "HALO bench DL body write timeout",
+                )
+                .await?;
+                rem -= chunk;
+            }
+            timed(
+                Duration::from_secs(15),
+                s.flush(),
+                "HALO bench DL flush timeout",
+            )
+            .await?;
+            let _ = s.shutdown().await;
+        }
+        ("POST", "/__up") => {
+            let mut rem = content_len
+                .min(MAX_BENCH_BYTES)
+                .saturating_sub(already_body);
+            let mut drain_buf = vec![0u8; 32 * 1024];
+            while rem > 0 {
+                let want = rem.min(drain_buf.len());
+                let got = timed(
+                    Duration::from_secs(20),
+                    s.read(&mut drain_buf[..want]),
+                    "HALO bench UL body read timeout",
+                )
+                .await?;
+                if got == 0 {
+                    bail!("EOF draining HALO bench UL body ({rem}B remaining)");
+                }
+                rem -= got;
+            }
+            timed(
+                Duration::from_secs(10),
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok",
+                ),
+                "HALO bench UL response write timeout",
+            )
+            .await?;
+            timed(
+                Duration::from_secs(10),
+                s.flush(),
+                "HALO bench UL flush timeout",
+            )
+            .await?;
+            let _ = s.shutdown().await;
+        }
+        _ => {
+            timed(
+                Duration::from_secs(10),
+                s.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                "HALO bench 404 write timeout",
+            )
+            .await?;
+            timed(
+                Duration::from_secs(10),
+                s.flush(),
+                "HALO bench 404 flush timeout",
+            )
+            .await?;
+            let _ = s.shutdown().await;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_halo_stream(
     mut outer: HaloOuter,
@@ -570,6 +727,9 @@ async fn dispatch_halo_stream(
                     } else {
                         Box::new(PrefixedStream::new(rx_buf.to_vec(), accounted))
                     };
+                    if target == TargetAddr::Ip(HALO_BENCH_TCP_TARGET) {
+                        return serve_halo_bench_tcp_stream(fast_stream).await;
+                    }
                     let meta =
                         make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
                     tun.handle_tcp_stream(fast_stream, meta).await
@@ -609,6 +769,9 @@ async fn dispatch_halo_stream(
                 init_plain,
                 allow_splice && (flags & FLAG_SPLICE_CAP) != 0,
             );
+            if target == TargetAddr::Ip(HALO_BENCH_TCP_TARGET) {
+                return serve_halo_bench_tcp_stream(Box::new(halo_stream)).await;
+            }
             let meta = make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
             tun.handle_tcp_stream(Box::new(halo_stream), meta).await
         }
@@ -912,6 +1075,12 @@ async fn handle_halo_quic_conn(
                         } else {
                             Box::new(PrefixedStream::new(rem, prio))
                         };
+                        if target == TargetAddr::Ip(HALO_BENCH_TCP_TARGET) {
+                            if let Err(e) = serve_halo_bench_tcp_stream(fast_stream).await {
+                                klog_debug!("[HALO] QUIC fast bench TCP {peer}: {e:#}");
+                            }
+                            return;
+                        }
                         let meta = make_server_meta(
                             Network::Tcp,
                             "Halo",
@@ -1003,6 +1172,7 @@ async fn handle_halo_quic_conn(
                     ("content-type", "application/octet-stream"),
                     ("cache-control", "no-store"),
                     ("accept-ranges", "bytes"),
+                    ("x-content-type-options", "nosniff"),
                 ],
             );
             if send.write_all(&resp).await.is_err() {
@@ -1141,6 +1311,7 @@ async fn handle_halo_tcp_conn(
                 .header("content-type", "application/octet-stream")
                 .header("cache-control", "no-store")
                 .header("accept-ranges", "bytes")
+                .header("x-content-type-options", "nosniff")
                 .body(())
             else {
                 continue;
@@ -1199,7 +1370,7 @@ async fn handle_halo_tcp_conn(
     };
 
     tls.write_all(
-        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAccept-Ranges: bytes\r\n\r\n",
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n\r\n",
     )
     .await?;
     tls.flush().await?;

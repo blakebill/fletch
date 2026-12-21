@@ -61,12 +61,29 @@ pub const FAST_STREAM_MAGIC: u8 = 0xfe;
 
 pub const HALO_ECHO_TARGET: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)), 0);
+pub const HALO_BENCH_TCP_TARGET: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)), 1);
+pub const PEER_CAP_LEGACY: u8 = 1;
+pub const PEER_CAP_V20: u8 = 2;
+pub const PEER_CAP_V21: u8 = 3;
 
-pub(crate) fn has_accept_ranges_hdr(raw: &[u8]) -> bool {
-    raw.split(|&b| b == b'\n').any(|line| {
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case(b"accept-ranges:")
-    })
+pub(crate) fn peer_cap_from_http1_hdrs(raw: &[u8]) -> u8 {
+    let (mut has_ar, mut has_nosniff) = (false, false);
+    for line in raw.split(|&b| b == b'\n') {
+        let t = line.strip_suffix(b"\r").unwrap_or(line);
+        if t.len() >= 14 && t[..14].eq_ignore_ascii_case(b"accept-ranges:") {
+            has_ar = true;
+        } else if t.len() >= 23 && t[..23].eq_ignore_ascii_case(b"x-content-type-options:") {
+            has_nosniff = true;
+        }
+    }
+    if has_ar && has_nosniff {
+        PEER_CAP_V21
+    } else if has_ar {
+        PEER_CAP_V20
+    } else {
+        PEER_CAP_LEGACY
+    }
 }
 
 pub const CARRIER_QUIC: usize = 0;
@@ -1983,8 +2000,7 @@ impl HaloStream {
                         ));
                     }
                     if let Some(slot) = self.peer_cap.take() {
-                        let v = if has_accept_ranges_hdr(&hdr) { 2 } else { 1 };
-                        slot.store(v, Release);
+                        slot.store(peer_cap_from_http1_hdrs(&hdr), Release);
                     }
                     self.resp_strip = RespStripMode::None;
                     Ok(true)
@@ -2042,9 +2058,13 @@ impl HaloStream {
                 }
                 if let Some(slot) = self.peer_cap.take() {
                     let v = if hdrs.contains_key("accept-ranges") {
-                        2
+                        if hdrs.contains_key("x-content-type-options") {
+                            PEER_CAP_V21
+                        } else {
+                            PEER_CAP_V20
+                        }
                     } else {
-                        1
+                        PEER_CAP_LEGACY
                     };
                     slot.store(v, Release);
                 }

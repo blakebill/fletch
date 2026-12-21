@@ -18,7 +18,7 @@ use crate::{
     provider::proxy_provider::{parse_proxy_provider_payload, parse_single_share_link},
     proxy::{outbound::build_outbound, OutboundHandler},
     transport::{
-        halo::{HaloTelemetry, HALO_ECHO_TARGET},
+        halo::{HaloTelemetry, HALO_BENCH_TCP_TARGET, HALO_ECHO_TARGET},
         tls::{connect_tls, TlsOptions},
     },
     tunnel::Tunnel,
@@ -332,6 +332,10 @@ fn snapshot_halo_pool(name: &str) -> Option<JsonValue> {
     })
 }
 
+fn peer_has_v21(name: &str) -> bool {
+    snapshot_halo_pool(name).and_then(|p| p.get("peerV21").and_then(|v| v.as_bool())) == Some(true)
+}
+
 fn carrier_from_pool(pool: Option<&JsonValue>, fallback: &str) -> String {
     let Some(p) = pool else {
         return fallback.to_string();
@@ -540,6 +544,7 @@ pub fn expand_matrix_variants(
     }
 }
 
+#[derive(Clone)]
 struct ParsedHttpUrl {
     https: bool,
     host: String,
@@ -1306,6 +1311,23 @@ fn finalize_scores_and_diagnosis(
                 r.mode_tag, r.udp_idle.rcvd, r.udp_idle.sent
             ));
         }
+        if r.udp_idle.supported
+            && r.under_load.udp_loss_pct >= r.udp_idle.loss_pct + 5.0
+            && r.under_load.udp_loss_pct >= 5.0
+        {
+            diag.push(format!(
+                "[{}] Under-load UDP loss jumped to {:.1}% (vs {:.1}% idle) during 4x bulk download.",
+                r.mode_tag, r.under_load.udp_loss_pct, r.udp_idle.loss_pct
+            ));
+        }
+    }
+    for r in rows.iter().filter(|r| !r.errors.is_empty()) {
+        diag.push(format!(
+            "[{}] status={} errors: {}",
+            r.mode_tag,
+            r.status,
+            r.errors.join("; ")
+        ));
     }
     for sc in impairment {
         let q = sc.modes.iter().find(|m| m.mode_tag == "quic");
@@ -1446,6 +1468,17 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
     } else {
         8_388_608
     });
+    let is_default_ping = opts.ping_url.trim() == "http://cp.cloudflare.com/generate_204";
+    let is_default_dl = opts
+        .dl_url
+        .trim()
+        .starts_with("https://speed.cloudflare.com/__down");
+    let is_default_ul = opts.ul_url.trim() == "https://speed.cloudflare.com/__up";
+    let halo_bench_ping = parse_http_url(&format!("http://{HALO_BENCH_TCP_TARGET}/generate_204"))?;
+    let halo_bench_dl = parse_http_url(&format!(
+        "http://{HALO_BENCH_TCP_TARGET}/__down?bytes={dl_bytes}"
+    ))?;
+    let halo_bench_ul = parse_http_url(&format!("http://{HALO_BENCH_TCP_TARGET}/__up"))?;
     let ul_bytes = opts.ul_bytes.unwrap_or(if opts.quick {
         524_288
     } else if opts.heavy {
@@ -1510,14 +1543,30 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
 
             // 1. Cold + Warm TTFB
             let probe_to = Duration::from_secs(6);
-            match http_ttfb_probe(&ob, &ping_url, probe_to).await {
+            let cold_res = http_ttfb_probe(&ob, &ping_url, probe_to).await;
+            if cfg.proto.eq_ignore_ascii_case("halo") && !peer_has_v21(&cfg.name) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let v21_after_cold = peer_has_v21(&cfg.name);
+            match cold_res {
                 Ok(us) => row.cold_ttfb_ms = Some(r2(us as f64 / 1000.0)),
+                Err(_) if v21_after_cold && is_default_ping => {
+                    match http_ttfb_probe(&ob, &halo_bench_ping, probe_to).await {
+                        Ok(us) => row.cold_ttfb_ms = Some(r2(us as f64 / 1000.0)),
+                        Err(e) => row.errors.push(format!("cold ttfb: {e}")),
+                    }
+                }
                 Err(e) => row.errors.push(format!("cold ttfb: {e}")),
             }
+            let eff_ping = if peer_has_v21(&cfg.name) && is_default_ping {
+                &halo_bench_ping
+            } else {
+                &ping_url
+            };
             let mut warm_us = Vec::with_capacity(warm_rounds);
             let mut consec_fail = 0usize;
             for _ in 0..warm_rounds {
-                match http_ttfb_probe(&ob, &ping_url, probe_to).await {
+                match http_ttfb_probe(&ob, eff_ping, probe_to).await {
                     Ok(us) => {
                         warm_us.push(us);
                         consec_fail = 0;
@@ -1573,11 +1622,27 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
 
             // 3. Throughput (1x DL, 1x UL, 4x DL + concurrent under-load bufferbloat & UDP)
             if row.ttfb.ok > 0 || row.cold_ttfb_ms.is_some() {
-                match http_download_probe(&ob, &dl_url, dl_bytes, Duration::from_secs(20)).await {
+                let v21 = peer_has_v21(&cfg.name);
+                let eff_dl = if v21 && is_default_dl {
+                    &halo_bench_dl
+                } else {
+                    &dl_url
+                };
+                let eff_ul = if v21 && is_default_ul {
+                    &halo_bench_ul
+                } else {
+                    &ul_url
+                };
+                let eff_ping_load = if v21 && is_default_ping {
+                    &halo_bench_ping
+                } else {
+                    &ping_url
+                };
+                match http_download_probe(&ob, eff_dl, dl_bytes, Duration::from_secs(20)).await {
                     Ok((b, el)) => row.dl_1x_mbps = r2((b as f64 * 8.0) / (el * 1_000_000.0)),
                     Err(e) => row.errors.push(format!("dl 1x: {e}")),
                 }
-                match http_upload_probe(&ob, &ul_url, ul_bytes, Duration::from_secs(20)).await {
+                match http_upload_probe(&ob, eff_ul, ul_bytes, Duration::from_secs(20)).await {
                     Ok((b, el)) => row.ul_1x_mbps = r2((b as f64 * 8.0) / (el * 1_000_000.0)),
                     Err(e) => row.errors.push(format!("ul 1x: {e}")),
                 }
@@ -1589,7 +1654,7 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
                 let mut dl_tasks = Vec::with_capacity(4);
                 for _ in 0..4 {
                     let obc = ob.clone();
-                    let u = parse_http_url(&opts.dl_url)?;
+                    let u = eff_dl.clone();
                     let bc = dl4_bytes.clone();
                     dl_tasks.push(tokio::spawn(async move {
                         if let Ok((b, _)) =
@@ -1615,7 +1680,7 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
                     20
                 };
                 let ob_t = ob.clone();
-                let pu_l = parse_http_url(&opts.ping_url)?;
+                let pu_l = eff_ping_load.clone();
                 let st_t = load_stop.clone();
                 let tcp_load_fut = tokio::spawn(async move {
                     let mut v = Vec::with_capacity(load_tcp_n);
@@ -3605,7 +3670,7 @@ fn render_terminal_report(report: &BenchReport) -> String {
     if !report.rows.is_empty() {
         s.push('\n');
         s.push_str(&format!(
-            "{:<10} {:<7} {:>8} {:>9} {:>9} {:>9} {:>8} {:>9} {:>8} {:>7} {:<11} {:>5}\n",
+            "{:<10} {:<7} {:>8} {:>9} {:>9} {:>9} {:>8} {:>9} {:>8} {:>8} {:>7} {:<11} {:>5}\n",
             "Mode",
             "Status",
             "Cold(ms)",
@@ -3615,11 +3680,12 @@ fn render_terminal_report(report: &BenchReport) -> String {
             "UL 1x",
             "UDP Loss",
             "UDP P95",
+            "LoadLoss",
             "Bloat",
             "Carrier",
             "Score"
         ));
-        s.push_str(&"-".repeat(108));
+        s.push_str(&"-".repeat(118));
         s.push('\n');
         for r in &report.rows {
             let cold = r
@@ -3631,8 +3697,15 @@ fn render_terminal_report(report: &BenchReport) -> String {
             } else {
                 "off".into()
             };
+            let load_loss = if !r.udp_idle.supported {
+                "off".into()
+            } else if r.ttfb.ok > 0 || r.dl_4x_mbps > 0.0 {
+                format!("{:.1}%", r.under_load.udp_loss_pct)
+            } else {
+                "-".into()
+            };
             s.push_str(&format!(
-                "{:<10} {:<7} {:>8} {:>7.1}ms {:>6.1}Mb {:>6.1}Mb {:>5.1}Mb {:>9} {:>6.1}ms {:>+5.1}ms {:<11} {:>5.1}\n",
+                "{:<10} {:<7} {:>8} {:>7.1}ms {:>6.1}Mb {:>6.1}Mb {:>5.1}Mb {:>9} {:>6.1}ms {:>8} {:>+5.1}ms {:<11} {:>5.1}\n",
                 r.mode_tag,
                 r.status,
                 cold,
@@ -3642,6 +3715,7 @@ fn render_terminal_report(report: &BenchReport) -> String {
                 r.ul_1x_mbps,
                 udp_loss,
                 r.udp_idle.p95_ms,
+                load_loss,
                 r.under_load.tcp_bloat_ms,
                 carrier,
                 r.score
