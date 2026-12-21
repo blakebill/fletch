@@ -356,15 +356,28 @@ async fn handle_ss_tcp(
     tun.handle_tcp_stream(cli, meta).await
 }
 
+struct Ss2022AesState {
+    tx_ecb: AesEcb,
+    tx_body: RingAead,
+    rx_body: RingAead,
+}
+
 enum SsUdpSessCrypto {
     Classic,
     XChaCha,
-    Aes2022 {
-        tx_ecb: AesEcb,
-        tx_body: RingAead,
-        rx_body: RingAead,
-    },
+    Aes2022(Box<Ss2022AesState>),
 }
+
+const MAX_SS_UDP_SESSIONS: usize = 2048;
+
+type DecryptedSsUdpReq = (
+    Option<String>,
+    Arc<SsAeadKey>,
+    u64,
+    u64,
+    TargetAddr,
+    Vec<u8>,
+);
 
 struct SsUdpSession {
     disp: ServerUdpDispatcher<(SocketAddr, u64)>,
@@ -420,14 +433,12 @@ fn encrypt_ss_udp_resp(
             pkt.extend_from_slice(&tag);
             Ok(pkt)
         }
-        SsUdpSessCrypto::Aes2022 {
-            tx_ecb, tx_body, ..
-        } => {
+        SsUdpSessCrypto::Aes2022(st) => {
             let mut hdr = [0u8; 16];
             hdr[..8].copy_from_slice(&sess.srv_sid.to_be_bytes());
             hdr[8..16].copy_from_slice(&srv_pid.to_be_bytes());
             let mut hblk = aes::Block::from(hdr);
-            tx_ecb.enc(&mut hblk);
+            st.tx_ecb.enc(&mut hblk);
             let mut pkt = BytesMut::with_capacity(96 + payload.len() + AEAD_TAG_LEN);
             pkt.extend_from_slice(&hblk);
             let bo = pkt.len();
@@ -437,7 +448,8 @@ fn encrypt_ss_udp_resp(
             pkt.put_u16(0);
             src.write_socks5(&mut pkt)?;
             pkt.extend_from_slice(payload);
-            tx_body.seal_in_place_append(arr(&hdr[4..]), &[], &mut pkt, bo)?;
+            st.tx_body
+                .seal_in_place_append(arr(&hdr[4..]), &[], &mut pkt, bo)?;
             Ok(pkt)
         }
     }
@@ -448,14 +460,7 @@ fn decrypt_ss_udp_req(
     sessions: &HashMap<(SocketAddr, u64), SsUdpSession>,
     peer: SocketAddr,
     pkt: &mut [u8],
-) -> Result<(
-    Option<String>,
-    Arc<SsAeadKey>,
-    u64,
-    u64,
-    TargetAddr,
-    Vec<u8>,
-)> {
+) -> Result<DecryptedSsUdpReq> {
     match auth.kind {
         k if !k.is_2022() => {
             let sl = k.key_len();
@@ -555,12 +560,12 @@ fn decrypt_ss_udp_req(
                 (None, srv.clone(), 16)
             };
             let nonce: [u8; 12] = arr(&hdr[4..]);
-            let body = if let Some(SsUdpSessCrypto::Aes2022 { rx_body, .. }) = sessions
+            let body = if let Some(SsUdpSessCrypto::Aes2022(st)) = sessions
                 .get(&(peer, csid))
                 .filter(|s| Arc::ptr_eq(&s.key, &key))
                 .map(|s| &s.crypto)
             {
-                rx_body.open_in_place(nonce, &[], &mut pkt[body_off..])?
+                st.rx_body.open_in_place(nonce, &[], &mut pkt[body_off..])?
             } else {
                 key.aead(&hdr[..8])?
                     .open_in_place(nonce, &[], &mut pkt[body_off..])?
@@ -605,7 +610,10 @@ pub async fn start_shadowsocks_listener(
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = sweep.tick() => {
-                        sessions.retain(|_, s| s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS);
+                        sessions.retain(|_, s| {
+                            s.disp.sweep_dead();
+                            s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                        });
                     }
                     Some(((peer, csid), data, src)) = resp_rx.recv() => {
                         if let Some(s) = sessions.get_mut(&(peer, csid)) {
@@ -624,6 +632,21 @@ pub async fn start_shadowsocks_listener(
                             continue;
                         };
                         let skey = (peer, csid);
+                        if !sessions.contains_key(&skey) && sessions.len() >= MAX_SS_UDP_SESSIONS {
+                            sessions.retain(|_, s| {
+                                s.disp.sweep_dead();
+                                s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                            });
+                            if sessions.len() >= MAX_SS_UDP_SESSIONS {
+                                if let Some(old) = sessions
+                                    .iter()
+                                    .max_by_key(|(_, s)| s.disp.idle_ms())
+                                    .map(|(k, _)| *k)
+                                {
+                                    sessions.remove(&old);
+                                }
+                            }
+                        }
                         let entry = match sessions.entry(skey) {
                             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                             std::collections::hash_map::Entry::Vacant(v) => {
@@ -644,11 +667,11 @@ pub async fn start_shadowsocks_listener(
                                         ) else {
                                             continue;
                                         };
-                                        SsUdpSessCrypto::Aes2022 {
+                                        SsUdpSessCrypto::Aes2022(Box::new(Ss2022AesState {
                                             tx_ecb,
                                             tx_body,
                                             rx_body,
-                                        }
+                                        }))
                                     }
                                 };
                                 v.insert(SsUdpSession {

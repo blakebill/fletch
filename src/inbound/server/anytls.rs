@@ -41,6 +41,8 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, PollSender};
 
 const CMD_SERVER_SETTINGS: u8 = 10;
+const MAX_ANYTLS_STREAMS: usize = 512;
+const MAX_ANYTLS_SETTINGS: usize = 4;
 
 struct AnyTlsAuth {
     users: HashMap<[u8; 32], String>,
@@ -93,7 +95,9 @@ struct AnyTlsServerStream {
 
 impl Drop for AnyTlsServerStream {
     fn drop(&mut self) {
-        self.sess.streams.remove(&self.sid);
+        self.sess
+            .streams
+            .remove_if(&self.sid, |_, ch| Arc::ptr_eq(&ch.queued, &self.queued));
         if !self.fin {
             send_fin_on_drop(self.sid, &self.wtx, &self.sess.ctrl_tx);
         }
@@ -339,10 +343,23 @@ async fn handle_anytls_conn(
     );
 
     let mut slab = BytesMut::with_capacity(READ_SLAB_CAP);
+    let mut settings_seen = 0usize;
     'read: loop {
         while let Some((cmd, sid, payload)) = pop_anytls_frame(&mut slab) {
             match cmd {
                 CMD_SYN => {
+                    if sess.streams.contains_key(&sid) || sess.streams.len() >= MAX_ANYTLS_STREAMS {
+                        if sess.is_v2.load(Acquire) {
+                            let _ = sess.write_tx.try_send(encode_frame(
+                                CMD_SYNACK,
+                                sid,
+                                b"stream limit or duplicate sid",
+                            ));
+                        } else {
+                            let _ = sess.write_tx.try_send(encode_frame(CMD_FIN, sid, &[]));
+                        }
+                        continue;
+                    }
                     let (rx_tx, rx) = mpsc::unbounded_channel();
                     let queued = Arc::new(AtomicUsize::new(0));
                     sess.streams.insert(
@@ -382,6 +399,10 @@ async fn handle_anytls_conn(
                     sess.streams.remove(&sid);
                 }
                 CMD_SETTINGS => {
+                    if settings_seen >= MAX_ANYTLS_SETTINGS {
+                        continue;
+                    }
+                    settings_seen += 1;
                     if let Ok(text) = std::str::from_utf8(&payload) {
                         let mut client_md5 = None;
                         for line in text.lines() {
@@ -389,7 +410,7 @@ async fn handle_anytls_conn(
                                 let (k, v) = (k.trim(), v.trim());
                                 if k == "v" && v.parse::<u32>().unwrap_or(1) >= 2 {
                                     sess.is_v2.store(true, Release);
-                                    let _ = sess.ctrl_tx.send(encode_frame(
+                                    let _ = sess.write_tx.try_send(encode_frame(
                                         CMD_SERVER_SETTINGS,
                                         0,
                                         b"v=2",
@@ -400,7 +421,7 @@ async fn handle_anytls_conn(
                             }
                         }
                         if client_md5.as_deref() != Some(auth.padding_md5.as_str()) {
-                            let _ = sess.ctrl_tx.send(encode_frame(
+                            let _ = sess.write_tx.try_send(encode_frame(
                                 CMD_UPDATE_PAD,
                                 0,
                                 auth.padding_spec.as_bytes(),
@@ -409,7 +430,9 @@ async fn handle_anytls_conn(
                     }
                 }
                 CMD_HEART_REQ => {
-                    let _ = sess.ctrl_tx.send(encode_frame(CMD_HEART_RESP, sid, &[]));
+                    let _ = sess
+                        .write_tx
+                        .try_send(encode_frame(CMD_HEART_RESP, sid, &[]));
                 }
                 CMD_ALERT => break 'read,
                 _ => {}

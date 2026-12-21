@@ -322,7 +322,7 @@ fn decrypt_quic(
     {
         hkdf_label(&shk, l, dst)?;
     }
-    let mut mask = aes::Block::from_slice(&pkt[pn_off + 4..pn_off + 20]).clone();
+    let mut mask = *aes::Block::from_slice(&pkt[pn_off + 4..pn_off + 20]);
     Aes128::new_from_slice(&hp).ok()?.encrypt_block(&mut mask);
     let first = pkt[0] ^ (mask[0] & 0x0f);
     let pn_len = ((first & 0x03) as usize) + 1;

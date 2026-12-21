@@ -188,6 +188,11 @@ pub struct ConnCounters {
     pub download: AtomicU64,
     pub cancel: CancellationToken,
 }
+impl Default for ConnCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl ConnCounters {
     #[inline]
     pub fn new() -> Self {

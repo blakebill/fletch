@@ -230,11 +230,11 @@ mod shani {
     }
 }
 pub(crate) fn sha256_soft(mut h: [u32; 8], pref: u64, data: &[u8]) -> [u8; 32] {
-    let mut ch = data.chunks_exact(64);
-    for c in &mut ch {
-        h = sha256_compress(h, arr(c));
+    let (chunks, rem) = data.as_chunks::<64>();
+    for &c in chunks {
+        h = sha256_compress(h, c);
     }
-    let (rem, mut b) = (ch.remainder(), [0u8; 64]);
+    let mut b = [0u8; 64];
     b[..rem.len()].copy_from_slice(rem);
     b[rem.len()] = 0x80;
     if rem.len() > 55 {

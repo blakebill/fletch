@@ -205,7 +205,10 @@ fn pb_varint_field(field_num: u64, val: u64, out: &mut Vec<u8>) {
     pb_varint(val, out);
 }
 
-pub fn build_geosite_dat(entries: &[(&str, &[(u64, &str, &[&str])])]) -> Vec<u8> {
+pub type GeositeDomainEntry<'a> = (u64, &'a str, &'a [&'a str]);
+pub type GeositeEntry<'a> = (&'a str, &'a [GeositeDomainEntry<'a>]);
+
+pub fn build_geosite_dat(entries: &[GeositeEntry<'_>]) -> Vec<u8> {
     let mut root = Vec::new();
     for &(code, domains) in entries {
         let mut entry = Vec::new();
@@ -317,4 +320,71 @@ pub fn percentile_us(sorted_us: &[u64], pct: f64) -> f64 {
     }
     let idx = (((sorted_us.len() - 1) as f64) * pct) as usize;
     sorted_us[idx] as f64 / 1000.0
+}
+
+/// Register a real IPv4 TCP NAT session via `SystemTcpNat::process_packet` with a synthetic SYN
+/// packet and bind a local loopback TCP socket to the NAT-allocated ephemeral port.
+pub fn bind_v4_via_system_tcp_nat(
+    nat: &fletch::inbound::tun::system_tcp::SystemTcpNat,
+    lo: std::net::Ipv4Addr,
+    orig_dst: SocketAddr,
+) -> socket2::Socket {
+    use fletch::inbound::tun::stack::internet_checksum;
+    use fletch::inbound::tun::system_tcp::SystemTcpAction;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    static NEXT_SYN_SPORT: AtomicU16 = AtomicU16::new(40_000);
+    let SocketAddr::V4(dst_v4) = orig_dst else {
+        panic!("expected IPv4 orig_dst, got {orig_dst}");
+    };
+    let syn_src_ip = Ipv4Addr::new(198, 18, 0, 10);
+    let mut last_err = None;
+    for _ in 0..64 {
+        let raw_sport = NEXT_SYN_SPORT.fetch_add(1, Ordering::Relaxed);
+        let sport = if raw_sport < 10_000 {
+            40_000 + (raw_sport % 10_000)
+        } else {
+            raw_sport
+        };
+        let mut syn = [0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[8] = 64;
+        syn[9] = 6;
+        syn[12..16].copy_from_slice(&syn_src_ip.octets());
+        syn[16..20].copy_from_slice(&dst_v4.ip().octets());
+        let ip_ck = internet_checksum(0, &syn[..20]);
+        syn[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+        syn[20..22].copy_from_slice(&sport.to_be_bytes());
+        syn[22..24].copy_from_slice(&dst_v4.port().to_be_bytes());
+        syn[32] = 0x50;
+        syn[33] = 0x02;
+        let mut psum = 6u32 + 20u32;
+        for w in syn[12..20].as_chunks::<2>().0 {
+            psum += u16::from_be_bytes(*w) as u32;
+        }
+        let tcp_ck = internet_checksum(psum, &syn[20..40]);
+        syn[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
+
+        assert_eq!(
+            nat.process_packet(&mut syn),
+            SystemTcpAction::Inject,
+            "SystemTcpNat::process_packet must register SYN for {orig_dst}"
+        );
+        let nat_port = u16::from_be_bytes([syn[20], syn[21]]);
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let _ = sock.set_tcp_nodelay(true);
+        match sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, nat_port)).into()) {
+            Ok(()) => return sock,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    panic!("failed to bind loopback socket on SystemTcpNat allocated port: {last_err:?}");
 }

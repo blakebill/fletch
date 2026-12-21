@@ -74,7 +74,7 @@ Every illegal transition increments `HaloTelemetry::global().illegal_frame_rejec
 
 ## 5. Carrier Health & Adaptive UDP State Machine
 
-### Node-Level Carrier Health (`QuicHealthMonitor`)
+### Node-Level Carrier Health (`QuicHealthMonitor` — Unified Cooldown & Canary Owner)
 
 ```text
   +-----------+   sustained TX/UDP loss or corroborated   +-----------+
@@ -86,38 +86,52 @@ Every illegal transition increments `HaloTelemetry::global().illegal_frame_rejec
               (warm H2 preferred while suspect)
 ```
 
+- **Unified Node-Level Ownership (`0.19.0+`)**: `QuicHealthMonitor` is the single node-level owner for health state (`Healthy` / `Suspect` / `Demoted`), dial failure cooldown (`cooldown_until_ms`, `consec_fails`, `SlowRace` / dynamic-or-fixed backoff), and `canary_in_flight` exclusivity across both TCP and UDP recovery paths (`HaloDial` holds no duplicate cooldown/fail counters). Before TCP claims a canary, `HaloDial::reclaim_expired_udp_probe_leases` evicts any expired UDP probe leases so an idle UDP prober can never wedge TCP recovery.
 - **TCP Carrier Selection Scope (New Streams Only)**: In `network: auto`, carrier selection (`QUIC` vs `H2`/`TCP`) and `QuicHealthMonitor` demotion/recovery apply **exclusively to newly opened TCP streams**. Already-established TCP streams stay pinned to their opening carrier connection (draining gracefully until EOF/close) and **never migrate mid-connection**.
 - **Cold-Start Headstart & Prewarm Guard**: On cold `network: auto`, `AUTO_QUIC_HEADSTART_MS = 90 ms` starts the H2 fallback race promptly if initial UDP packets stall. Background pool prewarming (`spawn_prewarm_quic_fast_lane` and `spawn_prewarm_h2_pool`) is deferred until `opened_reqs >= 2` so a single cold latency/delay probe does not trigger simultaneous multi-connection handshake bursts.
 - **Persistent Tunnel Health Hygiene**: `PriorityQuicBiStream` requires `HEALTH_MIN_BULK_BYTES = 256 KiB` before emitting bulk-stall health samples, resets the RX health window on new outbound writes after `>= 80 ms` idle or `< 256 KiB` RX, and excludes long think-time idle pauses (`>= 1500 ms` / trailing `>= 500 ms` EOF gaps). `QuicHealthMonitor::record_bulk_sample` requires `3` consecutive `< 20 Mbps` windows (`gap <= 2000 ms`) when TX/UDP loss is clean (`tx_loss < 1%`, `udp_loss < 2%`), while retaining fast `2`-strike demotion under active loss.
+- **Pure Read-Only Telemetry Boundary**: Monitoring endpoints (`GET /halo/pools`, `GET /halo/sessions`, `GET /halo/health`, `HaloDial::pool_snapshot`, `QuicHealthMonitor::*_ro`, `UdpRelayCore::snapshot_json`) perform strictly read-only inspection with zero `retain`/expiry/state mutations and release the global `HaloTelemetry` mutex before calling `pool_snapshot` or dropping upgraded `Arc`s. Normal recovery never relies on telemetry polling.
 
-### Session-Level Adaptive UDP (`AdaptiveHaloUdpRelay`)
+### Session-Level Adaptive UDP (`AdaptiveHaloUdpRelay` RAII Wrapper + `UdpRelayCore`)
 
 ```text
                 conn udp_loss_degraded /
-                quic_health demoted / primary_dead
+                quic_health demoted or cooldown / primary conn closed
   +-----------+ ------------------------------------> +------------+
   |  Primary  |                                       |  Fallback  |
   |  (QUIC)   | <------- recovery confirmed --------- | (H2/Stream)|
   +-----------+   (active_fb -> RetiredDrain 5s)      +-----+------+
         ^                                                   |
-        |                                     backoff (15s->60s) expired
-        |                                     && active send_to traffic
-        |                                     && CAS udp_reprobe_busy
+        |                            backoff (15s->60s) expired
+        |                            && active send_to traffic
+        |                            && acquire token-fenced udp_probe_lease
         |                                                   v
         |                                           +----------------+
         +---------- !udp_loss_degraded -------------| ProbingPrimary |
-                    (reset backoff = 15s)           | (<=24 pkts/2s) |
-                                                    +-------+--------+
+                    (promote_healthy(),             | (<=24 pkts /   |
+                     reset backoff = 15s,           |  2,000ms lease)|
+                     release fenced lease)          +-------+--------+
                                                             |
-                                              udp_loss_epoch advanced or
-                                              budget/2s expired degraded
-                                              (backoff *= 2, max 60s)
-                                                            v
-                                                    [ back to Fallback ]
+                                  +-------------------------+-------------------------+
+                                  | wire failure (loss epoch /                        | idle past deadline_ms
+                                  | budget exhausted / primary dead):                 | ("probe-lease-expired")
+                                  | stamp udp_last_reprobe_ms,                        | or owner Drop:
+                                  | backoff *= 2 (max 60s),                           | evict/release lease,
+                                  | release fenced lease                              | NO failure cooldown stamp
+                                  v                                                   v
+                          [ back to Fallback ]                                [ back to Fallback ]
+                                                                          (active sibling takes over)
 ```
 
+- **Drop-Free `UdpRelayCore` & Consolidated `SyncMutex<UdpRelayPhase>` (`0.19.0+`)**:
+  - `AdaptiveHaloUdpRelay` is an RAII wrapper owning `Arc<UdpRelayCore>`; `UdpProbeLease` and `HaloDial.udp_relays` hold only `Weak<UdpRelayCore>` (whose `Drop` acquires zero locks), eliminating destructor lock re-entrancy structurally without global test hooks.
+  - All per-session state (`Primary` / `Fallback` / `ProbingPrimary`), `probe_token`, probe counters, and backoff live inside a single `SyncMutex<UdpRelayPhase>` (never held across `.await`), preventing concurrent `ensure_fallback` / `try_enter_probing` races from clobbering `ProbingPrimary` without releasing its lease. Primary liveness is derived directly from `is_quic_conn_dead(&primary.conn)` (no duplicated `primary_dead` mirror).
+- **Connection-Owned Token-Fenced Probe Lease (`UDP_REPROBE_WINDOW_MS = 2,000 ms`)**:
+  - `HaloQuicExtra::udp_probe_lease` stores `(owner_id, monotonic token, deadline_ms, owner: Weak<UdpRelayCore>, alive: Arc<AtomicBool>, canary_guard: Option<OwnedFlagGuard>)` on the shared `QuicConn`, enforcing `<= 1` probing session per `QuicConn` and unified single-canary exclusivity across TCP/UDP.
+  - When a probing owner goes idle past `deadline_ms` or drops/closes, its lease is evicted/released (`ProbingPrimary -> Fallback`, reason `"probe-lease-expired"`, transferring or dropping `canary_guard`) **without** stamping `udp_last_reprobe_ms`, so active sibling sessions immediately take over probing and recover `Primary` (and a later wakeup on the idle session promotes via `"conn-recovered"`).
+  - Every `ProbingPrimary` exit is gated by `(owner_id, token)` lease verification (`release_probe_lease`) and atomic `UdpRelayPhase` transition, ensuring late wakeups on an evicted owner can never release a subsequent owner's lease.
 - **`RetiredDrain` (`UDP_HANDOFF_DRAIN_MS = 5s`)**: When transitioning `Fallback -> Primary`, the previous fallback slot moves into `retired_fb` and continues draining in `recv_from` alongside `primary` for up to `5s` (or until EOF/error), after which it is marked `dead = true` and dropped. Dead fallback slots are never reused.
-- **Shared-Fate Rebuild**: When `udp-relay-mode: auto` runs on `network: quic` (where fallback is a `QuicStream` on the same `QuicConn`), closing the underlying `QuicConn` evicts the dead connection and rebuilds `primary` on a fresh `QuicConn`.
+- **Shared-Fate Rebuild & Zero Wire Changes**: When `udp-relay-mode: auto` runs on `network: quic` (where fallback is a `QuicStream` on the same `QuicConn`), closing the underlying `QuicConn` evicts the dead connection and rebuilds `primary` on a fresh `QuicConn`. All internal `0.19.0+` state consolidations preserve **zero Halo v1 wire-format changes** and maintain the cross-carrier source-continuity boundary documented in `docs/halo/udp.md`.
 
 ## 6. Sliding-Window Bulk Classification, `fast_lane` Rotation & Upload Bounds
 

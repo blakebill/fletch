@@ -49,6 +49,10 @@ const NC: SC = SC::NO_CONTENT;
 type S = State<HubState>;
 type P = Path<String>;
 type WsOpt = Result<WebSocketUpgrade, WebSocketUpgradeRejection>;
+pub type StagedProviders = (
+    Arc<dyn crate::proxy::group::DynamicProviderLookup>,
+    Arc<dyn crate::rules::RuleSetLookup>,
+);
 #[async_trait::async_trait]
 pub trait ProviderControllerHook: Send + Sync {
     fn proxy_providers_json(&self) -> serde_json::Value;
@@ -56,6 +60,13 @@ pub trait ProviderControllerHook: Send + Sync {
     async fn refresh_proxy_provider(&self, name: &str) -> Option<anyhow::Result<usize>>;
     async fn refresh_rule_provider(&self, name: &str) -> Option<anyhow::Result<usize>>;
     async fn reload_providers(&self, _cfg: &crate::config::RawConfig) {}
+    fn prepare_reload_providers(
+        &self,
+        _cfg: &crate::config::RawConfig,
+    ) -> Option<(StagedProviders, Box<dyn std::any::Any + Send + Sync>)> {
+        None
+    }
+    async fn commit_prepared_reload(&self, _staged: Box<dyn std::any::Any + Send + Sync>) {}
 }
 #[derive(Clone)]
 pub struct HubState {
@@ -405,26 +416,10 @@ struct PatchBody {
 }
 async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
     let _op = s.tunnel.lock_config_op().await;
-    if let Some(m) = b.mode {
-        s.tunnel.set_mode(TunnelMode::parse(&m));
-    }
-    let prev_stack = s.tunnel.get_tun_stack();
-    let prev_mtu = s.tunnel.get_tun_mtu();
-    let (prev_bind, prev_tun, rebind, tun_svc_chg, stack_chg, mtu_opt) = {
+    let next_mode = b.mode.as_deref().map(TunnelMode::parse);
+    let next_log = b.log_level.as_deref().map(LogLevel::parse);
+    let (prev_bind, prev_tun, rebind, tun_svc_chg, stack_chg, mtu_opt, next_stack) = {
         let mut c = s.tunnel.config.write();
-        if let Some(l) = b.log_level {
-            let p = LogLevel::parse(&l);
-            LogHub::global().set_level(p);
-            c.log_level = p.as_str().into();
-        }
-        if b.keep_alive_idle.is_some() || b.keep_alive_interval.is_some() {
-            c.keep_alive_idle = b.keep_alive_idle.unwrap_or(c.keep_alive_idle);
-            c.keep_alive_interval = b.keep_alive_interval.unwrap_or(c.keep_alive_interval);
-            crate::common::stream::set_tcp_keepalive_config(
-                c.keep_alive_idle,
-                c.keep_alive_interval,
-            );
-        }
         let prev_bind = (c.allow_lan, c.bind_address.clone());
         let prev_tun = c.tun.clone();
         if let Some(v) = b.allow_lan {
@@ -461,15 +456,17 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
             || crate::inbound::tun::should_use_system_tcp(&prev_tun.stack)
                 != crate::inbound::tun::should_use_system_tcp(&c.tun.stack);
         let stack_chg = prev_tun.stack != c.tun.stack;
-        (prev_bind, prev_tun, rebind, tun_svc_chg, stack_chg, mtu_opt)
+        let next_stack = c.tun.stack.clone();
+        (
+            prev_bind,
+            prev_tun,
+            rebind,
+            tun_svc_chg,
+            stack_chg,
+            mtu_opt,
+            next_stack,
+        )
     };
-    if let Some(mtu) = mtu_opt {
-        s.tunnel.set_tun_mtu(mtu);
-    }
-    if stack_chg && !s.tunnel.tun_active.load(Ordering::Acquire) {
-        let next_stack = s.tunnel.config.read().tun.stack.clone();
-        s.tunnel.set_tun_stack(next_stack);
-    }
     if tun_svc_chg {
         if let Err(e) = s.tunnel.apply_runtime_services_sync().await {
             {
@@ -477,8 +474,6 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
                 (c.allow_lan, c.bind_address) = prev_bind;
                 c.tun = prev_tun;
             }
-            s.tunnel.set_tun_stack(prev_stack);
-            s.tunnel.set_tun_mtu(prev_mtu);
             return json_err(
                 SC::INTERNAL_SERVER_ERROR,
                 format!("Failed to update TUN runtime state: {e:#}"),
@@ -489,12 +484,37 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
             {
                 let mut c = s.tunnel.config.write();
                 (c.allow_lan, c.bind_address) = prev_bind;
+                c.tun = prev_tun;
             }
             return json_err(
                 SC::INTERNAL_SERVER_ERROR,
                 format!("Failed to rebind inbound listeners: {e:#}"),
             );
         }
+    }
+    if let Some(m) = next_mode {
+        s.tunnel.set_mode(m);
+    }
+    if next_log.is_some() || b.keep_alive_idle.is_some() || b.keep_alive_interval.is_some() {
+        let mut c = s.tunnel.config.write();
+        if let Some(p) = next_log {
+            LogHub::global().set_level(p);
+            c.log_level = p.as_str().into();
+        }
+        if b.keep_alive_idle.is_some() || b.keep_alive_interval.is_some() {
+            c.keep_alive_idle = b.keep_alive_idle.unwrap_or(c.keep_alive_idle);
+            c.keep_alive_interval = b.keep_alive_interval.unwrap_or(c.keep_alive_interval);
+            crate::common::stream::set_tcp_keepalive_config(
+                c.keep_alive_idle,
+                c.keep_alive_interval,
+            );
+        }
+    }
+    if let Some(mtu) = mtu_opt {
+        s.tunnel.set_tun_mtu(mtu);
+    }
+    if stack_chg && !s.tunnel.tun_active.load(Ordering::Acquire) {
+        s.tunnel.set_tun_stack(next_stack);
     }
     NC.into_response()
 }
@@ -536,7 +556,19 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             )
         }
     };
-    if let Err(e) = s.tunnel.reload_config(cfg.clone()).await {
+    let prepared = s
+        .provider_hook
+        .as_ref()
+        .and_then(|h| h.prepare_reload_providers(&cfg));
+    let (staged_lookups, staged_state) = match prepared {
+        Some((lookups, state)) => (Some(lookups), Some(state)),
+        None => (None, None),
+    };
+    if let Err(e) = s
+        .tunnel
+        .reload_config_with_providers(cfg.clone(), staged_lookups)
+        .await
+    {
         return json_err(
             SC::INTERNAL_SERVER_ERROR,
             format!("Config reload failed: {e:#}"),
@@ -546,7 +578,11 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
         s.tunnel.set_config_path(p);
     }
     if let Some(h) = &s.provider_hook {
-        h.reload_providers(&cfg).await;
+        if let Some(state) = staged_state {
+            h.commit_prepared_reload(state).await;
+        } else {
+            h.reload_providers(&cfg).await;
+        }
     }
     NC.into_response()
 }
@@ -600,22 +636,15 @@ async fn get_group_delay(State(s): S, Path(n): P, Query(q): Query<DelayQ>) -> Re
         q.url.unwrap_or_else(|| DELAY_URL.into()),
         q.timeout.unwrap_or(5000),
     );
-    let hs: Vec<_> = ms
-        .into_iter()
+    let delays: std::collections::HashMap<String, u16> = stream::iter(ms)
         .map(|m| {
             let (t, u) = (s.tunnel.clone(), url.clone());
-            tokio::spawn(async move {
-                let r = t.probe_proxy_delay(&m, &u, to).await;
-                (m, r)
-            })
+            async move { t.probe_proxy_delay(&m, &u, to).await.ok().map(|d| (m, d)) }
         })
-        .collect();
-    let mut delays = std::collections::HashMap::new();
-    for h in hs {
-        if let Ok((m, Ok(d))) = h.await {
-            delays.insert(m, d);
-        }
-    }
+        .buffer_unordered(16)
+        .filter_map(|x| async move { x })
+        .collect()
+        .await;
     if delays.is_empty() {
         json_err(SC::GATEWAY_TIMEOUT, "all proxies in group timed out")
     } else {

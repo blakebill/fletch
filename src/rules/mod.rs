@@ -7,6 +7,7 @@ use ipnet::IpNet;
 use regex::Regex;
 use serde::Serialize;
 use std::{cell::Cell, collections::HashMap, mem::MaybeUninit, net::IpAddr, sync::Arc};
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostLower<'a> {
     Borrowed(&'a str),
     Stack {
@@ -961,10 +962,10 @@ impl RuleEngine {
         use RuleMatcher::*;
         let (mut rules, mut others) = (Vec::with_capacity(raw_rules.len()), vec![]);
         let (mut s_ids, mut kw_ids): ([Vec<u32>; 3], Vec<u32>) = Default::default();
-        let (mut v4, mut v6): ([Vec<(u32, u8, u32)>; 2], [Vec<(u128, u8, u32)>; 2]) =
-            Default::default();
-        let (mut pm, mut asn): ([HashMap<u16, u32>; 2], [HashMap<u32, u32>; 2]) =
-            Default::default();
+        let mut v4: [Vec<(u32, u8, u32)>; 2] = Default::default();
+        let mut v6: [Vec<(u128, u8, u32)>; 2] = Default::default();
+        let mut pm: [HashMap<u16, u32>; 2] = Default::default();
+        let mut asn: [HashMap<u32, u32>; 2] = Default::default();
         let (mut ma, mut first_host_dep, mut min_ar, mut max_anr) =
             (usize::MAX, usize::MAX, usize::MAX, 0usize);
         for line in raw_rules {
@@ -1273,16 +1274,18 @@ impl RuleEngine {
         best: &mut usize,
         meta: &mut Metadata,
         dns: &crate::dns::DnsResolver,
+        dns_view: &crate::dns::DnsConfigView,
+        rs: Option<&dyn RuleSetLookup>,
     ) {
         let ip = {
             let host = meta.effective_host().trim().trim_end_matches('.');
             if host.is_empty() {
                 return;
             }
-            let Ok(ips) = dns.resolve(host).await else {
+            let Ok(ips) = dns.resolve_with_view(dns_view, rs, host).await else {
                 return;
             };
-            let Some(&ip) = ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip)) else {
+            let Some(&ip) = ips.iter().find(|&&ip| !dns_view.is_fake_ip(ip)) else {
                 return;
             };
             ip
@@ -1309,9 +1312,11 @@ impl RuleEngine {
         } else {
             self.first_host_dep
         };
-        let mut best = (self.first_match_all_idx < barrier)
-            .then_some(self.first_match_all_idx)
-            .unwrap_or(usize::MAX);
+        let mut best = if self.first_match_all_idx < barrier {
+            self.first_match_all_idx
+        } else {
+            usize::MAX
+        };
         if let Some(i) = self.ports[0].get(meta.dst_port) {
             best = best.min(i);
         }
@@ -1364,6 +1369,16 @@ impl RuleEngine {
         dns: &crate::dns::DnsResolver,
         rs: Option<&dyn RuleSetLookup>,
     ) -> Option<(String, String, String)> {
+        let dns_view = dns.current_config_view();
+        self.try_match_rule_fast_with_dns_view(meta, dns, &dns_view, rs)
+    }
+    pub(crate) fn try_match_rule_fast_with_dns_view(
+        &self,
+        meta: &mut Metadata,
+        dns: &crate::dns::DnsResolver,
+        dns_view: &crate::dns::DnsConfigView,
+        rs: Option<&dyn RuleSetLookup>,
+    ) -> Option<(String, String, String)> {
         if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
             if let Ok(ip) = meta
                 .dst_host
@@ -1375,10 +1390,10 @@ impl RuleEngine {
                 meta.dst_host.clear();
             }
         }
-        if let Some(ip) = meta.dst_ip.filter(|&ip| dns.fakeip.is_fake_ip(ip)) {
+        if let Some(ip) = meta.dst_ip.filter(|&ip| dns_view.is_fake_ip(ip)) {
             meta.is_fake_ip = true;
             if meta.dst_host.is_empty() {
-                if let Some(h) = dns.fakeip.lookup(ip) {
+                if let Some(h) = dns_view.lookup_fake_ip(ip) {
                     meta.dst_host = h;
                 }
             }
@@ -1428,9 +1443,9 @@ impl RuleEngine {
                     resolved = true;
                     continue;
                 }
-                let ips = dns.try_resolve_cached(host)?;
+                let ips = dns.try_resolve_cached_with_view(dns_view, host)?;
                 resolved = true;
-                if let Some(&ip) = ips.iter().find(|&&ip| !dns.fakeip.is_fake_ip(ip)) {
+                if let Some(&ip) = ips.iter().find(|&&ip| !dns_view.is_fake_ip(ip)) {
                     meta.dst_ip = Some(ip);
                     let (hit, need_nr) = self.find_ip(ip, Some(trig));
                     if let Some(i) = hit {
@@ -1454,6 +1469,17 @@ impl RuleEngine {
         dns: &crate::dns::DnsResolver,
         rs: Option<&dyn RuleSetLookup>,
     ) -> (String, String, String) {
+        let dns_view = dns.current_config_view();
+        self.match_rule_with_dns_view(meta, dns, &dns_view, rs)
+            .await
+    }
+    pub(crate) async fn match_rule_with_dns_view(
+        &self,
+        meta: &mut Metadata,
+        dns: &crate::dns::DnsResolver,
+        dns_view: &crate::dns::DnsConfigView,
+        rs: Option<&dyn RuleSetLookup>,
+    ) -> (String, String, String) {
         if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
             if let Ok(ip) = meta
                 .dst_host
@@ -1465,10 +1491,10 @@ impl RuleEngine {
                 meta.dst_host.clear();
             }
         }
-        if let Some(ip) = meta.dst_ip.filter(|&ip| dns.fakeip.is_fake_ip(ip)) {
+        if let Some(ip) = meta.dst_ip.filter(|&ip| dns_view.is_fake_ip(ip)) {
             meta.is_fake_ip = true;
             if meta.dst_host.is_empty() {
-                if let Some(h) = dns.fakeip.lookup(ip) {
+                if let Some(h) = dns_view.lookup_fake_ip(ip) {
                     meta.dst_host = h;
                 }
             }
@@ -1514,7 +1540,8 @@ impl RuleEngine {
             }
             if let Some(trig) = need_res {
                 resolved = true;
-                self.resolve_into(trig, &mut best, meta, dns).await;
+                self.resolve_into(trig, &mut best, meta, dns, dns_view, rs)
+                    .await;
             } else {
                 break;
             }

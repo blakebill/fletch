@@ -72,6 +72,19 @@ impl ProxyProviderEntry {
             generation: None,
         }
     }
+    pub(crate) fn clone_shell_with_gen(&self, generation: Arc<AtomicU64>) -> Self {
+        let proxies = self.proxies.read().clone();
+        let by_name = self.by_name.read().clone();
+        Self {
+            meta: self.meta.clone_shell(),
+            filter: self.filter.clone(),
+            exclude_filter: self.exclude_filter.clone(),
+            exclude_types: self.exclude_types.clone(),
+            proxies: RwLock::new(proxies),
+            by_name: RwLock::new(by_name),
+            generation: Some(generation),
+        }
+    }
     pub fn load_from_disk(&self, dns: &Arc<DnsResolver>, tc: bool) -> Result<usize> {
         self.meta.check_path()?;
         self.apply_bytes(&self.meta.read_cached_bytes()?, dns, tc, false)
@@ -169,19 +182,14 @@ impl ProxyProviderRegistry {
         Vec<Arc<ProxyProviderEntry>>,
         Vec<Arc<ProxyProviderEntry>>,
     ) {
-        let generation = prev.map_or_else(
-            || Arc::new(AtomicU64::new(0)),
-            |(p, _, _)| {
-                p.generation.fetch_add(1, Ordering::AcqRel);
-                p.generation.clone()
-            },
-        );
+        let generation = Arc::new(AtomicU64::new(1));
         let (map, fresh, reused) = rebuild_registry(
             configs,
             |n, c| {
                 prev.filter(|(_, cfgs, old_tc)| *old_tc == tc && cfgs.get(n) == Some(c))
                     .and_then(|(p, _, _)| p.get(n))
                     .filter(|e| !e.proxies.read().is_empty())
+                    .map(|old| Arc::new(old.clone_shell_with_gen(generation.clone())))
             },
             |n, c| {
                 let mut e = ProxyProviderEntry::new(n, c.clone(), workdir);
@@ -375,9 +383,11 @@ fn set_transport(cfg: &mut ProxyConfig, net: &str, host: Opt, path: Opt, grpc: O
         });
     } else if matches!(net, "tcp" | "" | "http") && ht == "http" {
         cfg.network = Some("http".into());
-        let headers = (!hosts.is_empty())
-            .then(|| HashMap::from([("Host".into(), StringOrVec::Many(hosts))]))
-            .unwrap_or_default();
+        let headers = if hosts.is_empty() {
+            HashMap::new()
+        } else {
+            HashMap::from([("Host".into(), StringOrVec::Many(hosts))])
+        };
         let path = path.and_then(ne_csv).unwrap_or_else(|| vec!["/".into()]);
         cfg.http_opts = Some(HttpOpts {
             method: "GET".into(),

@@ -34,10 +34,8 @@ pub enum ParsedMrsRaw {
         count: usize,
     },
 }
-fn finish_ip(
-    mut v4: Vec<(u32, u32)>,
-    v6: Vec<(u128, u128)>,
-) -> (Vec<(u32, u32)>, Vec<(u128, u128)>) {
+type IpRanges = (Vec<(u32, u32)>, Vec<(u128, u128)>);
+fn finish_ip(mut v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> IpRanges {
     let v6 = merge_ranges(v6);
     v4.extend(
         v6.iter()
@@ -115,8 +113,11 @@ fn rd_len(b: &[u8], p: &mut usize, max: i64, what: &str) -> Result<usize> {
 fn rd_u64s(b: &[u8], p: &mut usize, name: &str) -> Result<Vec<u64>> {
     let n = rd_len(b, p, 8_000_000, name)?;
     Ok(take(b, p, n * 8)?
-        .chunks_exact(8)
-        .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(u64::from_be_bytes)
         .collect())
 }
 fn push_i64(b: &mut Vec<u8>, n: usize) {
@@ -150,7 +151,7 @@ pub fn parse_mrs_raw(compressed: &[u8], expected: MrsBehavior) -> Result<ParsedM
         });
     }
     let (len, mut v4, mut v6) = (rd_len(&raw, &mut pos, 2_000_000, "IpCidr")?, vec![], vec![]);
-    for c in take(&raw, &mut pos, len * 32)?.chunks_exact(32) {
+    for c in take(&raw, &mut pos, len * 32)?.as_chunks::<32>().0 {
         let a = u128::from_be_bytes(c[..16].try_into().unwrap());
         let b = u128::from_be_bytes(c[16..].try_into().unwrap());
         if (V4_LO..=V4_HI).contains(&a) && (V4_LO..=V4_HI).contains(&b) {

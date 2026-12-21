@@ -229,6 +229,9 @@ impl RuleSetDataCell {
     pub fn new(v: CompiledRuleSetData) -> Self {
         Self(ArcSwap::from_pointee(v))
     }
+    pub fn from_arc(v: Arc<CompiledRuleSetData>) -> Self {
+        Self(ArcSwap::from(v))
+    }
     #[inline]
     pub fn read(&self) -> Guard<Arc<CompiledRuleSetData>> {
         self.0.load()
@@ -307,6 +310,16 @@ impl RuleProviderEntry {
             format,
             sidecar_base,
             data: RuleSetDataCell::new(CompiledRuleSetData::Empty),
+            commit_lock: Mutex::new(()),
+        }
+    }
+    pub(crate) fn clone_shell(&self) -> Self {
+        Self {
+            meta: self.meta.clone_shell(),
+            behavior: self.behavior,
+            format: self.format,
+            sidecar_base: self.sidecar_base.clone(),
+            data: RuleSetDataCell::from_arc(self.data.0.load_full()),
             commit_lock: Mutex::new(()),
         }
     }
@@ -691,7 +704,7 @@ fn extract_lines(text: &str, format: RuleFormat) -> Result<Vec<String>> {
         let _ = val.apply_merge();
         match &val {
             Yv::Mapping(m) => {
-                return match m.get(&Yv::String("payload".into())) {
+                return match m.get("payload") {
                     Some(Yv::Sequence(s)) => seq_lines(s),
                     Some(Yv::Null) => Ok(vec![]),
                     Some(_) => bail!("YAML 'payload' must be a list"),
@@ -740,6 +753,7 @@ impl RuleProviderRegistry {
                 prev.filter(|(_, cf)| cf.get(n) == Some(c))
                     .and_then(|(p, _)| p.get(n))
                     .filter(|e| e.data.load().count() > 0)
+                    .map(|old| Arc::new(old.clone_shell()))
             },
             |n, c| Arc::new(RuleProviderEntry::new(n, c.clone(), w)),
         );
@@ -762,7 +776,7 @@ impl RuleProviderRegistry {
         let Some(entry) = self.providers.get(name) else {
             return def;
         };
-        f(&**entry.data.load())
+        f(&entry.data.load())
     }
 }
 impl RuleSetLookup for RuleProviderRegistry {

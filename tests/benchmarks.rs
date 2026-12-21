@@ -690,14 +690,13 @@ rules:
         if recvd.iter().all(|&r| r >= bytes_per_stream) {
             break;
         }
-        match tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await {
-            Ok(Some(in_pkt)) => {
-                client_dev.rx.push_back(in_pkt);
-                while let Ok(more) = out_rx.try_recv() {
-                    client_dev.rx.push_back(more);
-                }
+        if let Ok(Some(in_pkt)) =
+            tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await
+        {
+            client_dev.rx.push_back(in_pkt);
+            while let Ok(more) = out_rx.try_recv() {
+                client_dev.rx.push_back(more);
             }
-            _ => {}
         }
     }
     let elapsed = t_xfer.elapsed();
@@ -920,22 +919,12 @@ rules:
         tunnel.clone(),
         sys_shutdown.clone(),
     )
+    .await
     .unwrap();
     let listen_addr = SocketAddr::V4(SocketAddrV4::new(lo, sys_handle.nat.listen_v4_port));
-    let sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )
-    .unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let _ = sock.set_tcp_nodelay(true);
-    sock.bind(&SocketAddr::V4(SocketAddrV4::new(lo, 0)).into())
-        .unwrap();
-    let cli_addr = sock.local_addr().unwrap().as_socket().unwrap();
-    sys_handle.nat.insert_test_session_v4_port(
-        cli_addr.port(),
-        cli_addr,
+    let sock = common::bind_v4_via_system_tcp_nat(
+        &sys_handle.nat,
+        lo,
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 254, 254, 11), 443)),
     );
     let ts = tokio::net::TcpSocket::from_std_stream(sock.into());
@@ -986,44 +975,46 @@ async fn bench_v0140_hundred_x_hotpaths() {
     // 1. TUN DNS Hijack & Fake-IP Wire Fast-Path (0-alloc inline vs full Hickory async path)
     let tmp = tempfile::tempdir().unwrap();
     let geo = Arc::new(GeoDatabase::open(tmp.path()));
-    let mut dns_cfg = DnsConfig::default();
-    dns_cfg.enable = true;
-    dns_cfg.enhanced_mode = "fake-ip".to_string();
-    dns_cfg.fake_ip_filter = vec![
-        "+.lan",
-        "+.local",
-        "*.msftconnecttest.com",
-        "*.msftncsi.com",
-        "time.*.com",
-        "time.*.gov",
-        "time.*.edu.cn",
-        "time.*.apple.com",
-        "ntp.*.com",
-        "+.pool.ntp.org",
-        "localhost.ptlogin2.qq.com",
-        "+.srv.nintendo.net",
-        "+.stun.playstation.net",
-        "xbox.*.microsoft.com",
-        "+.xboxlive.com",
-        "+.battlenet.com.cn",
-        "+.wotgame.cn",
-        "+.wggames.cn",
-        "+.wowsgame.cn",
-        "+.wtpcontent.com",
-        "*.mcdn.bilivideo.cn",
-        "+.media.dssott.com",
-        "shark007.net",
-        "Mijia Cloud",
-        "+.market.xiaomi.com",
-        "+.push.apple.com",
-        "+.qq.com",
-        "+.tencent.com",
-        "+.weixin.qq.com",
-        "+.alipay.com",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let dns_cfg = DnsConfig {
+        enable: true,
+        enhanced_mode: "fake-ip".to_string(),
+        fake_ip_filter: vec![
+            "+.lan",
+            "+.local",
+            "*.msftconnecttest.com",
+            "*.msftncsi.com",
+            "time.*.com",
+            "time.*.gov",
+            "time.*.edu.cn",
+            "time.*.apple.com",
+            "ntp.*.com",
+            "+.pool.ntp.org",
+            "localhost.ptlogin2.qq.com",
+            "+.srv.nintendo.net",
+            "+.stun.playstation.net",
+            "xbox.*.microsoft.com",
+            "+.xboxlive.com",
+            "+.battlenet.com.cn",
+            "+.wotgame.cn",
+            "+.wggames.cn",
+            "+.wowsgame.cn",
+            "+.wtpcontent.com",
+            "*.mcdn.bilivideo.cn",
+            "+.media.dssott.com",
+            "shark007.net",
+            "Mijia Cloud",
+            "+.market.xiaomi.com",
+            "+.push.apple.com",
+            "+.qq.com",
+            "+.tencent.com",
+            "+.weixin.qq.com",
+            "+.alipay.com",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..DnsConfig::default()
+    };
     let dns = DnsResolver::new(&dns_cfg, &HashMap::new(), geo.clone(), false);
 
     let mut qmsg = Message::new();
@@ -2166,7 +2157,7 @@ listeners:
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let docs_json = manifest_dir
             .join("docs")
-            .join("halo")
+            .join("benchmarks")
             .join("benchmarks_v0171.json");
         if let Some(parent) = docs_json.parent() {
             std::fs::create_dir_all(parent).unwrap();

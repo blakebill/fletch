@@ -25,7 +25,6 @@ use {
             atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
             Arc,
         },
-        thread::sleep as tsleep,
         time::{Duration, Instant},
     },
     tokio::{
@@ -315,15 +314,6 @@ impl SystemTcpNat {
     pub fn is_probe_dst(&self, dst: SocketAddr) -> bool {
         self.probe_armed.load(Acquire) && dst == SocketAddr::V4(self.probe_dst_v4)
     }
-    pub fn insert_test_session_v4_port(&self, port: u16, src: SocketAddr, dst: SocketAddr) -> u64 {
-        let now = self.refresh_now_s();
-        let mut t = self.t4.lock();
-        let gen = t.next_gen;
-        t.next_gen = t.next_gen.wrapping_add(1).max(1);
-        t.by_tuple.insert((src, dst), port);
-        t.by_port.insert(port, NatSession::new(gen, src, dst, now));
-        gen
-    }
     fn table(&self, is_v6: bool) -> &Mutex<NatInner> {
         if is_v6 {
             &self.t6
@@ -358,16 +348,15 @@ impl SystemTcpNat {
     }
     fn resolve_nat(
         &self,
-        is_v6: bool,
         src: SocketAddr,
         dst: SocketAddr,
         flags: u8,
-        tun_ip: IpAddr,
-        nat_ip: IpAddr,
-        lport: u16,
+        ep: (IpAddr, IpAddr, u16),
         pkt: &[u8],
         ihl: usize,
     ) -> Option<(SocketAddr, SocketAddr)> {
+        let is_v6 = src.is_ipv6();
+        let (tun_ip, nat_ip, lport) = ep;
         let probe = !is_v6 && self.probe_armed.load(Relaxed);
         let pdst = SocketAddr::V4(self.probe_dst_v4);
         let now = self.fast_now_s(flags);
@@ -403,7 +392,7 @@ impl SystemTcpNat {
         let Some(&first) = pkt.first() else {
             return PassThrough;
         };
-        let (is_v6, ihl, total, sip, dip, tun_ip, nat_ip, lport) = match first >> 4 {
+        let (ihl, total, sip, dip, tun_ip, nat_ip, lport) = match first >> 4 {
             4 => {
                 if pkt.len() < 40 || pkt[9] != 6 {
                     return PassThrough;
@@ -418,7 +407,6 @@ impl SystemTcpNat {
                     return Drop;
                 }
                 (
-                    false,
                     ihl,
                     tot,
                     V4(ip4(pkt, 12)),
@@ -457,7 +445,6 @@ impl SystemTcpNat {
                     return Drop;
                 }
                 (
-                    true,
                     l4_off,
                     tot,
                     V6(ip6(pkt, 8)),
@@ -472,11 +459,14 @@ impl SystemTcpNat {
         let Some((sp, dp, fl)) = parse_tcp_l4(&pkt[ihl..total]) else {
             return Drop;
         };
-        if is_unroutable_tun_src(sip) || is_multicast_or_broadcast(dip) || dip.is_loopback() {
+        let (src, dst) = ((sip, sp).into(), (dip, dp).into());
+        if is_unroutable_tun_src(sip)
+            || is_multicast_or_broadcast(dip)
+            || (dip.is_loopback() && !self.is_probe_dst(dst))
+        {
             return Drop;
         }
-        let (src, dst) = ((sip, sp).into(), (dip, dp).into());
-        let Some((ns, nd)) = self.resolve_nat(is_v6, src, dst, fl, tun_ip, nat_ip, lport, pkt, ihl)
+        let Some((ns, nd)) = self.resolve_nat(src, dst, fl, (tun_ip, nat_ip, lport), pkt, ihl)
         else {
             return Drop;
         };
@@ -625,7 +615,7 @@ pub fn compute_full_tcp_checksum(pkt: &[u8]) -> Option<u16> {
         &p.payload[18..],
     ))
 }
-fn bind_system_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
+async fn bind_system_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
     let (dom, mut last_err) = (
         if addr.is_ipv6() {
             Domain::IPV6
@@ -650,7 +640,7 @@ fn bind_system_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
             }
             Err(e) if e.kind() == AddrNotAvailable && attempt < 5 => {
                 last_err = Some(e);
-                tsleep(ms(50));
+                sleep(ms(50)).await;
             }
             Err(e) => return Err(e).with_context(|| format!("bind {addr}")),
         }
@@ -674,7 +664,7 @@ pub struct SystemTcpHandle {
     cancel: CancellationToken,
 }
 impl SystemTcpHandle {
-    pub fn start(
+    pub async fn start(
         tun_v4: Ipv4Addr,
         nat_v4: Ipv4Addr,
         v6_addrs: Option<(Ipv6Addr, Ipv6Addr)>,
@@ -682,10 +672,10 @@ impl SystemTcpHandle {
         tunnel: Arc<Tunnel>,
         parent_sd: CancellationToken,
     ) -> Result<Self> {
-        let l4 = bind_system_tcp_listener((tun_v4, 0).into())?;
+        let l4 = bind_system_tcp_listener((tun_v4, 0).into()).await?;
         let p4 = l4.local_addr()?.port();
         let (l6, v6_cfg) = match v6_addrs {
-            Some((t6, n6)) => match bind_system_tcp_listener((t6, 0).into()) {
+            Some((t6, n6)) => match bind_system_tcp_listener((t6, 0).into()).await {
                 Ok(l) => {
                     let p6 = l.local_addr()?.port();
                     (Some(l), Some((t6, n6, p6)))

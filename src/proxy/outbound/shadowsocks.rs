@@ -141,6 +141,7 @@ impl SsAeadKey {
     }
 }
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AesEcb {
     A128(Aes128),
     A256(Aes256),
@@ -451,6 +452,7 @@ impl ShadowsocksStream {
         )
     }
 }
+#[allow(clippy::large_enum_variant)]
 enum SsUdpCrypto {
     Classic,
     XChaCha {

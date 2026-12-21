@@ -287,7 +287,13 @@ impl GeoDatabase {
             if let Some(Some(a)) = self.asn_mmdb.write().take() {
                 drain_arc(a);
             }
-            crate::common::atomic_replace_file(&asn_s, &w.join("ASN.mmdb"))?;
+            if let Err(e) = crate::common::atomic_replace_file(&asn_s, &w.join("ASN.mmdb")) {
+                let restored = load_mmdb(&w.join("ASN.mmdb"))
+                    .or_else(|| load_mmdb(&w.join("GeoLite2-ASN.mmdb")))
+                    .map(Arc::new);
+                *self.asn_mmdb.write() = restored.map(Some);
+                return Err(e.into());
+            }
         }
         let rep = if let Some(staged_file) = staged {
             self.replace_and_mount_fgd(&fgd_s, staged_file)?.inspect()
@@ -385,17 +391,24 @@ impl GeoDatabase {
         if let Some(c) = cache.read().get(key) {
             return c.clone();
         }
-        let mut loaded = None;
-        if path.exists() {
-            let mut f = Some(build);
-            let _ = scan_dat(path, Some(key), |_, raw| {
-                if let Some(b) = f.take() {
-                    loaded = FgdFile::from_bytes(b(raw)?).ok().map(Arc::new);
-                }
-                Ok(())
-            });
+        if !path.exists() {
+            return None;
         }
-        cache.write().insert(key.into(), loaded.clone());
+        let mut loaded = None;
+        let mut f = Some(build);
+        let _ = scan_dat(path, Some(key), |_, raw| {
+            if let Some(b) = f.take() {
+                loaded = FgdFile::from_bytes(b(raw)?).ok().map(Arc::new);
+            }
+            Ok(())
+        });
+        let mut w = cache.write();
+        if w.len() >= 512 && !w.contains_key(key) {
+            if let Some(ev) = w.keys().next().cloned() {
+                w.remove(&ev);
+            }
+        }
+        w.insert(key.into(), loaded.clone());
         loaded
     }
     fn match_geosite_legacy(&self, code: &str, domain: &str) -> bool {

@@ -3,12 +3,9 @@ use {
         common::{FastBuildHasher, FastMap, Metadata, Network, TargetAddr},
         config::{normalize_tun_mtu, TunConfig},
         dns::serve_dns_stream,
-        inbound::{
-            FakeRev, UdpPoolStats, UdpRelayPool, UdpRelayPoolHandle, MIN_UDP_QUEUE_CHARGE_BYTES,
-            SLOW_UDP_MAX_BYTES,
-        },
+        inbound::{FakeRev, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle},
         klog_warn,
-        proxy::{outbound::direct::UdpRejectedActive, OutboundHandler},
+        proxy::outbound::direct::UdpRejectedActive,
         tunnel::Tunnel,
     },
     bytes::Bytes,
@@ -35,7 +32,7 @@ use {
         },
         pin::Pin,
         sync::{
-            atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*},
+            atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*},
             Arc, OnceLock,
         },
         task::{Context, Poll, Waker},
@@ -60,7 +57,6 @@ const RX_FLUSH: usize = 32;
 const CHAN_CAP: usize = 24;
 const MAX_UDP_SESS: usize = 2048;
 const MAX_TCP_CONNS: usize = 2048;
-const UDP_MAX_BYTES: usize = SLOW_UDP_MAX_BYTES;
 const STREAM_CHUNK: usize = 64 * 1024;
 static NEXT_IP_ID: AtomicU32 = AtomicU32::new(1);
 #[inline]
@@ -253,6 +249,7 @@ pub fn is_ip_fragment(pkt: &[u8]) -> bool {
     }
 }
 const MAX_FRAG_FLOWS: usize = 64;
+const MAX_FRAG_SEGS_PER_FLOW: usize = 64;
 const MAX_FRAG_BYTES: usize = 1024 * 1024;
 const FRAG_TTL_MS: u64 = 5_000;
 struct FragFlow {
@@ -467,6 +464,10 @@ impl IpFragReassembler {
             }
         }
         if !dup {
+            if flow.segs.len() >= MAX_FRAG_SEGS_PER_FLOW {
+                self.drop_flow(&key);
+                return None;
+            }
             flow.segs.push((off, frag_data.to_vec()));
             flow.rcvd_bytes += flen;
             flow.buffered_bytes += flen;
@@ -557,19 +558,19 @@ pub fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
     })
 }
 pub fn internet_checksum(init: u32, data: &[u8]) -> u16 {
-    let (mut sum, mut c8) = (init as u64, data.chunks_exact(8));
+    let (mut sum, (c8, rem8)) = (init as u64, data.as_chunks::<8>());
     let add = |s: &mut u64, v: u64| {
         let (n, cy) = s.overflowing_add(v);
         *s = n + cy as u64;
     };
-    for c in &mut c8 {
-        add(&mut sum, u64::from_be_bytes(c.try_into().unwrap()));
+    for c in c8 {
+        add(&mut sum, u64::from_be_bytes(*c));
     }
-    let mut c2 = c8.remainder().chunks_exact(2);
-    for c in &mut c2 {
-        add(&mut sum, be16(c, 0) as u64);
+    let (c2, rem2) = rem8.as_chunks::<2>();
+    for c in c2 {
+        add(&mut sum, u16::from_be_bytes(*c) as u64);
     }
-    if let Some(&r) = c2.remainder().first() {
+    if let Some(&r) = rem2.first() {
         add(&mut sum, (r as u64) << 8);
     }
     sum = (sum & 0xffff_ffff) + (sum >> 32);
@@ -1303,11 +1304,13 @@ impl TunSelfIps {
         match ip {
             V4(a) => {
                 self.v4 == Some(a)
-                    || (self.peer_v4 == Some(a) && tun.dns.fakeip.lookup(ip).is_none())
+                    || (self.peer_v4 == Some(a)
+                        && tun.routing_snapshot().dns_cfg.lookup_fake_ip(ip).is_none())
             }
             V6(a) => {
                 self.v6 == Some(a)
-                    || (self.peer_v6 == Some(a) && tun.dns.fakeip.lookup(ip).is_none())
+                    || (self.peer_v6 == Some(a)
+                        && tun.routing_snapshot().dns_cfg.lookup_fake_ip(ip).is_none())
             }
         }
     }
@@ -1330,7 +1333,8 @@ impl Drop for TcpBridge {
     fn drop(&mut self) {
         self.to_app = None;
         self.from_app.close();
-        if let Some(w) = self.tx_waker.lock().take() {
+        let w = self.tx_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }
@@ -1351,49 +1355,12 @@ impl TcpBridge {
         }
     }
 }
-struct UdpSessionState {
-    last_active_ms: AtomicU64,
-    queued_bytes: AtomicUsize,
-    stats: Arc<UdpPoolStats>,
-}
-struct UdpQueuedPkt {
-    dst: SocketAddr,
-    data: Vec<u8>,
-    quote: Option<Vec<u8>>,
-}
 struct UdpNatEntry {
-    tx: mpsc::Sender<UdpQueuedPkt>,
-    state: Arc<UdpSessionState>,
+    pool: UdpRelayPool,
+    fake: Arc<RwLock<FakeRev>>,
+    last_active_ms: Arc<AtomicU64>,
     last_dst: Option<SocketAddr>,
-    cancel: CancellationToken,
-}
-impl Drop for UdpNatEntry {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-impl UdpNatEntry {
-    fn try_enqueue(&self, pkt: UdpQueuedPkt) -> Result<(), UdpQueuedPkt> {
-        let cost = pkt.data.len().max(MIN_UDP_QUEUE_CHARGE_BYTES);
-        let prev = self.state.queued_bytes.fetch_add(cost, AcqRel);
-        if prev > 0 && prev.saturating_add(cost) > UDP_MAX_BYTES {
-            self.state.queued_bytes.fetch_sub(cost, AcqRel);
-            self.state.stats.inc_drop_byte_cap();
-            return Ok(());
-        }
-        match self.tx.try_send(pkt) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.state.queued_bytes.fetch_sub(cost, AcqRel);
-                self.state.stats.inc_drop_queue_full();
-                Ok(())
-            }
-            Err(TrySendError::Closed(p)) => {
-                self.state.queued_bytes.fetch_sub(cost, AcqRel);
-                Err(p)
-            }
-        }
-    }
+    last_dst_ip: Arc<RwLock<IpAddr>>,
 }
 struct UdpContext {
     hj: DnsHijackMatcher,
@@ -1401,29 +1368,39 @@ struct UdpContext {
     sem: Arc<Semaphore>,
     tun: Arc<Tunnel>,
     sink: TunTxSink,
+    detached_sink: TunTxSink,
     sd: CancellationToken,
+    sweep: Arc<Notify>,
     reasm: IpFragReassembler,
     nat: FastMap<SocketAddr, UdpNatEntry>,
 }
 impl UdpContext {
     fn new(cfg: &TunConfig, tun: Arc<Tunnel>, sink: TunTxSink, sd: CancellationToken) -> Self {
+        let detached_sink = sink.for_detached_udp();
         Self {
             hj: DnsHijackMatcher::from_tun_config(cfg, !cfg.inet6_address.is_empty()),
             ips: parse_tun_self_ips(cfg),
             sem: Arc::new(Semaphore::new(256)),
             tun,
             sink,
+            detached_sink,
             sd,
+            sweep: Arc::new(Notify::new()),
             reasm: IpFragReassembler::default(),
             nat: FastMap::default(),
         }
     }
+    fn sweep_dead(&mut self) {
+        for v in self.nat.values() {
+            v.pool.sweep_dead();
+        }
+    }
     fn gc(&mut self, age: u64) {
         self.reasm.sweep_expired();
+        self.sweep_dead();
         let now = stack_mono_ms();
-        self.nat.retain(|_, v| {
-            !v.tx.is_closed() && now.saturating_sub(v.state.last_active_ms.load(Relaxed)) < age
-        });
+        self.nat
+            .retain(|_, v| now.saturating_sub(v.last_active_ms.load(Relaxed)) < age);
     }
     fn handle_raw(&mut self, pkt: &[u8]) {
         if is_ip_fragment(pkt) {
@@ -1473,7 +1450,7 @@ impl UdpContext {
             let (data, tun, sink, sd) = (
                 payload.to_vec(),
                 self.tun.clone(),
-                self.sink.for_detached_udp(),
+                self.detached_sink.clone(),
                 self.sd.clone(),
             );
             spawn(async move {
@@ -1495,130 +1472,124 @@ impl UdpContext {
             return;
         }
         let now = stack_mono_ms();
-        let mut pkt = UdpQueuedPkt {
-            dst,
-            data: payload.to_vec(),
-            quote: None,
-        };
-        if let Some(e) = self.nat.get_mut(&src) {
-            e.state.last_active_ms.store(now, Relaxed);
-            if e.last_dst != Some(dst) {
-                pkt.quote = Some(raw[..raw.len().min(1280)].to_vec());
-                e.last_dst = Some(dst);
-            }
-            match e.try_enqueue(pkt) {
-                Ok(()) => return,
-                Err(ret) => {
-                    pkt = ret;
-                    self.nat.remove(&src);
-                }
-            }
-        }
-        if pkt.quote.is_none() {
-            pkt.quote = Some(raw[..raw.len().min(1280)].to_vec());
-        }
-        if self.nat.len() >= MAX_UDP_SESS {
-            self.gc(15_000);
+        if !self.nat.contains_key(&src) {
             if self.nat.len() >= MAX_UDP_SESS {
-                if let Some(old) = self
-                    .nat
-                    .iter()
-                    .min_by_key(|(_, v)| v.state.last_active_ms.load(Relaxed))
-                    .map(|(k, _)| *k)
-                {
-                    self.nat.remove(&old);
+                self.gc(15_000);
+                if self.nat.len() >= MAX_UDP_SESS {
+                    if let Some(old) = self
+                        .nat
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_active_ms.load(Relaxed))
+                        .map(|(k, _)| *k)
+                    {
+                        self.nat.remove(&old);
+                    }
                 }
             }
+            self.nat.insert(
+                src,
+                UdpNatEntry {
+                    pool: UdpRelayPool::new(self.tun.clone(), self.sd.child_token()),
+                    fake: Arc::new(RwLock::new(FakeRev::default())),
+                    last_active_ms: Arc::new(AtomicU64::new(now)),
+                    last_dst: None,
+                    last_dst_ip: Arc::new(RwLock::new(dst.ip())),
+                },
+            );
         }
-        let (tx, rx) = mpsc::channel::<UdpQueuedPkt>(256);
-        let state = Arc::new(UdpSessionState {
-            last_active_ms: AtomicU64::new(now),
-            queued_bytes: AtomicUsize::new(0),
-            stats: Arc::new(UdpPoolStats::new()),
-        });
-        let sess_sd = self.sd.child_token();
-        let entry = UdpNatEntry {
-            tx,
-            state: state.clone(),
-            last_dst: Some(dst),
-            cancel: sess_sd.clone(),
+        let entry = self.nat.get_mut(&src).unwrap();
+        entry.last_active_ms.store(now, Relaxed);
+        let quote = if entry.last_dst != Some(dst) {
+            entry.last_dst = Some(dst);
+            Some(raw[..raw.len().min(1280)].to_vec())
+        } else {
+            None
         };
-        let _ = entry.try_enqueue(pkt);
-        self.nat.insert(src, entry);
-        let (tun, sink) = (self.tun.clone(), self.sink.for_detached_udp());
-        spawn(run_udp_nat_session(src, rx, state, tun, sink, sess_sd));
+        *entry.last_dst_ip.write() = dst.ip();
+        let raw_key = TargetAddr::Ip(dst);
+        let sink_act = self.detached_sink.clone();
+        let active_ms = entry.last_active_ms.clone();
+        let outcome = entry.pool.try_dispatch_fast(
+            &raw_key,
+            payload,
+            Some(&entry.fake),
+            false,
+            || Metadata::from_target(Network::Udp, "tun", Some(src), TargetAddr::Ip(dst)),
+            move || {
+                sink_act.mark_udp_active();
+                active_ms.store(stack_mono_ms(), Relaxed);
+            },
+        );
+        if let FastDispatchOutcome::NeedDial(pre) = outcome {
+            let data = payload.to_vec();
+            let pkt_len = data.len();
+            entry.pool.run_or_enqueue_slow(
+                raw_key,
+                pkt_len,
+                tun_dial_and_send_udp(
+                    entry.pool.handle(),
+                    src,
+                    dst,
+                    data,
+                    quote,
+                    pre,
+                    self.detached_sink.clone(),
+                    entry.fake.clone(),
+                    entry.last_active_ms.clone(),
+                    self.sweep.clone(),
+                    entry.last_dst_ip.clone(),
+                ),
+            );
+        }
     }
 }
-async fn run_udp_nat_session(
-    src: SocketAddr,
-    rx: mpsc::Receiver<UdpQueuedPkt>,
-    state: Arc<UdpSessionState>,
-    tun: Arc<Tunnel>,
-    sink: TunTxSink,
-    sd: CancellationToken,
-) {
-    tokio::select! {
-        biased;
-        _ = sd.cancelled() => {}
-        _ = run_udp_nat_session_loop(src, rx, state, tun, sink) => {}
-    }
-}
-type TunPreRoutedUdp = (
-    Arc<dyn OutboundHandler>,
-    String,
-    String,
-    String,
-    Option<IpAddr>,
-);
 
 #[allow(clippy::too_many_arguments)]
 async fn tun_dial_and_send_udp(
     ph: UdpRelayPoolHandle,
     src: SocketAddr,
-    pkt: UdpQueuedPkt,
-    mut meta: Metadata,
-    pre_routed: Option<TunPreRoutedUdp>,
+    dst: SocketAddr,
+    data: Vec<u8>,
+    quote: Option<Vec<u8>>,
+    pre_routed: Option<Box<PreRoutedUdp>>,
     sk: TunTxSink,
     fk: Arc<RwLock<FakeRev>>,
-    st: Arc<UdpSessionState>,
+    active_ms: Arc<AtomicU64>,
     sw: Arc<Notify>,
     fb_ip: Arc<RwLock<IpAddr>>,
 ) {
-    let (ob, rt, rp, slot_key, pinned) = match pre_routed {
-        Some(v) => v,
-        None => {
-            let (ob, rt, rp) = ph.tun().resolve_route(&mut meta).await;
-            let f_orig = meta.is_fake_ip.then_some(pkt.dst.ip());
-            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                ph.tun().dns.lookup_cached_ips_any(&meta.dst_host)
-            } else {
-                Vec::new()
-            };
-            let (slot_key, pinned) = fk.write().plan_udp_slot(ob.name(), &meta, f_orig, &pre_ips);
-            (ob, rt, rp, slot_key, pinned)
-        }
+    let raw_target = TargetAddr::Ip(dst);
+    let Some(pre) = ph
+        .resolve_pre_routed(pre_routed, &raw_target, &data, Some(&fk), false, || {
+            Metadata::from_target(Network::Udp, "tun", Some(src), raw_target.clone())
+        })
+        .await
+    else {
+        return;
     };
-    let (sk_rx, fk_rx, st_rx, mtu_rx, fb_rx) = (
+    let (sk_rx, fk_rx, active_rx, mtu_rx, fb_rx, pinned) = (
         sk.clone(),
         fk.clone(),
-        st.clone(),
+        active_ms.clone(),
         ph.tun().tun_mtu.clone(),
         fb_ip.clone(),
+        pre.pinned,
     );
     let dialed = match ph
         .get_or_dial(
-            slot_key,
+            pre.slot_key.clone(),
             pinned.is_some(),
-            ob,
-            rt,
-            rp,
-            &meta,
+            pre.ob.clone(),
+            pre.rt.clone(),
+            pre.rp.clone(),
+            pre.route_gen,
+            &pre.meta,
             Some(sw),
             move |rsrc, payload| {
-                let (sk, fk, st, mtu, fb_ip) = (
+                let (sk, fk, active_ms, mtu, fb_ip) = (
                     sk_rx.clone(),
                     fk_rx.clone(),
-                    st_rx.clone(),
+                    active_rx.clone(),
                     mtu_rx.clone(),
                     fb_rx.clone(),
                 );
@@ -1629,7 +1600,7 @@ async fn tun_dial_and_send_udp(
                         return true;
                     };
                     sk.mark_udp_active();
-                    st.last_active_ms.store(stack_mono_ms(), Relaxed);
+                    active_ms.store(stack_mono_ms(), Relaxed);
                     sk.send_udp_mtu(from_sa, src, &payload, mtu.load(Relaxed))
                         .await
                 }
@@ -1641,9 +1612,7 @@ async fn tun_dial_and_send_udp(
         Ok(None) => return,
         Err(err) => {
             if err.downcast_ref::<UdpRejectedActive>().is_some() {
-                let raw_q = pkt
-                    .quote
-                    .or_else(|| build_udp_ip_packet(src, pkt.dst, &pkt.data));
+                let raw_q = quote.or_else(|| build_udp_ip_packet(src, dst, &data));
                 if let Some(ic) = raw_q
                     .as_deref()
                     .and_then(build_icmp_port_unreachable_packet)
@@ -1656,173 +1625,14 @@ async fn tun_dial_and_send_udp(
     };
     let (ob_name, relay, act) = dialed;
     sk.mark_udp_active();
-    st.last_active_ms.store(stack_mono_ms(), Relaxed);
+    active_ms.store(stack_mono_ms(), Relaxed);
     if ph
-        .send_payload(&ob_name, &relay, &act, &meta.target_addr(), &pkt.data)
+        .send_payload(&ob_name, &relay, &act, &pre.meta.target_addr(), &data)
         .await
         .is_ok()
-        && pinned.is_none()
-        && meta.is_fake_ip
-        && !meta.dst_host.is_empty()
     {
-        let ips = ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
-        if !ips.is_empty() {
-            fk.write()
-                .record_cached_ips(pkt.dst.ip(), pkt.dst.port(), &ips);
-        }
+        ph.record_fake_post_send(&pre, &fk);
     }
-}
-
-async fn run_udp_nat_session_loop(
-    src: SocketAddr,
-    mut rx: mpsc::Receiver<UdpQueuedPkt>,
-    state: Arc<UdpSessionState>,
-    tun: Arc<Tunnel>,
-    sink: TunTxSink,
-) {
-    let pool =
-        UdpRelayPool::new_with_stats(tun.clone(), CancellationToken::new(), state.stats.clone());
-    let fake = Arc::new(RwLock::new(FakeRev::default()));
-    let sweep = Arc::new(Notify::new());
-    let last_dst_ip = Arc::new(RwLock::new(src.ip()));
-    let idle = sleep_until(TInstant::now() + secs(60));
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            biased;
-            _ = sweep.notified() => {
-                pool.sweep_dead();
-                if pool.is_empty() && rx.is_empty() {
-                    break;
-                }
-            }
-            res = rx.recv() => {
-                let Some(pkt) = res else { break };
-                state
-                    .queued_bytes
-                    .fetch_sub(pkt.data.len().max(MIN_UDP_QUEUE_CHARGE_BYTES), AcqRel);
-                *last_dst_ip.write() = pkt.dst.ip();
-                let mut meta = Metadata::from_target(
-                    Network::Udp,
-                    "tun",
-                    Some(src),
-                    TargetAddr::Ip(pkt.dst),
-                );
-                if tun.prepare_udp_meta(&mut meta, Some(&pkt.data)).is_err() {
-                    continue;
-                }
-                let raw_key = TargetAddr::Ip(pkt.dst);
-                let fast_route = if !pool.has_slow_queue(&raw_key) {
-                    tun.try_resolve_route_fast(&mut meta)
-                } else {
-                    None
-                };
-                if let Some((ob, rt, rp)) = fast_route {
-                    let f_orig = meta.is_fake_ip.then_some(pkt.dst.ip());
-                    let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                        tun.dns.lookup_cached_ips_any(&meta.dst_host)
-                    } else {
-                        Vec::new()
-                    };
-                    let (slot_key, pinned) =
-                        fake.write()
-                            .plan_udp_slot(ob.name(), &meta, f_orig, &pre_ips);
-                    let eff_target = meta.target_addr();
-                    if pool.is_outbound_target_fast(&ob, &eff_target) {
-                        if let Some((relay, act)) = pool.try_get_warm(&slot_key, &ob) {
-                            if let Some(res) = pool.try_send_payload_fast(
-                                &slot_key,
-                                &relay,
-                                &act,
-                                &eff_target,
-                                &pkt.data,
-                            ) {
-                                sink.mark_udp_active();
-                                state.last_active_ms.store(stack_mono_ms(), Relaxed);
-                                if res.is_ok()
-                                    && pinned.is_none()
-                                    && meta.is_fake_ip
-                                    && !meta.dst_host.is_empty()
-                                {
-                                    let ips = tun.dns.lookup_cached_ips_any(&meta.dst_host);
-                                    if !ips.is_empty() {
-                                        fake.write()
-                                            .record_cached_ips(pkt.dst.ip(), pkt.dst.port(), &ips);
-                                    }
-                                }
-                                continue;
-                            }
-                            let ph = pool.handle();
-                            let (sk, fk, st) = (sink.clone(), fake.clone(), state.clone());
-                            let pkt_len = pkt.data.len();
-                            pool.run_or_enqueue_slow(raw_key, pkt_len, async move {
-                                sk.mark_udp_active();
-                                st.last_active_ms.store(stack_mono_ms(), Relaxed);
-                                if ph
-                                    .send_payload(&slot_key, &relay, &act, &eff_target, &pkt.data)
-                                    .await
-                                    .is_ok()
-                                    && pinned.is_none()
-                                    && meta.is_fake_ip
-                                    && !meta.dst_host.is_empty()
-                                {
-                                    let ips = ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
-                                    if !ips.is_empty() {
-                                        fk.write()
-                                            .record_cached_ips(pkt.dst.ip(), pkt.dst.port(), &ips);
-                                    }
-                                }
-                            });
-                            continue;
-                        }
-                    }
-                    let pkt_len = pkt.data.len();
-                    pool.run_or_enqueue_slow(
-                        raw_key,
-                        pkt_len,
-                        tun_dial_and_send_udp(
-                            pool.handle(),
-                            src,
-                            pkt,
-                            meta,
-                            Some((ob, rt, rp, slot_key, pinned)),
-                            sink.clone(),
-                            fake.clone(),
-                            state.clone(),
-                            sweep.clone(),
-                            last_dst_ip.clone(),
-                        ),
-                    );
-                    continue;
-                }
-                let pkt_len = pkt.data.len();
-                pool.run_or_enqueue_slow(
-                    raw_key,
-                    pkt_len,
-                    tun_dial_and_send_udp(
-                        pool.handle(),
-                        src,
-                        pkt,
-                        meta,
-                        None,
-                        sink.clone(),
-                        fake.clone(),
-                        state.clone(),
-                        sweep.clone(),
-                        last_dst_ip.clone(),
-                    ),
-                );
-            }
-            _ = &mut idle => {
-                let elapsed = stack_mono_ms().saturating_sub(state.last_active_ms.load(Relaxed));
-                if elapsed >= 60_000 {
-                    break;
-                }
-                idle.as_mut().reset(TInstant::now() + ms(60_000 - elapsed));
-            }
-        }
-    }
-    pool.teardown();
 }
 
 fn build_smoltcp_iface(dev: &mut VirtualIpDevice, now: SmolInstant) -> Interface {
@@ -1946,7 +1756,9 @@ pub async fn run_udp_worker(
         }
     };
     loop {
+        let sweep = ctx.sweep.clone();
         tokio::select! { biased; _ = sd.cancelled() => break,
+        _ = sweep.notified() => ctx.sweep_dead(),
         p = rx.recv() => { let Some(pkt) = p else { break }; handle(pkt, &mut ctx, &mut st);
             for _ in 0..256 {
                 match rx.try_recv() { Ok(m) => handle(m, &mut ctx, &mut st), Err(_) => break } }
@@ -2268,7 +2080,8 @@ impl SmolShard<'_> {
                         }
                         match br.from_app.try_recv() {
                             Ok(b) => {
-                                if let Some(w) = br.tx_waker.lock().take() {
+                                let w = br.tx_waker.lock().take();
+                                if let Some(w) = w {
                                     w.wake();
                                 }
                                 if b.is_empty() {
@@ -2442,8 +2255,10 @@ async fn run_stack_loop(
                 dl = target;
                 poll_sleep.as_mut().reset(dl);
             }
+            let udp_sweep = shard.udp.sweep.clone();
             tokio::select! { biased;
             _ = sd.cancelled() => break,
+            _ = udp_sweep.notified(), if shard.udp_on => { shard.udp.sweep_dead(); continue; }
             batch = rx.recv() => { let Some(first) = batch else { break }; shard.refresh_mtu();
                 let mut n = 0usize;
                 match first {

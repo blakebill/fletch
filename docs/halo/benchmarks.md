@@ -1,6 +1,6 @@
 # Halo v1 Reproducible Benchmark Methodology & `v0.17.1` Baseline
 
-Raw machine-readable results for Fletch `0.17.1` are stored in [`benchmarks_v0171.json`](benchmarks_v0171.json).
+Raw machine-readable results for Fletch `0.17.1` are stored in [`benchmarks_v0171.json`](../benchmarks/benchmarks_v0171.json).
 
 ## 1. Reproducible Command
 

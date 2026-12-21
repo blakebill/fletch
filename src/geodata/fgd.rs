@@ -1558,6 +1558,7 @@ pub struct FgdCompileStats {
     pub compile_ms: u64,
 }
 impl FgdCompileStats {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_and_finish(
         out_p: &Path,
         bytes: &[u8],

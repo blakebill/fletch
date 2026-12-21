@@ -13,7 +13,7 @@ Starting in **Fletch `0.19.0`**, legacy `0.17.0` / `0.17.x` / `0.18.x` capabilit
 
 ### Automated Verification (`0.19.0+`)
 - `halo_tun_smoltcp_multi_segment_all_carriers` (`tests/server_listeners.rs`): real `smoltcp` TUN Fake-IP + Sniffer + multi-segment TCP + UDP NAT across all 5 modes (`quic`, `h2`, `tcp`, `auto`, `hybrid`).
-- `halo_m1_to_m7_state_auth_qos_smart_api_and_1000x_reload`, `halo_v0182_*`, `halo_h1_*`..`halo_j1_*`: deterministic wire vectors, illegal control frame rejection (including removed `0x04`), adaptive UDP handoff/recovery, and N6 periodic `TargetAddr` refresh.
+- `halo_m1_to_m7_state_auth_qos_smart_api_and_1000x_reload`, `halo_v0182_*`, `halo_h1_*`..`halo_j1_*`: deterministic wire vectors, illegal control frame rejection (including removed `0x04`), adaptive UDP handoff/recovery, and periodic `TargetAddr` refresh.
 
 ## 2. Forward Extension Rules
 

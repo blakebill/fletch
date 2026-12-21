@@ -209,6 +209,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsRecordStream<S> {
         .await
     }
 }
+#[allow(clippy::large_enum_variant)]
 pub enum VisionOuterStream {
     Reality(RealityTlsStream<BoxedStream>),
     Rustls(RustlsRecordStream<BoxedStream>),

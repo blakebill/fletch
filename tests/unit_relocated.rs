@@ -124,7 +124,7 @@ struct MockRespectRulesDialer {
 #[async_trait]
 impl DnsDetourDialer for MockRespectRulesDialer {
     fn resolve_dns_detour(&self, _network: Network, host: &str, port: u16) -> Option<String> {
-        if host == "1.1.1.1" || port == 1 {
+        if host == "1.1.1.1" || port == self.tcp_target.port() {
             Some("PROXY".to_string())
         } else {
             None
@@ -145,10 +145,12 @@ impl DnsDetourDialer for MockRespectRulesDialer {
             );
             let res_opt = self.resolver_weak.read().upgrade();
             if let Some(res) = res_opt {
-                // Nested query on 1.1.1.1/port 1 must NOT re-enter dial_dns_tcp because IN_DNS_DETOUR is active.
-                let _ = res
-                    .exchange_wire_for_test("tcp://127.0.0.1:1", "nested.example")
-                    .await;
+                // Nested query on tcp_target must NOT re-enter dial_dns_tcp because IN_DNS_DETOUR is active.
+                let nested_ips = res.resolve("nested.example").await?;
+                assert_eq!(
+                    nested_ips,
+                    vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+                );
             }
         }
         let stream = TcpStream::connect(self.tcp_target).await?;
@@ -202,13 +204,19 @@ async fn respect_rules_routes_via_detour_and_prevents_recursion() {
     )
     .await;
 
-    let mut cfg = DnsConfig::default();
-    cfg.enable = true;
-    cfg.respect_rules = true;
-    cfg.nameserver = vec![format!("udp://{direct_udp}")];
+    let mut cfg = DnsConfig {
+        enable: true,
+        respect_rules: true,
+        nameserver: vec![format!("udp://{direct_udp}")],
+        ..Default::default()
+    };
     cfg.nameserver_policy.insert(
         "overseas.example".to_string(),
         StringOrVec::One("tcp://1.1.1.1:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "nested.example".to_string(),
+        StringOrVec::One(format!("tcp://{tcp_addr}")),
     );
     let resolver = make_test_resolver(&cfg, None);
     let dialer = Arc::new(MockRespectRulesDialer {
@@ -248,9 +256,11 @@ async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
     )
     .await;
 
-    let mut cfg = DnsConfig::default();
-    cfg.enable = true;
-    cfg.nameserver = vec![format!("tcp://{slow_addr}"), format!("tcp://{fast_addr}")];
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("tcp://{slow_addr}"), format!("tcp://{fast_addr}")],
+        ..Default::default()
+    };
     let resolver = make_test_resolver(&cfg, None);
 
     let t1 = Instant::now();
@@ -282,9 +292,11 @@ async fn singleflight_deduplicates_concurrent_queries() {
     )
     .await;
 
-    let mut cfg = DnsConfig::default();
-    cfg.enable = true;
-    cfg.nameserver = vec![format!("udp://{udp_addr}")];
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{udp_addr}")],
+        ..Default::default()
+    };
     let resolver = make_test_resolver(&cfg, None);
 
     let futs = (0..8).map(|_| resolver.resolve("coalesce.example"));
@@ -356,9 +368,11 @@ async fn doh_h2_connection_reused_across_queries() {
         }
     });
 
-    let mut cfg = DnsConfig::default();
-    cfg.enable = true;
-    cfg.nameserver = vec![format!("https://127.0.0.1:{}/dns-query", addr.port())];
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("https://127.0.0.1:{}/dns-query", addr.port())],
+        ..Default::default()
+    };
     let resolver = make_test_resolver(&cfg, Some(client_tls));
 
     for i in 0..4 {
@@ -421,18 +435,13 @@ fn make_anytls_test_outbound(
     let dir = tempfile::tempdir().unwrap();
     let geo = Arc::new(GeoDatabase::open(dir.path()));
     let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
+    let reused_ms = reused_timeout.as_millis().max(1) as u64;
+    let fresh_ms = fresh_timeout.as_millis().max(1) as u64;
     let cfg: ProxyConfig = serde_yaml::from_str(&format!(
-        "name: test-anytls\ntype: anytls\nserver: 127.0.0.1\nport: {port}\npassword: pw\nsni: localhost\nskip-cert-verify: true"
+        "name: test-anytls\ntype: anytls\nserver: 127.0.0.1\nport: {port}\npassword: pw\nsni: localhost\nskip-cert-verify: true\nidle-session-timeout-ms: {idle_timeout_ms}\nreused-stream-timeout-ms: {reused_ms}\nfresh-stream-timeout-ms: {fresh_ms}"
     ))
     .unwrap();
-    AnyTlsOutbound::with_timeouts_for_test(
-        &cfg,
-        dns,
-        idle_timeout_ms,
-        reused_timeout,
-        fresh_timeout,
-    )
-    .unwrap()
+    AnyTlsOutbound::from_config(&cfg, dns)
 }
 
 async fn spawn_mock_anytls_server(
@@ -701,11 +710,11 @@ fn icmp_port_unreachable_ipv4_and_ipv6_have_valid_headers_and_checksums() {
     assert_eq!(&icmp6[48..], v6_udp.as_slice());
     let icmp_len = u16::from_be_bytes([icmp6[4], icmp6[5]]) as u32;
     let mut pseudo = 0u32;
-    for c in icmp6[8..24].chunks_exact(2) {
-        pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+    for c in icmp6[8..24].as_chunks::<2>().0 {
+        pseudo += u16::from_be_bytes(*c) as u32;
     }
-    for c in icmp6[24..40].chunks_exact(2) {
-        pseudo += u16::from_be_bytes([c[0], c[1]]) as u32;
+    for c in icmp6[24..40].as_chunks::<2>().0 {
+        pseudo += u16::from_be_bytes(*c) as u32;
     }
     pseudo += icmp_len + 58;
     assert_eq!(internet_checksum(pseudo, &icmp6[40..]), 0);
@@ -715,12 +724,14 @@ fn icmp_port_unreachable_ipv4_and_ipv6_have_valid_headers_and_checksums() {
 #[tokio::test]
 async fn tun_stack_udp_reject_sends_icmp_and_reject_drop_stays_silent() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = RawConfig::default();
-    cfg.rules = vec![
-        "DST-PORT,443,REJECT".to_string(),
-        "DST-PORT,444,REJECT-DROP".to_string(),
-        "MATCH,DIRECT".to_string(),
-    ];
+    let cfg = RawConfig {
+        rules: vec![
+            "DST-PORT,443,REJECT".to_string(),
+            "DST-PORT,444,REJECT-DROP".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ],
+        ..Default::default()
+    };
     let tun_cfg = TunConfig::default();
     let tunnel = Tunnel::from_config(cfg, dir.path()).unwrap();
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(32);

@@ -8,7 +8,7 @@ use crate::proxy::{
         GroupBase, GroupKind, MemberSource, PolicyGroup,
     },
     outbound::{
-        build_outbound,
+        build_outbound_with_context,
         direct::{DirectOutbound, MissingOutbound, RejectOutbound},
     },
     DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson,
@@ -22,7 +22,7 @@ use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::{atomic::AtomicUsize, Arc},
+    sync::{atomic::AtomicUsize, Arc, Weak},
 };
 
 pub type Handler = Arc<dyn OutboundHandler>;
@@ -90,24 +90,23 @@ impl TunnelMode {
 
 struct LazyNamedFallback {
     name: String,
-    reg: Arc<RwLock<ProxyRegistry>>,
-    dyn_p: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    reg: Weak<RwLock<ProxyRegistry>>,
+    dyn_p: Weak<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
 }
 
 impl LazyNamedFallback {
     fn res(&self) -> Handler {
-        let from_reg = {
-            let reg = self.reg.read();
+        let from_reg = self.reg.upgrade().and_then(|r| {
+            let reg = r.read();
             reg.get(&self.name)
                 .or_else(|| canonical_builtin_proxy(&self.name).and_then(|c| reg.get(c)))
                 .cloned()
-        };
+        });
         from_reg
             .or_else(|| {
                 self.dyn_p
-                    .read()
-                    .as_ref()
-                    .and_then(|p| p.find_proxy(&self.name))
+                    .upgrade()
+                    .and_then(|d| d.read().as_ref().and_then(|p| p.find_proxy(&self.name)))
             })
             .unwrap_or_else(|| MissingOutbound::not_found(&self.name))
     }
@@ -120,6 +119,9 @@ impl OutboundHandler for LazyNamedFallback {
     }
     fn proto_type(&self) -> &str {
         "FallbackRef"
+    }
+    fn is_registry_group(&self) -> bool {
+        true
     }
     fn support_udp(&self) -> bool {
         enter_sync_group_depth().is_some_and(|_g| self.res().support_udp())
@@ -140,6 +142,124 @@ impl OutboundHandler for LazyNamedFallback {
     async fn dial_udp(&self, m: &Metadata) -> Result<DialedUdp> {
         run_with_group_depth(&self.name, async { self.res().dial_udp(m).await }).await
     }
+    fn fork_for_snapshot(
+        &self,
+        _dns_view: &Arc<crate::dns::DnsConfigView>,
+        _local_ports: &Arc<RwLock<HashSet<u16>>>,
+        _rule_sets: &Option<Arc<dyn RuleSetLookup>>,
+        registry: &Arc<RwLock<ProxyRegistry>>,
+        dyn_slot: &Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Option<Handler> {
+        Some(Arc::new(Self {
+            name: self.name.clone(),
+            reg: Arc::downgrade(registry),
+            dyn_p: Arc::downgrade(dyn_slot),
+        }))
+    }
+}
+
+struct SnapshotPinnedHandler {
+    inner: Handler,
+    _reg: Arc<RwLock<ProxyRegistry>>,
+    _dyn_slot: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+}
+
+impl SnapshotPinnedHandler {
+    #[inline]
+    fn pin(&self, h: Handler) -> Handler {
+        if h.is_registry_group() {
+            Arc::new(Self {
+                inner: h,
+                _reg: self._reg.clone(),
+                _dyn_slot: self._dyn_slot.clone(),
+            })
+        } else {
+            h
+        }
+    }
+}
+
+#[async_trait]
+impl OutboundHandler for SnapshotPinnedHandler {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn proto_type(&self) -> &str {
+        self.inner.proto_type()
+    }
+    fn support_udp(&self) -> bool {
+        self.inner.support_udp()
+    }
+    async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
+        self.inner.dial_tcp(meta).await
+    }
+    async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
+        self.inner.dial_udp(meta).await
+    }
+    async fn dial_tcp_over(&self, s: BoxedStream, meta: &Metadata) -> Result<DialedTcp> {
+        self.inner.dial_tcp_over(s, meta).await
+    }
+    fn relay_endpoint(&self, meta: &Metadata) -> Option<(String, u16)> {
+        self.inner.relay_endpoint(meta)
+    }
+    fn select_relay_member(&self, meta: &Metadata) -> Option<Handler> {
+        self.inner.select_relay_member(meta).map(|h| self.pin(h))
+    }
+    fn expand_relay_group(&self) -> Option<Vec<Handler>> {
+        self.inner
+            .expand_relay_group()
+            .map(|v| v.into_iter().map(|h| self.pin(h)).collect())
+    }
+    fn delay_history(&self) -> Option<&crate::proxy::DelayHistory> {
+        self.inner.delay_history()
+    }
+    fn delay_history_arc(&self) -> Option<Arc<crate::proxy::DelayHistory>> {
+        self.inner.delay_history_arc()
+    }
+    fn last_delay(&self, u: &str) -> Option<u16> {
+        self.inner.last_delay(u)
+    }
+    fn record_delay(&self, u: &str, d: u16) {
+        self.inner.record_delay(u, d);
+    }
+    fn info_json(&self) -> ProxyInfoJson {
+        self.inner.info_json()
+    }
+    fn select_member(&self, name: &str) -> Result<()> {
+        self.inner.select_member(name)
+    }
+    fn current_selected(&self) -> Option<String> {
+        self.inner.current_selected()
+    }
+    fn members(&self) -> Option<Vec<String>> {
+        self.inner.members()
+    }
+    fn sync_dynamic_members(&self) {
+        self.inner.sync_dynamic_members();
+    }
+    fn bind_routing_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn RuleSetLookup>>,
+    ) -> Option<Handler> {
+        self.inner
+            .bind_routing_snapshot(dns_view, local_ports, rule_sets)
+    }
+    fn fork_for_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn RuleSetLookup>>,
+        registry: &Arc<RwLock<ProxyRegistry>>,
+        dyn_slot: &Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Option<Handler> {
+        self.inner
+            .fork_for_snapshot(dns_view, local_ports, rule_sets, registry, dyn_slot)
+    }
+    fn is_registry_group(&self) -> bool {
+        false
+    }
 }
 
 pub struct RouteDecision {
@@ -147,6 +267,63 @@ pub struct RouteDecision {
     pub handler: Handler,
     pub rule_type: String,
     pub rule_payload: String,
+}
+
+struct SnapshotBoundProviderLookup {
+    inner: Arc<dyn DynamicProviderLookup>,
+    dns_cfg: Arc<crate::dns::DnsConfigView>,
+    local_ports: Arc<RwLock<HashSet<u16>>>,
+    rule_providers: Option<Arc<dyn RuleSetLookup>>,
+}
+
+impl SnapshotBoundProviderLookup {
+    #[inline]
+    fn bind(&self, h: Handler) -> Handler {
+        h.bind_routing_snapshot(&self.dns_cfg, &self.local_ports, &self.rule_providers)
+            .unwrap_or(h)
+    }
+}
+
+impl DynamicProviderLookup for SnapshotBoundProviderLookup {
+    fn provider_proxies(&self, name: &str) -> Vec<Handler> {
+        self.inner
+            .provider_proxies(name)
+            .into_iter()
+            .map(|h| self.bind(h))
+            .collect()
+    }
+
+    fn all_provider_proxies(&self) -> Vec<Handler> {
+        self.inner
+            .all_provider_proxies()
+            .into_iter()
+            .map(|h| self.bind(h))
+            .collect()
+    }
+
+    fn find_proxy(&self, name: &str) -> Option<Handler> {
+        self.inner.find_proxy(name).map(|h| self.bind(h))
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+}
+
+fn wrap_dynamic_providers(
+    inner: Option<Arc<dyn DynamicProviderLookup>>,
+    dns_cfg: &Arc<crate::dns::DnsConfigView>,
+    local_ports: &Arc<RwLock<HashSet<u16>>>,
+    rule_providers: &Option<Arc<dyn RuleSetLookup>>,
+) -> Option<Arc<dyn DynamicProviderLookup>> {
+    inner.map(|p| {
+        Arc::new(SnapshotBoundProviderLookup {
+            inner: p,
+            dns_cfg: dns_cfg.clone(),
+            local_ports: local_ports.clone(),
+            rule_providers: rule_providers.clone(),
+        }) as Arc<dyn DynamicProviderLookup>
+    })
 }
 
 #[derive(Clone)]
@@ -160,25 +337,52 @@ pub struct RoutingSnapshot {
     pub dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
     pub find_process: bool,
     pub unified_delay: bool,
+    pub(crate) dns_cfg: Arc<crate::dns::DnsConfigView>,
+    pub(crate) local_ports: Arc<RwLock<HashSet<u16>>>,
     pub(crate) dynamic_provider_slot: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
 }
+
+pub type ProxyRegistryPair = (
+    Arc<RwLock<ProxyRegistry>>,
+    Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+);
 
 pub fn build_proxy_registry(
     cfg: &RawConfig,
     dns: Arc<DnsResolver>,
     local_ports: Arc<RwLock<HashSet<u16>>>,
     dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
-) -> (
-    Arc<RwLock<ProxyRegistry>>,
-    Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
-) {
+) -> ProxyRegistryPair {
+    let dns_cfg = dns.current_config_view();
+    build_proxy_registry_with_dns_view(cfg, dns, dns_cfg, local_ports, dynamic_providers, None)
+}
+
+pub(crate) fn build_proxy_registry_with_dns_view(
+    cfg: &RawConfig,
+    dns: Arc<DnsResolver>,
+    dns_cfg: Arc<crate::dns::DnsConfigView>,
+    local_ports: Arc<RwLock<HashSet<u16>>>,
+    dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
+    rule_providers: Option<Arc<dyn RuleSetLookup>>,
+) -> ProxyRegistryPair {
     let registry = Arc::new(RwLock::new(HashMap::with_capacity(
         6 + cfg.proxies.len() + cfg.proxy_groups.len(),
     )));
-    let dyn_slot = Arc::new(RwLock::new(dynamic_providers));
+    let dyn_slot = Arc::new(RwLock::new(wrap_dynamic_providers(
+        dynamic_providers,
+        &dns_cfg,
+        &local_ports,
+        &rule_providers,
+    )));
 
-    let dir: Handler =
-        DirectOutbound::with_local_ports("DIRECT", dns.clone(), cfg.tcp_concurrent, local_ports);
+    let dir: Handler = DirectOutbound::with_context(
+        "DIRECT",
+        dns.clone(),
+        cfg.tcp_concurrent,
+        Some(local_ports.clone()),
+        Some(dns_cfg.clone()),
+        rule_providers.clone(),
+    );
     let (mut staged, rej) = (
         HashMap::with_capacity(6 + cfg.proxies.len() + cfg.proxy_groups.len()),
         |n| -> Handler { RejectOutbound::new(n) },
@@ -194,7 +398,14 @@ pub fn build_proxy_registry(
     }
     let mut static_names = Vec::new();
     for p in &cfg.proxies {
-        match build_outbound(p, dns.clone(), cfg.tcp_concurrent) {
+        match build_outbound_with_context(
+            p,
+            dns.clone(),
+            Some(dns_cfg.clone()),
+            Some(local_ports.clone()),
+            rule_providers.clone(),
+            cfg.tcp_concurrent,
+        ) {
             Ok(h) => {
                 static_names.push(p.name.clone());
                 staged.insert(p.name.clone(), h);
@@ -207,11 +418,11 @@ pub fn build_proxy_registry(
             .filter(|s| !s.is_empty())
             .and_then(|p| Regex::new(p).ok())
     };
-    let (mut has_global, rw) = (false, || RwLock::new(String::new()));
+    let (mut has_global, rw) = (false, || Arc::new(RwLock::new(String::new())));
     for g in &cfg.proxy_groups {
         has_global |= g.name == "GLOBAL";
         let inc = g.include_all.unwrap_or(false);
-        let src = MemberSource::new(
+        let src = MemberSource::new_weak(
             g.proxies.clone(),
             g.use_providers.clone(),
             inc || g.include_all_proxies.unwrap_or(false),
@@ -220,8 +431,8 @@ pub fn build_proxy_registry(
             cre(&g.filter),
             cre(&g.exclude_filter),
             g.exclude_type.as_deref(),
-            registry.clone(),
-            dyn_slot.clone(),
+            Arc::downgrade(&registry),
+            Arc::downgrade(&dyn_slot),
         );
         let fb: Handler = g
             .empty_fallback
@@ -234,12 +445,13 @@ pub fn build_proxy_registry(
                     staged
                         .get(n)
                         .or_else(|| canonical_builtin_proxy(n).and_then(|c| staged.get(c)))
+                        .filter(|h| !h.is_registry_group())
                         .cloned()
                         .unwrap_or_else(|| {
                             Arc::new(LazyNamedFallback {
                                 name: n.into(),
-                                reg: registry.clone(),
-                                dyn_p: dyn_slot.clone(),
+                                reg: Arc::downgrade(&registry),
+                                dyn_p: Arc::downgrade(&dyn_slot),
                             })
                         })
                 },
@@ -278,7 +490,7 @@ pub fn build_proxy_registry(
                             .strategy
                             .as_deref()
                             .is_some_and(|x| x.eq_ignore_ascii_case("round-robin")),
-                        rr: AtomicUsize::new(0),
+                        rr: Arc::new(AtomicUsize::new(0)),
                     },
                     _ => GroupKind::Selector(rw()),
                 };
@@ -298,7 +510,7 @@ pub fn build_proxy_registry(
             .chain(static_names.iter().cloned())
             .collect();
         ms.push("DIRECT".into());
-        let src = MemberSource::new(
+        let src = MemberSource::new_weak(
             ms,
             vec![],
             false,
@@ -307,8 +519,8 @@ pub fn build_proxy_registry(
             None,
             None,
             None,
-            registry.clone(),
-            dyn_slot.clone(),
+            Arc::downgrade(&registry),
+            Arc::downgrade(&dyn_slot),
         );
         staged.insert(
             "GLOBAL".into(),
@@ -336,10 +548,40 @@ impl RoutingSnapshot {
         dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
         rule_providers: Option<Arc<dyn RuleSetLookup>>,
     ) -> Self {
+        let dns_cfg = dns.current_config_view();
+        Self::from_config_with_dns_view(
+            generation,
+            cfg,
+            geo,
+            dns,
+            dns_cfg,
+            local_ports,
+            dynamic_providers,
+            rule_providers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_config_with_dns_view(
+        generation: u64,
+        cfg: &RawConfig,
+        geo: Arc<GeoDatabase>,
+        dns: Arc<DnsResolver>,
+        dns_cfg: Arc<crate::dns::DnsConfigView>,
+        local_ports: Arc<RwLock<HashSet<u16>>>,
+        dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
+        rule_providers: Option<Arc<dyn RuleSetLookup>>,
+    ) -> Self {
         let sniffer = Arc::new(Sniffer::from_config(&cfg.sniffer));
         let rules = Arc::new(RuleEngine::compile(&cfg.rules, geo));
-        let (proxies, dynamic_provider_slot) =
-            build_proxy_registry(cfg, dns, local_ports, dynamic_providers.clone());
+        let (proxies, dynamic_provider_slot) = build_proxy_registry_with_dns_view(
+            cfg,
+            dns,
+            dns_cfg.clone(),
+            local_ports.clone(),
+            dynamic_providers.clone(),
+            rule_providers.clone(),
+        );
         Self {
             generation,
             mode: TunnelMode::parse(&cfg.mode),
@@ -350,6 +592,8 @@ impl RoutingSnapshot {
             dynamic_providers,
             find_process: !cfg.find_process_mode.eq_ignore_ascii_case("off"),
             unified_delay: cfg.unified_delay,
+            dns_cfg,
+            local_ports,
             dynamic_provider_slot,
         }
     }
@@ -360,16 +604,56 @@ impl RoutingSnapshot {
         next
     }
 
+    pub(crate) fn fork_with_providers(
+        &self,
+        dp: Option<Arc<dyn DynamicProviderLookup>>,
+        rp: Option<Arc<dyn RuleSetLookup>>,
+    ) -> Self {
+        let new_dyn_slot = Arc::new(RwLock::new(wrap_dynamic_providers(
+            dp.clone(),
+            &self.dns_cfg,
+            &self.local_ports,
+            &rp,
+        )));
+        let entries: Vec<(String, Handler)> = self
+            .proxies
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let new_reg = Arc::new(RwLock::new(HashMap::with_capacity(entries.len())));
+        let mut staged = HashMap::with_capacity(entries.len());
+        for (k, h) in entries {
+            let nh = h
+                .fork_for_snapshot(
+                    &self.dns_cfg,
+                    &self.local_ports,
+                    &rp,
+                    &new_reg,
+                    &new_dyn_slot,
+                )
+                .unwrap_or(h);
+            staged.insert(k, nh);
+        }
+        *new_reg.write() = staged;
+        let handlers: Vec<Handler> = new_reg.read().values().cloned().collect();
+        for h in handlers {
+            h.sync_dynamic_members();
+        }
+        let mut next = self.clone();
+        next.proxies = new_reg;
+        next.dynamic_providers = dp;
+        next.rule_providers = rp;
+        next.dynamic_provider_slot = new_dyn_slot;
+        next
+    }
+
     pub fn with_providers(
         &self,
         pp: Arc<dyn DynamicProviderLookup>,
         rp: Arc<dyn RuleSetLookup>,
     ) -> Self {
-        *self.dynamic_provider_slot.write() = Some(pp.clone());
-        let mut next = self.clone();
-        next.dynamic_providers = Some(pp);
-        next.rule_providers = Some(rp);
-        next
+        self.fork_with_providers(Some(pp), Some(rp))
     }
 
     pub fn sync_all_groups(&self) {
@@ -386,10 +670,23 @@ impl RoutingSnapshot {
                 .or_else(|| canonical_builtin_proxy(name).and_then(|c| reg.get(c)))
                 .cloned()
         };
-        from_reg.or_else(|| {
+        let resolved = from_reg.or_else(|| {
             self.dynamic_providers
                 .as_ref()
                 .and_then(|p| p.find_proxy(name))
+                .map(|h| {
+                    h.bind_routing_snapshot(&self.dns_cfg, &self.local_ports, &self.rule_providers)
+                        .unwrap_or(h)
+                })
+        })?;
+        Some(if resolved.is_registry_group() {
+            Arc::new(SnapshotPinnedHandler {
+                inner: resolved,
+                _reg: self.proxies.clone(),
+                _dyn_slot: self.dynamic_provider_slot.clone(),
+            })
+        } else {
+            resolved
         })
     }
 
@@ -438,10 +735,12 @@ impl RoutingSnapshot {
         let (target, rule_type, rule_payload) = match self.mode {
             TunnelMode::Direct => ("DIRECT".into(), "DIRECT".into(), String::new()),
             TunnelMode::Global => ("GLOBAL".into(), "GLOBAL".into(), String::new()),
-            TunnelMode::Rule => {
-                self.rules
-                    .try_match_rule_fast(meta, dns, self.rule_providers.as_deref())?
-            }
+            TunnelMode::Rule => self.rules.try_match_rule_fast_with_dns_view(
+                meta,
+                dns,
+                &self.dns_cfg,
+                self.rule_providers.as_deref(),
+            )?,
         };
         Some(RouteDecision {
             generation: self.generation,
@@ -474,7 +773,12 @@ impl RoutingSnapshot {
             TunnelMode::Global => ("GLOBAL".into(), "GLOBAL".into(), String::new()),
             TunnelMode::Rule => {
                 self.rules
-                    .match_rule(meta, dns, self.rule_providers.as_deref())
+                    .match_rule_with_dns_view(
+                        meta,
+                        dns,
+                        &self.dns_cfg,
+                        self.rule_providers.as_deref(),
+                    )
                     .await
             }
         };
@@ -541,9 +845,9 @@ impl RoutingSnapshot {
                 let mut m = Metadata::from_target(net, "DNS", None, parse_target_hp(clean, port));
                 if m.dst_ip.is_none() {
                     m.dst_ip = dns
-                        .lookup_cached_ips_any(clean)
+                        .lookup_cached_ips_any_with_view(&self.dns_cfg, clean)
                         .into_iter()
-                        .find(|&ip| !dns.fakeip.is_fake_ip(ip));
+                        .find(|&ip| !self.dns_cfg.is_fake_ip(ip));
                 }
                 let (t, _, _) = self
                     .rules

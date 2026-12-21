@@ -5,14 +5,15 @@ use {
     crate::{
         common::{Metadata, TargetAddr},
         config::{ListenerConfig, RawConfig, TunConfig},
-        dns::start_dns_listener,
+        dns::{start_dns_listener, DnsConfigView},
         log_store::LogLevel::Warning,
         proxy::{OutboundHandler, PacketRelay, TrySendUdp},
+        routing::RoutingSnapshot,
         tunnel::{ActiveConnection, InboundRebinder, Tunnel},
     },
     anyhow::{anyhow, Result},
     mixed::{resolve_inbound_bind_ips, start_mixed_listener},
-    parking_lot::Mutex as SyncMutex,
+    parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock},
     server::start_configured_listeners,
     std::{
         collections::{hash_map::Entry, HashMap, HashSet},
@@ -21,7 +22,7 @@ use {
         path::PathBuf,
         pin::Pin,
         sync::{
-            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
             Arc, OnceLock, Weak,
         },
         time::{Duration, Instant},
@@ -34,7 +35,7 @@ use {
     tokio_util::sync::CancellationToken,
 };
 /// Minimum byte charge per queued UDP packet (bounds small-packet metadata/count DoS).
-pub(crate) const MIN_UDP_QUEUE_CHARGE_BYTES: usize = 256;
+const MIN_UDP_QUEUE_CHARGE_BYTES: usize = 256;
 /// Maximum concurrent UDP relays retained per `UdpRelayPool`.
 const MAX_UDP_RELAYS: usize = 64;
 const MAX_FAKE_REV: usize = 512;
@@ -42,8 +43,8 @@ const MAX_FAKE_REV: usize = 512;
 const MAX_SLOW_UDP_TARGETS: usize = 64;
 /// Maximum queued + active slow jobs per target queue (`mpsc` channel capacity).
 const SLOW_UDP_QUEUE_CAP: usize = 256;
-/// Maximum shared queued payload bytes per pool / per TUN UDP session.
-pub(crate) const SLOW_UDP_MAX_BYTES: usize = 256 * 1024;
+/// Maximum shared queued payload bytes per pool.
+const SLOW_UDP_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdpPoolStatsSnapshot {
@@ -113,15 +114,9 @@ impl UdpPoolStats {
         if after > before {
             let d = (after - before) as u64;
             Self::add_gauge(&self.active_relays, &self.peak_relays, d);
-            Self::add_gauge(
-                &GLOBAL_UDP_POOL_STATS.active_relays,
-                &GLOBAL_UDP_POOL_STATS.peak_relays,
-                d,
-            );
         } else if before > after {
             let d = (before - after) as u64;
             self.active_relays.fetch_sub(d, AcqRel);
-            GLOBAL_UDP_POOL_STATS.active_relays.fetch_sub(d, AcqRel);
         }
     }
 
@@ -129,81 +124,58 @@ impl UdpPoolStats {
         if after > before {
             let d = (after - before) as u64;
             self.slow_targets.fetch_add(d, AcqRel);
-            GLOBAL_UDP_POOL_STATS.slow_targets.fetch_add(d, AcqRel);
         } else if before > after {
             let d = (before - after) as u64;
             self.slow_targets.fetch_sub(d, AcqRel);
-            GLOBAL_UDP_POOL_STATS.slow_targets.fetch_sub(d, AcqRel);
         }
     }
 
     fn inc_inflight_dial(&self) {
         Self::add_gauge(&self.inflight_dials, &self.peak_inflight_dials, 1);
-        Self::add_gauge(
-            &GLOBAL_UDP_POOL_STATS.inflight_dials,
-            &GLOBAL_UDP_POOL_STATS.peak_inflight_dials,
-            1,
-        );
     }
 
     fn dec_inflight_dial(&self) {
         self.inflight_dials.fetch_sub(1, AcqRel);
-        GLOBAL_UDP_POOL_STATS.inflight_dials.fetch_sub(1, AcqRel);
     }
 
     fn inc_queued_packet(&self, cost: usize) {
         let c = cost as u64;
         Self::add_gauge(&self.queued_packets, &self.peak_queued_packets, 1);
-        Self::add_gauge(
-            &GLOBAL_UDP_POOL_STATS.queued_packets,
-            &GLOBAL_UDP_POOL_STATS.peak_queued_packets,
-            1,
-        );
         self.queued_bytes.fetch_add(c, AcqRel);
-        GLOBAL_UDP_POOL_STATS.queued_bytes.fetch_add(c, AcqRel);
     }
 
     fn dec_queued_packet(&self, cost: usize) {
         let c = cost as u64;
         self.queued_packets.fetch_sub(1, AcqRel);
-        GLOBAL_UDP_POOL_STATS.queued_packets.fetch_sub(1, AcqRel);
         self.queued_bytes.fetch_sub(c, AcqRel);
-        GLOBAL_UDP_POOL_STATS.queued_bytes.fetch_sub(c, AcqRel);
     }
 
     pub(crate) fn inc_drop_target_cap(&self) {
         self.drop_target_cap.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.drop_target_cap.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn inc_drop_queue_full(&self) {
         self.drop_queue_full.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.drop_queue_full.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn inc_drop_byte_cap(&self) {
         self.drop_byte_cap.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.drop_byte_cap.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn inc_drop_cancelled(&self) {
         self.drop_cancelled.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.drop_cancelled.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn inc_drop_stale_gen(&self) {
         self.drop_stale_gen.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.drop_stale_gen.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn inc_dial_error(&self) {
         self.dial_errors.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.dial_errors.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn inc_send_error(&self) {
         self.send_errors.fetch_add(1, Relaxed);
-        GLOBAL_UDP_POOL_STATS.send_errors.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> UdpPoolStatsSnapshot {
@@ -225,29 +197,6 @@ impl UdpPoolStats {
             send_errors: self.send_errors.load(Acquire),
         }
     }
-}
-
-static GLOBAL_UDP_POOL_STATS: UdpPoolStats = UdpPoolStats::new();
-
-pub fn udp_pool_stats_snapshot() -> UdpPoolStatsSnapshot {
-    GLOBAL_UDP_POOL_STATS.snapshot()
-}
-
-#[doc(hidden)]
-pub fn reset_udp_pool_stats_for_test() {
-    let g = &GLOBAL_UDP_POOL_STATS;
-    g.peak_relays.store(g.active_relays.load(Acquire), Release);
-    g.peak_inflight_dials
-        .store(g.inflight_dials.load(Acquire), Release);
-    g.peak_queued_packets
-        .store(g.queued_packets.load(Acquire), Release);
-    g.drop_target_cap.store(0, Release);
-    g.drop_queue_full.store(0, Release);
-    g.drop_byte_cap.store(0, Release);
-    g.drop_cancelled.store(0, Release);
-    g.drop_stale_gen.store(0, Release);
-    g.dial_errors.store(0, Release);
-    g.send_errors.store(0, Release);
 }
 
 #[inline]
@@ -592,14 +541,17 @@ impl UdpRelayPoolInner {
     fn try_get_warm(
         &self,
         slot_key: &str,
+        route_gen: u64,
         ob: &Arc<dyn OutboundHandler>,
     ) -> Option<(Arc<dyn PacketRelay>, Arc<ActiveConnection>)> {
-        let cur_gen = self.tun.config_generation();
+        if self.tun.config_generation() != route_gen {
+            return None;
+        }
         let cur_sel = ob.current_selected();
         let now_ms = inbound_mono_ms();
         let relays = self.relays.lock();
         let e = relays.get(slot_key)?;
-        if e.cfg_gen == cur_gen
+        if e.cfg_gen == route_gen
             && e.selected == cur_sel
             && !e.dead.load(Acquire)
             && !e.act.stats.cancel.is_cancelled()
@@ -611,10 +563,19 @@ impl UdpRelayPoolInner {
         None
     }
 
-    fn is_outbound_target_fast(&self, ob: &Arc<dyn OutboundHandler>, target: &TargetAddr) -> bool {
+    fn is_outbound_target_fast_with_view(
+        &self,
+        ob: &Arc<dyn OutboundHandler>,
+        dns_view: &DnsConfigView,
+        target: &TargetAddr,
+    ) -> bool {
         if ob.proto_type().eq_ignore_ascii_case("Direct") {
             if let TargetAddr::Domain(host, _) = target {
-                return self.tun.dns.try_resolve_direct_cached(host).is_some();
+                return self
+                    .tun
+                    .dns
+                    .try_resolve_direct_cached_with_view(dns_view, host)
+                    .is_some();
             }
         }
         true
@@ -628,6 +589,7 @@ impl UdpRelayPoolInner {
         ob: Arc<dyn OutboundHandler>,
         rt: String,
         rp: String,
+        route_gen: u64,
         meta: &Metadata,
         on_dead: Option<Arc<Notify>>,
         on_rx: F,
@@ -640,13 +602,16 @@ impl UdpRelayPoolInner {
             self.stats.inc_drop_cancelled();
             return Ok(None);
         }
+        let cur_sel = ob.current_selected();
+        if self.tun.config_generation() != route_gen || ob.current_selected() != cur_sel {
+            self.stats.inc_drop_stale_gen();
+            return Ok(None);
+        }
         self.sweep_dead();
-        if let Some((relay, act)) = self.try_get_warm(&slot_key, &ob) {
+        if let Some((relay, act)) = self.try_get_warm(&slot_key, route_gen, &ob) {
             return Ok(Some((slot_key, relay, act)));
         }
-        let cur_gen = self.tun.config_generation();
-        let cur_sel = ob.current_selected();
-        let lock_key = (slot_key.clone(), cur_gen, cur_sel.clone());
+        let lock_key = (slot_key.clone(), route_gen, cur_sel.clone());
         let slot_lock = {
             let mut locks = self.dial_locks.lock();
             if locks.len() > MAX_UDP_RELAYS * 2 {
@@ -662,7 +627,7 @@ impl UdpRelayPoolInner {
             self.stats.inc_drop_cancelled();
             return Ok(None);
         }
-        if self.tun.config_generation() != cur_gen || ob.current_selected() != cur_sel {
+        if self.tun.config_generation() != route_gen || ob.current_selected() != cur_sel {
             self.stats.inc_drop_stale_gen();
             return Ok(None);
         }
@@ -670,8 +635,12 @@ impl UdpRelayPoolInner {
         let mut evicted = Vec::new();
         {
             let mut relays = self.relays.lock();
+            if self.tun.config_generation() != route_gen || ob.current_selected() != cur_sel {
+                self.stats.inc_drop_stale_gen();
+                return Ok(None);
+            }
             if let Some(e) = relays.get(&slot_key) {
-                if e.cfg_gen == cur_gen
+                if e.cfg_gen == route_gen
                     && e.selected == cur_sel
                     && !e.dead.load(Acquire)
                     && !e.act.stats.cancel.is_cancelled()
@@ -720,7 +689,7 @@ impl UdpRelayPoolInner {
             self.stats.inc_drop_cancelled();
             return Ok(None);
         }
-        if self.tun.config_generation() != cur_gen || ob.current_selected() != cur_sel {
+        if self.tun.config_generation() != route_gen || ob.current_selected() != cur_sel {
             self.stats.inc_drop_stale_gen();
             return Ok(None);
         }
@@ -728,7 +697,7 @@ impl UdpRelayPoolInner {
         let act = self
             .tun
             .connections
-            .register_with_gen(meta, rt, rp, dialed.chain, cur_gen);
+            .register_with_gen(meta, rt, rp, dialed.chain, route_gen);
         let dead = Arc::new(AtomicBool::new(false));
         let relay = dialed.conn;
         let (rr, ar, tun, ac, dflag) = (
@@ -774,7 +743,7 @@ impl UdpRelayPoolInner {
             act: act.clone(),
             dead,
             task,
-            cfg_gen: cur_gen,
+            cfg_gen: route_gen,
             selected: cur_sel.clone(),
             pinned_fake,
             last_used_ms: AtomicU64::new(inbound_mono_ms()),
@@ -788,7 +757,7 @@ impl UdpRelayPoolInner {
                 self.close_entry(entry);
                 return Ok(None);
             }
-            if self.tun.config_generation() != cur_gen || ob.current_selected() != cur_sel {
+            if self.tun.config_generation() != route_gen || ob.current_selected() != cur_sel {
                 self.stats.inc_drop_stale_gen();
                 drop(relays);
                 self.close_entry(entry);
@@ -905,6 +874,53 @@ impl UdpRelayPoolInner {
     }
 }
 
+#[inline]
+pub(crate) fn fake_orig_ip(meta: &Metadata, raw: &TargetAddr) -> Option<IpAddr> {
+    meta.is_fake_ip
+        .then(|| match raw {
+            TargetAddr::Ip(sa) => Some(sa.ip()),
+            TargetAddr::Domain(h, _) => h.parse().ok(),
+        })
+        .flatten()
+}
+
+pub(crate) struct PreRoutedUdp {
+    pub(crate) snap: Arc<RoutingSnapshot>,
+    pub(crate) route_gen: u64,
+    pub(crate) meta: Metadata,
+    pub(crate) f_orig: Option<IpAddr>,
+    pub(crate) ob: Arc<dyn OutboundHandler>,
+    pub(crate) rt: String,
+    pub(crate) rp: String,
+    pub(crate) slot_key: String,
+    pub(crate) pinned: Option<IpAddr>,
+}
+
+pub(crate) enum FastDispatchOutcome {
+    SentFast(Result<()>),
+    EnqueuedWarm,
+    Rejected(String),
+    PrepareErr(anyhow::Error),
+    NeedDial(Option<Box<PreRoutedUdp>>),
+}
+
+fn record_fake_post_send_inner(
+    tun: &Tunnel,
+    dns_view: &DnsConfigView,
+    fake: &Arc<SyncRwLock<FakeRev>>,
+    f_orig: Option<IpAddr>,
+    pinned: Option<IpAddr>,
+    dst_host: &str,
+    dst_port: u16,
+) {
+    if let Some(fip) = f_orig.filter(|_| pinned.is_none() && !dst_host.is_empty()) {
+        let ips = tun.dns.lookup_cached_ips_any_with_view(dns_view, dst_host);
+        if !ips.is_empty() {
+            fake.write().record_cached_ips(fip, dst_port, &ips);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct UdpRelayPoolHandle(Arc<UdpRelayPoolInner>);
 
@@ -912,6 +928,83 @@ impl UdpRelayPoolHandle {
     #[inline]
     pub(crate) fn tun(&self) -> &Arc<Tunnel> {
         &self.0.tun
+    }
+
+    pub(crate) async fn resolve_pre_routed<M>(
+        &self,
+        pre: Option<Box<PreRoutedUdp>>,
+        raw_target: &TargetAddr,
+        payload: &[u8],
+        fake: Option<&Arc<SyncRwLock<FakeRev>>>,
+        short_circuit_reject: bool,
+        build_meta: M,
+    ) -> Option<PreRoutedUdp>
+    where
+        M: FnOnce() -> Metadata,
+    {
+        if let Some(p) = pre {
+            if self.tun().config_generation() == p.route_gen {
+                return Some(*p);
+            }
+        }
+        let snap = self.tun().routing_snapshot();
+        let mut meta = build_meta();
+        if self
+            .tun()
+            .prepare_udp_meta_with_snap(&snap, &mut meta, Some(payload))
+            .is_err()
+        {
+            return None;
+        }
+        let d = self.tun().resolve_route_decision(&snap, &mut meta).await;
+        let (route_gen, ob, rt, rp) = (d.generation, d.handler, d.rule_type, d.rule_payload);
+        let ob_name = ob.name();
+        if short_circuit_reject
+            && (ob_name.eq_ignore_ascii_case("REJECT")
+                || ob_name.eq_ignore_ascii_case("REJECT-DROP"))
+        {
+            return None;
+        }
+        let f_orig = fake.and_then(|_| fake_orig_ip(&meta, raw_target));
+        let (slot_key, pinned) = if let Some(fk) = fake {
+            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
+                self.tun()
+                    .dns
+                    .lookup_cached_ips_any_with_view(&snap.dns_cfg, &meta.dst_host)
+            } else {
+                Vec::new()
+            };
+            fk.write().plan_udp_slot(ob_name, &meta, f_orig, &pre_ips)
+        } else {
+            (ob_name.to_string(), None)
+        };
+        Some(PreRoutedUdp {
+            snap,
+            route_gen,
+            meta,
+            f_orig,
+            ob,
+            rt,
+            rp,
+            slot_key,
+            pinned,
+        })
+    }
+
+    pub(crate) fn record_fake_post_send(
+        &self,
+        pre: &PreRoutedUdp,
+        fake: &Arc<SyncRwLock<FakeRev>>,
+    ) {
+        record_fake_post_send_inner(
+            &self.0.tun,
+            &pre.snap.dns_cfg,
+            fake,
+            pre.f_orig,
+            pre.pinned,
+            &pre.meta.dst_host,
+            pre.meta.dst_port,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -922,6 +1015,7 @@ impl UdpRelayPoolHandle {
         ob: Arc<dyn OutboundHandler>,
         rt: String,
         rp: String,
+        route_gen: u64,
         meta: &Metadata,
         on_dead: Option<Arc<Notify>>,
         on_rx: F,
@@ -931,7 +1025,17 @@ impl UdpRelayPoolHandle {
         Fut: Future<Output = bool> + Send + 'static,
     {
         self.0
-            .get_or_dial(slot_key, pinned_fake, ob, rt, rp, meta, on_dead, on_rx)
+            .get_or_dial(
+                slot_key,
+                pinned_fake,
+                ob,
+                rt,
+                rp,
+                route_gen,
+                meta,
+                on_dead,
+                on_rx,
+            )
             .await
     }
 
@@ -955,14 +1059,7 @@ pub(crate) struct UdpRelayPool {
 
 impl UdpRelayPool {
     pub(crate) fn new(tun: Arc<Tunnel>, cancel: CancellationToken) -> Self {
-        Self::new_with_stats(tun, cancel, Arc::new(UdpPoolStats::new()))
-    }
-
-    pub(crate) fn new_with_stats(
-        tun: Arc<Tunnel>,
-        cancel: CancellationToken,
-        stats: Arc<UdpPoolStats>,
-    ) -> Self {
+        let stats = tun.udp_stats.clone();
         let inner = Arc::new(UdpRelayPoolInner {
             tun: tun.clone(),
             cancel: cancel.clone(),
@@ -980,10 +1077,6 @@ impl UdpRelayPool {
         UdpRelayPoolHandle(self.inner.clone())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.inner.relays.lock().is_empty() && self.inner.slow_count.load(Acquire) == 0
-    }
-
     pub(crate) fn sweep_dead(&self) {
         self.inner.sweep_dead();
     }
@@ -991,17 +1084,20 @@ impl UdpRelayPool {
     pub(crate) fn try_get_warm(
         &self,
         slot_key: &str,
+        route_gen: u64,
         ob: &Arc<dyn OutboundHandler>,
     ) -> Option<(Arc<dyn PacketRelay>, Arc<ActiveConnection>)> {
-        self.inner.try_get_warm(slot_key, ob)
+        self.inner.try_get_warm(slot_key, route_gen, ob)
     }
 
-    pub(crate) fn is_outbound_target_fast(
+    pub(crate) fn is_outbound_target_fast_with_view(
         &self,
         ob: &Arc<dyn OutboundHandler>,
+        dns_view: &DnsConfigView,
         target: &TargetAddr,
     ) -> bool {
-        self.inner.is_outbound_target_fast(ob, target)
+        self.inner
+            .is_outbound_target_fast_with_view(ob, dns_view, target)
     }
 
     pub(crate) fn has_slow_queue(&self, key: &TargetAddr) -> bool {
@@ -1018,6 +1114,123 @@ impl UdpRelayPool {
     ) -> Option<Result<()>> {
         self.inner
             .try_send_payload_fast(name, relay, act, target, data)
+    }
+
+    pub(crate) fn try_dispatch_fast<M, A>(
+        &self,
+        raw_key: &TargetAddr,
+        payload: &[u8],
+        fake: Option<&Arc<SyncRwLock<FakeRev>>>,
+        short_circuit_reject: bool,
+        build_meta: M,
+        on_activity: A,
+    ) -> FastDispatchOutcome
+    where
+        M: FnOnce() -> Metadata,
+        A: Fn() + Send + 'static,
+    {
+        if self.has_slow_queue(raw_key) {
+            return FastDispatchOutcome::NeedDial(None);
+        }
+        let snap = self.tun.routing_snapshot();
+        let mut meta = build_meta();
+        if let Err(e) = self
+            .tun
+            .prepare_udp_meta_with_snap(&snap, &mut meta, Some(payload))
+        {
+            return FastDispatchOutcome::PrepareErr(e);
+        }
+        let Some(decision) = self.tun.try_resolve_route_decision_fast(&snap, &mut meta) else {
+            return FastDispatchOutcome::NeedDial(None);
+        };
+        let (route_gen, ob, rt, rp) = (
+            decision.generation,
+            decision.handler,
+            decision.rule_type,
+            decision.rule_payload,
+        );
+        let ob_name = ob.name();
+        if short_circuit_reject
+            && (ob_name.eq_ignore_ascii_case("REJECT")
+                || ob_name.eq_ignore_ascii_case("REJECT-DROP"))
+        {
+            return FastDispatchOutcome::Rejected(ob_name.to_string());
+        }
+        let f_orig = fake.and_then(|_| fake_orig_ip(&meta, raw_key));
+        let (slot_key, pinned) = if let Some(fk) = fake {
+            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
+                self.tun
+                    .dns
+                    .lookup_cached_ips_any_with_view(&snap.dns_cfg, &meta.dst_host)
+            } else {
+                Vec::new()
+            };
+            fk.write().plan_udp_slot(ob_name, &meta, f_orig, &pre_ips)
+        } else {
+            (ob_name.to_string(), None)
+        };
+        let eff_target = meta.target_addr();
+        if self.is_outbound_target_fast_with_view(&ob, &snap.dns_cfg, &eff_target) {
+            if let Some((relay, act)) = self.try_get_warm(&slot_key, route_gen, &ob) {
+                if let Some(res) =
+                    self.try_send_payload_fast(&slot_key, &relay, &act, &eff_target, payload)
+                {
+                    on_activity();
+                    if res.is_ok() {
+                        if let Some(fk) = fake {
+                            record_fake_post_send_inner(
+                                &self.tun,
+                                &snap.dns_cfg,
+                                fk,
+                                f_orig,
+                                pinned,
+                                &meta.dst_host,
+                                meta.dst_port,
+                            );
+                        }
+                    }
+                    return FastDispatchOutcome::SentFast(res);
+                }
+                let ph = self.handle();
+                let fk = fake.cloned();
+                let dns_cfg = snap.dns_cfg.clone();
+                let payload_vec = payload.to_vec();
+                let dst_host = meta.dst_host.clone();
+                let dst_port = meta.dst_port;
+                self.run_or_enqueue_slow(raw_key.clone(), payload_vec.len(), async move {
+                    on_activity();
+                    if ph
+                        .send_payload(&slot_key, &relay, &act, &eff_target, &payload_vec)
+                        .await
+                        .is_ok()
+                    {
+                        if let Some(fk) = fk {
+                            record_fake_post_send_inner(
+                                ph.tun(),
+                                &dns_cfg,
+                                &fk,
+                                f_orig,
+                                pinned,
+                                &dst_host,
+                                dst_port,
+                            );
+                        }
+                    }
+                });
+                return FastDispatchOutcome::EnqueuedWarm;
+            }
+        }
+        FastDispatchOutcome::NeedDial(Some(Box::new(PreRoutedUdp {
+            snap,
+            route_gen,
+            meta,
+            f_orig,
+            ob,
+            rt,
+            rp,
+            slot_key,
+            pinned,
+        })))
     }
 
     fn spawn_slow_worker(
@@ -1089,9 +1302,8 @@ impl UdpRelayPool {
         });
     }
 
-    /// Pre-poll infallible slow-job admission:
-    /// checks cancel, target cap, per-target queue cap, and byte budget and acquires
-    /// an `mpsc::OwnedPermit` BEFORE ever polling `job` once.
+    /// Enqueue a slow/cold UDP job into a bounded per-target FIFO worker queue.
+    /// Pre-checks cancel, target cap, per-target queue cap, and byte budget before admission.
     pub(crate) fn run_or_enqueue_slow<Fut>(&self, key: TargetAddr, payload_bytes: usize, job: Fut)
     where
         Fut: Future<Output = ()> + Send + 'static,
@@ -1155,10 +1367,6 @@ impl UdpRelayPool {
                 return;
             };
             let (tx, rx) = mpsc::channel::<SlowUdpJob>(SLOW_UDP_QUEUE_CAP);
-            let permit = tx
-                .clone()
-                .try_reserve_owned()
-                .expect("fresh slow UDP channel must have capacity");
             let in_flight = Arc::new(AtomicUsize::new(1));
             let target_guard = TargetInFlightGuard::from_incremented(in_flight.clone());
             let before = map.len();
@@ -1173,62 +1381,17 @@ impl UdpRelayPool {
             self.inner
                 .stats
                 .record_slow_targets_change(before, map.len());
-            (tx, rx, permit, bytes_guard, target_guard)
+            (tx, rx, bytes_guard, target_guard)
         };
-        let (tx, mut rx, permit, bytes_guard, target_guard) = fresh;
-        let mut pinned: BoxSlowJob = Box::pin(job);
-        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
-        if pinned.as_mut().poll(&mut cx).is_ready() {
-            drop(permit);
-            drop(bytes_guard);
-            drop(target_guard);
-            let pending_next = {
-                let mut map = self.inner.slow_queues.lock();
-                match rx.try_recv() {
-                    Ok(next) => Some(next),
-                    Err(_) => {
-                        if map.get(&key).is_some_and(|e| e.tx.same_channel(&tx)) {
-                            let before = map.len();
-                            map.remove(&key);
-                            self.inner.slow_count.store(map.len(), Release);
-                            self.inner
-                                .stats
-                                .record_slow_targets_change(before, map.len());
-                        }
-                        None
-                    }
-                }
-            };
-            if let Some(next) = pending_next {
-                Self::spawn_slow_worker(self.inner.clone(), key, tx, rx, Some(next));
-            }
-            return;
-        }
-        if self.cancel.is_cancelled() {
-            self.inner.stats.inc_drop_cancelled();
-            drop(permit);
-            drop(bytes_guard);
-            drop(target_guard);
-            let mut map = self.inner.slow_queues.lock();
-            if map.get(&key).is_some_and(|e| e.tx.same_channel(&tx)) {
-                let before = map.len();
-                map.remove(&key);
-                self.inner.slow_count.store(map.len(), Release);
-                self.inner
-                    .stats
-                    .record_slow_targets_change(before, map.len());
-            }
-            return;
-        }
+        let (tx, rx, bytes_guard, target_guard) = fresh;
         let cost = bytes_guard.cost;
         let item = SlowUdpJob {
-            fut: pinned,
+            fut: Box::pin(job),
             _bytes: bytes_guard,
             _pkt: QueuedPacketGuard::enter(&self.inner.stats, cost),
             _target: target_guard,
         };
-        permit.send(item);
-        Self::spawn_slow_worker(self.inner.clone(), key, tx, rx, None);
+        Self::spawn_slow_worker(self.inner.clone(), key, tx, rx, Some(item));
     }
 
     pub(crate) fn teardown(&self) {
@@ -1242,6 +1405,7 @@ impl Drop for UdpRelayPool {
     }
 }
 type Slot<T> = (CancellationToken, Option<T>);
+type MixedSlot = (bool, String, bool, Vec<u16>);
 type TunSlot = (TunConfig, bool, CancellationToken, tun::TunHandle);
 async fn pause(ms: u64) {
     sleep(Duration::from_millis(ms)).await;
@@ -1331,8 +1495,9 @@ pub struct LiveInboundRebinder {
     root: CancellationToken,
     manage_tun: bool,
     orphan_checked: AtomicBool,
+    pending_tun_mtu: AtomicU32,
     op_lock: Mutex<()>,
-    mixed: Mutex<Slot<(bool, String, bool, Vec<u16>)>>,
+    mixed: Mutex<Slot<MixedSlot>>,
     listeners: Mutex<Slot<(bool, Vec<ListenerConfig>)>>,
     dns: Mutex<Slot<String>>,
     tun: Mutex<Option<TunSlot>>,
@@ -1355,6 +1520,7 @@ impl LiveInboundRebinder {
             root,
             manage_tun,
             orphan_checked: AtomicBool::new(false),
+            pending_tun_mtu: AtomicU32::new(0),
             op_lock: Mutex::new(()),
             mixed: m,
             listeners: l,
@@ -1367,7 +1533,30 @@ impl LiveInboundRebinder {
         self.rebind(c.allow_lan, c.bind_address.clone(), c.ipv6, ps)
             .await
     }
-    pub async fn sync_listeners(&self, ls: &[ListenerConfig], v6: bool) -> Result<()> {
+    async fn rebind_locked(
+        &self,
+        lan: bool,
+        addr: String,
+        v6: bool,
+        ports: Vec<u16>,
+    ) -> Result<()> {
+        let Some(t) = self.tunnel.upgrade() else {
+            return Ok(());
+        };
+        let mut st = self.mixed.lock().await;
+        let ov =
+            st.1.as_ref()
+                .is_some_and(|p| p.3.iter().any(|x| ports.contains(x)));
+        swap_slot!(
+            st,
+            self.root,
+            Some((lan, addr, v6, ports)),
+            ov.then_some(25),
+            15,
+            |s, tok, ph| { bind_mixed_listeners(&t, s.0, &s.1, s.2, &s.3, &tok, ph) }
+        )
+    }
+    async fn sync_listeners_locked(&self, ls: &[ListenerConfig], v6: bool) -> Result<()> {
         let Some(t) = self.tunnel.upgrade() else {
             return Ok(());
         };
@@ -1391,6 +1580,10 @@ impl LiveInboundRebinder {
             }
         )
     }
+    pub async fn sync_listeners(&self, ls: &[ListenerConfig], v6: bool) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.sync_listeners_locked(ls, v6).await
+    }
     async fn open_tun(&self, t: &Arc<Tunnel>, c: TunConfig, v6: bool) -> Result<TunSlot> {
         let tok = self.root.child_token();
         let h = tun::start_tun(c.clone(), v6, &self.workdir, t.clone(), tok.clone())
@@ -1401,7 +1594,7 @@ impl LiveInboundRebinder {
         actual.mtu = t.get_tun_mtu();
         Ok((actual, v6, tok, h))
     }
-    pub async fn sync_dns(&self, enable: bool, listen: &str) -> Result<()> {
+    async fn sync_dns_locked(&self, enable: bool, listen: &str) -> Result<()> {
         let Some(t) = self.tunnel.upgrade() else {
             return Ok(());
         };
@@ -1436,7 +1629,11 @@ impl LiveInboundRebinder {
             |a, tok, _p| start_dns_listener(a, t.dns.clone(), tok)
         )
     }
-    pub async fn sync_tun(&self, c: &TunConfig, v6: bool) -> Result<()> {
+    pub async fn sync_dns(&self, enable: bool, listen: &str) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.sync_dns_locked(enable, listen).await
+    }
+    async fn sync_tun_locked(&self, c: &TunConfig, v6: bool) -> Result<()> {
         let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
             return Ok(());
         };
@@ -1448,6 +1645,12 @@ impl LiveInboundRebinder {
             tun::win_route::recover_stale_tun_ownership(&self.workdir);
         }
         let mut st = self.tun.lock().await;
+        let pend = self.pending_tun_mtu.swap(0, AcqRel);
+        if pend != 0 {
+            if let Some(s) = st.as_mut() {
+                s.0.mtu = pend;
+            }
+        }
         if let Some(s) = st.as_mut() {
             if c.enable && tun_same_cfg(&s.0, s.1, c, v6) {
                 s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
@@ -1456,6 +1659,7 @@ impl LiveInboundRebinder {
         } else if !c.enable {
             return Ok(());
         }
+        let prev_mtu = t.get_tun_mtu();
         let prev = match st.take() {
             Some((oc, o6, tok, h)) => {
                 tok.cancel();
@@ -1473,12 +1677,23 @@ impl LiveInboundRebinder {
                 Ok(())
             }
             Err(e) => {
-                if let Some((o, o6)) = prev {
-                    *st = self.open_tun(&t, o, o6).await.ok();
+                let restored = if let Some((o, o6)) = prev {
+                    self.open_tun(&t, o, o6).await.ok()
+                } else {
+                    None
+                };
+                if restored.is_none() {
+                    t.tun_mtu.store(prev_mtu, Release);
+                    t.config.write().tun.mtu = prev_mtu;
                 }
+                *st = restored;
                 Err(e)
             }
         }
+    }
+    pub async fn sync_tun(&self, c: &TunConfig, v6: bool) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.sync_tun_locked(c, v6).await
     }
     pub async fn shutdown_all(&self) {
         let _op = self.op_lock.lock().await;
@@ -1509,28 +1724,19 @@ impl InboundRebinder for LiveInboundRebinder {
         self.manage_tun
     }
     fn sync_tun_mtu(&self, mtu: u32) {
+        self.pending_tun_mtu.store(mtu, Release);
         if let Ok(mut g) = self.tun.try_lock() {
             if let Some(s) = g.as_mut() {
                 s.0.mtu = mtu;
+                let _ = self
+                    .pending_tun_mtu
+                    .compare_exchange(mtu, 0, AcqRel, Acquire);
             }
         }
     }
     async fn rebind(&self, lan: bool, addr: String, v6: bool, ports: Vec<u16>) -> Result<()> {
-        let Some(t) = self.tunnel.upgrade() else {
-            return Ok(());
-        };
-        let mut st = self.mixed.lock().await;
-        let ov =
-            st.1.as_ref()
-                .is_some_and(|p| p.3.iter().any(|x| ports.contains(x)));
-        swap_slot!(
-            st,
-            self.root,
-            Some((lan, addr, v6, ports)),
-            ov.then_some(25),
-            15,
-            |s, tok, ph| { bind_mixed_listeners(&t, s.0, &s.1, s.2, &s.3, &tok, ph) }
-        )
+        let _op = self.op_lock.lock().await;
+        self.rebind_locked(lan, addr, v6, ports).await
     }
     async fn sync_runtime_services(&self, c: &RawConfig) -> Result<()> {
         let _op = self.op_lock.lock().await;
@@ -1547,29 +1753,33 @@ impl InboundRebinder for LiveInboundRebinder {
         );
         let chg = pm.as_ref() != Some(&w);
         if chg {
-            self.rebind(w.0, w.1, w.2, w.3).await?;
+            self.rebind_locked(w.0, w.1, w.2, w.3).await?;
         }
-        let mut res = self.sync_listeners(&c.listeners, c.ipv6).await;
+        let mut res = self.sync_listeners_locked(&c.listeners, c.ipv6).await;
         if res.is_ok() {
-            res = self.sync_dns(c.dns.enable, &c.dns.listen).await;
+            res = self.sync_dns_locked(c.dns.enable, &c.dns.listen).await;
             if res.is_ok() {
-                res = self.sync_tun(&c.tun, c.ipv6).await;
+                res = self.sync_tun_locked(&c.tun, c.ipv6).await;
                 if res.is_err() {
                     let _ = self
-                        .sync_dns(pd.is_some(), pd.as_deref().unwrap_or(""))
+                        .sync_dns_locked(pd.is_some(), pd.as_deref().unwrap_or(""))
                         .await;
                 }
             }
             if res.is_err() {
                 let (pv6, pls) = pl.clone().unwrap_or((false, Vec::new()));
-                let _ = self.sync_listeners(&pls, pv6).await;
+                let _ = self.sync_listeners_locked(&pls, pv6).await;
             }
         }
         if res.is_err() && chg {
             for ms in [25, 50].into_iter().filter(|_| pm.is_some()) {
                 pause(ms).await;
                 let (l, a, v6, ps) = pm.as_ref().unwrap();
-                if self.rebind(*l, a.clone(), *v6, ps.clone()).await.is_ok() {
+                if self
+                    .rebind_locked(*l, a.clone(), *v6, ps.clone())
+                    .await
+                    .is_ok()
+                {
                     return res;
                 }
             }

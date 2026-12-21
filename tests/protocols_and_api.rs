@@ -1671,8 +1671,7 @@ async fn aead_in_place_and_server_first_protocol_stress() {
             let mut ecnt = 0u16;
             let mut ct_buf = Vec::new();
             let mut out = BytesMut::with_capacity(32 * 1024);
-            loop {
-                let Ok(clen) = s.read_u16().await else { break };
+            while let Ok(clen) = s.read_u16().await {
                 let clen = clen as usize;
                 if clen < 16 {
                     break;
@@ -2501,7 +2500,7 @@ proxy-groups:
         let srv_task = tokio::spawn(async move {
             let mut conn = h2::server::handshake(s_io).await.unwrap();
             let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let driver = tokio::spawn(async move { while let Some(_) = conn.accept().await {} });
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
             let mut body = req.into_body();
             let mut raw = BytesMut::new();
             let mut out = BytesMut::new();
@@ -4433,7 +4432,7 @@ async fn regression_h2_zero_window_suspends_without_busy_spin() {
             .await
             .unwrap();
         let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
-        tokio::spawn(async move { while let Some(_) = h2_srv.accept().await {} });
+        tokio::spawn(async move { while h2_srv.accept().await.is_some() {} });
         let _ = respond
             .send_response(
                 http::Response::builder().status(200).body(()).unwrap(),
@@ -7817,7 +7816,6 @@ rules:
 
     bg_sd.cancel();
 }
-
 #[tokio::test]
 async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolation() {
     use fletch::config::load_config_from_file;
@@ -8713,7 +8711,6 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
 
     bg_sd.cancel();
 }
-
 #[tokio::test]
 async fn regression_k4_fast_full_and_linear_reference_equivalence() {
     use fletch::proxy::group::DynamicProviderLookup;
@@ -9389,4 +9386,3503 @@ async fn regression_k4_fast_full_and_linear_reference_equivalence() {
     );
 
     bg_sd.cancel();
+}
+#[tokio::test]
+async fn regression_v0190_k3_snapshot_dns_consistency_and_reload_matrix() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record, RecordType};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    // ---- 1. Exact snapshot_before_dns reproducer + A->B, B->A, >=20 repeated hosts reloads ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = |addr: &str| {
+            parse_and_validate_yaml(&format!(
+                "mixed-port: 0\nmode: rule\nlog-level: silent\nhosts: {{review.test: {addr}}}\ndns:\n  enable: true\n  use-hosts: true\n  ipv6: false\n  enhanced-mode: redir-host\n  nameserver: [127.0.0.1:9]\nrules:\n  - IP-CIDR,{addr}/32,REJECT\n  - MATCH,DIRECT\n"
+            ))
+            .unwrap()
+        };
+        let meta = || {
+            Metadata::from_target(
+                Network::Tcp,
+                "review",
+                None,
+                TargetAddr::Domain("review.test".into(), 443),
+            )
+        };
+        let tun = Tunnel::from_config(cfg("192.0.2.1"), tmp.path()).unwrap();
+        let a = tun.routing_snapshot();
+        let mut m = meta();
+        let aa = tun.resolve_route_decision(&a, &mut m).await;
+        assert_eq!(aa.generation, 1);
+        assert_eq!(aa.handler.name(), "REJECT");
+        assert_eq!(m.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+        tun.reload_config(cfg("192.0.2.2")).await.unwrap();
+        let b = tun.routing_snapshot();
+        let mut m = meta();
+        let bb = tun.resolve_route_decision(&b, &mut m).await;
+        assert_eq!(bb.generation, 2);
+        assert_eq!(bb.handler.name(), "REJECT");
+        assert_eq!(m.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))));
+
+        // Exact held-snapshot-A reproducer after B is live
+        let mut m = meta();
+        let ab = tun.resolve_route_decision(&a, &mut m).await;
+        assert_eq!(ab.generation, 1);
+        assert_eq!(
+            ab.handler.name(),
+            "REJECT",
+            "request captured A before reload, resolved after B"
+        );
+        assert_eq!(m.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+        // Fast path on held A must also match A's hosts and REJECT
+        let mut mf = meta();
+        let ab_fast = tun
+            .try_resolve_route_decision_fast(&a, &mut mf)
+            .expect("held A hosts fast path must resolve");
+        assert_eq!(ab_fast.generation, 1);
+        assert_eq!(ab_fast.handler.name(), "REJECT");
+        assert_eq!(mf.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+        // Reverse reload B -> A and >= 20 repeated A<->B reloads
+        let mut held_snaps = vec![
+            (a, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            (b, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+        ];
+        for step in 0..24usize {
+            let (addr_str, expected_ip) = if step % 2 == 0 {
+                ("192.0.2.1", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+            } else {
+                ("192.0.2.2", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+            };
+            tun.reload_config(cfg(addr_str)).await.unwrap();
+            let cur = tun.routing_snapshot();
+            assert_eq!(cur.generation, 3 + step as u64);
+            held_snaps.push((cur, expected_ip));
+
+            // Check live snapshot + previous generation snapshot + original A & B
+            for &idx in &[0usize, 1, held_snaps.len() - 2, held_snaps.len() - 1] {
+                let (ref snap, exp_ip) = held_snaps[idx];
+                let mut m_async = meta();
+                let d_async = tun.resolve_route_decision(snap, &mut m_async).await;
+                assert_eq!(d_async.generation, snap.generation);
+                assert_eq!(d_async.handler.name(), "REJECT");
+                assert_eq!(m_async.dst_ip, Some(exp_ip));
+
+                let mut m_fast = meta();
+                let d_fast = tun
+                    .try_resolve_route_decision_fast(snap, &mut m_fast)
+                    .expect("hosts fast path must hit for pinned snapshot");
+                assert_eq!(d_fast.generation, snap.generation);
+                assert_eq!(d_fast.handler.name(), "REJECT");
+                assert_eq!(m_fast.dst_ip, Some(exp_ip));
+            }
+        }
+    }
+
+    // ---- 2. Cached DNS hits (CacheEnt.cfg_gen isolation) & cold upstream UDP DNS ----
+    {
+        async fn spawn_fixed_dns(
+            ip: Ipv4Addr,
+            hits: Arc<AtomicUsize>,
+            sd: CancellationToken,
+        ) -> u16 {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let port = sock.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let (n, peer) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = sock.recv_from(&mut buf) => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = Message::new();
+                    resp.set_id(req.id())
+                        .set_message_type(MessageType::Response)
+                        .set_op_code(OpCode::Query)
+                        .set_recursion_desired(true)
+                        .set_recursion_available(true)
+                        .set_response_code(ResponseCode::NoError);
+                    if let Some(q) = req.queries().first().cloned() {
+                        resp.add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                300,
+                                RData::A(A(ip)),
+                            ));
+                        }
+                    }
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = sock.send_to(&wire, peer).await;
+                    }
+                }
+            });
+            port
+        }
+
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let ip_a = Ipv4Addr::new(192, 0, 2, 10);
+        let ip_b = Ipv4Addr::new(192, 0, 2, 20);
+        let port_a = spawn_fixed_dns(ip_a, hits_a.clone(), bg_sd.clone()).await;
+        let port_b = spawn_fixed_dns(ip_b, hits_b.clone(), bg_sd.clone()).await;
+
+        let make_cfg = |dns_port: u16, ip: Ipv4Addr| {
+            parse_and_validate_yaml(&format!(
+                "mixed-port: 0\nmode: rule\nlog-level: silent\ndns:\n  enable: true\n  use-hosts: false\n  ipv6: false\n  enhanced-mode: redir-host\n  nameserver: [127.0.0.1:{dns_port}]\nrules:\n  - IP-CIDR,{ip}/32,REJECT\n  - MATCH,DIRECT\n"
+            ))
+            .unwrap()
+        };
+        let mk_meta = |dom: &str| {
+            Metadata::from_target(
+                Network::Tcp,
+                "K3DnsIso",
+                None,
+                TargetAddr::Domain(dom.into(), 443),
+            )
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tun = Tunnel::from_config(make_cfg(port_a, ip_a), tmp.path()).unwrap();
+        let snap_a = tun.routing_snapshot();
+
+        // Populate A's DNS cache
+        let mut m = mk_meta("cached.k3.test");
+        let da = tun.resolve_route_decision(&snap_a, &mut m).await;
+        assert_eq!(da.handler.name(), "REJECT");
+        assert_eq!(m.dst_ip, Some(IpAddr::V4(ip_a)));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // Warm fast hit under A (0 extra upstream queries)
+        let mut mf = mk_meta("cached.k3.test");
+        let daf = tun
+            .try_resolve_route_decision_fast(&snap_a, &mut mf)
+            .expect("warm A cache must hit fast path");
+        assert_eq!(daf.handler.name(), "REJECT");
+        assert_eq!(mf.dst_ip, Some(IpAddr::V4(ip_a)));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // Reload A -> B and populate B's DNS cache
+        tun.reload_config(make_cfg(port_b, ip_b)).await.unwrap();
+        let snap_b = tun.routing_snapshot();
+        let mut mb = mk_meta("cached.k3.test");
+        let db = tun.resolve_route_decision(&snap_b, &mut mb).await;
+        assert_eq!(db.handler.name(), "REJECT");
+        assert_eq!(mb.dst_ip, Some(IpAddr::V4(ip_b)));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Held A must NOT see B's cache entry (CacheEnt.cfg_gen isolation)
+        let mut mf_held_a = mk_meta("cached.k3.test");
+        assert!(
+            tun.try_resolve_route_decision_fast(&snap_a, &mut mf_held_a)
+                .is_none(),
+            "held A fast path must NOT read B's cfg_gen cache entry"
+        );
+        // Full resolve on held A queries A's upstream (ip_a) and does NOT pollute B's cache
+        let mut m_held_a = mk_meta("cached.k3.test");
+        let d_held_a = tun.resolve_route_decision(&snap_a, &mut m_held_a).await;
+        assert_eq!(d_held_a.generation, snap_a.generation);
+        assert_eq!(d_held_a.handler.name(), "REJECT");
+        assert_eq!(m_held_a.dst_ip, Some(IpAddr::V4(ip_a)));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tun.dns.try_resolve_cached("cached.k3.test"),
+            Some(vec![IpAddr::V4(ip_b)]),
+            "held A lookup must NOT overwrite B's cached answer"
+        );
+        let mut mb_warm = mk_meta("cached.k3.test");
+        let db_warm = tun
+            .try_resolve_route_decision_fast(&snap_b, &mut mb_warm)
+            .expect("B cache must remain intact");
+        assert_eq!(db_warm.handler.name(), "REJECT");
+        assert_eq!(mb_warm.dst_ip, Some(IpAddr::V4(ip_b)));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Cold upstream domain resolved via held A must query dns_a and leave B's cache clean
+        let mut m_cold = mk_meta("cold-only-a.k3.test");
+        let d_cold = tun.resolve_route_decision(&snap_a, &mut m_cold).await;
+        assert_eq!(d_cold.handler.name(), "REJECT");
+        assert_eq!(m_cold.dst_ip, Some(IpAddr::V4(ip_a)));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 3);
+        assert!(
+            tun.dns.try_resolve_cached("cold-only-a.k3.test").is_none(),
+            "held A cold DNS query must NOT pollute B's live cache"
+        );
+
+        // Reverse reload B -> A: held B must NOT read A's cache and must still resolve via dns_b
+        tun.reload_config(make_cfg(port_a, ip_a)).await.unwrap();
+        let snap_a2 = tun.routing_snapshot();
+        let mut ma2 = mk_meta("cached.k3.test");
+        let da2 = tun.resolve_route_decision(&snap_a2, &mut ma2).await;
+        assert_eq!(da2.handler.name(), "REJECT");
+        assert_eq!(ma2.dst_ip, Some(IpAddr::V4(ip_a)));
+        let mut mf_held_b = mk_meta("cached.k3.test");
+        assert!(
+            tun.try_resolve_route_decision_fast(&snap_b, &mut mf_held_b)
+                .is_none(),
+            "held B fast path must NOT read A2's cfg_gen cache entry"
+        );
+        let mut m_held_b = mk_meta("cached.k3.test");
+        let d_held_b = tun.resolve_route_decision(&snap_b, &mut m_held_b).await;
+        assert_eq!(d_held_b.generation, snap_b.generation);
+        assert_eq!(d_held_b.handler.name(), "REJECT");
+        assert_eq!(m_held_b.dst_ip, Some(IpAddr::V4(ip_b)));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tun.dns.try_resolve_cached("cached.k3.test"),
+            Some(vec![IpAddr::V4(ip_a)]),
+            "held B lookup must NOT pollute A2's live cache"
+        );
+    }
+
+    // ---- 3. Live TCP stream stalled inside 80ms sniff window across reloads ----
+    {
+        let echo_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_ln.local_addr().unwrap().port();
+        let echo_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let (hits, sd) = (echo_hits.clone(), bg_sd.clone());
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = echo_ln.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if s.write_all(&buf[..n]).await.is_err() || s.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        let make_sniff_cfg = |target_action: &str| {
+            parse_and_validate_yaml(&format!(
+                "mixed-port: 0\nmode: rule\nlog-level: silent\nhosts:\n  stall.review.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: true\n  ipv6: false\n  enhanced-mode: redir-host\nsniffer:\n  enable: true\n  parse-pure-ip: true\n  override-destination: true\n  sniff:\n    HTTP:\n      ports: [{echo_port}]\nrules:\n  - DOMAIN,stall.review.test,{target_action}\n  - MATCH,{target_action}\n"
+            ))
+            .unwrap()
+        };
+
+        struct SniffReadBarrierStream<S> {
+            inner: S,
+            entered: Arc<tokio::sync::Notify>,
+            notified: bool,
+        }
+        impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for SniffReadBarrierStream<S> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.notified {
+                    self.notified = true;
+                    self.entered.notify_waiters();
+                }
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SniffReadBarrierStream<S> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tun = Tunnel::from_config(make_sniff_cfg("DIRECT"), tmp.path()).unwrap();
+        let http_req = b"GET /k3-sniff HTTP/1.1\r\nHost: stall.review.test\r\n\r\n";
+
+        // 3a: A=DIRECT -> reload to B=REJECT while stream is stalled inside the 80ms sniff window
+        let (mut cli1, srv1) = tokio::io::duplex(4096);
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        let entered1_fut = entered1.notified();
+        tokio::pin!(entered1_fut);
+        entered1_fut.as_mut().enable();
+        let m1 = Metadata::from_target(
+            Network::Tcp,
+            "TUN",
+            None,
+            TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], echo_port))),
+        );
+        let h1 = tokio::spawn({
+            let t = tun.clone();
+            let s = SniffReadBarrierStream {
+                inner: srv1,
+                entered: entered1.clone(),
+                notified: false,
+            };
+            async move { t.handle_tcp_stream(Box::new(s), m1).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered1_fut)
+            .await
+            .expect("3a stream must enter sniff poll_read");
+        tun.reload_config(make_sniff_cfg("REJECT")).await.unwrap();
+        let _ = cli1.write_all(http_req).await;
+        let _ = cli1.flush().await;
+        let r1 = tokio::time::timeout(Duration::from_secs(2), h1)
+            .await
+            .expect("3a handle_tcp_stream timed out")
+            .unwrap();
+        assert!(
+            r1.is_err(),
+            "TCP stream stalled in sniff window across DIRECT->REJECT reload must reject"
+        );
+        assert_eq!(
+            echo_hits.load(Ordering::SeqCst),
+            0,
+            "DIRECT->REJECT sniff-stalled stream must NOT dial DIRECT"
+        );
+        drop(cli1);
+
+        // 3b: A=REJECT -> reload to B=DIRECT while stream is stalled inside the 80ms sniff window
+        let (mut cli2, srv2) = tokio::io::duplex(4096);
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let entered2_fut = entered2.notified();
+        tokio::pin!(entered2_fut);
+        entered2_fut.as_mut().enable();
+        let m2 = Metadata::from_target(
+            Network::Tcp,
+            "TUN",
+            None,
+            TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], echo_port))),
+        );
+        let h2 = tokio::spawn({
+            let t = tun.clone();
+            let s = SniffReadBarrierStream {
+                inner: srv2,
+                entered: entered2.clone(),
+                notified: false,
+            };
+            async move { t.handle_tcp_stream(Box::new(s), m2).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered2_fut)
+            .await
+            .expect("3b stream must enter sniff poll_read");
+        tun.reload_config(make_sniff_cfg("DIRECT")).await.unwrap();
+        cli2.write_all(http_req).await.unwrap();
+        cli2.flush().await.unwrap();
+        let mut echoed = vec![0u8; http_req.len()];
+        tokio::time::timeout(Duration::from_secs(2), cli2.read_exact(&mut echoed))
+            .await
+            .expect("3b echo read timed out")
+            .expect(
+                "REJECT->DIRECT sniff-stalled stream must connect DIRECT and preserve peek bytes",
+            );
+        assert_eq!(&echoed, http_req);
+        assert_eq!(echo_hits.load(Ordering::SeqCst), 1);
+        let _ = cli2.shutdown().await;
+        drop(cli2);
+        let _ = tokio::time::timeout(Duration::from_secs(2), h2).await;
+    }
+
+    bg_sd.cancel();
+}
+#[tokio::test]
+async fn regression_v0190_doh_pool_generation_no_stale_reinsert_across_reload() {
+    use bytes::Bytes;
+    use fletch::config::DnsConfig;
+    use fletch::transport::tls::{build_rustls_client_config, TlsOptions};
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record, RecordType};
+    use http_body_util::{BodyExt, Full};
+    use hyper::header::CONTENT_TYPE;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    let (cert, key) = generate_self_signed_tls();
+    let mut srv_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    srv_tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(srv_tls));
+
+    let client_tls = build_rustls_client_config(&TlsOptions {
+        sni: String::new(),
+        alpn: vec!["h2".into(), "http/1.1".into()],
+        skip_cert_verify: true,
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = ln.local_addr().unwrap().port();
+    let conn_reqs: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let total_reqs = Arc::new(AtomicUsize::new(0));
+    let hold_first = Arc::new(AtomicBool::new(true));
+    let first_arrived = Arc::new(Notify::new());
+    let first_release = Arc::new(Notify::new());
+    {
+        let (acc, reqs, total, hold, arrived, release, sd) = (
+            acceptor,
+            conn_reqs.clone(),
+            total_reqs.clone(),
+            hold_first.clone(),
+            first_arrived.clone(),
+            first_release.clone(),
+            bg_sd.clone(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let conn_idx = {
+                    let mut v = reqs.lock();
+                    let idx = v.len();
+                    v.push(0);
+                    idx
+                };
+                let (acc_c, reqs_c, total_c, hold_c, arrived_c, release_c) = (
+                    acc.clone(),
+                    reqs.clone(),
+                    total.clone(),
+                    hold.clone(),
+                    arrived.clone(),
+                    release.clone(),
+                );
+                tokio::spawn(async move {
+                    let Ok(tls) = acc_c.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let (reqs_r, total_r, hold_r, arrived_r, release_r) = (
+                                reqs_c.clone(),
+                                total_c.clone(),
+                                hold_c.clone(),
+                                arrived_c.clone(),
+                                release_c.clone(),
+                            );
+                            async move {
+                                {
+                                    let mut v = reqs_r.lock();
+                                    v[conn_idx] += 1;
+                                }
+                                let seq = total_r.fetch_add(1, Ordering::SeqCst);
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                if seq == 0 && hold_r.load(Ordering::Acquire) {
+                                    let fut = release_r.notified();
+                                    tokio::pin!(fut);
+                                    fut.as_mut().enable();
+                                    arrived_r.notify_waiters();
+                                    if hold_r.load(Ordering::Acquire) {
+                                        fut.await;
+                                    }
+                                }
+                                let qmsg = Message::from_vec(&body).unwrap();
+                                let mut resp = Message::new();
+                                resp.set_id(qmsg.id())
+                                    .set_message_type(MessageType::Response)
+                                    .set_op_code(OpCode::Query)
+                                    .set_recursion_desired(true)
+                                    .set_recursion_available(true)
+                                    .set_response_code(ResponseCode::NoError);
+                                if let Some(q) = qmsg.queries().first().cloned() {
+                                    resp.add_query(q.clone());
+                                    if q.query_type() == RecordType::A {
+                                        resp.add_answer(Record::from_rdata(
+                                            q.name().clone(),
+                                            60,
+                                            RData::A(A(Ipv4Addr::new(198, 51, 100, 42))),
+                                        ));
+                                    }
+                                }
+                                let wire = resp.to_vec().unwrap();
+                                Ok::<_, hyper::Error>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .header(CONTENT_TYPE, "application/dns-message")
+                                        .body(Full::new(Bytes::from(wire)))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("https://127.0.0.1:{doh_port}/dns-query")],
+        ..Default::default()
+    };
+    let resolver =
+        DnsResolver::new_with_doh_tls(&cfg, &HashMap::new(), geo, false, Some(client_tls));
+
+    // Query #1 starts and pauses inside DoH H2 server on connection #1
+    let q1 = tokio::spawn({
+        let r = resolver.clone();
+        async move { r.resolve("doh-q1.v0190.test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), first_arrived.notified())
+        .await
+        .expect("DoH query #1 must arrive at local H2 server");
+
+    // Reload with the IDENTICAL DoH URL while query #1 is still in flight
+    resolver.reload_from_config(&cfg, &HashMap::new(), false);
+
+    // Release query #1 -> completes cleanly, MUST NOT re-insert stale conn #1 into doh_pool
+    hold_first.store(false, Ordering::Release);
+    first_release.notify_waiters();
+    assert_eq!(
+        q1.await.unwrap().unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]
+    );
+
+    // Query #2 must open fresh conn #2; Query #3 must reuse fresh conn #2
+    assert_eq!(
+        resolver.resolve("doh-q2.v0190.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]
+    );
+    assert_eq!(
+        resolver.resolve("doh-q3.v0190.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]
+    );
+
+    let counts = conn_reqs.lock().clone();
+    assert_eq!(
+        counts.len(),
+        2,
+        "post-reload queries must dial fresh conn #2 and reuse it (got per-conn reqs={counts:?})"
+    );
+    assert_eq!(
+        counts[0], 1,
+        "pre-reload conn #1 must serve only query #1 (got {counts:?})"
+    );
+    assert_eq!(
+        counts[1], 2,
+        "post-reload conn #2 must serve query #2 and query #3 (got {counts:?})"
+    );
+
+    bg_sd.cancel();
+}
+
+#[tokio::test]
+async fn regression_v0190_delta_named_and_provider_direct_snapshot_tcp_and_udp() {
+    use fletch::hub::ProviderControllerHook;
+    use fletch::provider::ProviderManager;
+    use fletch::proxy::OutboundHandler;
+
+    let bg_sd = CancellationToken::new();
+
+    // Bind two loopback TCP listeners on the exact same port (127.0.0.1:p -> "A", 127.0.0.2:p -> "B").
+    let (tcp_a, tcp_b, tcp_port) = {
+        let mut bound = None;
+        for _ in 0..32 {
+            let la = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                .await
+                .unwrap();
+            let p = la.local_addr().unwrap().port();
+            if let Ok(lb) = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), p)).await {
+                bound = Some((la, lb, p));
+                break;
+            }
+        }
+        bound.expect("must bind same-port loopback TCP pair on 127.0.0.1 and 127.0.0.2")
+    };
+
+    // Bind two loopback UDP responders on the exact same port (127.0.0.1:p -> "UDP-A", 127.0.0.2:p -> "UDP-B").
+    let (udp_a, udp_b, udp_port) = {
+        let mut bound = None;
+        for _ in 0..32 {
+            let sa = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                .await
+                .unwrap();
+            let p = sa.local_addr().unwrap().port();
+            if let Ok(sb) = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), p)).await {
+                bound = Some((sa, sb, p));
+                break;
+            }
+        }
+        bound.expect("must bind same-port loopback UDP pair on 127.0.0.1 and 127.0.0.2")
+    };
+
+    for (listener, tag) in [(tcp_a, b"A" as &'static [u8]), (tcp_b, b"B")] {
+        let sd = bg_sd.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = listener.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                tokio::spawn(async move {
+                    let _ = s.write_all(tag).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+    }
+
+    for (sock, tag) in [(udp_a, b"UDP-A" as &'static [u8]), (udp_b, b"UDP-B")] {
+        let sd = bg_sd.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let (_, peer) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let _ = sock.send_to(tag, peer).await;
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("prov.yaml"),
+        "proxies:\n  - name: ProvDirect\n    type: direct\n",
+    )
+    .unwrap();
+
+    let make_cfg = |host_ip: &str| {
+        parse_and_validate_yaml(&format!(
+            concat!(
+                "mixed-port: 0\n",
+                "mode: rule\n",
+                "log-level: silent\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  use-hosts: true\n",
+                "  ipv6: false\n",
+                "  enhanced-mode: redir-host\n",
+                "  nameserver: [127.0.0.1:1]\n",
+                "hosts:\n",
+                "  review.test: {host_ip}\n",
+                "proxies:\n",
+                "  - name: Named\n",
+                "    type: direct\n",
+                "proxy-providers:\n",
+                "  prov:\n",
+                "    type: file\n",
+                "    path: prov.yaml\n",
+                "proxy-groups:\n",
+                "  - name: SelNamed\n",
+                "    type: select\n",
+                "    proxies: [Named]\n",
+                "  - name: SelProv\n",
+                "    type: select\n",
+                "    use: [prov]\n",
+                "rules:\n",
+                "  - MATCH,Named\n",
+            ),
+            host_ip = host_ip
+        ))
+        .unwrap()
+    };
+
+    let cfg_a = make_cfg("127.0.0.1");
+    let cfg_b = make_cfg("127.0.0.2");
+
+    let tun = Tunnel::from_config(cfg_a.clone(), tmp.path()).unwrap();
+    let pm = ProviderManager::new(&cfg_a, tmp.path(), tun.clone());
+    pm.start(bg_sd.clone()).await;
+
+    // Capture snapshot A and resolve MATCH,Named BEFORE reloading to B (no pre-resolved dst_ip).
+    let snap_a = tun.routing_snapshot();
+    assert_eq!(snap_a.generation, 1);
+    let mut route_meta_a = Metadata::from_target(
+        Network::Tcp,
+        "ReviewNamedDirect",
+        None,
+        TargetAddr::Domain("review.test".into(), tcp_port),
+    );
+    let decision_a = tun.resolve_route_decision(&snap_a, &mut route_meta_a).await;
+    assert_eq!(decision_a.generation, 1);
+    assert_eq!(decision_a.handler.name(), "Named");
+    assert!(
+        route_meta_a.dst_ip.is_none(),
+        "MATCH,Named must not pre-resolve dst_ip"
+    );
+
+    let prov_a = snap_a
+        .get_proxy("ProvDirect")
+        .expect("ProvDirect must exist in snapshot A");
+    assert_eq!(prov_a.name(), "ProvDirect");
+    prov_a
+        .delay_history()
+        .expect("DirectOutbound must expose DelayHistory")
+        .record("http://review.test", 42);
+
+    // Reload config A -> B and reload providers (unchanged file -> reused ProvDirect entry).
+    tun.reload_config(cfg_b.clone()).await.unwrap();
+    pm.reload_providers(&cfg_b).await;
+    let snap_b = tun.routing_snapshot();
+    assert_eq!(snap_b.generation, 2);
+
+    let mut route_meta_b = Metadata::from_target(
+        Network::Tcp,
+        "ReviewNamedDirect",
+        None,
+        TargetAddr::Domain("review.test".into(), tcp_port),
+    );
+    let decision_b = tun.resolve_route_decision(&snap_b, &mut route_meta_b).await;
+    assert_eq!(decision_b.generation, 2);
+    assert_eq!(decision_b.handler.name(), "Named");
+    assert!(route_meta_b.dst_ip.is_none());
+
+    let prov_b = snap_b
+        .get_proxy("ProvDirect")
+        .expect("ProvDirect must exist in snapshot B");
+    assert_eq!(prov_b.name(), "ProvDirect");
+    assert_eq!(
+        prov_b.last_delay("http://review.test"),
+        Some(42),
+        "rebound ProvDirect must share DelayHistory across snapshots"
+    );
+    prov_b
+        .delay_history()
+        .unwrap()
+        .record("http://review.test", 77);
+    assert_eq!(
+        prov_a.last_delay("http://review.test"),
+        Some(77),
+        "DelayHistory mutations on B's rebound ProvDirect must reflect on A's bound handle"
+    );
+
+    async fn read_tcp_tag(handler: &Arc<dyn OutboundHandler>, port: u16) -> String {
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "ReviewTcp",
+            None,
+            TargetAddr::Domain("review.test".into(), port),
+        );
+        assert!(meta.dst_ip.is_none());
+        let mut dialed = handler.dial_tcp(&meta).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), dialed.stream.read_to_end(&mut out))
+            .await
+            .expect("TCP read timed out")
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    async fn read_udp_tag(handler: &Arc<dyn OutboundHandler>, port: u16) -> String {
+        let meta = Metadata::from_target(
+            Network::Udp,
+            "ReviewUdp",
+            None,
+            TargetAddr::Domain("review.test".into(), port),
+        );
+        assert!(meta.dst_ip.is_none());
+        let dialed = handler.dial_udp(&meta).await.unwrap();
+        let target = TargetAddr::Domain("review.test".into(), port);
+        dialed.conn.send_to(b"ping", &target).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), dialed.conn.recv_from(&mut buf))
+            .await
+            .expect("UDP recv timed out")
+            .unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    }
+
+    // 1. Exact MATCH,Named decision handles (A hits "A", B hits "B")
+    assert_eq!(read_tcp_tag(&decision_a.handler, tcp_port).await, "A");
+    assert_eq!(read_tcp_tag(&decision_b.handler, tcp_port).await, "B");
+    assert_eq!(read_udp_tag(&decision_a.handler, udp_port).await, "UDP-A");
+    assert_eq!(read_udp_tag(&decision_b.handler, udp_port).await, "UDP-B");
+
+    // 2. DIRECT, Named, Selector->Named, dynamic ProvDirect, and Selector->use:[prov] on TCP & UDP
+    for proxy_name in ["DIRECT", "Named", "SelNamed", "ProvDirect", "SelProv"] {
+        let ha = snap_a
+            .get_proxy(proxy_name)
+            .unwrap_or_else(|| panic!("missing '{proxy_name}' in snap_a"));
+        let hb = snap_b
+            .get_proxy(proxy_name)
+            .unwrap_or_else(|| panic!("missing '{proxy_name}' in snap_b"));
+        assert_eq!(ha.name(), proxy_name);
+        assert_eq!(hb.name(), proxy_name);
+
+        assert_eq!(
+            read_tcp_tag(&ha, tcp_port).await,
+            "A",
+            "held snap_a '{proxy_name}' TCP must use A's DNS view"
+        );
+        assert_eq!(
+            read_tcp_tag(&hb, tcp_port).await,
+            "B",
+            "live snap_b '{proxy_name}' TCP must use B's DNS view"
+        );
+        assert_eq!(
+            read_udp_tag(&ha, udp_port).await,
+            "UDP-A",
+            "held snap_a '{proxy_name}' UDP must use A's DNS view"
+        );
+        assert_eq!(
+            read_udp_tag(&hb, udp_port).await,
+            "UDP-B",
+            "live snap_b '{proxy_name}' UDP must use B's DNS view"
+        );
+    }
+
+    bg_sd.cancel();
+}
+
+#[tokio::test]
+async fn regression_v0190_delta_fakeip_range_mode_transitions_and_retry_cap() {
+    use fletch::tunnel::ProxyHandshake;
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bg_sd = CancellationToken::new();
+
+    // ---- Part 1: Exact review_fake_range_switch reproducer (redir-host -> overlapping fake-ip) ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_a = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: redir-host\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "rules:\n",
+            "  - IP-CIDR,192.0.2.1/32,REJECT\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+        let cfg_b = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 192.0.2.1/24\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "rules:\n",
+            "  - IP-CIDR,203.0.113.2/32,REJECT\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+
+        let tun = Tunnel::from_config(cfg_a, tmp.path()).unwrap();
+        let snap_a = tun.routing_snapshot();
+        tun.reload_config(cfg_b).await.unwrap();
+        let snap_b = tun.routing_snapshot();
+        assert!(tun
+            .dns
+            .fakeip
+            .is_fake_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+        let ip_meta = |ip: Ipv4Addr| {
+            Metadata::from_target(
+                Network::Tcp,
+                "FakeRangeSwitch",
+                None,
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip), 443)),
+            )
+        };
+
+        let mut m_fast = ip_meta(Ipv4Addr::new(192, 0, 2, 1));
+        let d_fast = tun
+            .try_resolve_route_decision_fast(&snap_a, &mut m_fast)
+            .expect("held redir-host snap_a fast path must match IP-CIDR");
+        assert_eq!(d_fast.generation, 1);
+        assert_eq!(d_fast.handler.name(), "REJECT");
+        assert_eq!(m_fast.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+        let mut m_full = ip_meta(Ipv4Addr::new(192, 0, 2, 1));
+        let d_full = tun.resolve_route_decision(&snap_a, &mut m_full).await;
+        assert_eq!(d_full.generation, 1);
+        assert_eq!(d_full.handler.name(), "REJECT");
+        assert_eq!(m_full.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+
+        // Under B, 192.0.2.1 is an unmapped Fake-IP (does not match IP-CIDR) while 203.0.113.2 matches REJECT.
+        let mut mb_real = ip_meta(Ipv4Addr::new(203, 0, 113, 2));
+        let db_real = tun
+            .try_resolve_route_decision_fast(&snap_b, &mut mb_real)
+            .expect("snap_b must match real IP-CIDR");
+        assert_eq!(db_real.generation, 2);
+        assert_eq!(db_real.handler.name(), "REJECT");
+    }
+
+    // ---- Part 2: Disabling Fake-IP (A: fake-ip 198.18.0.1/16 -> B: redir-host) ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_a = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 198.18.0.1/16\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "rules:\n",
+            "  - DOMAIN,review.test,REJECT\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+        let cfg_b = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: redir-host\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+
+        let tun = Tunnel::from_config(cfg_a, tmp.path()).unwrap();
+        let fake_v4 = tun.dns.fakeip.allocate_v4("review.test");
+        let snap_a = tun.routing_snapshot();
+
+        tun.reload_config(cfg_b).await.unwrap();
+        assert!(!tun.dns.fakeip.is_enabled());
+
+        let mk = || {
+            Metadata::from_target(
+                Network::Tcp,
+                "DisableFakeIp",
+                None,
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(fake_v4), 443)),
+            )
+        };
+
+        let mut m_fast = mk();
+        let d_fast = tun
+            .try_resolve_route_decision_fast(&snap_a, &mut m_fast)
+            .expect("held fake-ip snap_a fast path must still reverse fake_v4");
+        assert_eq!(d_fast.handler.name(), "REJECT");
+        assert_eq!(m_fast.dst_host, "review.test");
+        assert!(m_fast.is_fake_ip);
+
+        let mut m_full = mk();
+        let d_full = tun.resolve_route_decision(&snap_a, &mut m_full).await;
+        assert_eq!(d_full.handler.name(), "REJECT");
+        assert_eq!(m_full.dst_host, "review.test");
+        assert!(m_full.is_fake_ip);
+
+        let mut m_udp = Metadata::from_target(
+            Network::Udp,
+            "DisableFakeIpUdp",
+            None,
+            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(fake_v4), 443)),
+        );
+        tun.prepare_udp_meta_with_snap(&snap_a, &mut m_udp, None)
+            .unwrap();
+        assert_eq!(m_udp.dst_host, "review.test");
+        assert!(m_udp.is_fake_ip);
+    }
+
+    // ---- Part 3a: IPv4 + IPv6 Fake-IP range switches & flush() in B without breaking held A ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_fake_cfg = |v4: &str, v6: &str, dom4: &str, dom6: &str| {
+            parse_and_validate_yaml(&format!(
+                concat!(
+                    "mixed-port: 0\n",
+                    "mode: rule\n",
+                    "log-level: silent\n",
+                    "ipv6: true\n",
+                    "dns:\n",
+                    "  enable: true\n",
+                    "  ipv6: true\n",
+                    "  enhanced-mode: fake-ip\n",
+                    "  fake-ip-range: {v4}\n",
+                    "  fake-ip-range6: {v6}\n",
+                    "  nameserver: [127.0.0.1:1]\n",
+                    "rules:\n",
+                    "  - DOMAIN,{dom4},REJECT\n",
+                    "  - DOMAIN,{dom6},REJECT\n",
+                    "  - MATCH,DIRECT\n",
+                ),
+                v4 = v4,
+                v6 = v6,
+                dom4 = dom4,
+                dom6 = dom6
+            ))
+            .unwrap()
+        };
+
+        let tun = Tunnel::from_config(
+            make_fake_cfg(
+                "198.18.0.1/16",
+                "fc00::/18",
+                "v4a.switch.test",
+                "v6a.switch.test",
+            ),
+            tmp.path(),
+        )
+        .unwrap();
+        let fake_v4_a = tun.dns.fakeip.allocate_v4("v4a.switch.test");
+        let fake_v6_a = tun
+            .dns
+            .fakeip
+            .allocate_v6("v6a.switch.test")
+            .expect("v6 fake-ip must allocate under fc00::/18");
+        let snap_a = tun.routing_snapshot();
+
+        // Reload to new IPv4 + IPv6 ranges (198.19.0.1/16 & fd00::/18).
+        tun.reload_config(make_fake_cfg(
+            "198.19.0.1/16",
+            "fd00::/18",
+            "v4b.switch.test",
+            "v6b.switch.test",
+        ))
+        .await
+        .unwrap();
+        let fake_v4_b = tun.dns.fakeip.allocate_v4("v4b.switch.test");
+        let fake_v6_b = tun
+            .dns
+            .fakeip
+            .allocate_v6("v6b.switch.test")
+            .expect("v6 fake-ip must allocate under fd00::/18");
+        let snap_b = tun.routing_snapshot();
+
+        // Flush live B's fake-ip pool; held A must remain completely untouched.
+        tun.dns.fakeip.flush();
+        assert!(tun.dns.fakeip.lookup(IpAddr::V4(fake_v4_b)).is_none());
+        assert!(tun.dns.fakeip.lookup(IpAddr::V6(fake_v6_b)).is_none());
+
+        for (ip, expected_host) in [
+            (IpAddr::V4(fake_v4_a), "v4a.switch.test"),
+            (IpAddr::V6(fake_v6_a), "v6a.switch.test"),
+        ] {
+            let mut mf = Metadata::from_target(
+                Network::Tcp,
+                "SwitchFast",
+                None,
+                TargetAddr::Ip(SocketAddr::new(ip, 443)),
+            );
+            let df = tun
+                .try_resolve_route_decision_fast(&snap_a, &mut mf)
+                .expect("held snap_a must still resolve after range switch + flush");
+            assert_eq!(df.handler.name(), "REJECT");
+            assert_eq!(mf.dst_host, expected_host);
+            assert!(mf.is_fake_ip);
+
+            let mut m = Metadata::from_target(
+                Network::Tcp,
+                "SwitchFull",
+                None,
+                TargetAddr::Ip(SocketAddr::new(ip, 443)),
+            );
+            let d = tun.resolve_route_decision(&snap_a, &mut m).await;
+            assert_eq!(d.handler.name(), "REJECT");
+            assert_eq!(m.dst_host, expected_host);
+            assert!(m.is_fake_ip);
+        }
+
+        // Re-allocate in B after flush and verify live snap_b still sees post-flush mappings,
+        // and stays isolated after switching back to 198.18.0.1/16 + fc00::/18.
+        let fake_v4_b2 = tun.dns.fakeip.allocate_v4("v4b.switch.test");
+        let fake_v6_b2 = tun.dns.fakeip.allocate_v6("v6b.switch.test").unwrap();
+        tun.reload_config(make_fake_cfg(
+            "198.18.0.1/16",
+            "fc00::/18",
+            "v4a.switch.test",
+            "v6a.switch.test",
+        ))
+        .await
+        .unwrap();
+        for (ip, expected_host) in [
+            (IpAddr::V4(fake_v4_b2), "v4b.switch.test"),
+            (IpAddr::V6(fake_v6_b2), "v6b.switch.test"),
+        ] {
+            let mut mf = Metadata::from_target(
+                Network::Tcp,
+                "SwitchBackFast",
+                None,
+                TargetAddr::Ip(SocketAddr::new(ip, 443)),
+            );
+            let df = tun
+                .try_resolve_route_decision_fast(&snap_b, &mut mf)
+                .expect("held snap_b must still resolve after switching back");
+            assert_eq!(df.handler.name(), "REJECT");
+            assert_eq!(mf.dst_host, expected_host);
+            assert!(mf.is_fake_ip);
+        }
+    }
+
+    // ---- Part 3b: DirectOutbound (DIRECT & Named) dialing A's redir-host IP overlapped by B's Fake-IP range ----
+    {
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+
+        {
+            let sd = bg_sd.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = tcp_srv.accept() => match r { Ok(v) => v, Err(_) => break }
+                    };
+                    tokio::spawn(async move {
+                        let _ = s.write_all(b"OVERLAP-OK").await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+        }
+        {
+            let sd = bg_sd.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                loop {
+                    let (_, peer) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = udp_srv.recv_from(&mut buf) => match r { Ok(v) => v, Err(_) => break }
+                    };
+                    let _ = udp_srv.send_to(b"UDP-OVERLAP-OK", peer).await;
+                }
+            });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_a = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  use-hosts: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: redir-host\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "hosts:\n",
+            "  overlap.test: 127.0.0.1\n",
+            "proxies:\n",
+            "  - name: Named\n",
+            "    type: direct\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+        let cfg_b = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  use-hosts: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 127.0.0.1/24\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "hosts:\n",
+            "  overlap.test: 127.0.0.1\n",
+            "proxies:\n",
+            "  - name: Named\n",
+            "    type: direct\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+
+        let tun = Tunnel::from_config(cfg_a, tmp.path()).unwrap();
+        let snap_a = tun.routing_snapshot();
+        tun.reload_config(cfg_b).await.unwrap();
+        let snap_b = tun.routing_snapshot();
+        assert!(tun.dns.fakeip.is_fake_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        for name in ["DIRECT", "Named"] {
+            let ha = snap_a.get_proxy(name).unwrap();
+            let hb = snap_b.get_proxy(name).unwrap();
+
+            // B rejects 127.0.0.1 as unroutable/fake on both TCP and UDP.
+            let mb_tcp = Metadata::from_target(
+                Network::Tcp,
+                "OverlapB",
+                None,
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port)),
+            );
+            assert!(
+                hb.dial_tcp(&mb_tcp).await.is_err(),
+                "snap_b '{name}' TCP must treat 127.0.0.1 as Fake-IP/unroutable"
+            );
+            let mb_udp = Metadata::from_target(
+                Network::Udp,
+                "OverlapBUdp",
+                None,
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port)),
+            );
+            let rb_udp = hb.dial_udp(&mb_udp).await.unwrap();
+            assert!(
+                rb_udp
+                    .conn
+                    .send_to(
+                        b"x",
+                        &TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port)),
+                    )
+                    .await
+                    .is_err(),
+                "snap_b '{name}' UDP must treat 127.0.0.1 as Fake-IP/unroutable"
+            );
+
+            // Held A still dials 127.0.0.1 cleanly via both literal IP and hosts domain on TCP & UDP.
+            for tgt in [
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port)),
+                TargetAddr::Domain("overlap.test".into(), tcp_port),
+            ] {
+                let ma_tcp = Metadata::from_target(Network::Tcp, "OverlapA", None, tgt);
+                let mut d = ha.dial_tcp(&ma_tcp).await.unwrap();
+                let mut out = Vec::new();
+                d.stream.read_to_end(&mut out).await.unwrap();
+                assert_eq!(&out, b"OVERLAP-OK");
+            }
+            for tgt in [
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port)),
+                TargetAddr::Domain("overlap.test".into(), udp_port),
+            ] {
+                let ma_udp = Metadata::from_target(Network::Udp, "OverlapAUdp", None, tgt.clone());
+                let d = ha.dial_udp(&ma_udp).await.unwrap();
+                d.conn.send_to(b"ping", &tgt).await.unwrap();
+                let mut buf = [0u8; 64];
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(3), d.conn.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(&buf[..n], b"UDP-OVERLAP-OK");
+            }
+        }
+    }
+
+    // ---- Part 4: Tunnel 8-retry exhaustion error (0 stale dials across TCP, Proxy TCP, and UDP) ----
+    {
+        let trap_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_tcp_port = trap_tcp.local_addr().unwrap().port();
+        let tcp_dials = Arc::new(AtomicUsize::new(0));
+        {
+            let sd = bg_sd.clone();
+            let dials = tcp_dials.clone();
+            tokio::spawn(async move {
+                loop {
+                    let r = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = trap_tcp.accept() => r,
+                    };
+                    if r.is_ok() {
+                        dials.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let trap_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let trap_udp_port = trap_udp.local_addr().unwrap().port();
+        let udp_dials = Arc::new(AtomicUsize::new(0));
+        {
+            let sd = bg_sd.clone();
+            let dials = udp_dials.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                loop {
+                    let r = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = trap_udp.recv_from(&mut buf) => r,
+                    };
+                    if r.is_ok() {
+                        dials.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        let make_retry_cfg = move || {
+            parse_and_validate_yaml(&format!(
+                concat!(
+                    "mixed-port: 0\n",
+                    "mode: rule\n",
+                    "log-level: silent\n",
+                    "dns:\n",
+                    "  enable: true\n",
+                    "  use-hosts: false\n",
+                    "  ipv6: false\n",
+                    "  enhanced-mode: redir-host\n",
+                    "  nameserver: [127.0.0.1:{dns_port}]\n",
+                    "rules:\n",
+                    "  - IP-CIDR,203.0.113.1/32,REJECT\n",
+                    "  - MATCH,DIRECT\n",
+                ),
+                dns_port = dns_port
+            ))
+            .unwrap()
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tun = Tunnel::from_config(make_retry_cfg(), tmp.path()).unwrap();
+        let dns_queries = Arc::new(AtomicUsize::new(0));
+
+        // On every DNS query, trigger a config reload BEFORE replying so config_generation always advances.
+        {
+            let sd = bg_sd.clone();
+            let t = tun.clone();
+            let qcnt = dns_queries.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let (n, peer) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = dns_sock.recv_from(&mut buf) => match r { Ok(v) => v, Err(_) => break }
+                    };
+                    let Ok(req) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    qcnt.fetch_add(1, Ordering::SeqCst);
+                    let _ = t.reload_config(make_retry_cfg()).await;
+                    let mut resp = Message::new();
+                    resp.set_id(req.id())
+                        .set_message_type(MessageType::Response)
+                        .set_op_code(OpCode::Query)
+                        .set_recursion_desired(true)
+                        .set_recursion_available(true)
+                        .set_response_code(ResponseCode::NoError);
+                    if let Some(q) = req.queries().first().cloned() {
+                        resp.add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                0,
+                                RData::A(A(Ipv4Addr::LOCALHOST)),
+                            ));
+                        }
+                    }
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = dns_sock.send_to(&wire, peer).await;
+                    }
+                }
+            });
+        }
+
+        // 4a. handle_tcp_stream_with_abort must abort with "did not stabilize" and 0 dials.
+        let (c1, _peer1) = tokio::io::duplex(256);
+        let tcp_meta = Metadata::from_target(
+            Network::Tcp,
+            "RetryCapTcp",
+            None,
+            TargetAddr::Domain("exhaust-tcp.retry.test".into(), trap_tcp_port),
+        );
+        let err_tcp = tun
+            .handle_tcp_stream_with_abort(Box::new(c1), tcp_meta, None)
+            .await
+            .expect_err("TCP routing must fail after 8 concurrent reload retries");
+        assert!(
+            format!("{err_tcp:#}").contains("did not stabilize"),
+            "unexpected TCP retry-cap error: {err_tcp:#}"
+        );
+        assert_eq!(dns_queries.swap(0, Ordering::SeqCst), 9);
+
+        // 4b. handle_proxy_tcp_stream must send HTTP 502 error response, fail with "did not stabilize", and 0 dials.
+        let (c2, mut peer2) = tokio::io::duplex(512);
+        let proxy_meta = Metadata::from_target(
+            Network::Tcp,
+            "RetryCapProxy",
+            None,
+            TargetAddr::Domain("exhaust-proxy.retry.test".into(), trap_tcp_port),
+        );
+        let err_proxy = tun
+            .handle_proxy_tcp_stream(
+                Box::new(c2),
+                Vec::new(),
+                proxy_meta,
+                ProxyHandshake::HttpConnect,
+                None,
+                &bg_sd,
+            )
+            .await
+            .expect_err("proxy TCP routing must fail after 8 concurrent reload retries");
+        assert!(
+            format!("{err_proxy:#}").contains("did not stabilize"),
+            "unexpected proxy TCP retry-cap error: {err_proxy:#}"
+        );
+        let mut resp_buf = [0u8; 256];
+        let rn = peer2.read(&mut resp_buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp_buf[..rn])
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 502"),
+            "proxy TCP retry exhaustion must reply 502 before failing"
+        );
+        assert_eq!(dns_queries.swap(0, Ordering::SeqCst), 9);
+
+        // 4c. dial_udp_for_meta must fail with "did not stabilize" and 0 dials.
+        let mut udp_meta = Metadata::from_target(
+            Network::Udp,
+            "RetryCapUdp",
+            None,
+            TargetAddr::Domain("exhaust-udp.retry.test".into(), trap_udp_port),
+        );
+        let err_udp = tun
+            .dial_udp_for_meta(&mut udp_meta, None)
+            .await
+            .err()
+            .expect("UDP routing must fail after 8 concurrent reload retries");
+        assert!(
+            format!("{err_udp:#}").contains("did not stabilize"),
+            "unexpected UDP retry-cap error: {err_udp:#}"
+        );
+        assert_eq!(dns_queries.swap(0, Ordering::SeqCst), 9);
+
+        assert_eq!(
+            tcp_dials.load(Ordering::SeqCst),
+            0,
+            "stale generation must never dial TCP trap listener"
+        );
+        assert_eq!(
+            udp_dials.load(Ordering::SeqCst),
+            0,
+            "stale generation must never dial UDP trap socket"
+        );
+    }
+
+    bg_sd.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_v0190_fakeip_same_subnet_reload_barrier_and_concurrent_stress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BarrierRebinder {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        armed: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl fletch::tunnel::InboundRebinder for BarrierRebinder {
+        async fn rebind(&self, _: bool, _: String, _: bool, _: Vec<u16>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn sync_runtime_services(
+            &self,
+            _cfg: &fletch::config::RawConfig,
+        ) -> anyhow::Result<()> {
+            if self.armed.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), self.release.notified()).await;
+            }
+            Ok(())
+        }
+    }
+
+    // ---- Part 1: Deterministic InboundRebinder Barrier on Same-Subnet Reload (IPv4 & IPv6) ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_cfg = || {
+            parse_and_validate_yaml(concat!(
+                "mixed-port: 0\n",
+                "mode: rule\n",
+                "log-level: silent\n",
+                "ipv6: true\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  ipv6: true\n",
+                "  enhanced-mode: fake-ip\n",
+                "  fake-ip-range: 198.18.0.1/16\n",
+                "  fake-ip-range6: 'fd00::1/64'\n",
+                "  nameserver: [127.0.0.1:1]\n",
+                "rules:\n",
+                "  - DOMAIN,pre4.test,REJECT\n",
+                "  - DOMAIN,pre6.test,REJECT\n",
+                "  - DOMAIN,bar4.test,REJECT\n",
+                "  - DOMAIN,bar6.test,REJECT\n",
+                "  - DOMAIN,post4.test,REJECT\n",
+                "  - DOMAIN,post6.test,REJECT\n",
+                "  - MATCH,DIRECT\n",
+            ))
+            .unwrap()
+        };
+
+        let tun = Tunnel::from_config(make_cfg(), tmp.path()).unwrap();
+        let pool = tun.dns.fakeip.clone();
+        let pre4 = pool.allocate_v4("pre4.test");
+        let pre6 = pool
+            .allocate_v6("pre6.test")
+            .expect("IPv6 fake-ip must allocate under fd00::1/64");
+        let snap_before = tun.routing_snapshot();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        tun.set_inbound_rebinder(Arc::new(BarrierRebinder {
+            entered: entered.clone(),
+            release: release.clone(),
+            armed: AtomicBool::new(true),
+        }));
+
+        let reload_task = tokio::spawn({
+            let t = tun.clone();
+            async move { t.reload_config(make_cfg()).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("same-subnet reload InboundRebinder barrier must fire");
+
+        // Allocate IPv4 & IPv6 strictly inside the post-build / pre-commit window.
+        let bar4 = pool.allocate_v4("bar4.test");
+        let bar6 = pool
+            .allocate_v6("bar6.test")
+            .expect("concurrent IPv6 fake-ip allocation during barrier must succeed");
+
+        release.notify_one();
+        reload_task.await.unwrap().unwrap();
+
+        let snap_after = tun.routing_snapshot();
+        assert_eq!(
+            pool.allocate_v4("pre4.test"),
+            pre4,
+            "same-subnet reload must preserve existing IPv4 mapping"
+        );
+        assert_eq!(
+            pool.allocate_v6("pre6.test"),
+            Some(pre6),
+            "same-subnet reload must preserve existing IPv6 mapping"
+        );
+        let post4 = pool.allocate_v4("post4.test");
+        let post6 = pool
+            .allocate_v6("post6.test")
+            .expect("post-reload IPv6 fake-ip allocation must succeed");
+
+        assert_ne!(bar4, pre4);
+        assert_ne!(post4, bar4);
+        assert_ne!(post4, pre4);
+        assert_ne!(bar6, pre6);
+        assert_ne!(post6, bar6);
+        assert_ne!(post6, pre6);
+
+        let expected: [(IpAddr, &str); 6] = [
+            (IpAddr::V4(pre4), "pre4.test"),
+            (IpAddr::V4(bar4), "bar4.test"),
+            (IpAddr::V4(post4), "post4.test"),
+            (IpAddr::V6(pre6), "pre6.test"),
+            (IpAddr::V6(bar6), "bar6.test"),
+            (IpAddr::V6(post6), "post6.test"),
+        ];
+        for (ip, dom) in expected {
+            assert_eq!(
+                pool.lookup(ip).as_deref(),
+                Some(dom),
+                "live pool lookup mismatch for {ip}"
+            );
+            for (lbl, snap) in [("snap_before", &snap_before), ("snap_after", &snap_after)] {
+                let mut mf = Metadata::from_target(
+                    Network::Tcp,
+                    "SameSubnetBarrier",
+                    None,
+                    TargetAddr::Ip(SocketAddr::new(ip, 443)),
+                );
+                let df = tun
+                    .try_resolve_route_decision_fast(snap, &mut mf)
+                    .unwrap_or_else(|| panic!("{lbl} fast path must resolve {ip} -> {dom}"));
+                assert_eq!(df.handler.name(), "REJECT");
+                assert_eq!(mf.dst_host, dom);
+                assert!(mf.is_fake_ip);
+            }
+        }
+    }
+
+    // ---- Part 2: Deterministic Retire-Handoff Barrier on CIDR Switch ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_a = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "ipv6: true\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: true\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 198.18.0.1/16\n",
+            "  fake-ip-range6: 'fc00::1/64'\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "rules:\n",
+            "  - DOMAIN,before.cidr.test,REJECT\n",
+            "  - DOMAIN,during.cidr.test,REJECT\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+        let cfg_b = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "ipv6: true\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: true\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 198.19.0.1/16\n",
+            "  fake-ip-range6: 'fd00::1/64'\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "rules:\n",
+            "  - DOMAIN,after.cidr.test,REJECT\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+
+        let tun = Tunnel::from_config(cfg_a, tmp.path()).unwrap();
+        let pool = tun.dns.fakeip.clone();
+        let before4 = pool.allocate_v4("before.cidr.test");
+        let before6 = pool.allocate_v6("before.cidr.test").unwrap();
+        assert_eq!(&before4.octets()[..2], &[198, 18]);
+        assert_eq!(before6.segments()[0], 0xfc00);
+        let snap_before = tun.routing_snapshot();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        tun.set_inbound_rebinder(Arc::new(BarrierRebinder {
+            entered: entered.clone(),
+            release: release.clone(),
+            armed: AtomicBool::new(true),
+        }));
+
+        let reload_task = tokio::spawn({
+            let t = tun.clone();
+            async move { t.reload_config(cfg_b).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("CIDR-switch InboundRebinder barrier must fire");
+
+        let during4 = pool.allocate_v4("during.cidr.test");
+        let during6 = pool.allocate_v6("during.cidr.test").unwrap();
+        assert_eq!(&during4.octets()[..2], &[198, 18]);
+        assert_eq!(during6.segments()[0], 0xfc00);
+
+        let racer_stop = Arc::new(AtomicBool::new(false));
+        let racer = std::thread::spawn({
+            let p = pool.clone();
+            let stop = racer_stop.clone();
+            move || {
+                let mut v4s = Vec::new();
+                let mut v6s = Vec::new();
+                for i in 0..2000usize {
+                    let h4 = format!("race4-{i}.cidr.test");
+                    v4s.push((p.allocate_v4(&h4), h4));
+                    let h6 = format!("race6-{i}.cidr.test");
+                    if let Some(ip6) = p.allocate_v6(&h6) {
+                        v6s.push((ip6, h6));
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                (v4s, v6s)
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(2));
+        release.notify_one();
+        reload_task.await.unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        racer_stop.store(true, Ordering::Release);
+        let (race_v4s, race_v6s) = racer.join().unwrap();
+
+        let snap_after = tun.routing_snapshot();
+        assert!(
+            pool.lookup(IpAddr::V4(before4)).is_none(),
+            "live pool must retire old IPv4 CIDR mapping on switch"
+        );
+        assert!(
+            pool.lookup(IpAddr::V6(before6)).is_none(),
+            "live pool must retire old IPv6 CIDR mapping on switch"
+        );
+        let after4 = pool.allocate_v4("after.cidr.test");
+        let after6 = pool.allocate_v6("after.cidr.test").unwrap();
+        assert_eq!(
+            &after4.octets()[..2],
+            &[198, 19],
+            "post-switch IPv4 must land in 198.19.0.0/16"
+        );
+        assert_eq!(
+            after6.segments()[0],
+            0xfd00,
+            "post-switch IPv6 must land in fd00::/64"
+        );
+        assert_eq!(
+            pool.lookup(IpAddr::V4(after4)).as_deref(),
+            Some("after.cidr.test")
+        );
+        assert_eq!(
+            pool.lookup(IpAddr::V6(after6)).as_deref(),
+            Some("after.cidr.test")
+        );
+
+        // Held snap_before keeps 198.18.* and fc00::* isolated and resolvable.
+        for (ip, dom) in [
+            (IpAddr::V4(before4), "before.cidr.test"),
+            (IpAddr::V4(during4), "during.cidr.test"),
+            (IpAddr::V6(before6), "before.cidr.test"),
+            (IpAddr::V6(during6), "during.cidr.test"),
+        ] {
+            let mut mf = Metadata::from_target(
+                Network::Tcp,
+                "CidrBefore",
+                None,
+                TargetAddr::Ip(SocketAddr::new(ip, 443)),
+            );
+            let df = tun
+                .try_resolve_route_decision_fast(&snap_before, &mut mf)
+                .expect("held snap_before must resolve pre-switch Fake-IP");
+            assert_eq!(df.handler.name(), "REJECT");
+            assert_eq!(mf.dst_host, dom);
+            assert!(mf.is_fake_ip);
+        }
+
+        // Every concurrent allocation during the retire handoff resolves cleanly on its owning snapshot.
+        for (ip4, dom) in race_v4s {
+            let oct = ip4.octets();
+            let snap = if oct[0] == 198 && oct[1] == 18 {
+                &snap_before
+            } else {
+                assert_eq!(&oct[..2], &[198, 19]);
+                assert_eq!(pool.lookup(IpAddr::V4(ip4)).as_deref(), Some(dom.as_str()));
+                &snap_after
+            };
+            let mut m = Metadata::from_target(
+                Network::Udp,
+                "CidrRaceV4",
+                None,
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip4), 443)),
+            );
+            tun.prepare_udp_meta_with_snap(snap, &mut m, None).unwrap();
+            assert_eq!(m.dst_host, dom);
+            assert!(m.is_fake_ip);
+        }
+        for (ip6, dom) in race_v6s {
+            let s0 = ip6.segments()[0];
+            let snap = if s0 == 0xfc00 {
+                &snap_before
+            } else {
+                assert_eq!(s0, 0xfd00);
+                assert_eq!(pool.lookup(IpAddr::V6(ip6)).as_deref(), Some(dom.as_str()));
+                &snap_after
+            };
+            let mut m = Metadata::from_target(
+                Network::Udp,
+                "CidrRaceV6",
+                None,
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V6(ip6), 443)),
+            );
+            tun.prepare_udp_meta_with_snap(snap, &mut m, None).unwrap();
+            assert_eq!(m.dst_host, dom);
+            assert!(m.is_fake_ip);
+        }
+    }
+
+    // ---- Part 3: Exact review_reload Concurrent Stress Test (4,000 IPv6 prefill + 20 reloads) ----
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = || {
+            parse_and_validate_yaml(concat!(
+                "mixed-port: 0\n",
+                "mode: rule\n",
+                "log-level: silent\n",
+                "ipv6: true\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  ipv6: true\n",
+                "  enhanced-mode: fake-ip\n",
+                "  fake-ip-range: 198.18.0.1/16\n",
+                "  fake-ip-range6: 'fd00::1/64'\n",
+                "rules:\n",
+                "  - MATCH,REJECT\n",
+            ))
+            .unwrap()
+        };
+
+        let t = Tunnel::from_config(cfg(), dir.path()).unwrap();
+        let p = t.dns.fakeip.clone();
+        let mut prefilled = Vec::with_capacity(4000);
+        for i in 0..4000usize {
+            let h = format!("v{i}.test");
+            let ip6 = p.allocate_v6(&h).unwrap();
+            if i == 0 || i == 1999 || i == 3999 {
+                prefilled.push((ip6, h));
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let j_v4 = std::thread::spawn({
+            let s = stop.clone();
+            let pool = p.clone();
+            move || {
+                let mut a = Vec::new();
+                for i in 0..2000usize {
+                    let h = format!("x{i}.test");
+                    let ip = pool.allocate_v4(&h);
+                    a.push((ip, h));
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                a
+            }
+        });
+        let j_v6 = std::thread::spawn({
+            let s = stop.clone();
+            let pool = p.clone();
+            move || {
+                let mut a = Vec::new();
+                for i in 0..2000usize {
+                    let h = format!("w{i}.test");
+                    let ip = pool.allocate_v6(&h).unwrap();
+                    a.push((ip, h));
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                a
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for _ in 0..20 {
+            t.reload_config(cfg()).await.unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        let a_v4 = j_v4.join().unwrap();
+        let a_v6 = j_v6.join().unwrap();
+        assert!(!a_v4.is_empty(), "IPv4 stress thread must allocate entries");
+        assert!(!a_v6.is_empty(), "IPv6 stress thread must allocate entries");
+
+        let bad_v4: Vec<_> = a_v4
+            .iter()
+            .filter(|(ip, h)| p.lookup(IpAddr::V4(*ip)).as_ref() != Some(h))
+            .collect();
+        let bad_v6: Vec<_> = a_v6
+            .iter()
+            .filter(|(ip, h)| p.lookup(IpAddr::V6(*ip)).as_ref() != Some(h))
+            .collect();
+        assert!(
+            bad_v4.is_empty(),
+            "IPv4 same-subnet reload mismatches: total={} wrong={} first={:?}",
+            a_v4.len(),
+            bad_v4.len(),
+            bad_v4
+                .first()
+                .map(|(ip, h)| (ip, h, p.lookup(IpAddr::V4(*ip))))
+        );
+        assert!(
+            bad_v6.is_empty(),
+            "IPv6 same-subnet reload mismatches: total={} wrong={} first={:?}",
+            a_v6.len(),
+            bad_v6.len(),
+            bad_v6
+                .first()
+                .map(|(ip, h)| (ip, h, p.lookup(IpAddr::V6(*ip))))
+        );
+        for (ip6, dom) in prefilled {
+            assert_eq!(p.lookup(IpAddr::V6(ip6)).as_deref(), Some(dom.as_str()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn regression_v0190_with_providers_snapshot_isolation_direct_and_groups() {
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler};
+    use fletch::rules::RuleSetLookup;
+
+    struct FixedTcpOutbound {
+        name: String,
+        addr: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for FixedTcpOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Fixed"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            let s = TcpStream::connect(self.addr).await?;
+            Ok(DialedTcp::simple(Box::new(s), &self.name))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            anyhow::bail!("UDP not supported on FixedTcpOutbound")
+        }
+    }
+
+    struct MockProxyProvider {
+        gen: u64,
+        proxies: Vec<Arc<dyn OutboundHandler>>,
+    }
+
+    impl DynamicProviderLookup for MockProxyProvider {
+        fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            if name == "sub" {
+                self.proxies.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.proxies.clone()
+        }
+        fn generation(&self) -> u64 {
+            self.gen
+        }
+    }
+
+    struct MockRuleSet {
+        domain: String,
+    }
+
+    impl RuleSetLookup for MockRuleSet {
+        fn matches_rule_set(&self, name: &str, meta: &Metadata) -> bool {
+            name == "subr" && meta.effective_host().eq_ignore_ascii_case(&self.domain)
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    let bg_sd = CancellationToken::new();
+    let srv_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = srv_a.local_addr().unwrap();
+    let srv_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = srv_b.local_addr().unwrap();
+
+    for (listener, tag) in [
+        (srv_a, b"NODE-A" as &'static [u8]),
+        (srv_b, b"NODE-B" as &'static [u8]),
+    ] {
+        let sd = bg_sd.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = listener.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                tokio::spawn(async move {
+                    let _ = s.write_all(tag).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(concat!(
+        "mixed-port: 0\n",
+        "mode: rule\n",
+        "log-level: silent\n",
+        "dns:\n",
+        "  enable: true\n",
+        "  ipv6: false\n",
+        "  enhanced-mode: redir-host\n",
+        "  nameserver: [127.0.0.1:1]\n",
+        "proxy-providers:\n",
+        "  sub:\n",
+        "    type: file\n",
+        "    path: sub.yaml\n",
+        "proxy-groups:\n",
+        "  - name: GroupSel\n",
+        "    type: select\n",
+        "    use: [sub]\n",
+        "  - name: GroupSmart\n",
+        "    type: smart\n",
+        "    use: [sub]\n",
+        "rules:\n",
+        "  - RULE-SET,subr,GroupSel\n",
+        "  - MATCH,REJECT\n",
+    ))
+    .unwrap();
+
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let pp_a: Arc<dyn DynamicProviderLookup> = Arc::new(MockProxyProvider {
+        gen: 1,
+        proxies: vec![Arc::new(FixedTcpOutbound {
+            name: "SharedNode".into(),
+            addr: addr_a,
+        })],
+    });
+    let rp_a: Arc<dyn RuleSetLookup> = Arc::new(MockRuleSet {
+        domain: "only-a.prov.test".into(),
+    });
+    tun.set_providers(pp_a, rp_a);
+    let snap_a = tun.routing_snapshot();
+
+    async fn dial_tag(handler: &Arc<dyn OutboundHandler>, host: &str) -> String {
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "WithProvidersIso",
+            None,
+            TargetAddr::Domain(host.into(), 443),
+        );
+        let mut d = handler.dial_tcp(&meta).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), d.stream.read_to_end(&mut out))
+            .await
+            .expect("dial_tag read timed out")
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    // Warm snap_a's PolicyGroup & SmartGroup before switching providers.
+    assert_eq!(
+        dial_tag(&snap_a.get_proxy("GroupSel").unwrap(), "only-a.prov.test").await,
+        "NODE-A"
+    );
+    assert_eq!(
+        dial_tag(&snap_a.get_proxy("GroupSmart").unwrap(), "only-a.prov.test").await,
+        "NODE-A"
+    );
+
+    // Publish provider set B with the exact same proxy name ("SharedNode") -> NODE-B and rule-set -> only-b.
+    let pp_b: Arc<dyn DynamicProviderLookup> = Arc::new(MockProxyProvider {
+        gen: 2,
+        proxies: vec![Arc::new(FixedTcpOutbound {
+            name: "SharedNode".into(),
+            addr: addr_b,
+        })],
+    });
+    let rp_b: Arc<dyn RuleSetLookup> = Arc::new(MockRuleSet {
+        domain: "only-b.prov.test".into(),
+    });
+    tun.set_providers(pp_b, rp_b);
+    let snap_b = tun.routing_snapshot();
+    assert_eq!(
+        snap_a.generation, snap_b.generation,
+        "with_providers must preserve snapshot generation while deep-forking"
+    );
+
+    // Held snap_a must remain 100% bound to NODE-A and only-a.prov.test across direct, GroupSel, GroupSmart, and RULE-SET.
+    for proxy_name in ["SharedNode", "GroupSel", "GroupSmart"] {
+        let ha = snap_a
+            .get_proxy(proxy_name)
+            .unwrap_or_else(|| panic!("missing '{proxy_name}' in held snap_a"));
+        assert_eq!(
+            dial_tag(&ha, "only-a.prov.test").await,
+            "NODE-A",
+            "held snap_a '{proxy_name}' must remain isolated on NODE-A"
+        );
+        let hb = snap_b
+            .get_proxy(proxy_name)
+            .unwrap_or_else(|| panic!("missing '{proxy_name}' in live snap_b"));
+        assert_eq!(
+            dial_tag(&hb, "only-b.prov.test").await,
+            "NODE-B",
+            "live snap_b '{proxy_name}' must resolve to NODE-B"
+        );
+    }
+
+    // RULE-SET(subr) routing on held snap_a vs live snap_b (both fast and full paths).
+    let mk_meta = |host: &str| {
+        Metadata::from_target(
+            Network::Tcp,
+            "RuleSetIso",
+            None,
+            TargetAddr::Domain(host.into(), 443),
+        )
+    };
+
+    let mut ma_ok_fast = mk_meta("only-a.prov.test");
+    let da_ok_fast = tun
+        .try_resolve_route_decision_fast(&snap_a, &mut ma_ok_fast)
+        .expect("snap_a fast path must match only-a.prov.test");
+    assert_eq!(da_ok_fast.handler.name(), "GroupSel");
+    assert_eq!(
+        dial_tag(&da_ok_fast.handler, "only-a.prov.test").await,
+        "NODE-A"
+    );
+
+    let mut ma_ok_full = mk_meta("only-a.prov.test");
+    let da_ok_full = tun.resolve_route_decision(&snap_a, &mut ma_ok_full).await;
+    assert_eq!(da_ok_full.handler.name(), "GroupSel");
+    assert_eq!(
+        dial_tag(&da_ok_full.handler, "only-a.prov.test").await,
+        "NODE-A"
+    );
+
+    let mut ma_rej_fast = mk_meta("only-b.prov.test");
+    let da_rej_fast = tun
+        .try_resolve_route_decision_fast(&snap_a, &mut ma_rej_fast)
+        .expect("snap_a fast path must reject only-b.prov.test");
+    assert_eq!(da_rej_fast.handler.name(), "REJECT");
+
+    let mut ma_rej_full = mk_meta("only-b.prov.test");
+    let da_rej_full = tun.resolve_route_decision(&snap_a, &mut ma_rej_full).await;
+    assert_eq!(da_rej_full.handler.name(), "REJECT");
+
+    let mut mb_ok_fast = mk_meta("only-b.prov.test");
+    let db_ok_fast = tun
+        .try_resolve_route_decision_fast(&snap_b, &mut mb_ok_fast)
+        .expect("snap_b fast path must match only-b.prov.test");
+    assert_eq!(db_ok_fast.handler.name(), "GroupSel");
+    assert_eq!(
+        dial_tag(&db_ok_fast.handler, "only-b.prov.test").await,
+        "NODE-B"
+    );
+
+    let mut mb_ok_full = mk_meta("only-b.prov.test");
+    let db_ok_full = tun.resolve_route_decision(&snap_b, &mut mb_ok_full).await;
+    assert_eq!(db_ok_full.handler.name(), "GroupSel");
+    assert_eq!(
+        dial_tag(&db_ok_full.handler, "only-b.prov.test").await,
+        "NODE-B"
+    );
+
+    let mut mb_rej_fast = mk_meta("only-a.prov.test");
+    let db_rej_fast = tun
+        .try_resolve_route_decision_fast(&snap_b, &mut mb_rej_fast)
+        .expect("snap_b fast path must reject only-a.prov.test");
+    assert_eq!(db_rej_fast.handler.name(), "REJECT");
+
+    let mut mb_rej_full = mk_meta("only-a.prov.test");
+    let db_rej_full = tun.resolve_route_decision(&snap_b, &mut mb_rej_full).await;
+    assert_eq!(db_rej_full.handler.name(), "REJECT");
+
+    bg_sd.cancel();
+}
+
+#[tokio::test]
+async fn regression_v0190_proxy_registry_reclamation_across_reload_providers_and_inflight() {
+    use fletch::config::RawConfig;
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::outbound::direct::DirectOutbound;
+    use fletch::proxy::OutboundHandler;
+    use fletch::rules::RuleSetLookup;
+
+    // ---- Scenario 1: Exact old_registry minimal-config reproducer (+ gen=1 capture) ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = || {
+            parse_and_validate_yaml(concat!(
+                "mode: rule\n",
+                "log-level: silent\n",
+                "rules:\n",
+                "  - MATCH,REJECT\n",
+            ))
+            .unwrap()
+        };
+        let tun = Tunnel::from_config(cfg(), tmp.path()).unwrap();
+        let mut old = Vec::with_capacity(21);
+        old.push(Arc::downgrade(&tun.routing_snapshot().proxies));
+        for _ in 0..20 {
+            tun.reload_config(cfg()).await.unwrap();
+            old.push(Arc::downgrade(&tun.routing_snapshot().proxies));
+        }
+        tun.reload_config(cfg()).await.unwrap();
+
+        let live_while_alive = old.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(
+            live_while_alive,
+            0,
+            "all 21 replaced registries must drop while Tunnel is still alive (gen1 refs={})",
+            old[0].strong_count()
+        );
+        assert_eq!(old[0].strong_count(), 0);
+
+        drop(tun);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let live_after_drop = old.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(
+            live_after_drop,
+            0,
+            "all 21 replaced registries must remain reclaimed after Tunnel drop (gen1 refs={})",
+            old[0].strong_count()
+        );
+        assert_eq!(old[0].strong_count(), 0);
+    }
+
+    // ---- Scenario 2: Mutually cyclic & nested groups (G1 <-> G2, GLOBAL, mutual empty-fallback, Smart, UrlTest, Fallback) ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cyclic_yaml = concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "proxy-groups:\n",
+            "  - name: G1\n",
+            "    type: select\n",
+            "    proxies: [G2]\n",
+            "    empty-fallback: G2\n",
+            "  - name: G2\n",
+            "    type: select\n",
+            "    proxies: [G1]\n",
+            "    empty-fallback: G1\n",
+            "  - name: GSmart\n",
+            "    type: smart\n",
+            "    proxies: [G1, G2, DIRECT]\n",
+            "  - name: GUrl\n",
+            "    type: url-test\n",
+            "    proxies: [G1, G2, DIRECT]\n",
+            "  - name: GFb\n",
+            "    type: fallback\n",
+            "    proxies: [G1, G2, DIRECT]\n",
+            "rules:\n",
+            "  - MATCH,G1\n",
+        );
+        let mk_cfg = || -> RawConfig { serde_yaml::from_str(cyclic_yaml).unwrap() };
+        let tun = Tunnel::from_config(mk_cfg(), tmp.path()).unwrap();
+        let warm_groups = |t: &Tunnel| {
+            for name in ["G1", "G2", "GSmart", "GUrl", "GFb", "GLOBAL"] {
+                let h = t
+                    .get_proxy(name)
+                    .unwrap_or_else(|| panic!("group '{name}' must exist"));
+                let ms = h.members().unwrap_or_default();
+                assert!(!ms.is_empty(), "group '{name}' must resolve members");
+                let _ = h.current_selected();
+            }
+        };
+
+        warm_groups(&tun);
+        let mut old = vec![Arc::downgrade(&tun.routing_snapshot().proxies)];
+        for _ in 0..20 {
+            tun.reload_config(mk_cfg()).await.unwrap();
+            warm_groups(&tun);
+            old.push(Arc::downgrade(&tun.routing_snapshot().proxies));
+        }
+        tun.reload_config(mk_cfg()).await.unwrap();
+        warm_groups(&tun);
+
+        let live = old.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(
+            live,
+            0,
+            "mutually cyclic & nested group registries must drop immediately (first refs={})",
+            old[0].strong_count()
+        );
+        drop(tun);
+        assert_eq!(old.iter().filter(|w| w.upgrade().is_some()).count(), 0);
+    }
+
+    // ---- Scenario 3: Provider-only updates (set_providers 15x while warming PolicyGroup, SmartGroup, GLOBAL) ----
+    {
+        struct StepProxyProvider {
+            gen: u64,
+            proxies: Vec<Arc<dyn OutboundHandler>>,
+        }
+        impl DynamicProviderLookup for StepProxyProvider {
+            fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+                if name == "sub" {
+                    self.proxies.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+            fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+                self.proxies.clone()
+            }
+            fn generation(&self) -> u64 {
+                self.gen
+            }
+        }
+        struct NoopRuleSet;
+        impl RuleSetLookup for NoopRuleSet {
+            fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+                false
+            }
+            fn needs_ip_resolution(&self, _name: &str) -> bool {
+                false
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "proxy-providers:\n",
+            "  sub:\n",
+            "    type: file\n",
+            "    path: sub.yaml\n",
+            "proxy-groups:\n",
+            "  - name: GroupSel\n",
+            "    type: select\n",
+            "    use: [sub]\n",
+            "  - name: GroupSmart\n",
+            "    type: smart\n",
+            "    use: [sub]\n",
+            "rules:\n",
+            "  - MATCH,GroupSel\n",
+        ))
+        .unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let mut old = vec![Arc::downgrade(&tun.routing_snapshot().proxies)];
+
+        for step in 1..=15u64 {
+            let pp: Arc<dyn DynamicProviderLookup> = Arc::new(StepProxyProvider {
+                gen: step,
+                proxies: vec![DirectOutbound::new(
+                    &format!("DynNode{step}"),
+                    tun.dns.clone(),
+                    false,
+                )],
+            });
+            let rp: Arc<dyn RuleSetLookup> = Arc::new(NoopRuleSet);
+            tun.set_providers(pp, rp);
+            for g in ["GroupSel", "GroupSmart", "GLOBAL"] {
+                let h = tun.get_proxy(g).unwrap();
+                let ms = h.members().unwrap_or_default();
+                assert!(
+                    ms.iter().any(|n| n == &format!("DynNode{step}")),
+                    "group '{g}' must see DynNode{step}"
+                );
+                let _ = h.current_selected();
+            }
+            if step < 15 {
+                old.push(Arc::downgrade(&tun.routing_snapshot().proxies));
+            }
+        }
+
+        let live = old.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(
+            live,
+            0,
+            "all 15 registries replaced by set_providers must drop immediately (first refs={})",
+            old[0].strong_count()
+        );
+        let final_w = Arc::downgrade(&tun.routing_snapshot().proxies);
+        assert!(final_w.upgrade().is_some());
+        drop(tun);
+        assert!(
+            final_w.upgrade().is_none(),
+            "final provider registry must drop immediately when Tunnel drops"
+        );
+    }
+
+    // ---- Scenario 4: Held snapshot & in-flight group Handlers (resolve_route + LazyFbGroup) across 5 reloads (A -> B) ----
+    {
+        let bg_sd = CancellationToken::new();
+        let (tcp_a, tcp_b, tcp_port) = {
+            let mut bound = None;
+            for _ in 0..32 {
+                let la = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                    .await
+                    .unwrap();
+                let p = la.local_addr().unwrap().port();
+                if let Ok(lb) = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), p)).await {
+                    bound = Some((la, lb, p));
+                    break;
+                }
+            }
+            bound.expect("must bind same-port loopback TCP pair on 127.0.0.1 and 127.0.0.2")
+        };
+
+        for (listener, tag) in [
+            (tcp_a, b"ECHO-A" as &'static [u8]),
+            (tcp_b, b"ECHO-B" as &'static [u8]),
+        ] {
+            let sd = bg_sd.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = listener.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    tokio::spawn(async move {
+                        let _ = s.write_all(tag).await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_cfg = |host_ip: &str| {
+            parse_and_validate_yaml(&format!(
+                concat!(
+                    "mixed-port: 0\n",
+                    "mode: rule\n",
+                    "log-level: silent\n",
+                    "dns:\n",
+                    "  enable: true\n",
+                    "  use-hosts: true\n",
+                    "  ipv6: false\n",
+                    "  enhanced-mode: redir-host\n",
+                    "  nameserver: [127.0.0.1:1]\n",
+                    "hosts:\n",
+                    "  inflight.test: {host_ip}\n",
+                    "proxies:\n",
+                    "  - name: NamedDir\n",
+                    "    type: direct\n",
+                    "proxy-providers:\n",
+                    "  empty_sub:\n",
+                    "    type: file\n",
+                    "    path: empty_sub.yaml\n",
+                    "proxy-groups:\n",
+                    "  - name: InnerGrp\n",
+                    "    type: select\n",
+                    "    proxies: [NamedDir]\n",
+                    "  - name: OuterGrp\n",
+                    "    type: select\n",
+                    "    proxies: [InnerGrp]\n",
+                    "  - name: LazyFbGroup\n",
+                    "    type: select\n",
+                    "    use: [empty_sub]\n",
+                    "    empty-fallback: InnerGrp\n",
+                    "rules:\n",
+                    "  - MATCH,OuterGrp\n",
+                ),
+                host_ip = host_ip
+            ))
+            .unwrap()
+        };
+
+        let tun = Tunnel::from_config(make_cfg("127.0.0.1"), tmp.path()).unwrap();
+        let snap_1 = tun.routing_snapshot();
+        let w_1 = Arc::downgrade(&snap_1.proxies);
+
+        let mut m_inflight = Metadata::from_target(
+            Network::Tcp,
+            "InflightGroup",
+            None,
+            TargetAddr::Domain("inflight.test".into(), tcp_port),
+        );
+        let inflight_group = tun.resolve_route(&mut m_inflight).await.0;
+        assert_eq!(inflight_group.name(), "OuterGrp");
+        let inflight_lazy_fb = tun
+            .get_proxy("LazyFbGroup")
+            .expect("LazyFbGroup must exist in gen 1");
+        assert_eq!(inflight_lazy_fb.name(), "LazyFbGroup");
+
+        // Reload 5 times to backend B, tracking intermediate unheld generations (gens 2..=5).
+        let mut intermediate = Vec::new();
+        for step in 0..5usize {
+            tun.reload_config(make_cfg("127.0.0.2")).await.unwrap();
+            if step < 4 {
+                intermediate.push(Arc::downgrade(&tun.routing_snapshot().proxies));
+            }
+        }
+        assert_eq!(
+            intermediate
+                .iter()
+                .filter(|w| w.upgrade().is_some())
+                .count(),
+            0,
+            "intermediate unheld registries (gens 2..=5) must drop immediately"
+        );
+
+        // Dropping snap_1 must NOT reclaim gen 1 while in-flight group handlers are still held.
+        drop(snap_1);
+        assert!(
+            w_1.upgrade().is_some(),
+            "gen 1 registry must stay pinned while inflight_group & inflight_lazy_fb are alive"
+        );
+
+        async fn dial_echo(h: &Arc<dyn OutboundHandler>, port: u16) -> String {
+            let meta = Metadata::from_target(
+                Network::Tcp,
+                "InflightDial",
+                None,
+                TargetAddr::Domain("inflight.test".into(), port),
+            );
+            let mut d = h.dial_tcp(&meta).await.unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), d.stream.read_to_end(&mut out))
+                .await
+                .expect("dial_echo read timed out")
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        // Both held gen-1 handlers still dial echo server A; fresh gen-6 handlers dial echo server B.
+        assert_eq!(dial_echo(&inflight_group, tcp_port).await, "ECHO-A");
+        assert_eq!(dial_echo(&inflight_lazy_fb, tcp_port).await, "ECHO-A");
+
+        let mut m_fresh = Metadata::from_target(
+            Network::Tcp,
+            "FreshGroup",
+            None,
+            TargetAddr::Domain("inflight.test".into(), tcp_port),
+        );
+        let fresh_group = tun.resolve_route(&mut m_fresh).await.0;
+        let fresh_lazy_fb = tun.get_proxy("LazyFbGroup").unwrap();
+        assert_eq!(dial_echo(&fresh_group, tcp_port).await, "ECHO-B");
+        assert_eq!(dial_echo(&fresh_lazy_fb, tcp_port).await, "ECHO-B");
+
+        // Dropping both in-flight gen-1 handlers must immediately reclaim gen 1 while Tunnel is alive.
+        drop(inflight_group);
+        drop(inflight_lazy_fb);
+        assert!(
+            w_1.upgrade().is_none(),
+            "gen 1 registry must reclaim immediately after all in-flight handlers drop (refs={})",
+            w_1.strong_count()
+        );
+        assert_eq!(w_1.strong_count(), 0);
+
+        bg_sd.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quality_v0190_scale_10k_reloads_10k_providers_100_egress_and_ab_consistency() {
+    use common::process_memory_bytes;
+    use fletch::config::RawConfig;
+    use fletch::dns::bump_egress_generation;
+    use fletch::hub::ProviderControllerHook;
+    use fletch::provider::ProviderManager;
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::outbound::direct::DirectOutbound;
+    use fletch::proxy::OutboundHandler;
+    use fletch::routing::{RoutingSnapshot, TunnelMode};
+    use fletch::rules::RuleSetLookup;
+    use fletch::transport::tls::{build_rustls_client_config, TlsOptions};
+    use hickory_proto::op::{Message, MessageType, OpCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record};
+    use http::header::CONTENT_TYPE;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use parking_lot::RwLock;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    init_crypto_provider();
+
+    async fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        };
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw))
+            .await
+            .expect("HTTP controller response timed out")
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, body_part.to_string())
+    }
+
+    fn make_dns_a_resp(req_bytes: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+        let req = Message::from_vec(req_bytes).expect("valid dns query");
+        let q = req.queries()[0].clone();
+        let mut resp = Message::new();
+        resp.set_id(req.id());
+        resp.set_message_type(MessageType::Response);
+        resp.set_op_code(OpCode::Query);
+        resp.set_recursion_desired(true);
+        resp.set_recursion_available(true);
+        resp.add_query(q.clone());
+        resp.add_answer(Record::from_rdata(q.name().clone(), ttl, RData::A(A(ip))));
+        resp.to_vec().expect("encode dns response")
+    }
+
+    struct ToggleFailRebinder {
+        fail: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl fletch::tunnel::InboundRebinder for ToggleFailRebinder {
+        async fn rebind(&self, _: bool, _: String, _: bool, _: Vec<u16>) -> anyhow::Result<()> {
+            if self.fail.load(Ordering::Acquire) {
+                anyhow::bail!("forced inbound rebind failure");
+            }
+            Ok(())
+        }
+        async fn sync_runtime_services(&self, _: &RawConfig) -> anyhow::Result<()> {
+            if self.fail.load(Ordering::Acquire) {
+                anyhow::bail!("forced runtime services sync failure");
+            }
+            Ok(())
+        }
+    }
+
+    // ---- (a) 10,000 Config Hot-Reloads + 10,000 Provider Updates + Rollback + RSS Telemetry ----
+    {
+        struct DynStep {
+            gen: u64,
+            proxies: Vec<Arc<dyn OutboundHandler>>,
+        }
+        impl DynamicProviderLookup for DynStep {
+            fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+                if name == "sub" {
+                    self.proxies.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+            fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+                self.proxies.clone()
+            }
+            fn generation(&self) -> u64 {
+                self.gen
+            }
+        }
+        struct NoopRs;
+        impl RuleSetLookup for NoopRs {
+            fn matches_rule_set(&self, _: &str, _: &Metadata) -> bool {
+                false
+            }
+            fn needs_ip_resolution(&self, _: &str) -> bool {
+                false
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_cfg = parse_and_validate_yaml(concat!(
+            "mixed-port: 0\n",
+            "mode: rule\n",
+            "log-level: silent\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: redir-host\n",
+            "  nameserver: [127.0.0.1:1]\n",
+            "proxy-providers:\n",
+            "  sub:\n",
+            "    type: file\n",
+            "    path: sub.yaml\n",
+            "proxy-groups:\n",
+            "  - name: GScale\n",
+            "    type: select\n",
+            "    use: [sub]\n",
+            "    proxies: [DIRECT]\n",
+            "rules:\n",
+            "  - MATCH,GScale\n",
+        ))
+        .unwrap();
+
+        let (ws_pre, priv_pre) = process_memory_bytes();
+        let tun = Tunnel::from_config(base_cfg.clone(), tmp.path()).unwrap();
+        let fail_rb = Arc::new(ToggleFailRebinder {
+            fail: AtomicBool::new(false),
+        });
+        tun.set_inbound_rebinder(fail_rb.clone());
+
+        let mut old_snaps = Vec::with_capacity(20_002);
+        let mut old_regs = Vec::with_capacity(20_002);
+
+        let t0 = Instant::now();
+        for _ in 0..10_000usize {
+            let cur = tun.routing_snapshot();
+            old_snaps.push(Arc::downgrade(&cur));
+            old_regs.push(Arc::downgrade(&cur.proxies));
+            drop(cur);
+            tun.reload_config(base_cfg.clone()).await.unwrap();
+        }
+        let reload_ms = t0.elapsed().as_millis();
+
+        // Rollback preservation on invalid/failing reload.
+        let gen_before_fail = tun.config_generation();
+        let snap_before_fail = tun.routing_snapshot();
+        fail_rb.fail.store(true, Ordering::Release);
+        let err = tun.reload_config(base_cfg.clone()).await;
+        assert!(err.is_err(), "failing sync_runtime_services must error");
+        assert_eq!(
+            tun.config_generation(),
+            gen_before_fail,
+            "failed reload must preserve generation"
+        );
+        assert!(
+            Arc::ptr_eq(&snap_before_fail, &tun.routing_snapshot()),
+            "failed reload must preserve live RoutingSnapshot Arc"
+        );
+        drop(snap_before_fail);
+        fail_rb.fail.store(false, Ordering::Release);
+
+        let t1 = Instant::now();
+        let shared_rp: Arc<dyn RuleSetLookup> = Arc::new(NoopRs);
+        let shared_ob = DirectOutbound::new("ScaleDyn", tun.dns.clone(), false);
+        for step in 1..=10_000u64 {
+            let cur = tun.routing_snapshot();
+            old_snaps.push(Arc::downgrade(&cur));
+            old_regs.push(Arc::downgrade(&cur.proxies));
+            drop(cur);
+            let pp: Arc<dyn DynamicProviderLookup> = Arc::new(DynStep {
+                gen: step,
+                proxies: vec![shared_ob.clone()],
+            });
+            tun.set_providers(pp, shared_rp.clone());
+        }
+        let prov_ms = t1.elapsed().as_millis();
+
+        let retained_snaps = old_snaps.iter().filter(|w| w.upgrade().is_some()).count();
+        let retained_regs = old_regs.iter().filter(|w| w.upgrade().is_some()).count();
+        assert_eq!(
+            retained_snaps, 0,
+            "0 old RoutingSnapshots may remain alive after 10k reloads + 10k provider updates"
+        );
+        assert_eq!(
+            retained_regs, 0,
+            "0 old ProxyRegistries may remain alive after 10k reloads + 10k provider updates"
+        );
+
+        let (ws_post, priv_post) = process_memory_bytes();
+        let final_snap_w = Arc::downgrade(&tun.routing_snapshot());
+        let final_reg_w = Arc::downgrade(&tun.routing_snapshot().proxies);
+        drop(tun);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(final_snap_w.upgrade().is_none());
+        assert!(final_reg_w.upgrade().is_none());
+        let (ws_drop, priv_drop) = process_memory_bytes();
+        let delta_mb = ws_post.saturating_sub(ws_pre) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[scale] 10k reloads ({reload_ms}ms) + 10k provider updates ({prov_ms}ms): retained_snaps={retained_snaps} retained_regs={retained_regs} ws={:.1}/{:.1}/{:.1}MiB priv={:.1}/{:.1}/{:.1}MiB delta_ws={:.1}MiB",
+            ws_pre as f64 / (1024.0 * 1024.0),
+            ws_post as f64 / (1024.0 * 1024.0),
+            ws_drop as f64 / (1024.0 * 1024.0),
+            priv_pre as f64 / (1024.0 * 1024.0),
+            priv_post as f64 / (1024.0 * 1024.0),
+            priv_drop as f64 / (1024.0 * 1024.0),
+            delta_mb
+        );
+        assert!(
+            delta_mb < 64.0,
+            "RSS grew by {delta_mb:.1} MiB across 20k reload/provider cycles (limit 64 MiB)"
+        );
+    }
+
+    // ---- (b) 100 Egress Switches + DoH H2 Pool Eviction/Recovery + Q-04 Cross-Gen Isolation ----
+    {
+        let bg_sd = CancellationToken::new();
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+                ),
+            )
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(srv_tls));
+        let client_tls = build_rustls_client_config(&TlsOptions {
+            sni: String::new(),
+            alpn: vec!["h2".into(), "http/1.1".into()],
+            skip_cert_verify: true,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_c = accept_count.clone();
+        let sd_c = bg_sd.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = sd_c.cancelled() => break,
+                    r = listener.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                accept_c.fetch_add(1, Ordering::SeqCst);
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acc.accept(tcp).await {
+                        let io = TokioIo::new(tls);
+                        let svc = hyper::service::service_fn(
+                            |req: http::Request<hyper::body::Incoming>| async move {
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let resp_wire =
+                                    make_dns_a_resp(&body, Ipv4Addr::new(198, 51, 100, 77), 60);
+                                Ok::<_, hyper::Error>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .header(CONTENT_TYPE, "application/dns-message")
+                                        .body(Full::new(bytes::Bytes::from(resp_wire)))
+                                        .unwrap(),
+                                )
+                            },
+                        );
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let make_doh_cfg = |tag: &str| {
+            parse_and_validate_yaml(&format!(
+                concat!(
+                    "mixed-port: 0\n",
+                    "mode: rule\n",
+                    "log-level: silent\n",
+                    "dns:\n",
+                    "  enable: true\n",
+                    "  ipv6: false\n",
+                    "  enhanced-mode: redir-host\n",
+                    "  nameserver: ['https://127.0.0.1:{doh_port}/dns-query']\n",
+                    "hosts:\n",
+                    "  marker.{tag}.test: 127.0.0.1\n",
+                    "rules:\n",
+                    "  - IP-CIDR,198.51.100.0/24,DIRECT\n",
+                    "  - MATCH,REJECT\n",
+                ),
+                doh_port = doh_port,
+                tag = tag,
+            ))
+            .unwrap()
+        };
+        let cfg_a = make_doh_cfg("a");
+        let cfg_b = make_doh_cfg("b");
+        let dns = DnsResolver::new_with_doh_tls(
+            &cfg_a.dns,
+            &cfg_a.hosts,
+            geo.clone(),
+            false,
+            Some(client_tls),
+        );
+        let local_ports = Arc::new(RwLock::new(HashSet::new()));
+        let snap_a = RoutingSnapshot::from_config(
+            1,
+            &cfg_a,
+            geo.clone(),
+            dns.clone(),
+            local_ports.clone(),
+            None,
+            None,
+        );
+        // Advance live resolver to gen B while snap_a stays pinned to gen A.
+        dns.reload_from_config(&cfg_b.dns, &cfg_b.hosts, false);
+        let snap_b = RoutingSnapshot::from_config(
+            2,
+            &cfg_b,
+            geo.clone(),
+            dns.clone(),
+            local_ports.clone(),
+            None,
+            None,
+        );
+
+        async fn resolve_on(dns: &Arc<DnsResolver>, snap: &RoutingSnapshot, host: &str) {
+            let mut m = Metadata::from_target(
+                Network::Tcp,
+                "DohQ04",
+                None,
+                TargetAddr::Domain(host.into(), 443),
+            );
+            let d = snap.resolve_route_decision(dns, &mut m).await;
+            assert_eq!(d.handler.name(), "DIRECT");
+            assert_eq!(m.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))));
+        }
+
+        // Populate live gen B DoH pool (conn #1) and verify reuse.
+        resolve_on(&dns, &snap_b, "b1.doh.test").await;
+        resolve_on(&dns, &snap_b, "b2.doh.test").await;
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "live gen B must reuse its single pooled DoH H2 connection"
+        );
+
+        // Q-04: held snap_a (gen A != live gen B) must bypass doh_pool read & write.
+        resolve_on(&dns, &snap_a, "a1.doh.test").await;
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "held old snap_a must NOT reuse live gen B's pooled DoH H2 connection"
+        );
+        resolve_on(&dns, &snap_b, "b3.doh.test").await;
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "held old snap_a must NOT poison or evict live gen B's pooled DoH H2 connection"
+        );
+
+        // 100 egress switches: verify pool eviction & recovery.
+        for i in 1..=100usize {
+            bump_egress_generation();
+            if matches!(i, 1 | 50 | 100) {
+                let before = accept_count.load(Ordering::SeqCst);
+                let ips1 = dns
+                    .resolve(&format!("egress-{i}-a.doh.test"))
+                    .await
+                    .unwrap();
+                assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+                let mid = accept_count.load(Ordering::SeqCst);
+                assert_eq!(
+                    mid,
+                    before + 1,
+                    "egress switch #{i} must evict old DoH H2 pool and open a fresh connection"
+                );
+                let ips2 = dns
+                    .resolve(&format!("egress-{i}-b.doh.test"))
+                    .await
+                    .unwrap();
+                assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+                assert_eq!(
+                    accept_count.load(Ordering::SeqCst),
+                    mid,
+                    "post-switch #{i} follow-up query must reuse the newly established H2 connection"
+                );
+            }
+        }
+        bg_sd.cancel();
+    }
+
+    // ---- (c) Q-05 Singleflight 3-Consecutive-Leader-Cancel Resilience ----
+    {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_addr = sock.local_addr().unwrap();
+        let bg_sd = CancellationToken::new();
+        let sd_c = bg_sd.clone();
+        let sock_srv = sock.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, peer) = tokio::select! {
+                    _ = sd_c.cancelled() => break,
+                    r = sock_srv.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Err(_) => break,
+                    }
+                };
+                let req = buf[..n].to_vec();
+                let resp = make_dns_a_resp(&req, Ipv4Addr::new(203, 0, 113, 55), 60);
+                let s_tx = sock_srv.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = s_tx.send_to(&resp, peer).await;
+                });
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let cfg = fletch::config::DnsConfig {
+            enable: true,
+            nameserver: vec![format!("udp://{udp_addr}")],
+            ..Default::default()
+        };
+        let dns = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+        let leader1 = tokio::spawn({
+            let d = dns.clone();
+            async move { d.resolve("cancel-resilience.test").await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let follower = tokio::spawn({
+            let d = dns.clone();
+            async move { d.resolve("cancel-resilience.test").await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        leader1.abort();
+        // Spawn and abort two more transient leaders while follower retries coalescing.
+        for _ in 0..2 {
+            let l = tokio::spawn({
+                let d = dns.clone();
+                async move { d.resolve("cancel-resilience.test").await }
+            });
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            l.abort();
+        }
+        let ips = tokio::time::timeout(Duration::from_secs(3), follower)
+            .await
+            .expect("singleflight follower timed out")
+            .unwrap()
+            .expect("Q-05 follower must recover after consecutive leader cancellations");
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))]);
+        bg_sd.cancel();
+    }
+
+    // ---- (d) A/B 3rd-Outcome Consistency Matrix + Q-01 / Q-02 / Q-03 / Q-06 ----
+    {
+        let bg_sd = CancellationToken::new();
+        let (srv_a, srv_b, srv_trap, srv_port) = {
+            let mut bound = None;
+            for _ in 0..64 {
+                let la = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                    .await
+                    .unwrap();
+                let p = la.local_addr().unwrap().port();
+                if let (Ok(lb), Ok(lt)) = (
+                    TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), p)).await,
+                    TcpListener::bind((Ipv4Addr::new(127, 0, 0, 3), p)).await,
+                ) {
+                    bound = Some((la, lb, lt, p));
+                    break;
+                }
+            }
+            bound.expect("must bind 127.0.0.{1,2,3} on shared TCP port")
+        };
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        for (listener, tag, counter) in [
+            (srv_a, b"OUTCOME-A" as &'static [u8], None),
+            (srv_b, b"OUTCOME-B" as &'static [u8], None),
+            (srv_trap, b"TRAP" as &'static [u8], Some(trap_hits.clone())),
+        ] {
+            let sd = bg_sd.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = listener.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    if let Some(ref c) = counter {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    tokio::spawn(async move {
+                        let _ = s.write_all(tag).await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+        }
+
+        // Bounded 204 delay-probe server for Q-06.
+        let delay_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delay_port = delay_srv.local_addr().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        {
+            let sd = bg_sd.clone();
+            let cur_f = in_flight.clone();
+            let max_f = max_in_flight.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = delay_srv.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let cf = cur_f.clone();
+                    let mf = max_f.clone();
+                    tokio::spawn(async move {
+                        let now = cf.fetch_add(1, Ordering::AcqRel) + 1;
+                        mf.fetch_max(now, Ordering::AcqRel);
+                        let mut req_buf = [0u8; 512];
+                        let _ = s.read(&mut req_buf).await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = s.shutdown().await;
+                        cf.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+            });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_path = tmp.path().join("sub.yaml");
+        let sub_b_path = tmp.path().join("sub_b.yaml");
+        let rs_path = tmp.path().join("rs.yaml");
+        std::fs::write(&sub_path, "proxies:\n  - name: ProvDir\n    type: direct\n").unwrap();
+        std::fs::write(&sub_b_path, "proxies:\n  - name: ProvB\n    type: direct\n").unwrap();
+        std::fs::write(&rs_path, "payload:\n  - only-a.rule.test\n").unwrap();
+
+        let mut delay_proxies = String::new();
+        let mut delay_names = Vec::new();
+        for i in 0..32usize {
+            delay_proxies.push_str(&format!("  - name: D{i}\n    type: direct\n"));
+            delay_names.push(format!("D{i}"));
+        }
+        let delay_list = delay_names.join(", ");
+
+        let yaml_a = format!(
+            concat!(
+                "mixed-port: 0\n",
+                "allow-lan: false\n",
+                "bind-address: 127.0.0.1\n",
+                "mode: rule\n",
+                "log-level: silent\n",
+                "tun:\n",
+                "  enable: false\n",
+                "  stack: gvisor\n",
+                "  mtu: 9000\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  use-hosts: true\n",
+                "  ipv6: false\n",
+                "  enhanced-mode: redir-host\n",
+                "  nameserver: [127.0.0.1:1]\n",
+                "hosts:\n",
+                "  ab.test: 127.0.0.1\n",
+                "  trap.test: 127.0.0.3\n",
+                "proxies:\n",
+                "  - name: NamedDir\n",
+                "    type: direct\n",
+                "{delay_proxies}",
+                "proxy-providers:\n",
+                "  sub:\n",
+                "    type: file\n",
+                "    path: sub.yaml\n",
+                "rule-providers:\n",
+                "  rs:\n",
+                "    type: file\n",
+                "    behavior: domain\n",
+                "    path: rs.yaml\n",
+                "proxy-groups:\n",
+                "  - name: ProvGrp\n",
+                "    type: select\n",
+                "    use: [sub]\n",
+                "  - name: DelayGroup\n",
+                "    type: select\n",
+                "    proxies: [{delay_list}]\n",
+                "rules:\n",
+                "  - DOMAIN,trap.test,REJECT\n",
+                "  - RULE-SET,rs,ProvGrp\n",
+                "  - MATCH,DIRECT\n",
+            ),
+            delay_proxies = delay_proxies,
+            delay_list = delay_list,
+        );
+        let yaml_b = format!(
+            concat!(
+                "mixed-port: 0\n",
+                "allow-lan: false\n",
+                "bind-address: 127.0.0.1\n",
+                "mode: rule\n",
+                "log-level: silent\n",
+                "tun:\n",
+                "  enable: false\n",
+                "  stack: gvisor\n",
+                "  mtu: 9000\n",
+                "dns:\n",
+                "  enable: true\n",
+                "  use-hosts: true\n",
+                "  ipv6: false\n",
+                "  enhanced-mode: redir-host\n",
+                "  nameserver: [127.0.0.1:1]\n",
+                "hosts:\n",
+                "  ab.test: 127.0.0.2\n",
+                "  trap.test: 127.0.0.3\n",
+                "proxies:\n",
+                "  - name: NamedDir\n",
+                "    type: direct\n",
+                "{delay_proxies}",
+                "proxy-providers:\n",
+                "  sub:\n",
+                "    type: file\n",
+                "    path: sub.yaml\n",
+                "  sub_b:\n",
+                "    type: file\n",
+                "    path: sub_b.yaml\n",
+                "rule-providers:\n",
+                "  rs:\n",
+                "    type: file\n",
+                "    behavior: domain\n",
+                "    path: rs.yaml\n",
+                "proxy-groups:\n",
+                "  - name: ProvGrp\n",
+                "    type: select\n",
+                "    use: [sub]\n",
+                "  - name: GroupB\n",
+                "    type: select\n",
+                "    use: [sub_b]\n",
+                "  - name: DelayGroup\n",
+                "    type: select\n",
+                "    proxies: [{delay_list}]\n",
+                "rules:\n",
+                "  - DOMAIN,trap.test,DIRECT\n",
+                "  - RULE-SET,rs,ProvGrp\n",
+                "  - MATCH,DIRECT\n",
+            ),
+            delay_proxies = delay_proxies,
+            delay_list = delay_list,
+        );
+
+        let cfg_a = parse_and_validate_yaml(&yaml_a).unwrap();
+        let tun = Tunnel::from_config(cfg_a.clone(), tmp.path()).unwrap();
+        let pm = ProviderManager::new(&cfg_a, tmp.path(), tun.clone());
+        pm.start(bg_sd.clone()).await;
+        let fail_rb = Arc::new(ToggleFailRebinder {
+            fail: AtomicBool::new(false),
+        });
+        tun.set_inbound_rebinder(fail_rb.clone());
+        let api_addr = start_controller(
+            "127.0.0.1:0",
+            String::new(),
+            None,
+            tun.clone(),
+            Some(pm.clone() as Arc<dyn ProviderControllerHook>),
+            bg_sd.clone(),
+        )
+        .await
+        .unwrap();
+
+        let snap_a = tun.routing_snapshot();
+
+        // Q-01: PUT /configs stages providers atomically alongside Config B.
+        let put_body = serde_json::json!({ "payload": yaml_b }).to_string();
+        let (st, resp) = http_call(api_addr, "PUT", "/configs", Some(&put_body)).await;
+        assert_eq!(st, 204, "PUT /configs must succeed: {resp}");
+        let snap_b = tun.routing_snapshot();
+        assert_eq!(
+            snap_b
+                .get_proxy("GroupB")
+                .and_then(|g| g.members())
+                .unwrap_or_default(),
+            vec!["ProvB".to_string()],
+            "Q-01: GroupB must have ProvB immediately upon PUT /configs commit"
+        );
+
+        // Failed PUT /configs must NOT disturb ProviderManager or live snap_b.
+        fail_rb.fail.store(true, Ordering::Release);
+        let put_fail_body = serde_json::json!({ "payload": yaml_a }).to_string();
+        let (st_fail, _) = http_call(api_addr, "PUT", "/configs", Some(&put_fail_body)).await;
+        assert_eq!(st_fail, 500);
+        assert!(Arc::ptr_eq(&snap_b, &tun.routing_snapshot()));
+        assert_eq!(
+            tun.routing_snapshot()
+                .get_proxy("GroupB")
+                .and_then(|g| g.members())
+                .unwrap_or_default(),
+            vec!["ProvB".to_string()],
+            "failed PUT /configs must leave live providers intact"
+        );
+        fail_rb.fail.store(false, Ordering::Release);
+
+        // A/B 3rd-outcome consistency across built-in DIRECT, NamedDir, and provider ProvDir/ProvGrp.
+        async fn dial_read(h: &Arc<dyn OutboundHandler>, host: &str, port: u16) -> String {
+            let m = Metadata::from_target(
+                Network::Tcp,
+                "AbMatrix",
+                None,
+                TargetAddr::Domain(host.into(), port),
+            );
+            let mut d = h.dial_tcp(&m).await.unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), d.stream.read_to_end(&mut out))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        }
+        for name in ["DIRECT", "NamedDir", "ProvDir", "ProvGrp"] {
+            assert_eq!(
+                dial_read(&snap_a.get_proxy(name).unwrap(), "ab.test", srv_port).await,
+                "OUTCOME-A",
+                "held snap_a '{name}' must resolve ab.test to OUTCOME-A"
+            );
+            assert_eq!(
+                dial_read(&snap_b.get_proxy(name).unwrap(), "ab.test", srv_port).await,
+                "OUTCOME-B",
+                "live snap_b '{name}' must resolve ab.test to OUTCOME-B"
+            );
+        }
+        // Held snap_a must REJECT trap.test (0 unauthorized direct dials).
+        let mut trap_meta = Metadata::from_target(
+            Network::Tcp,
+            "TrapCheck",
+            None,
+            TargetAddr::Domain("trap.test".into(), srv_port),
+        );
+        let trap_dec = tun.resolve_route_decision(&snap_a, &mut trap_meta).await;
+        assert_eq!(trap_dec.handler.name(), "REJECT");
+        assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+        // Q-02: Refreshing reused providers in gen B must NOT mutate held snap_a.
+        std::fs::write(
+            &sub_path,
+            "proxies:\n  - name: ProvDirV2\n    type: direct\n",
+        )
+        .unwrap();
+        std::fs::write(&rs_path, "payload:\n  - only-b.rule.test\n").unwrap();
+        assert_eq!(
+            http_call(api_addr, "PUT", "/providers/proxies/sub", None)
+                .await
+                .0,
+            204
+        );
+        assert_eq!(
+            http_call(api_addr, "PUT", "/providers/rules/rs", None)
+                .await
+                .0,
+            204
+        );
+        assert_eq!(
+            snap_a
+                .get_proxy("ProvGrp")
+                .and_then(|g| g.members())
+                .unwrap_or_default(),
+            vec!["ProvDir".to_string()],
+            "Q-02: held snap_a ProxyProviderEntry must stay immutable after gen B refresh"
+        );
+        assert_eq!(
+            snap_b
+                .get_proxy("ProvGrp")
+                .and_then(|g| g.members())
+                .unwrap_or_default(),
+            vec!["ProvDirV2".to_string()],
+            "Q-02: live snap_b must observe refreshed ProvDirV2"
+        );
+        let check_rs = |snap: &RoutingSnapshot, host: &str| {
+            let mut m = Metadata::from_target(
+                Network::Tcp,
+                "Q02Rs",
+                None,
+                TargetAddr::Domain(host.into(), 443),
+            );
+            tun.try_resolve_route_decision_fast(snap, &mut m)
+                .unwrap()
+                .handler
+                .name()
+                .to_string()
+        };
+        assert_eq!(check_rs(&snap_a, "only-a.rule.test"), "ProvGrp");
+        assert_eq!(check_rs(&snap_a, "only-b.rule.test"), "DIRECT");
+        assert_eq!(check_rs(&snap_b, "only-b.rule.test"), "ProvGrp");
+        assert_eq!(check_rs(&snap_b, "only-a.rule.test"), "DIRECT");
+
+        // Q-03: Transactional PATCH /configs rollback on both TUN sync failure and rebind failure.
+        fail_rb.fail.store(true, Ordering::Release);
+        let patch_tun_fail = serde_json::json!({
+            "mode": "global",
+            "log-level": "debug",
+            "allow-lan": true,
+            "bind-address": "0.0.0.0",
+            "tun": { "enable": true, "stack": "system", "mtu": 1500 }
+        })
+        .to_string();
+        assert_eq!(
+            http_call(api_addr, "PATCH", "/configs", Some(&patch_tun_fail))
+                .await
+                .0,
+            500
+        );
+        assert_eq!(tun.get_mode(), TunnelMode::Rule);
+        assert_eq!(tun.get_tun_mtu(), 9000);
+        assert_eq!(tun.get_tun_stack(), "gvisor");
+        assert!(!tun.config.read().allow_lan);
+        assert_eq!(tun.config.read().bind_address, "127.0.0.1");
+        assert_eq!(tun.config.read().log_level, "silent");
+
+        let patch_rebind_fail = serde_json::json!({
+            "mode": "direct",
+            "log-level": "info",
+            "allow-lan": true
+        })
+        .to_string();
+        assert_eq!(
+            http_call(api_addr, "PATCH", "/configs", Some(&patch_rebind_fail))
+                .await
+                .0,
+            500
+        );
+        assert_eq!(tun.get_mode(), TunnelMode::Rule);
+        assert!(!tun.config.read().allow_lan);
+        assert_eq!(tun.config.read().log_level, "silent");
+        fail_rb.fail.store(false, Ordering::Release);
+
+        // Q-06: GET /group/{name}/delay caps concurrency at 16 across 32 members.
+        let delay_path = format!(
+            "/group/DelayGroup/delay?url=http://127.0.0.1:{delay_port}/generate_204&timeout=5000"
+        );
+        let (st_d, body_d) = http_call(api_addr, "GET", &delay_path, None).await;
+        assert_eq!(st_d, 200, "GET group delay failed: {body_d}");
+        let parsed: HashMap<String, u16> = serde_json::from_str(&body_d).unwrap();
+        assert_eq!(parsed.len(), 32);
+        let peak = max_in_flight.load(Ordering::Acquire);
+        assert!(
+            (1..=16).contains(&peak),
+            "Q-06: group delay concurrency must be bounded to <= 16 (observed peak={peak})"
+        );
+        bg_sd.cancel();
+    }
 }

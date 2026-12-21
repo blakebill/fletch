@@ -1,12 +1,13 @@
 pub mod smart;
 pub mod smart_engine;
 use crate::common::{stream::BoxedStream, Metadata, Network, TargetAddr};
+use crate::proxy::outbound::direct::MissingOutbound;
 use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     },
 };
 use {
@@ -70,6 +71,108 @@ pub trait DynamicProviderLookup: Send + Sync {
     }
 }
 
+enum RefSlot<T> {
+    Strong(Arc<T>),
+    Weak(Weak<T>),
+}
+impl<T> RefSlot<T> {
+    #[inline]
+    fn with_ref<R>(&self, f: impl FnOnce(&Arc<T>) -> R) -> Option<R> {
+        match self {
+            Self::Strong(a) => Some(f(a)),
+            Self::Weak(w) => w.upgrade().map(|a| f(&a)),
+        }
+    }
+    #[inline]
+    fn is_weak(&self) -> bool {
+        matches!(self, Self::Weak(_))
+    }
+}
+
+struct WeakGroupMember {
+    name: String,
+    proto: String,
+    history: Option<Arc<DelayHistory>>,
+    weak: Weak<dyn OutboundHandler>,
+}
+impl WeakGroupMember {
+    #[inline]
+    fn resolve(&self) -> Handler {
+        self.weak
+            .upgrade()
+            .unwrap_or_else(|| MissingOutbound::not_found(&self.name))
+    }
+}
+#[async_trait]
+impl OutboundHandler for WeakGroupMember {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proto_type(&self) -> &str {
+        &self.proto
+    }
+    fn is_registry_group(&self) -> bool {
+        true
+    }
+    fn delay_history(&self) -> Option<&DelayHistory> {
+        self.history.as_deref()
+    }
+    fn delay_history_arc(&self) -> Option<Arc<DelayHistory>> {
+        self.history.clone()
+    }
+    fn support_udp(&self) -> bool {
+        self.weak.upgrade().is_some_and(|h| h.support_udp())
+    }
+    fn last_delay(&self, u: &str) -> Option<u16> {
+        self.weak
+            .upgrade()
+            .and_then(|h| h.last_delay(u))
+            .or_else(|| self.history.as_deref().and_then(|h| h.last_delay(u)))
+    }
+    fn record_delay(&self, u: &str, d: u16) {
+        if let Some(h) = self.weak.upgrade() {
+            h.record_delay(u, d);
+        } else if let Some(ref hist) = self.history {
+            hist.record(u, d);
+        }
+    }
+    fn info_json(&self) -> ProxyInfoJson {
+        self.resolve().info_json()
+    }
+    fn select_member(&self, name: &str) -> Result<()> {
+        self.resolve().select_member(name)
+    }
+    fn current_selected(&self) -> Option<String> {
+        self.weak.upgrade().and_then(|h| h.current_selected())
+    }
+    fn members(&self) -> Option<Vec<String>> {
+        self.weak.upgrade().and_then(|h| h.members())
+    }
+    fn sync_dynamic_members(&self) {
+        if let Some(h) = self.weak.upgrade() {
+            h.sync_dynamic_members();
+        }
+    }
+    fn relay_endpoint(&self, m: &Metadata) -> Option<(String, u16)> {
+        self.weak.upgrade().and_then(|h| h.relay_endpoint(m))
+    }
+    fn select_relay_member(&self, m: &Metadata) -> Option<Handler> {
+        self.weak.upgrade().and_then(|h| h.select_relay_member(m))
+    }
+    fn expand_relay_group(&self) -> Option<Vec<Handler>> {
+        self.weak.upgrade().and_then(|h| h.expand_relay_group())
+    }
+    async fn dial_tcp(&self, m: &Metadata) -> Result<DialedTcp> {
+        self.resolve().dial_tcp(m).await
+    }
+    async fn dial_udp(&self, m: &Metadata) -> Result<DialedUdp> {
+        self.resolve().dial_udp(m).await
+    }
+    async fn dial_tcp_over(&self, s: BoxedStream, m: &Metadata) -> Result<DialedTcp> {
+        self.resolve().dial_tcp_over(s, m).await
+    }
+}
+
 pub(crate) struct ResolvedMembers {
     pub members: Arc<[Handler]>,
     pub tags: Vec<String>,
@@ -88,14 +191,14 @@ pub struct MemberSource {
     filter: Option<Regex>,
     exclude_filter: Option<Regex>,
     exclude_types: Vec<String>,
-    registry: Arc<RwLock<HashMap<String, Handler>>>,
-    providers: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    registry: RefSlot<RwLock<HashMap<String, Handler>>>,
+    providers: RefSlot<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
     source_epoch: AtomicU64,
     cache: ArcSwapOption<ResolvedMembers>,
 }
 impl MemberSource {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn build(
         static_names: Vec<String>,
         use_providers: Vec<String>,
         include_all_proxies: bool,
@@ -104,8 +207,8 @@ impl MemberSource {
         filter: Option<Regex>,
         exclude_filter: Option<Regex>,
         exclude_type: Option<&str>,
-        registry: Arc<RwLock<HashMap<String, Handler>>>,
-        providers: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+        registry: RefSlot<RwLock<HashMap<String, Handler>>>,
+        providers: RefSlot<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
     ) -> Arc<Self> {
         let exclude_types = exclude_type
             .unwrap_or("")
@@ -129,6 +232,78 @@ impl MemberSource {
             cache: ArcSwapOption::empty(),
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        static_names: Vec<String>,
+        use_providers: Vec<String>,
+        include_all_proxies: bool,
+        include_all_providers: bool,
+        all_static_proxy_names: Vec<String>,
+        filter: Option<Regex>,
+        exclude_filter: Option<Regex>,
+        exclude_type: Option<&str>,
+        registry: Arc<RwLock<HashMap<String, Handler>>>,
+        providers: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Arc<Self> {
+        Self::build(
+            static_names,
+            use_providers,
+            include_all_proxies,
+            include_all_providers,
+            all_static_proxy_names,
+            filter,
+            exclude_filter,
+            exclude_type,
+            RefSlot::Strong(registry),
+            RefSlot::Strong(providers),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_weak(
+        static_names: Vec<String>,
+        use_providers: Vec<String>,
+        include_all_proxies: bool,
+        include_all_providers: bool,
+        all_static_proxy_names: Vec<String>,
+        filter: Option<Regex>,
+        exclude_filter: Option<Regex>,
+        exclude_type: Option<&str>,
+        registry: Weak<RwLock<HashMap<String, Handler>>>,
+        providers: Weak<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Arc<Self> {
+        Self::build(
+            static_names,
+            use_providers,
+            include_all_proxies,
+            include_all_providers,
+            all_static_proxy_names,
+            filter,
+            exclude_filter,
+            exclude_type,
+            RefSlot::Weak(registry),
+            RefSlot::Weak(providers),
+        )
+    }
+    pub fn fork(
+        &self,
+        registry: Weak<RwLock<HashMap<String, Handler>>>,
+        providers: Weak<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            static_names: self.static_names.clone(),
+            use_providers: self.use_providers.clone(),
+            all_static_proxy_names: self.all_static_proxy_names.clone(),
+            include_all_proxies: self.include_all_proxies,
+            include_all_providers: self.include_all_providers,
+            filter: self.filter.clone(),
+            exclude_filter: self.exclude_filter.clone(),
+            exclude_types: self.exclude_types.clone(),
+            registry: RefSlot::Weak(registry),
+            providers: RefSlot::Weak(providers),
+            source_epoch: AtomicU64::new(1),
+            cache: ArcSwapOption::empty(),
+        })
+    }
     pub fn invalidate(&self) {
         self.source_epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -138,14 +313,18 @@ impl MemberSource {
         let (ptr, gen) = if !self.include_all_providers && self.use_providers.is_empty() {
             (0, 0)
         } else {
-            self.providers.read().as_ref().map_or((0, 0), |p| {
-                (Arc::as_ptr(p) as *const () as usize, p.generation())
-            })
+            self.providers
+                .with_ref(|slot| {
+                    slot.read().as_ref().map_or((0, 0), |p| {
+                        (Arc::as_ptr(p) as *const () as usize, p.generation())
+                    })
+                })
+                .unwrap_or((0, 0))
         };
         let rl = if !self.include_all_proxies && self.static_names.is_empty() {
             0
         } else {
-            self.registry.read().len()
+            self.registry.with_ref(|reg| reg.read().len()).unwrap_or(0)
         };
         let g = self.cache.load();
         if let Some(c) = (*g).as_ref() {
@@ -173,48 +352,67 @@ impl MemberSource {
             epoch
         };
         let (mut members, mut tags, mut tag_index) = (Vec::new(), Vec::new(), HashMap::new());
+        let weak_reg = self.registry.is_weak();
         let mut push = |p: Handler, filt: bool| {
             if (filt && !self.matches_filters(p.as_ref())) || tag_index.contains_key(p.name()) {
                 return;
             }
-            tag_index.insert(p.name().into(), members.len());
-            tags.push(p.name().into());
-            members.push(p);
+            let stored: Handler = if weak_reg && p.is_registry_group() {
+                Arc::new(WeakGroupMember {
+                    name: p.name().into(),
+                    proto: p.proto_type().into(),
+                    history: p.delay_history_arc(),
+                    weak: Arc::downgrade(&p),
+                })
+            } else {
+                p
+            };
+            tag_index.insert(stored.name().into(), members.len());
+            tags.push(stored.name().into());
+            members.push(stored);
         };
         let reg_len = if self.include_all_proxies || !self.static_names.is_empty() {
-            let reg = self.registry.read();
-            for n in &self.static_names {
-                if let Some(p) = reg.get(n) {
-                    push(p.clone(), false);
-                }
-            }
-            if self.include_all_proxies {
-                for n in &self.all_static_proxy_names {
-                    if let Some(p) = reg.get(n) {
-                        push(p.clone(), true);
+            self.registry
+                .with_ref(|r| {
+                    let reg = r.read();
+                    for n in &self.static_names {
+                        if let Some(p) = reg.get(n) {
+                            push(p.clone(), false);
+                        }
                     }
-                }
-            }
-            reg.len()
+                    if self.include_all_proxies {
+                        for n in &self.all_static_proxy_names {
+                            if let Some(p) = reg.get(n) {
+                                push(p.clone(), true);
+                            }
+                        }
+                    }
+                    reg.len()
+                })
+                .unwrap_or(0)
         } else {
             0
         };
         let (provider_ptr, provider_gen) =
             if self.include_all_providers || !self.use_providers.is_empty() {
-                self.providers.read().as_ref().map_or((0, 0), |prov| {
-                    if self.include_all_providers {
-                        for p in prov.all_provider_proxies() {
-                            push(p, true);
-                        }
-                    } else {
-                        for pn in &self.use_providers {
-                            for p in prov.provider_proxies(pn) {
-                                push(p, true);
+                self.providers
+                    .with_ref(|slot| {
+                        slot.read().as_ref().map_or((0, 0), |prov| {
+                            if self.include_all_providers {
+                                for p in prov.all_provider_proxies() {
+                                    push(p, true);
+                                }
+                            } else {
+                                for pn in &self.use_providers {
+                                    for p in prov.provider_proxies(pn) {
+                                        push(p, true);
+                                    }
+                                }
                             }
-                        }
-                    }
-                    (Arc::as_ptr(prov) as *const () as usize, prov.generation())
-                })
+                            (Arc::as_ptr(prov) as *const () as usize, prov.generation())
+                        })
+                    })
+                    .unwrap_or((0, 0))
             } else {
                 (0, 0)
             };
@@ -248,7 +446,7 @@ pub(crate) struct GroupBase {
     pub icon: Option<String>,
     pub source: Arc<MemberSource>,
     pub fallback: Handler,
-    pub history: DelayHistory,
+    pub history: Arc<DelayHistory>,
 }
 impl GroupBase {
     pub fn new(
@@ -266,7 +464,31 @@ impl GroupBase {
             icon,
             source,
             fallback,
-            history: DelayHistory::default(),
+            history: Arc::new(DelayHistory::default()),
+        }
+    }
+    pub fn fork(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<std::collections::HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn crate::rules::RuleSetLookup>>,
+        registry: &Arc<RwLock<HashMap<String, Handler>>>,
+        dyn_slot: &Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Self {
+        let fallback = self
+            .fallback
+            .fork_for_snapshot(dns_view, local_ports, rule_sets, registry, dyn_slot)
+            .unwrap_or_else(|| self.fallback.clone());
+        Self {
+            name: self.name.clone(),
+            disable_udp: self.disable_udp,
+            hidden: self.hidden,
+            icon: self.icon.clone(),
+            source: self
+                .source
+                .fork(Arc::downgrade(registry), Arc::downgrade(dyn_slot)),
+            fallback,
+            history: self.history.clone(),
         }
     }
     pub fn support_udp_in(&self, ms: &[Handler]) -> bool {
@@ -325,20 +547,21 @@ impl GroupBase {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum GroupKind {
-    Selector(RwLock<String>),
+    Selector(Arc<RwLock<String>>),
     UrlTest {
         url: String,
         tolerance: u16,
-        current: RwLock<String>,
+        current: Arc<RwLock<String>>,
     },
     Fallback {
         url: String,
-        current: RwLock<String>,
+        current: Arc<RwLock<String>>,
     },
     LoadBalance {
         round_robin: bool,
-        rr: AtomicUsize,
+        rr: Arc<AtomicUsize>,
     },
     Relay,
 }
@@ -578,14 +801,35 @@ impl OutboundHandler for PolicyGroup {
             GroupKind::Relay => "Relay",
         }
     }
+    fn is_registry_group(&self) -> bool {
+        true
+    }
     fn delay_history(&self) -> Option<&DelayHistory> {
         Some(&self.base.history)
+    }
+    fn delay_history_arc(&self) -> Option<Arc<DelayHistory>> {
+        Some(self.base.history.clone())
     }
     fn members(&self) -> Option<Vec<String>> {
         self.base.members()
     }
     fn sync_dynamic_members(&self) {
         self.base.source.invalidate();
+    }
+    fn fork_for_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<std::collections::HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn crate::rules::RuleSetLookup>>,
+        registry: &Arc<RwLock<HashMap<String, Handler>>>,
+        dyn_slot: &Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Option<Handler> {
+        Some(Arc::new(Self {
+            base: self
+                .base
+                .fork(dns_view, local_ports, rule_sets, registry, dyn_slot),
+            kind: self.kind.clone(),
+        }))
     }
     fn info_json(&self) -> ProxyInfoJson {
         self.base.info_json(

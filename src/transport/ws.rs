@@ -229,7 +229,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         self.pong = false;
         Ready(Ok(()))
     }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
-        self.poll_flush(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        ready!(Pin::new(&mut self.inner).poll_flush(cx)).map_err(oth_err)?;
+        self.pong = false;
+        Pin::new(self.inner.get_mut()).poll_shutdown(cx)
     }
 }

@@ -145,6 +145,12 @@ pub trait OutboundHandler: Send + Sync {
     fn delay_history(&self) -> Option<&DelayHistory> {
         None
     }
+    fn delay_history_arc(&self) -> Option<Arc<DelayHistory>> {
+        None
+    }
+    fn is_registry_group(&self) -> bool {
+        false
+    }
     fn last_delay(&self, u: &str) -> Option<u16> {
         self.delay_history().and_then(|h| h.last_delay(u))
     }
@@ -162,7 +168,7 @@ pub trait OutboundHandler: Send + Sync {
             name: self.name().into(),
             proto_type: self.proto_type().into(),
             udp: self.support_udp(),
-            alive: history.last().map_or(true, |e| e.delay > 0),
+            alive: history.last().is_none_or(|e| e.delay > 0),
             history,
             now: None,
             all: None,
@@ -180,4 +186,23 @@ pub trait OutboundHandler: Send + Sync {
         None
     }
     fn sync_dynamic_members(&self) {}
+    fn bind_routing_snapshot(
+        &self,
+        _dns_view: &Arc<crate::dns::DnsConfigView>,
+        _local_ports: &Arc<RwLock<std::collections::HashSet<u16>>>,
+        _rule_sets: &Option<Arc<dyn crate::rules::RuleSetLookup>>,
+    ) -> Option<Arc<dyn OutboundHandler>> {
+        None
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fork_for_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<std::collections::HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn crate::rules::RuleSetLookup>>,
+        _registry: &Arc<RwLock<std::collections::HashMap<String, Arc<dyn OutboundHandler>>>>,
+        _dyn_slot: &Arc<RwLock<Option<Arc<dyn crate::proxy::group::DynamicProviderLookup>>>>,
+    ) -> Option<Arc<dyn OutboundHandler>> {
+        self.bind_routing_snapshot(dns_view, local_ports, rule_sets)
+    }
 }

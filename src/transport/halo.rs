@@ -300,16 +300,16 @@ impl HaloTelemetry {
     }
 
     fn replay_summary(&self) -> (usize, usize, usize) {
-        let mut g = self.auths.lock();
-        g.retain(|w| w.strong_count() > 0);
+        let live: Vec<Arc<HaloServerAuth>> = {
+            let g = self.auths.lock();
+            g.iter().filter_map(|w| w.upgrade()).collect()
+        };
         let (mut total, mut max_shard, mut listeners) = (0usize, 0usize, 0usize);
-        for w in g.iter() {
-            if let Some(a) = w.upgrade() {
-                listeners += 1;
-                let (t, m) = a.replay_occupancy();
-                total += t;
-                max_shard = max_shard.max(m);
-            }
+        for a in live {
+            listeners += 1;
+            let (t, m) = a.replay_occupancy();
+            total += t;
+            max_shard = max_shard.max(m);
         }
         (listeners, total, max_shard)
     }
@@ -359,15 +359,15 @@ impl HaloTelemetry {
     }
 
     fn pool_active_streams(&self) -> (u64, u64) {
-        let mut g = self.pools.lock();
-        g.retain(|w| w.strong_count() > 0);
+        let live: Vec<Arc<dyn HaloPoolInspect>> = {
+            let g = self.pools.lock();
+            g.iter().filter_map(|w| w.upgrade()).collect()
+        };
         let (mut q, mut h) = (0u64, 0u64);
-        for w in g.iter() {
-            if let Some(p) = w.upgrade() {
-                let (qa, ha) = p.active_streams();
-                q = q.saturating_add(qa as u64);
-                h = h.saturating_add(ha as u64);
-            }
+        for p in live {
+            let (qa, ha) = p.active_streams();
+            q = q.saturating_add(qa as u64);
+            h = h.saturating_add(ha as u64);
         }
         (q, h)
     }
@@ -388,13 +388,11 @@ impl HaloTelemetry {
     }
 
     pub fn pools_json(&self) -> JsonValue {
-        let snaps: Vec<JsonValue> = {
-            let mut g = self.pools.lock();
-            g.retain(|w| w.strong_count() > 0);
-            g.iter()
-                .filter_map(|w| w.upgrade().map(|p| p.pool_snapshot()))
-                .collect()
+        let live: Vec<Arc<dyn HaloPoolInspect>> = {
+            let g = self.pools.lock();
+            g.iter().filter_map(|w| w.upgrade()).collect()
         };
+        let snaps: Vec<JsonValue> = live.into_iter().map(|p| p.pool_snapshot()).collect();
         json!({
             "count": snaps.len(),
             "pools": snaps,

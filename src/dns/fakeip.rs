@@ -23,7 +23,7 @@ use {
     lru::LruCache,
 };
 use {
-    parking_lot::RwLock,
+    parking_lot::{Mutex, RwLock},
     serde::{Deserialize, Serialize},
     std::path::PathBuf,
 };
@@ -88,6 +88,7 @@ struct BiLruPool<U: IpOrd> {
     hi: U,
     cap: usize,
     mru: Option<U>,
+    retired: bool,
     h2i: FastMap<Arc<str>, U>,
     i2h: LruCache<U, Arc<str>>,
 }
@@ -104,6 +105,7 @@ impl<U: IpOrd> BiLruPool<U> {
             hi,
             cap,
             mru: None,
+            retired: false,
             h2i: Default::default(),
             i2h: LruCache::unbounded(),
         }
@@ -361,28 +363,39 @@ impl FilterIndex {
 }
 #[derive(Default)]
 struct FakeIpCfg {
-    on: bool,
-    v4: Ipv4Net,
-    v6: Option<Ipv6Net>,
     wl: bool,
     filters: FilterIndex,
     store: Option<PathBuf>,
 }
 #[inline(always)]
-fn alloc<U: IpOrd>(p: &RwLock<BiLruPool<U>>, ep: &AtomicU64, h: &str) -> U {
+fn try_alloc<U: IpOrd>(
+    p: &RwLock<BiLruPool<U>>,
+    ep: &AtomicU64,
+    h: &str,
+    is_current: impl Fn() -> bool,
+) -> Option<U> {
     {
         let r = p.read();
+        if r.retired {
+            return is_current().then_some(r.lo);
+        }
         if let Some(&ip) = r.h2i.get(h) {
             if r.mru == Some(ip) || (r.cap >= 1024 && r.i2h.len() * 2 < r.cap) {
-                return ip;
+                return Some(ip);
             }
         }
     }
-    let (ip, ev) = p.write().allocate(h);
+    let (ip, ev) = {
+        let mut w = p.write();
+        if w.retired {
+            return is_current().then_some(w.lo);
+        }
+        w.allocate(h)
+    };
     if ev && ep.load(Relaxed) != 0 {
         ep.store(NEXT_EPOCH.fetch_add(1, Relaxed), Release);
     }
-    ip
+    Some(ip)
 }
 fn lookup_p<U: IpOrd>(p: &RwLock<BiLruPool<U>>, k: U) -> Option<String> {
     {
@@ -415,6 +428,120 @@ const EMPTY_TLS: TlsV4 = TlsV4 {
     host: [0; 63],
 };
 thread_local! { static TLS_V4: std::cell::RefCell<[TlsV4; 16]> = const { std::cell::RefCell::new([EMPTY_TLS; 16]) }; }
+fn fakeip_bounds(v4: Ipv4Net, v6: Option<Ipv6Net>) -> ((u32, u32), (u128, u128)) {
+    let b4 = match (
+        v4.prefix_len(),
+        u32::from(v4.network()),
+        u32::from(v4.broadcast()),
+    ) {
+        (31..=32, b, c) => (b, c),
+        (30, b, c) => (b + 1, c - 1),
+        (29, b, c) => (b + 2, c - 1),
+        (_, b, c) => (b + 4, c - 1),
+    };
+    let b6 = v6.map_or((0, 0), |n| {
+        match (
+            n.prefix_len(),
+            u128::from(n.network()),
+            u128::from(n.broadcast()),
+        ) {
+            (127..=128, b, c) => (b, c),
+            (126, b, c) => (b + 1, c - 1),
+            (_, b, c) => (b + 4, b.saturating_add(1_048_575).min(c)),
+        }
+    });
+    (b4, b6)
+}
+fn fakeip_masks(v4: Ipv4Net, v6: Option<Ipv6Net>) -> (u64, u64) {
+    let v4p = ((u32::from(v4.network()) as u64) << 32) | (u32::from(v4.netmask()) as u64);
+    let v6f = v6.map_or(0, |n| match n.prefix_len() {
+        p @ 1..=56 => (v6_hi(n.network()) & !0xff) | p as u64,
+        _ => u64::MAX,
+    });
+    (v4p, v6f)
+}
+pub(crate) struct FakeIpGenState {
+    on: bool,
+    v4: Ipv4Net,
+    v6: Option<Ipv6Net>,
+    v4p: u64,
+    v6f: u64,
+    v4_pool: Arc<RwLock<BiLruPool<u32>>>,
+    v6_pool: Arc<RwLock<BiLruPool<u128>>>,
+}
+impl Default for FakeIpGenState {
+    fn default() -> Self {
+        Self {
+            on: false,
+            v4: Ipv4Net::default(),
+            v6: None,
+            v4p: 0,
+            v6f: 0,
+            v4_pool: Arc::new(RwLock::new(BiLruPool::new(0, 0))),
+            v6_pool: Arc::new(RwLock::new(BiLruPool::new(0, 0))),
+        }
+    }
+}
+impl FakeIpGenState {
+    fn new_empty(on: bool, v4: Ipv4Net, v6: Option<Ipv6Net>) -> Arc<Self> {
+        let ((a4, m4), (a6, m6)) = fakeip_bounds(v4, v6);
+        let (v4p, v6f) = fakeip_masks(v4, v6);
+        Arc::new(Self {
+            on,
+            v4,
+            v6,
+            v4p,
+            v6f,
+            v4_pool: Arc::new(RwLock::new(BiLruPool::new(a4, m4))),
+            v6_pool: Arc::new(RwLock::new(BiLruPool::new(a6, m6))),
+        })
+    }
+    #[inline]
+    pub(crate) fn is_fake_ip(&self, ip: IpAddr) -> bool {
+        if !self.on {
+            return false;
+        }
+        let m = |a| (u32::from(a) & self.v4p as u32) == (self.v4p >> 32) as u32;
+        match ip {
+            V4(a) => m(a),
+            V6(a) => a.to_ipv4_mapped().map_or_else(
+                || match self.v6f {
+                    0 => false,
+                    u64::MAX => self.v6.is_some_and(|n| n.contains(&a)),
+                    f => (v6_hi(a) & (!0u64 << (64 - (f & 0xff) as u32))) == (f & !0xff),
+                },
+                m,
+            ),
+        }
+    }
+    pub(crate) fn lookup(&self, ip: IpAddr) -> Option<String> {
+        if !self.is_fake_ip(ip) {
+            return None;
+        }
+        match ip {
+            V4(a) => lookup_p(&self.v4_pool, u32::from(a)),
+            V6(a) => a.to_ipv4_mapped().map_or_else(
+                || lookup_p(&self.v6_pool, u128::from(a)),
+                |v| lookup_p(&self.v4_pool, u32::from(v)),
+            ),
+        }
+    }
+}
+fn persist_state(store: Option<&PathBuf>, st: &FakeIpGenState) {
+    let Some(p) = store.filter(|_| st.on) else {
+        return;
+    };
+    let (v4, v4_cursor) = st.v4_pool.read().export();
+    let (v6, v6_cursor) = st.v6_pool.read().export();
+    if let Ok(j) = serde_json::to_string(&PersistedFakeIp {
+        v4,
+        v6,
+        v4_cursor,
+        v6_cursor,
+    }) {
+        let _ = write_bytes_atomic(p, j.as_bytes());
+    }
+}
 pub struct FakeIpPool {
     on: AtomicBool,
     epoch: AtomicU64,
@@ -423,8 +550,8 @@ pub struct FakeIpPool {
     cfg: ArcSwap<FakeIpCfg>,
     geo: Arc<GeoDatabase>,
     rs: RwLock<Option<Arc<dyn RuleSetLookup>>>,
-    v4: RwLock<BiLruPool<u32>>,
-    v6: RwLock<BiLruPool<u128>>,
+    state: ArcSwap<FakeIpGenState>,
+    reload_mu: Mutex<()>,
 }
 impl FakeIpPool {
     pub fn new(
@@ -444,11 +571,27 @@ impl FakeIpPool {
             cfg: Default::default(),
             geo,
             rs: Default::default(),
-            v4: BiLruPool::new(0, 0).into(),
-            v6: BiLruPool::new(0, 0).into(),
+            state: ArcSwap::from_pointee(FakeIpGenState::default()),
+            reload_mu: Mutex::new(()),
         };
         p.reload(on, v4, v6, md, fl, store);
         p
+    }
+    #[inline]
+    pub(crate) fn current_state(&self) -> Arc<FakeIpGenState> {
+        self.state.load_full()
+    }
+    pub(crate) fn build_detached_state(
+        on: bool,
+        v4_c: &str,
+        v6_c: Option<&str>,
+    ) -> Arc<FakeIpGenState> {
+        let v4: Ipv4Net = v4_c
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| "198.18.0.1/16".parse().unwrap());
+        let v6: Option<Ipv6Net> = v6_c.and_then(|s| s.trim().parse().ok());
+        FakeIpGenState::new_empty(on, v4, v6)
     }
     fn set_epoch(&self, cacheable: bool) {
         self.epoch.store(
@@ -460,6 +603,98 @@ impl FakeIpPool {
             Release,
         );
     }
+    pub(crate) fn reload_returning_state(
+        &self,
+        on: bool,
+        v4_c: &str,
+        v6_c: Option<&str>,
+        mode: &str,
+        pats: Vec<String>,
+        store: Option<PathBuf>,
+    ) -> Arc<FakeIpGenState> {
+        let _rl = self.reload_mu.lock();
+        let v4: Ipv4Net = v4_c
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| "198.18.0.1/16".parse().unwrap());
+        let v6: Option<Ipv6Net> = v6_c.and_then(|s| s.trim().parse().ok());
+        let (wl, filters, prev_cfg, prev_state) = (
+            mode.eq_ignore_ascii_case("whitelist"),
+            FilterIndex::build(pats, &self.geo),
+            self.cfg.load_full(),
+            self.state.load_full(),
+        );
+        let (v4p, v6f) = fakeip_masks(v4, v6);
+        let share_v4 = on && prev_state.on && prev_state.v4 == v4;
+        let share_v6 = on && prev_state.on && prev_state.v6 == v6 && v6.is_some();
+        let retire_v4 = !share_v4;
+        let retire_v6 = !share_v6 && prev_state.v6.is_some();
+        let ((a4, m4), (a6, m6)) = fakeip_bounds(v4, v6);
+        let persisted = if on && (!share_v4 || (v6.is_some() && !share_v6)) {
+            store
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|r| serde_json::from_str::<PersistedFakeIp>(&r).ok())
+        } else {
+            None
+        };
+        let v4_pool = if share_v4 {
+            prev_state.v4_pool.clone()
+        } else {
+            let mut a = BiLruPool::new(a4, m4);
+            if let Some(ref d) = persisted {
+                a.load(d.v4.clone(), d.v4_cursor);
+            }
+            Arc::new(RwLock::new(a))
+        };
+        let v6_pool = if share_v6 {
+            prev_state.v6_pool.clone()
+        } else {
+            let mut b = BiLruPool::new(a6, m6);
+            if v6.is_some() {
+                if let Some(ref d) = persisted {
+                    b.load(d.v6.clone(), d.v6_cursor);
+                }
+            }
+            Arc::new(RwLock::new(b))
+        };
+        let cacheable = on
+            && v4_pool.read().cap >= 1024
+            && filters.geosites.is_empty()
+            && filters.rulesets.is_empty();
+        let next_state = Arc::new(FakeIpGenState {
+            on,
+            v4,
+            v6,
+            v4p,
+            v6f,
+            v4_pool,
+            v6_pool,
+        });
+        {
+            let mut g4 = retire_v4.then(|| prev_state.v4_pool.write());
+            let mut g6 = retire_v6.then(|| prev_state.v6_pool.write());
+            if let Some(ref mut w) = g4 {
+                w.retired = true;
+            }
+            if let Some(ref mut w) = g6 {
+                w.retired = true;
+            }
+            if !on {
+                self.on.store(false, Release);
+            }
+            self.state.store(next_state.clone());
+            self.cfg.store(Arc::new(FakeIpCfg { wl, filters, store }));
+            self.v4p.store(v4p, Release);
+            self.v6f.store(v6f, Release);
+            self.on.store(on, Release);
+            self.set_epoch(cacheable);
+        }
+        if prev_state.on && (retire_v4 || retire_v6) {
+            persist_state(prev_cfg.store.as_ref(), &prev_state);
+        }
+        next_state
+    }
     pub fn reload(
         &self,
         on: bool,
@@ -469,80 +704,7 @@ impl FakeIpPool {
         pats: Vec<String>,
         store: Option<PathBuf>,
     ) {
-        let v4: Ipv4Net = v4_c
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| "198.18.0.1/16".parse().unwrap());
-        let v6: Option<Ipv6Net> = v6_c.and_then(|s| s.trim().parse().ok());
-        let (wl, filters, prev) = (
-            mode.eq_ignore_ascii_case("whitelist"),
-            FilterIndex::build(pats, &self.geo),
-            self.cfg.load_full(),
-        );
-        let next = (!on || !prev.on || prev.v4 != v4 || prev.v6 != v6).then(|| {
-            self.persist();
-            if !on {
-                self.on.store(false, Release);
-            }
-            let (a4, m4) = match (
-                v4.prefix_len(),
-                u32::from(v4.network()),
-                u32::from(v4.broadcast()),
-            ) {
-                (31..=32, b, c) => (b, c),
-                (30, b, c) => (b + 1, c - 1),
-                (29, b, c) => (b + 2, c - 1),
-                (_, b, c) => (b + 4, c - 1),
-            };
-            let (a6, m6) = v6.map_or((0, 0), |n| {
-                match (
-                    n.prefix_len(),
-                    u128::from(n.network()),
-                    u128::from(n.broadcast()),
-                ) {
-                    (127..=128, b, c) => (b, c),
-                    (126, b, c) => (b + 1, c - 1),
-                    (_, b, c) => (b + 4, b.saturating_add(1_048_575).min(c)),
-                }
-            });
-            let (mut a, mut b) = (BiLruPool::new(a4, m4), BiLruPool::new(a6, m6));
-            if let Some(d) = store
-                .as_ref()
-                .filter(|_| on)
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|r| serde_json::from_str::<PersistedFakeIp>(&r).ok())
-            {
-                a.load(d.v4, d.v4_cursor);
-                if v6.is_some() {
-                    b.load(d.v6, d.v6_cursor);
-                }
-            }
-            (a, b)
-        });
-        let v4p = ((u32::from(v4.network()) as u64) << 32) | (u32::from(v4.netmask()) as u64);
-        let v6f = v6.map_or(0, |n| match n.prefix_len() {
-            p @ 1..=56 => (v6_hi(n.network()) & !0xff) | p as u64,
-            _ => u64::MAX,
-        });
-        let (mut g4, mut g6) = (self.v4.write(), self.v6.write());
-        if let Some((p4, p6)) = next {
-            *g4 = p4;
-            *g6 = p6;
-        }
-        let cacheable =
-            on && g4.cap >= 1024 && filters.geosites.is_empty() && filters.rulesets.is_empty();
-        self.cfg.store(Arc::new(FakeIpCfg {
-            on,
-            v4,
-            v6,
-            wl,
-            filters,
-            store,
-        }));
-        self.v4p.store(v4p, Release);
-        self.v6f.store(v6f, Release);
-        self.on.store(on, Release);
-        self.set_epoch(cacheable);
+        let _ = self.reload_returning_state(on, v4_c, v6_c, mode, pats, store);
     }
     pub fn set_rule_sets(&self, rs: Option<Arc<dyn RuleSetLookup>>) {
         *self.rs.write() = rs;
@@ -555,7 +717,13 @@ impl FakeIpPool {
         self.on.load(Acquire)
     }
     pub fn len(&self) -> usize {
-        self.v4.read().h2i.len() + self.v6.read().h2i.len()
+        let st = self.state.load();
+        let n4 = st.v4_pool.read().h2i.len();
+        let n6 = st.v6_pool.read().h2i.len();
+        n4 + n6
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     #[inline]
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
@@ -571,7 +739,7 @@ impl FakeIpPool {
             V6(a) => a.to_ipv4_mapped().map_or_else(
                 || match self.v6f.load(Relaxed) {
                     0 => false,
-                    u64::MAX => self.cfg.load().v6.is_some_and(|n| n.contains(&a)),
+                    u64::MAX => self.state.load().v6.is_some_and(|n| n.contains(&a)),
                     f => (v6_hi(a) & (!0u64 << (64 - (f & 0xff) as u32))) == (f & !0xff),
                 },
                 m,
@@ -587,7 +755,7 @@ impl FakeIpPool {
             return false;
         }
         let c = self.cfg.load();
-        c.on && (c.filters.matches(qn, &self.geo, &self.rs) == c.wl)
+        c.filters.matches(qn, &self.geo, &self.rs) == c.wl
     }
     #[inline(always)]
     pub(crate) fn current_epoch(&self) -> u64 {
@@ -624,33 +792,44 @@ impl FakeIpPool {
     }
     #[inline]
     pub(crate) fn allocate_v4_norm(&self, q: &str) -> Ipv4Addr {
-        alloc(&self.v4, &self.epoch, q).into()
+        loop {
+            let st = self.state.load();
+            if let Some(ip) = try_alloc(&st.v4_pool, &self.epoch, q, || {
+                Arc::ptr_eq(&st, &self.state.load())
+            }) {
+                return ip.into();
+            }
+        }
     }
     pub fn allocate_v4(&self, d: &str) -> Ipv4Addr {
         norm(d, |h| self.allocate_v4_norm(h))
     }
     #[inline]
     pub(crate) fn allocate_v6_norm(&self, q: &str) -> Option<Ipv6Addr> {
-        (self.v6f.load(Acquire) != 0).then(|| alloc(&self.v6, &self.epoch, q).into())
+        loop {
+            if self.v6f.load(Acquire) == 0 {
+                return None;
+            }
+            let st = self.state.load();
+            st.v6?;
+            if let Some(ip) = try_alloc(&st.v6_pool, &self.epoch, q, || {
+                Arc::ptr_eq(&st, &self.state.load())
+            }) {
+                return Some(ip.into());
+            }
+        }
     }
     pub fn allocate_v6(&self, d: &str) -> Option<Ipv6Addr> {
         norm(d, |h| self.allocate_v6_norm(h))
     }
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
-        if !self.is_fake_ip(ip) {
-            return None;
-        }
-        match ip {
-            V4(a) => lookup_p(&self.v4, u32::from(a)),
-            V6(a) => a.to_ipv4_mapped().map_or_else(
-                || lookup_p(&self.v6, u128::from(a)),
-                |v| lookup_p(&self.v4, u32::from(v)),
-            ),
-        }
+        self.state.load().lookup(ip)
     }
     pub fn flush(&self) {
-        self.v4.write().clear();
-        self.v6.write().clear();
+        let _rl = self.reload_mu.lock();
+        let cur = self.state.load();
+        cur.v4_pool.write().clear();
+        cur.v6_pool.write().clear();
         if self.epoch.load(Relaxed) != 0 {
             self.set_epoch(true);
         }
@@ -660,18 +839,8 @@ impl FakeIpPool {
     }
     pub fn persist(&self) {
         let c = self.cfg.load();
-        let Some(p) = c.store.as_ref().filter(|_| c.on) else {
-            return;
-        };
-        let ((v4, v4_cursor), (v6, v6_cursor)) = (self.v4.read().export(), self.v6.read().export());
-        if let Ok(j) = serde_json::to_string(&PersistedFakeIp {
-            v4,
-            v6,
-            v4_cursor,
-            v6_cursor,
-        }) {
-            let _ = write_bytes_atomic(p, j.as_bytes());
-        }
+        let st = self.current_state();
+        persist_state(c.store.as_ref(), &st);
     }
 }
 #[inline]

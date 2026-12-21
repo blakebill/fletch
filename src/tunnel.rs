@@ -42,7 +42,7 @@ use {
     arc_swap::ArcSwap,
     async_trait::async_trait,
     dashmap::DashMap,
-    parking_lot::RwLock,
+    parking_lot::{Mutex, MutexGuard, RwLock},
     serde::Serialize,
     tokio::io::{AsyncReadExt, AsyncWriteExt},
     tokio_util::sync::CancellationToken,
@@ -218,6 +218,11 @@ pub struct ConnectionManager {
     pub traffic: Arc<TrafficCounters>,
     conns: DashMap<u64, Arc<ActiveConnection>>,
 }
+impl Default for ConnectionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl ConnectionManager {
     pub fn new() -> Self {
         Self {
@@ -288,13 +293,90 @@ impl ConnectionManager {
         }
     }
 }
+pub struct ProxyRegistrySlot {
+    op_lock: Mutex<()>,
+    current: RwLock<Weak<RwLock<ProxyRegistry>>>,
+}
+impl ProxyRegistrySlot {
+    fn new(reg: &Arc<RwLock<ProxyRegistry>>) -> Self {
+        Self {
+            op_lock: Mutex::new(()),
+            current: RwLock::new(Arc::downgrade(reg)),
+        }
+    }
+    fn set(&self, reg: &Arc<RwLock<ProxyRegistry>>) {
+        *self.current.write() = Arc::downgrade(reg);
+    }
+    pub fn read(&self) -> ProxyRegistryReadGuard {
+        let snapshot = self
+            .current
+            .read()
+            .upgrade()
+            .map(|r| r.read().clone())
+            .unwrap_or_default();
+        ProxyRegistryReadGuard { snapshot }
+    }
+    pub fn write(&self) -> ProxyRegistryWriteGuard<'_> {
+        let _op = self.op_lock.lock();
+        let target = self.current.read().upgrade();
+        let staged = target
+            .as_ref()
+            .map(|r| r.read().clone())
+            .unwrap_or_default();
+        ProxyRegistryWriteGuard {
+            _op,
+            target,
+            staged,
+        }
+    }
+}
+pub struct ProxyRegistryReadGuard {
+    snapshot: ProxyRegistry,
+}
+impl std::ops::Deref for ProxyRegistryReadGuard {
+    type Target = ProxyRegistry;
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+pub struct ProxyRegistryWriteGuard<'a> {
+    _op: MutexGuard<'a, ()>,
+    target: Option<Arc<RwLock<ProxyRegistry>>>,
+    staged: ProxyRegistry,
+}
+impl std::ops::Deref for ProxyRegistryWriteGuard<'_> {
+    type Target = ProxyRegistry;
+    fn deref(&self) -> &Self::Target {
+        &self.staged
+    }
+}
+impl std::ops::DerefMut for ProxyRegistryWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.staged
+    }
+}
+impl Drop for ProxyRegistryWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref t) = self.target {
+            let handlers: Vec<Handler> = {
+                let mut w = t.write();
+                *w = std::mem::take(&mut self.staged);
+                w.values().cloned().collect()
+            };
+            for h in handlers {
+                h.sync_dynamic_members();
+            }
+        }
+    }
+}
 pub struct Tunnel {
     pub config: RwLock<RawConfig>,
     pub geo: Arc<GeoDatabase>,
     pub dns: Arc<DnsResolver>,
     routing: ArcSwap<RoutingSnapshot>,
-    pub proxies: Arc<RwLock<ProxyRegistry>>,
+    pub proxies: ProxyRegistrySlot,
     pub connections: Arc<ConnectionManager>,
+    pub(crate) udp_stats: Arc<crate::inbound::UdpPoolStats>,
     pub tun_active: AtomicBool,
     pub tun_mtu: Arc<AtomicU32>,
     tun_stack: RwLock<String>,
@@ -406,7 +488,7 @@ impl Tunnel {
             None,
             None,
         );
-        let proxies = initial_snap.proxies.clone();
+        let proxies = ProxyRegistrySlot::new(&initial_snap.proxies);
         cfg.rules.clear();
         set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
         let stack = normalize_stack_name(&cfg.tun.stack);
@@ -418,6 +500,7 @@ impl Tunnel {
             routing: ArcSwap::from_pointee(initial_snap),
             proxies,
             connections: Arc::new(ConnectionManager::new()),
+            udp_stats: Arc::new(crate::inbound::UdpPoolStats::new()),
             tun_active: AtomicBool::default(),
             tun_mtu: Arc::new(AtomicU32::new(mtu)),
             tun_stack: RwLock::new(stack),
@@ -441,6 +524,9 @@ impl Tunnel {
     #[inline]
     pub fn routing_snapshot(&self) -> Arc<RoutingSnapshot> {
         self.routing.load_full()
+    }
+    pub fn udp_pool_stats(&self) -> crate::inbound::UdpPoolStatsSnapshot {
+        self.udp_stats.snapshot()
     }
     pub async fn lock_config_op(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reload_lock.lock().await
@@ -575,7 +661,14 @@ impl Tunnel {
         };
         rb.rebind(lan, addr, v6, ps).await
     }
-    pub async fn reload_config(&self, mut cfg: RawConfig) -> Result<()> {
+    pub async fn reload_config(&self, cfg: RawConfig) -> Result<()> {
+        self.reload_config_with_providers(cfg, None).await
+    }
+    pub async fn reload_config_with_providers(
+        &self,
+        mut cfg: RawConfig,
+        staged_providers: Option<(Arc<dyn DynamicProviderLookup>, Arc<dyn RuleSetLookup>)>,
+    ) -> Result<()> {
         let _commit = self.commit_lock.lock().await;
         if !cfg.tun.mtu_explicit.0 && cfg.tun.mtu == crate::config::DEFAULT_TUN_MTU {
             cfg.tun.mtu = self.get_tun_mtu();
@@ -584,14 +677,26 @@ impl Tunnel {
         }
         let prev_snap = self.routing_snapshot();
         let next_gen = prev_snap.generation + 1;
-        let next_snap = Arc::new(RoutingSnapshot::from_config(
+        let dns_view =
+            self.dns
+                .build_config_view(&cfg.dns, &cfg.hosts, self.dns.allocate_view_gen());
+        let (has_staged_providers, staged_dp, staged_rp) = match staged_providers {
+            Some((pp, rp)) => (true, Some(pp), Some(rp)),
+            None => (
+                false,
+                prev_snap.dynamic_providers.clone(),
+                prev_snap.rule_providers.clone(),
+            ),
+        };
+        let next_snap = Arc::new(RoutingSnapshot::from_config_with_dns_view(
             next_gen,
             &cfg,
             self.geo.clone(),
             self.dns.clone(),
+            dns_view.clone(),
             self.local_ports.clone(),
-            prev_snap.dynamic_providers.clone(),
-            prev_snap.rule_providers.clone(),
+            staged_dp,
+            staged_rp.clone(),
         ));
         cfg.rules.clear();
         let (log, np, pp) = (
@@ -609,8 +714,10 @@ impl Tunnel {
         }
         *self.local_ports.write() = np;
         let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
-        self.dns
-            .reload_from_config(&cfg.dns, &cfg.hosts, store_fake);
+        if has_staged_providers {
+            self.dns.set_rule_sets(staged_rp);
+        }
+        self.dns.commit_config_view(&cfg.dns, dns_view, store_fake);
         LogHub::global().set_level(log);
         let (mtu, stack, groups) = (
             cfg.tun.mtu,
@@ -633,6 +740,9 @@ impl Tunnel {
             .as_ref()
             .map(|p| Arc::as_ptr(p) as *const () as usize);
         self.routing.rcu(|cur| {
+            if has_staged_providers {
+                return next_snap.clone();
+            }
             let cur_dp_ptr = cur
                 .dynamic_providers
                 .as_ref()
@@ -644,17 +754,19 @@ impl Tunnel {
             if cur_dp_ptr == prev_dp_ptr && cur_rp_ptr == prev_rp_ptr {
                 return next_snap.clone();
             }
-            let mut merged = (*next_snap).clone();
-            if cur_dp_ptr != prev_dp_ptr {
-                *merged.dynamic_provider_slot.write() = cur.dynamic_providers.clone();
-                merged.dynamic_providers = cur.dynamic_providers.clone();
-                merged.sync_all_groups();
-            }
-            if cur_rp_ptr != prev_rp_ptr {
-                merged.rule_providers = cur.rule_providers.clone();
-            }
-            Arc::new(merged)
+            let merged_dp = if cur_dp_ptr != prev_dp_ptr {
+                cur.dynamic_providers.clone()
+            } else {
+                next_snap.dynamic_providers.clone()
+            };
+            let merged_rp = if cur_rp_ptr != prev_rp_ptr {
+                cur.rule_providers.clone()
+            } else {
+                next_snap.rule_providers.clone()
+            };
+            Arc::new(next_snap.fork_with_providers(merged_dp, merged_rp))
         });
+        self.proxies.set(&self.routing_snapshot().proxies);
         self.set_tun_mtu(mtu);
         self.restart_health_checks(&groups);
         crate::klog_info!("[config] applied snapshot gen={next_gen}");
@@ -663,6 +775,7 @@ impl Tunnel {
     pub fn set_providers(&self, pp: Arc<dyn DynamicProviderLookup>, rp: Arc<dyn RuleSetLookup>) {
         self.routing
             .rcu(|cur| cur.with_providers(pp.clone(), rp.clone()));
+        self.proxies.set(&self.routing_snapshot().proxies);
         self.dns.set_rule_sets(Some(rp));
         self.sync_all_groups();
     }
@@ -705,7 +818,7 @@ impl Tunnel {
                 (m.dst_ip, m.dst_host) = (Some(ip), String::new());
             }
         }
-        if let Some(host) = m.dst_ip.and_then(|ip| self.dns.fakeip.lookup(ip)) {
+        if let Some(host) = m.dst_ip.and_then(|ip| snap.dns_cfg.lookup_fake_ip(ip)) {
             (m.dst_host, m.is_fake_ip, m.dst_ip) = (host, true, None);
         }
         if snap.find_process && m.process_name.is_none() {
@@ -755,7 +868,7 @@ impl Tunnel {
             );
         }
         let sn = &snap.sniffer;
-        let in_fake = m.is_fake_ip || m.dst_ip.is_some_and(|ip| self.dns.fakeip.is_fake_ip(ip));
+        let in_fake = m.is_fake_ip || m.dst_ip.is_some_and(|ip| snap.dns_cfg.is_fake_ip(ip));
         let can = (in_fake || !m.dst_ip.is_some_and(|ip| sn.should_skip_ip(ip)))
             && (!(m.dst_host.is_empty() && !in_fake) || sn.parse_pure_ip)
             && (m.dst_host.is_empty() || m.is_fake_ip || in_fake || sn.force_dns_mapping);
@@ -900,19 +1013,19 @@ impl Tunnel {
         abort: Option<&AtomicBool>,
         sd: &CancellationToken,
     ) -> Result<()> {
-        let snap = self.routing_snapshot();
-        let (in_fake, can_sniff) = match self.pre_route(&snap, &mut meta, "TCP") {
+        let raw_meta = meta.clone();
+        let mut snap = self.routing_snapshot();
+        let (mut in_fake, can_sniff) = match self.pre_route(&snap, &mut meta, "TCP") {
             Ok(v) => v,
             Err(e) => {
                 write_proxy_err(&mut client, hs, "").await;
                 return Err(e);
             }
         };
-        let sn = &snap.sniffer;
         let mut peek = left;
         let mut sniff_done = false;
-        if can_sniff && sn.should_sniff_tcp_port(meta.dst_port) && !peek.is_empty() {
-            if let Some((h, o)) = sn.sniff_tcp(meta.dst_port, &peek) {
+        if can_sniff && snap.sniffer.should_sniff_tcp_port(meta.dst_port) && !peek.is_empty() {
+            if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
                 Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
                 sniff_done = true;
             } else if !needs_more_sniff_bytes(&peek) {
@@ -921,7 +1034,7 @@ impl Tunnel {
         }
         let need_pre_ack_sniff = hs != ProxyHandshake::HttpPlain
             && can_sniff
-            && sn.should_sniff_tcp_port(meta.dst_port)
+            && snap.sniffer.should_sniff_tcp_port(meta.dst_port)
             && !sniff_done
             && snap.sniff_can_change_outcome(&meta, in_fake);
         let mut ack_sent = false;
@@ -944,7 +1057,7 @@ impl Tunnel {
                 match tokio::time::timeout(rem, client.read(&mut chunk[..lim])).await {
                     Ok(Ok(n)) if n > 0 => {
                         peek.extend_from_slice(&chunk[..n]);
-                        if let Some((h, o)) = sn.sniff_tcp(meta.dst_port, &peek) {
+                        if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
                             Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
                             break;
                         }
@@ -956,13 +1069,49 @@ impl Tunnel {
                 }
             }
         }
-        if let Err(e) = Self::finalize_fake_ip(&mut meta, in_fake, "TCP") {
-            if !ack_sent {
-                write_proxy_err(&mut client, hs, "").await;
+        let mut re_eval = false;
+        let mut retries = 0usize;
+        let decision = loop {
+            if re_eval || self.config_generation() != snap.generation {
+                snap = self.routing_snapshot();
+                meta = raw_meta.clone();
+                let (inf, can) = match self.pre_route(&snap, &mut meta, "TCP") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !ack_sent {
+                            write_proxy_err(&mut client, hs, "").await;
+                        }
+                        return Err(e);
+                    }
+                };
+                in_fake = inf;
+                if can && !peek.is_empty() && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
+                    if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
+                        Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
+                    }
+                }
             }
-            return Err(e);
-        }
-        let decision = self.resolve_route_decision(&snap, &mut meta).await;
+            if let Err(e) = Self::finalize_fake_ip(&mut meta, in_fake, "TCP") {
+                if !ack_sent {
+                    write_proxy_err(&mut client, hs, "").await;
+                }
+                return Err(e);
+            }
+            let decision = self.resolve_route_decision(&snap, &mut meta).await;
+            if self.config_generation() == decision.generation {
+                break decision;
+            }
+            if retries >= 8 {
+                if !ack_sent {
+                    write_proxy_err(&mut client, hs, "").await;
+                }
+                bail!(
+                    "TCP proxy routing generation did not stabilize after {retries} concurrent config reloads"
+                );
+            }
+            re_eval = true;
+            retries += 1;
+        };
         let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = match ob.dial_tcp(&meta).await {
             Ok(d) => d,
@@ -975,6 +1124,8 @@ impl Tunnel {
             }
         };
         Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Ok(&dialed.chain));
+        drop(ob);
+        drop(snap);
         if !ack_sent {
             if sd.is_cancelled() {
                 return Ok(());
@@ -1037,12 +1188,13 @@ impl Tunnel {
         mut meta: Metadata,
         abort: Option<&AtomicBool>,
     ) -> Result<()> {
-        let snap = self.routing_snapshot();
-        let (in_fake, can_sniff) = self.pre_route(&snap, &mut meta, "TCP")?;
-        let sn = &snap.sniffer;
-        if can_sniff && sn.should_sniff_tcp_port(meta.dst_port) {
-            let (mut peek, mut chunk, dl) = (
-                Vec::with_capacity(2048),
+        let raw_meta = meta.clone();
+        let mut snap = self.routing_snapshot();
+        let (mut in_fake, can_sniff) = self.pre_route(&snap, &mut meta, "TCP")?;
+        let mut peek = Vec::new();
+        if can_sniff && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
+            peek.reserve(2048);
+            let (mut chunk, dl) = (
                 [0u8; 2048],
                 tokio::time::Instant::now() + Duration::from_millis(80),
             );
@@ -1055,7 +1207,7 @@ impl Tunnel {
                 match tokio::time::timeout(rem, client.read(&mut chunk[..lim])).await {
                     Ok(Ok(n)) if n > 0 => {
                         peek.extend_from_slice(&chunk[..n]);
-                        if let Some((h, o)) = sn.sniff_tcp(meta.dst_port, &peek) {
+                        if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
                             Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
                             break;
                         }
@@ -1066,22 +1218,49 @@ impl Tunnel {
                     _ => break,
                 }
             }
-            if !peek.is_empty() {
-                client = Box::new(PrefixedStream::new(peek, client));
-            }
         }
-        Self::finalize_fake_ip(&mut meta, in_fake, "TCP")?;
-        let decision = self.resolve_route_decision(&snap, &mut meta).await;
+        let mut re_eval = false;
+        let mut retries = 0usize;
+        let decision = loop {
+            if re_eval || self.config_generation() != snap.generation {
+                snap = self.routing_snapshot();
+                meta = raw_meta.clone();
+                let (inf, can) = self.pre_route(&snap, &mut meta, "TCP")?;
+                in_fake = inf;
+                if can && !peek.is_empty() && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
+                    if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
+                        Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
+                    }
+                }
+            }
+            Self::finalize_fake_ip(&mut meta, in_fake, "TCP")?;
+            let decision = self.resolve_route_decision(&snap, &mut meta).await;
+            if self.config_generation() == decision.generation {
+                break decision;
+            }
+            if retries >= 8 {
+                bail!(
+                    "TCP routing generation did not stabilize after {retries} concurrent config reloads"
+                );
+            }
+            re_eval = true;
+            retries += 1;
+        };
+        if !peek.is_empty() {
+            client = Box::new(PrefixedStream::new(peek, client));
+        }
         let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = ob
             .dial_tcp(&meta)
             .await
             .inspect_err(|e| Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Err(e)))?;
         Self::log_dial("TCP", &meta, &rt, &rp, ob.name(), Ok(&dialed.chain));
+        drop(ob);
+        drop(snap);
         self.relay_dialed_tcp(client, dialed, &meta, rt, rp, decision.generation, abort)
             .await
     }
-    fn prepare_udp_meta_with_snap(
+    pub fn prepare_udp_meta_with_snap(
         &self,
         snap: &RoutingSnapshot,
         meta: &mut Metadata,
@@ -1106,9 +1285,23 @@ impl Tunnel {
         meta: &mut Metadata,
         first_pkt: Option<&[u8]>,
     ) -> Result<(DialedUdp, Arc<ActiveConnection>)> {
-        let snap = self.routing_snapshot();
-        self.prepare_udp_meta_with_snap(&snap, meta, first_pkt)?;
-        let decision = self.resolve_route_decision(&snap, meta).await;
+        let raw_meta = meta.clone();
+        let mut retries = 0usize;
+        let decision = loop {
+            let snap = self.routing_snapshot();
+            *meta = raw_meta.clone();
+            self.prepare_udp_meta_with_snap(&snap, meta, first_pkt)?;
+            let decision = self.resolve_route_decision(&snap, meta).await;
+            if self.config_generation() == decision.generation {
+                break decision;
+            }
+            if retries >= 8 {
+                bail!(
+                    "UDP routing generation did not stabilize after {retries} concurrent config reloads"
+                );
+            }
+            retries += 1;
+        };
         let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = ob
             .dial_udp(meta)

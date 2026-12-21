@@ -272,8 +272,14 @@ impl OutboundHandler for SmartGroup {
     fn proto_type(&self) -> &str {
         "Smart"
     }
+    fn is_registry_group(&self) -> bool {
+        true
+    }
     fn delay_history(&self) -> Option<&DelayHistory> {
         Some(&self.base.history)
+    }
+    fn delay_history_arc(&self) -> Option<Arc<DelayHistory>> {
+        Some(self.base.history.clone())
     }
     fn members(&self) -> Option<Vec<String>> {
         self.base.members()
@@ -281,6 +287,37 @@ impl OutboundHandler for SmartGroup {
     fn sync_dynamic_members(&self) {
         self.base.source.invalidate();
         let _ = self.ensure_synced(true);
+    }
+    fn fork_for_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<std::collections::HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn crate::rules::RuleSetLookup>>,
+        registry: &Arc<RwLock<std::collections::HashMap<String, Handler>>>,
+        dyn_slot: &Arc<RwLock<Option<Arc<dyn crate::proxy::group::DynamicProviderLookup>>>>,
+    ) -> Option<Handler> {
+        let base = self
+            .base
+            .fork(dns_view, local_ports, rule_sets, registry, dyn_slot);
+        let res = base.source.resolve_cached();
+        let engine = Arc::new(SmartEngine::new(
+            &res.tags,
+            SmartOptions::for_mode(&self.mode),
+        ));
+        let sel = self.sel.read().clone();
+        if !sel.is_empty() && res.tag_index.contains_key(&sel) {
+            engine.set_preferred(&sel);
+        }
+        Some(Arc::new(Self {
+            base,
+            mode: self.mode.clone(),
+            test_url: self.test_url.clone(),
+            engine,
+            sel: RwLock::new(sel),
+            ep: AtomicU64::new(res.epoch),
+            pg: AtomicU64::new(res.provider_gen),
+            prior_ms: AtomicU64::new(0),
+        }))
     }
     fn support_udp(&self) -> bool {
         !self.base.disable_udp && self.base.support_udp_in(&self.ensure_synced(false).members)

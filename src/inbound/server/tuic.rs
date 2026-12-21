@@ -155,7 +155,10 @@ async fn handle_tuic_connection(
                     biased;
                     _ = dcan.cancelled() => break,
                     _ = sweep.tick() => {
-                        sessions.retain(|_, s| s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS);
+                        sessions.retain(|_, s| {
+                            s.disp.sweep_dead();
+                            s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                        });
                     }
                     Some((assoc_id, data, src)) = resp_rx.recv() => {
                         let Some(reply_native) = sessions.get(&assoc_id).map(|s| s.reply_native) else {
@@ -163,7 +166,14 @@ async fn handle_tuic_connection(
                         };
                         let pid = next_pid;
                         next_pid = next_pid.wrapping_add(1);
-                        let _ = send_tuic_udp_packet(&dc, reply_native, assoc_id, pid, &src, &data).await;
+                        tokio::select! {
+                            biased;
+                            _ = dcan.cancelled() => break,
+                            _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                send_tuic_udp_packet(&dc, reply_native, assoc_id, pid, &src, &data),
+                            ) => {}
+                        }
                     }
                     ev = rx.recv() => match ev {
                         None => break,
@@ -252,7 +262,10 @@ async fn handle_tuic_connection(
                     match hdr[1] {
                         CMD_AUTH => {
                             let mut body = [0u8; 48];
-                            if u.read_exact(&mut body).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(HS_TIMEOUT, u.read_exact(&mut body)).await,
+                                Ok(Ok(_))
+                            ) {
                                 return;
                             }
                             let uuid: [u8; 16] = body[..16].try_into().unwrap();
@@ -276,6 +289,9 @@ async fn handle_tuic_connection(
                         }
                         CMD_PACKET => {
                             if let Some(tx) = tx {
+                                if ca.wait(Duration::from_secs(8)).await.is_err() {
+                                    return;
+                                }
                                 if let Ok(Ok(rest)) = tokio::time::timeout(
                                     Duration::from_secs(5),
                                     u.read_to_end(66_048),
@@ -292,7 +308,10 @@ async fn handle_tuic_connection(
                         }
                         CMD_DISSOCIATE => {
                             let mut ab = [0u8; 2];
-                            if u.read_exact(&mut ab).await.is_ok() {
+                            if tokio::time::timeout(HS_TIMEOUT, u.read_exact(&mut ab))
+                                .await
+                                .is_ok_and(|r| r.is_ok())
+                            {
                                 if let Some(tx) = tx {
                                     let _ = tx
                                         .send(TuicUdpEvent::Dissociate(u16::from_be_bytes(ab)))
@@ -367,6 +386,7 @@ async fn handle_tuic_connection(
     }
 
     conn_cancel.cancel();
+    conn.close(0u32.into(), b"shutdown");
     Ok(())
 }
 

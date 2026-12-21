@@ -3,7 +3,8 @@ use super::{
     prelude::*,
 };
 use super::{
-    parse_salamander_pw, quic_chunks, FragAssembler, QuicBiStream, QuicConn, QuicEndpointPool,
+    parse_salamander_pw, quic_chunks, FragAssembler, OwnedQuicBiStream, QuicBiStream, QuicConn,
+    QuicEndpointPool,
 };
 use dashmap::DashMap;
 use {
@@ -101,7 +102,7 @@ fn dispatch_tuic_udp(ds: &AssocMap, d: Bytes) {
     }
 }
 struct TuicUdpRelay {
-    conn: quinn::Connection,
+    conn: Arc<QuicConn<AssocMap>>,
     assoc_id: u16,
     token: Arc<()>,
     native: bool,
@@ -114,14 +115,16 @@ impl Drop for TuicUdpRelay {
     fn drop(&mut self) {
         self.sessions
             .remove_if(&self.assoc_id, |_, (_, tok)| Arc::ptr_eq(tok, &self.token));
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            let (conn, b) = (self.conn.clone(), self.assoc_id.to_be_bytes());
-            h.spawn(async move {
-                if let Ok(mut u) = conn.open_uni().await {
-                    let _ = u.write_all(&[TUIC_V5, CMD_DISSOCIATE, b[0], b[1]]).await;
-                    let _ = u.finish();
-                }
-            });
+        if self.conn.conn.close_reason().is_none() {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                let (conn, b) = (self.conn.conn.clone(), self.assoc_id.to_be_bytes());
+                h.spawn(async move {
+                    if let Ok(mut u) = conn.open_uni().await {
+                        let _ = u.write_all(&[TUIC_V5, CMD_DISSOCIATE, b[0], b[1]]).await;
+                        let _ = u.finish();
+                    }
+                });
+            }
         }
     }
 }
@@ -132,7 +135,15 @@ impl PacketRelay for TuicUdpRelay {
             bail!("TUIC v5 stream UDP > 65535B");
         }
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        send_tuic_udp_packet(&self.conn, self.native, self.assoc_id, pid, target, data).await?;
+        send_tuic_udp_packet(
+            &self.conn.conn,
+            self.native,
+            self.assoc_id,
+            pid,
+            target,
+            data,
+        )
+        .await?;
         Ok(data.len())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
@@ -227,7 +238,11 @@ impl TuicOutbound {
         let hb = conn.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(secs(15)).await;
+                tokio::select! {
+                    biased;
+                    _ = hb.closed() => break,
+                    _ = tokio::time::sleep(secs(15)) => {}
+                }
                 if hb.close_reason().is_some() {
                     break;
                 }
@@ -283,15 +298,18 @@ impl OutboundHandler for TuicOutbound {
         let mut hdr = BytesMut::with_capacity(64);
         hdr.put_slice(&[TUIC_V5, CMD_CONNECT]);
         meta.target_addr().write_tuic(&mut hdr)?;
-        let (send, recv) = self
+        let bi = self
             .pool
             .retry_conn(
                 || self.dial_conn(),
-                |st| async move { st.conn.open_bi().await.map_err(Into::into) },
+                |st| async move {
+                    let (send, recv) = st.conn.open_bi().await?;
+                    Ok(OwnedQuicBiStream::new(QuicBiStream { send, recv }, st))
+                },
             )
             .await?;
         Ok(self.core.lazy_tcp(Box::new(LazyHeaderStream::new(
-            QuicBiStream { send, recv },
+            bi,
             hdr,
             RespHeaderMode::None,
         ))))
@@ -306,12 +324,12 @@ impl OutboundHandler for TuicOutbound {
         let ((tx, rx), token) = (mpsc::channel(256), Arc::new(()));
         st.extra.insert(assoc_id, (tx, token.clone()));
         let r = TuicUdpRelay {
-            conn: st.conn.clone(),
+            sessions: st.extra.clone(),
+            conn: st,
             assoc_id,
             token,
             native: self.native_udp,
             rx: Mutex::new(rx),
-            sessions: st.extra.clone(),
             next_pid: AtomicU16::new(1),
             reasm: Mutex::new(FragAssembler::default()),
         };

@@ -171,7 +171,10 @@ async fn handle_hy2_connection(
                     biased;
                     _ = d_cancel.cancelled() => break,
                     _ = sweep.tick() => {
-                        sessions.retain(|_, (disp, _)| disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS);
+                        sessions.retain(|_, (disp, _)| {
+                            disp.sweep_dead();
+                            disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                        });
                     }
                     Some((sid, data, src)) = resp_rx.recv() => {
                         let pid = next_pid;
@@ -234,6 +237,7 @@ async fn handle_hy2_connection(
         });
     }
     conn_cancel.cancel();
+    conn.close(0u32.into(), b"shutdown");
     Ok(())
 }
 

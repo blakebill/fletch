@@ -162,8 +162,25 @@ pub fn build_outbound(
     dns: Arc<DnsResolver>,
     conc: bool,
 ) -> Result<Arc<dyn OutboundHandler>> {
+    build_outbound_with_context(cfg, dns, None, None, None, conc)
+}
+pub(crate) fn build_outbound_with_context(
+    cfg: &ProxyConfig,
+    dns: Arc<DnsResolver>,
+    dns_view: Option<Arc<crate::dns::DnsConfigView>>,
+    local_ports: Option<Arc<parking_lot::RwLock<std::collections::HashSet<u16>>>>,
+    rule_sets: Option<Arc<dyn crate::rules::RuleSetLookup>>,
+    conc: bool,
+) -> Result<Arc<dyn OutboundHandler>> {
     match cfg.proto.trim().to_ascii_lowercase().as_str() {
-        "direct" => Ok(direct::DirectOutbound::new(&cfg.name, dns, conc)),
+        "direct" => Ok(direct::DirectOutbound::with_context(
+            &cfg.name,
+            dns,
+            conc,
+            local_ports,
+            dns_view,
+            rule_sets,
+        )),
         "reject" | "reject-drop" => Ok(direct::RejectOutbound::new(&cfg.name)),
         "socks5" | "socks" => Ok(socks5::Socks5Outbound::from_config_with_concurrency(
             cfg, dns, conc,
@@ -263,8 +280,8 @@ impl AeadChunkCore {
         if total <= max_c {
             return (1, total);
         }
-        let n = (total + max_c - 1) / max_c;
-        (n, (total + n - 1) / n)
+        let n = total.div_ceil(max_c);
+        (n, total.div_ceil(n))
     }
 }
 pub(crate) trait AeadCodec: Unpin + Send {
@@ -419,8 +436,24 @@ async fn recv_pkt(
 }
 pub(crate) type SubstreamDialer<S> =
     Box<dyn Fn(TargetAddr) -> Pin<Box<dyn Future<Output = Result<S>> + Send>> + Send + Sync>;
-type Writers<S> = Arc<Mutex<HashMap<TargetAddr, Arc<Mutex<WriteHalf<S>>>>>>;
-async fn evict_writer<S>(ws: &Writers<S>, t: &TargetAddr, w: &Arc<Mutex<WriteHalf<S>>>) {
+type FramedWriter<S> = Arc<Mutex<(WriteHalf<S>, BytesMut)>>;
+type Writers<S> = Arc<Mutex<HashMap<TargetAddr, FramedWriter<S>>>>;
+async fn drain_udp_write_buf<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    buf: &mut BytesMut,
+    label: &str,
+) -> Result<()> {
+    while !buf.is_empty() {
+        let n = w.write(buf).await?;
+        if n == 0 {
+            bail!("{label} UDP write zero");
+        }
+        buf.advance(n);
+    }
+    buf.clear();
+    Ok(())
+}
+async fn evict_writer<S>(ws: &Writers<S>, t: &TargetAddr, w: &FramedWriter<S>) {
     let mut m = ws.lock().await;
     if m.get(t).is_some_and(|x| Arc::ptr_eq(x, w)) {
         m.remove(t);
@@ -442,12 +475,7 @@ impl<S> Drop for PerTargetStreamUdpRelay<S> {
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay<S> {
-    fn spawn_reader(
-        &self,
-        mut r: ReadHalf<S>,
-        target: TargetAddr,
-        writer: Arc<Mutex<WriteHalf<S>>>,
-    ) {
+    fn spawn_reader(&self, mut r: ReadHalf<S>, target: TargetAddr, writer: FramedWriter<S>) {
         let (tx, cancel, lp, ws) = (
             self.rx_tx.clone(),
             self.cancel.clone(),
@@ -457,10 +485,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay
         tokio::spawn(async move {
             let mut buf = vec![0u8; if lp { 0 } else { 65_536 }];
             loop {
-                let Ok(n) = tokio::select!( biased; _ = cancel.cancelled() => break, r = async {
-                    if lp { let l = r.read_u16().await? as usize; buf.resize(l, 0); r.read_exact(&mut buf).await?; Ok(l) }
-                    else { r.read(&mut buf).await } } => r )
-                else {
+                let res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    r = async {
+                        if lp {
+                            let l = r.read_u16().await? as usize;
+                            buf.resize(l, 0);
+                            r.read_exact(&mut buf).await?;
+                            Ok(l)
+                        } else {
+                            r.read(&mut buf).await
+                        }
+                    } => r,
+                };
+                let Ok(n) = res else {
                     break;
                 };
                 if (!lp && n == 0) || tx.send((buf[..n].to_vec(), target.clone())).await.is_err() {
@@ -479,7 +518,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay
         label: &'static str,
     ) -> Self {
         let ((rx_tx, rx), (r, w)) = (mpsc::channel(128), tokio::io::split(init_s));
-        let w = Arc::new(Mutex::new(w));
+        let w = Arc::new(Mutex::new((w, BytesMut::with_capacity(2048))));
         let ws = Arc::new(Mutex::new(HashMap::from([(init_t.clone(), w.clone())])));
         let me = Self {
             dialer,
@@ -494,7 +533,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay
         me.spawn_reader(r, init_t, w);
         me
     }
-    async fn get_or_open(&self, t: &TargetAddr) -> Result<Arc<Mutex<WriteHalf<S>>>> {
+    async fn get_or_open(&self, t: &TargetAddr) -> Result<FramedWriter<S>> {
         {
             let m = self.ws.lock().await;
             if let Some(w) = m.get(t) {
@@ -505,7 +544,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay
             }
         }
         let (r, w) = tokio::io::split((self.dialer)(t.clone()).await?);
-        let (w, mut m) = (Arc::new(Mutex::new(w)), self.ws.lock().await);
+        let (w, mut m) = (
+            Arc::new(Mutex::new((w, BytesMut::with_capacity(2048)))),
+            self.ws.lock().await,
+        );
         Ok(m.entry(t.clone())
             .or_insert_with(|| {
                 self.spawn_reader(r, t.clone(), w.clone());
@@ -522,27 +564,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PacketRelay
         if data.len() > self.max_p {
             bail!("{} UDP > {}B", self.label, self.max_p);
         }
-        let (writer, mut pkt) = (
-            self.get_or_open(t).await?,
-            BytesMut::with_capacity(self.lp as usize * (2 + data.len())),
-        );
-        let sl = if self.lp {
-            pkt.put_u16(data.len() as u16);
+        let writer = self.get_or_open(t).await?;
+        let mut guard = writer.lock().await;
+        let (w, pkt) = &mut *guard;
+        let res = async {
+            drain_udp_write_buf(w, pkt, self.label).await?;
+            pkt.reserve(self.lp as usize * 2 + data.len());
+            if self.lp {
+                pkt.put_u16(data.len() as u16);
+            }
             pkt.put_slice(data);
-            &pkt[..]
-        } else {
-            data
-        };
-        let mut w = writer.lock().await;
-        if let Err(err) = async {
-            w.write_all(sl).await?;
-            w.flush().await
+            drain_udp_write_buf(w, pkt, self.label).await?;
+            w.flush().await?;
+            Ok::<(), anyhow::Error>(())
         }
-        .await
-        {
-            drop(w);
+        .await;
+        if let Err(err) = res {
+            drop(guard);
             evict_writer(&self.ws, t, &writer).await;
-            return Err(err.into());
+            return Err(err);
         }
         Ok(data.len())
     }
@@ -557,7 +597,7 @@ pub(crate) enum UdpStreamCodec {
 }
 pub(crate) struct FramedStreamUdpRelay {
     rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
-    writer: Mutex<WriteHalf<BoxS>>,
+    writer: Mutex<(WriteHalf<BoxS>, BytesMut)>,
     cancel: CancellationToken,
     codec: UdpStreamCodec,
 }
@@ -577,14 +617,32 @@ impl FramedStreamUdpRelay {
         tokio::spawn(async move {
             let mut pbuf = Vec::new();
             loop {
-                let Ok(pkt) = tokio::select!( biased; _ = cr.cancelled() => break, r = async {
-                    let (a, l) = match codec {
-                        UdpStreamCodec::Trojan => {
-                            let (a, l) = (TargetAddr::read_socks5(&mut r).await?, r.read_u16().await? as usize);
-                            if r.read_u16().await? != 0x0d0a { bail!("bad Trojan UDP"); } (a, l) }
-                        UdpStreamCodec::AnyTlsUot => (anytls::read_uot_addr(&mut r).await?, r.read_u16().await? as usize) };
-                    pbuf.resize(l, 0); r.read_exact(&mut pbuf).await?; Ok::<_, anyhow::Error>((pbuf.clone(), a))
-                } => r ) else {
+                let res = tokio::select! {
+                    biased;
+                    _ = cr.cancelled() => break,
+                    r = async {
+                        let (a, l) = match codec {
+                            UdpStreamCodec::Trojan => {
+                                let (a, l) = (
+                                    TargetAddr::read_socks5(&mut r).await?,
+                                    r.read_u16().await? as usize,
+                                );
+                                if r.read_u16().await? != 0x0d0a {
+                                    bail!("bad Trojan UDP");
+                                }
+                                (a, l)
+                            }
+                            UdpStreamCodec::AnyTlsUot => (
+                                anytls::read_uot_addr(&mut r).await?,
+                                r.read_u16().await? as usize,
+                            ),
+                        };
+                        pbuf.resize(l, 0);
+                        r.read_exact(&mut pbuf).await?;
+                        Ok::<_, anyhow::Error>((pbuf.clone(), a))
+                    } => r,
+                };
+                let Ok(pkt) = res else {
                     break;
                 };
                 if tx.send(pkt).await.is_err() {
@@ -594,7 +652,7 @@ impl FramedStreamUdpRelay {
         });
         Self {
             rx: Mutex::new(rx),
-            writer: Mutex::new(w),
+            writer: Mutex::new((w, BytesMut::with_capacity(2048))),
             cancel,
             codec,
         }
@@ -606,21 +664,26 @@ impl PacketRelay for FramedStreamUdpRelay {
         if data.len() > u16::MAX as usize {
             bail!("framed UDP > 65535B");
         }
-        let mut pkt = BytesMut::with_capacity(64 + data.len());
-        match self.codec {
-            UdpStreamCodec::Trojan => {
-                t.write_socks5(&mut pkt)?;
+        let mut guard = self.writer.lock().await;
+        let (w, pkt) = &mut *guard;
+        drain_udp_write_buf(w, pkt, "framed").await?;
+        let prev_len = pkt.len();
+        pkt.reserve(64 + data.len());
+        let enc_res = match self.codec {
+            UdpStreamCodec::Trojan => t.write_socks5(pkt).map(|()| {
                 pkt.put_u16(data.len() as u16);
                 pkt.put_u16(0x0d0a);
-            }
-            UdpStreamCodec::AnyTlsUot => {
-                anytls::write_uot_addr(t, &mut pkt)?;
+            }),
+            UdpStreamCodec::AnyTlsUot => anytls::write_uot_addr(t, pkt).map(|()| {
                 pkt.put_u16(data.len() as u16);
-            }
+            }),
+        };
+        if let Err(e) = enc_res {
+            pkt.truncate(prev_len);
+            return Err(e);
         }
         pkt.put_slice(data);
-        let mut w = self.writer.lock().await;
-        w.write_all(&pkt).await?;
+        drain_udp_write_buf(w, pkt, "framed").await?;
         w.flush().await?;
         Ok(data.len())
     }
@@ -661,6 +724,31 @@ impl AsyncWrite for QuicBiStream {
         Pin::new(&mut self.send).poll_shutdown(cx)
     }
 }
+pub(crate) struct OwnedQuicBiStream<S> {
+    inner: QuicBiStream,
+    _conn: Arc<QuicConn<S>>,
+}
+impl<S> OwnedQuicBiStream<S> {
+    pub(crate) fn new(inner: QuicBiStream, conn: Arc<QuicConn<S>>) -> Self {
+        Self { inner, _conn: conn }
+    }
+}
+impl<S: Unpin> AsyncRead for OwnedQuicBiStream<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>, b: &mut ReadBuf<'_>) -> P<()> {
+        Pin::new(&mut self.inner).poll_read(cx, b)
+    }
+}
+impl<S: Unpin> AsyncWrite for OwnedQuicBiStream<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>, b: &[u8]) -> P<usize> {
+        Pin::new(&mut self.inner).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 pub(crate) trait QuicStreamHealthSink: Send + Sync + 'static {
     fn on_first_rx(&self, ttfb_ms: u64);
     fn on_bulk_sample(&self, rx_bytes: u64, elapsed_ms: u64, max_rx_gap_ms: u64);
@@ -668,6 +756,7 @@ pub(crate) trait QuicStreamHealthSink: Send + Sync + 'static {
 const HEALTH_WINDOW: Duration = Duration::from_millis(250);
 pub(crate) struct PriorityQuicBiStream {
     inner: QuicBiStream,
+    _owner: Option<Arc<dyn Any + Send + Sync>>,
     counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     rate_win_start: Instant,
     rate_win_bytes: u64,
@@ -700,6 +789,7 @@ impl PriorityQuicBiStream {
         }
         Self {
             inner: QuicBiStream { send, recv },
+            _owner: None,
             counters,
             rate_win_start: Instant::now(),
             rate_win_bytes: 0,
@@ -727,6 +817,10 @@ impl PriorityQuicBiStream {
                 }
             }
         }
+        self
+    }
+    pub(crate) fn with_owner(mut self, owner: Arc<dyn Any + Send + Sync>) -> Self {
+        self._owner = Some(owner);
         self
     }
     pub(crate) fn with_health_sink(mut self, sink: Arc<dyn QuicStreamHealthSink>) -> Self {
@@ -1285,6 +1379,11 @@ pub(crate) struct QuicConn<S> {
     pub conn: quinn::Connection,
     pub extra: S,
 }
+impl<S> Drop for QuicConn<S> {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"closed");
+    }
+}
 pub(crate) struct QuicEndpointPool<S> {
     conn: ArcSwapOption<(Arc<QuicConn<S>>, u64)>,
     lock: Mutex<()>,
@@ -1321,7 +1420,11 @@ impl<S> QuicEndpointPool<S> {
             crate::dns::current_egress_generation(),
             Arc::new(dial().await?),
         );
-        self.conn.store(Some(Arc::new((st.clone(), gen))));
+        if let Some(prev) = self.conn.swap(Some(Arc::new((st.clone(), gen)))) {
+            if prev.1 != gen {
+                prev.0.conn.close(0u32.into(), b"egress");
+            }
+        }
         Ok(st)
     }
     fn invalidate(&self, st: &Arc<QuicConn<S>>) {

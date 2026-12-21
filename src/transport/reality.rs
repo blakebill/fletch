@@ -854,7 +854,7 @@ impl TlsRecordEngine for RealityEngine {
     }
     fn write_app(&mut self, buf: &[u8], out: &mut BytesMut) -> IoRes<usize> {
         let total = buf.len().min(65536);
-        out.reserve(total + ((total + 16383) / 16384) * 22);
+        out.reserve(total + total.div_ceil(16384) * 22);
         let mut off = 0;
         while off < total {
             let chunk = (total - off).min(16384);
@@ -1021,6 +1021,7 @@ impl RealityServerState {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum RealityAcceptOutcome<S> {
     Authenticated(RealityTlsStream<S>),
     FallbackHandled,
@@ -1051,11 +1052,11 @@ fn parse_client_hello_for_reality(ch: &[u8]) -> Option<ParsedRealityCh> {
     }
     let cs_len = be16(&ch[pos..]) as usize;
     pos += 2;
-    if cs_len < 2 || cs_len % 2 != 0 || pos + cs_len > ch.len() {
+    if cs_len < 2 || !cs_len.is_multiple_of(2) || pos + cs_len > ch.len() {
         return None;
     }
     let mut offered_suites = [false; 3];
-    for c in ch[pos..pos + cs_len].chunks_exact(2) {
+    for c in ch[pos..pos + cs_len].as_chunks::<2>().0 {
         match be16(c) {
             0x1301 => offered_suites[0] = true,
             0x1303 => offered_suites[1] = true,
@@ -1138,8 +1139,8 @@ fn parse_client_hello_for_reality(ch: &[u8]) -> Option<ParsedRealityCh> {
             }
             0x002b if eb.len() >= 3 => {
                 let vl = eb[0] as usize;
-                if 1 + vl <= eb.len() && vl % 2 == 0 {
-                    for v in eb[1..1 + vl].chunks_exact(2) {
+                if vl < eb.len() && vl.is_multiple_of(2) {
+                    for v in eb[1..1 + vl].as_chunks::<2>().0 {
                         if be16(v) == 0x0304 {
                             tls13 = true;
                             break;
@@ -1250,17 +1251,11 @@ async fn fallback_to_dest(
     raw: BytesMut,
     dest: &str,
     dns: &DnsResolver,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let target = TargetAddr::parse_host_port(dest)
         .or_else(|_| TargetAddr::parse_host_port(&format!("{dest}:443")))?;
-    relay_tcp_fallback(
-        client,
-        &raw,
-        &target,
-        dns,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await
+    relay_tcp_fallback(client, &raw, &target, dns, cancel).await
 }
 
 async fn read_initial_record(
@@ -1276,7 +1271,7 @@ async fn read_initial_record(
                 return Ok(None);
             }
             let rl = be16(&raw[3..]) as usize;
-            if rl < 76 || rl > 16_384 {
+            if !(76..=16_384).contains(&rl) {
                 return Ok(None);
             }
             if raw.len() >= 5 + rl {
@@ -1307,11 +1302,12 @@ pub async fn accept_reality(
     state: &RealityServerState,
     dns: &DnsResolver,
     to: Duration,
+    cancel: tokio_util::sync::CancellationToken,
 ) -> Result<RealityAcceptOutcome<BoxedStream>> {
     let mut raw = BytesMut::with_capacity(RECORD_SLAB_CAP);
     let Some(rl) = read_initial_record(&mut stream, &mut raw, to).await? else {
         if !raw.is_empty() {
-            let _ = fallback_to_dest(stream, raw, &state.opts.dest, dns).await;
+            let _ = fallback_to_dest(stream, raw, &state.opts.dest, dns, cancel).await;
         }
         return Ok(RealityAcceptOutcome::FallbackHandled);
     };
@@ -1356,7 +1352,7 @@ pub async fn accept_reality(
     });
 
     let (Some(p), Some(ak)) = (parsed, auth_key) else {
-        let _ = fallback_to_dest(stream, raw, &state.opts.dest, dns).await;
+        let _ = fallback_to_dest(stream, raw, &state.opts.dest, dns, cancel).await;
         return Ok(RealityAcceptOutcome::FallbackHandled);
     };
 

@@ -3,7 +3,7 @@ use super::{
     base_quic_transport, build_quic_client_config, dial_quic_connection, open_h3_ctrl_uni,
     parse_salamander_pw, prelude::*,
 };
-use super::{quic_chunks, FragAssembler, QuicConn, QuicEndpointPool};
+use super::{quic_chunks, FragAssembler, OwnedQuicBiStream, QuicConn, QuicEndpointPool};
 use crate::transport::h2::{decode_h3_headers, encode_h3_headers_frame, read_h3_headers_raw};
 pub use crate::transport::h2::{read_quic_varint_async, read_quic_varint_slice, write_quic_varint};
 use std::{
@@ -89,15 +89,15 @@ fn sal_key(pw: &[u8], salt: &[u8]) -> [u8; 32] {
 #[inline]
 fn xor_key32(data: &mut [u8], key: &[u8; 32]) {
     let ks = [0, 8, 16, 24].map(|o| u64::from_ne_bytes(arr(&key[o..])));
-    let mut ch = data.chunks_exact_mut(32);
-    for c in &mut ch {
+    let (chunks, rem) = data.as_chunks_mut::<32>();
+    for c in chunks {
         for (i, &k) in ks.iter().enumerate() {
             let o = i * 8;
             let v = u64::from_ne_bytes(arr(&c[o..])) ^ k;
             c[o..o + 8].copy_from_slice(&v.to_ne_bytes());
         }
     }
-    for (b, &kb) in ch.into_remainder().iter_mut().zip(key) {
+    for (b, &kb) in rem.iter_mut().zip(key) {
         *b ^= kb;
     }
 }
@@ -159,8 +159,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 } else {
                     len
                 };
-                let (mut off, mut ss, mut ok, segs) =
-                    (0usize, 0usize, true, (len + stride - 1) / stride);
+                let (mut off, mut ss, mut ok, segs) = (0usize, 0usize, true, len.div_ceil(stride));
                 let sl = &mut bufs[i][..len];
                 for seg in 0..segs {
                     let (s, e) = (seg * stride, ((seg + 1) * stride).min(len));
@@ -382,7 +381,7 @@ pub fn parse_bandwidth_bps(spec: Option<&str>) -> u64 {
     }) as u64
 }
 struct Hy2UdpRelay {
-    conn: quinn::Connection,
+    conn: Arc<QuicConn<Hy2Extra>>,
     sid: u32,
     rx: Mutex<mpsc::Receiver<Bytes>>,
     sessions: Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
@@ -398,7 +397,7 @@ impl Drop for Hy2UdpRelay {
 impl PacketRelay for Hy2UdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        send_hy2_udp_packet(&self.conn, self.sid, pid, target, data)?;
+        send_hy2_udp_packet(&self.conn.conn, self.sid, pid, target, data)?;
         Ok(data.len())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
@@ -535,7 +534,7 @@ impl OutboundHandler for Hysteria2Outbound {
                         timed(
                             secs(8),
                             async {
-                                let (st, ml) = (
+                                let (status, ml) = (
                                     recv.read_u8().await?,
                                     read_quic_varint_async(&mut recv).await? as usize,
                                 );
@@ -547,10 +546,13 @@ impl OutboundHandler for Hysteria2Outbound {
                                     recv.read_exact(&mut msg).await?;
                                 }
                                 skip_hy2_padding(&mut recv).await?;
-                                if st != 0 {
-                                    bail!("Hy2 TCP ({st}): {}", String::from_utf8_lossy(&msg));
+                                if status != 0 {
+                                    bail!("Hy2 TCP ({status}): {}", String::from_utf8_lossy(&msg));
                                 }
-                                Ok::<_, anyhow::Error>(QuicBiStream { send, recv })
+                                Ok::<_, anyhow::Error>(OwnedQuicBiStream::new(
+                                    QuicBiStream { send, recv },
+                                    st,
+                                ))
                             },
                             "Hy2 TCP resp timeout",
                         )
@@ -576,10 +578,10 @@ impl OutboundHandler for Hysteria2Outbound {
         );
         st.extra.1.insert(sid, tx);
         let r = Hy2UdpRelay {
-            conn: st.conn.clone(),
+            sessions: st.extra.1.clone(),
+            conn: st,
             sid,
             rx: Mutex::new(rx),
-            sessions: st.extra.1.clone(),
             next_pid: AtomicU16::new(1),
             reasm: Mutex::new(FragAssembler::default()),
         };

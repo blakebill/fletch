@@ -16,10 +16,15 @@ use {
     },
 };
 type PortSet = Option<Arc<RwLock<HashSet<u16>>>>;
-fn is_unroutable(dns: &DnsResolver, ip: IpAddr, bc: bool) -> bool {
+fn is_unroutable(
+    dns: &DnsResolver,
+    dns_view: Option<&crate::dns::DnsConfigView>,
+    ip: IpAddr,
+    bc: bool,
+) -> bool {
     ip.is_multicast()
         || ip.is_unspecified()
-        || dns.fakeip.is_fake_ip(ip)
+        || dns_view.map_or_else(|| dns.fakeip.is_fake_ip(ip), |v| v.is_fake_ip(ip))
         || (bc && matches!(ip, IpAddr::V4(v) if v.is_broadcast()))
 }
 fn is_private_or_local(ip: IpAddr) -> bool {
@@ -49,19 +54,16 @@ fn is_self_loop(p: &PortSet, ip: IpAddr, port: u16) -> bool {
         .is_some_and(|s| Tunnel::is_self_loop_ip(&s.read(), ip, port))
 }
 pub struct DirectOutbound {
-    core: OutboundCore,
+    core: Arc<OutboundCore>,
     dns: Arc<DnsResolver>,
+    dns_view: Option<Arc<crate::dns::DnsConfigView>>,
+    rule_sets: Option<Arc<dyn crate::rules::RuleSetLookup>>,
     tcp_conc: bool,
     local_ports: PortSet,
 }
 impl DirectOutbound {
     pub fn new(n: &str, dns: Arc<DnsResolver>, c: bool) -> Arc<Self> {
-        Arc::new(Self {
-            core: OutboundCore::local(n, true),
-            dns,
-            tcp_conc: c,
-            local_ports: None,
-        })
+        Self::with_context(n, dns, c, None, None, None)
     }
     pub fn with_local_ports(
         n: &str,
@@ -69,11 +71,23 @@ impl DirectOutbound {
         c: bool,
         p: Arc<RwLock<HashSet<u16>>>,
     ) -> Arc<Self> {
+        Self::with_context(n, dns, c, Some(p), None, None)
+    }
+    pub(crate) fn with_context(
+        n: &str,
+        dns: Arc<DnsResolver>,
+        c: bool,
+        local_ports: PortSet,
+        dns_view: Option<Arc<crate::dns::DnsConfigView>>,
+        rule_sets: Option<Arc<dyn crate::rules::RuleSetLookup>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            core: OutboundCore::local(n, true),
+            core: Arc::new(OutboundCore::local(n, true)),
             dns,
+            dns_view,
+            rule_sets,
             tcp_conc: c,
-            local_ports: Some(p),
+            local_ports,
         })
     }
 }
@@ -82,6 +96,8 @@ struct DirectUdpRelay {
     egress_gen: AtomicU64,
     sock_added: Notify,
     dns: Arc<DnsResolver>,
+    dns_view: Option<Arc<crate::dns::DnsConfigView>>,
+    rule_sets: Option<Arc<dyn crate::rules::RuleSetLookup>>,
     local_ports: PortSet,
     block_private: bool,
 }
@@ -115,7 +131,7 @@ impl DirectUdpRelay {
         if self.block_private && is_private_or_local(sa.ip()) {
             bail!("blocked private/local UDP egress to {sa}");
         }
-        if is_unroutable(&self.dns, sa.ip(), true) {
+        if is_unroutable(&self.dns, self.dns_view.as_deref(), sa.ip(), true) {
             bail!("direct UDP unroutable/fake {sa}");
         }
         Ok(())
@@ -126,17 +142,19 @@ impl PacketRelay for DirectUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
         let sa = match target {
             TargetAddr::Ip(sa) => SocketAddr::new(normalize_ip(sa.ip()), sa.port()),
-            TargetAddr::Domain(h, p) => SocketAddr::new(
-                normalize_ip(
-                    *self
-                        .dns
-                        .resolve_direct(h)
+            TargetAddr::Domain(h, p) => {
+                let ips = if let Some(ref view) = self.dns_view {
+                    self.dns
+                        .resolve_direct_with_view(view, self.rule_sets.as_deref(), h)
                         .await?
-                        .first()
-                        .ok_or_else(|| anyhow!("no direct IP for {h}"))?,
-                ),
-                *p,
-            ),
+                } else {
+                    self.dns.resolve_direct(h).await?
+                };
+                SocketAddr::new(
+                    normalize_ip(*ips.first().ok_or_else(|| anyhow!("no direct IP for {h}"))?),
+                    *p,
+                )
+            }
         };
         self.validate_udp_dst(sa)?;
         Ok(self
@@ -162,7 +180,10 @@ impl PacketRelay for DirectUdpRelay {
                 (sa, sock)
             }
             TargetAddr::Domain(h, p) => {
-                let Some(ips) = self.dns.try_resolve_direct_cached(h) else {
+                let Some(ips) = (match self.dns_view.as_ref() {
+                    Some(view) => self.dns.try_resolve_direct_cached_with_view(view, h),
+                    None => self.dns.try_resolve_direct_cached(h),
+                }) else {
                     return TrySendUdp::NeedAsync;
                 };
                 let mut hit = None;
@@ -224,6 +245,21 @@ impl PacketRelay for DirectUdpRelay {
 #[async_trait]
 impl OutboundHandler for DirectOutbound {
     impl_outbound_core!(core, "Direct");
+    fn bind_routing_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn crate::rules::RuleSetLookup>>,
+    ) -> Option<Arc<dyn OutboundHandler>> {
+        Some(Arc::new(Self {
+            core: self.core.clone(),
+            dns: self.dns.clone(),
+            dns_view: Some(dns_view.clone()),
+            rule_sets: rule_sets.clone(),
+            tcp_conc: self.tcp_conc,
+            local_ports: Some(local_ports.clone()),
+        }))
+    }
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         let dst_ip = (!meta.is_fake_ip).then_some(meta.dst_ip).flatten();
         let host = if !meta.dst_host.is_empty() {
@@ -235,6 +271,10 @@ impl OutboundHandler for DirectOutbound {
         };
         let ips = if let Some(ip) = dst_ip.or_else(|| parse_ip_literal(host)) {
             vec![ip]
+        } else if let Some(ref view) = self.dns_view {
+            self.dns
+                .resolve_direct_with_view(view, self.rule_sets.as_deref(), host)
+                .await?
         } else {
             self.dns.resolve_direct(host).await?
         };
@@ -242,7 +282,7 @@ impl OutboundHandler for DirectOutbound {
         for ip in ips
             .into_iter()
             .map(normalize_ip)
-            .filter(|&ip| !is_unroutable(&self.dns, ip, false))
+            .filter(|&ip| !is_unroutable(&self.dns, self.dns_view.as_deref(), ip, false))
         {
             if is_self_loop(&self.local_ports, ip, meta.dst_port) {
                 bail!("direct self-loop {ip}:{}", meta.dst_port);
@@ -265,7 +305,12 @@ impl OutboundHandler for DirectOutbound {
         let (v4, v6) = match (meta.is_fake_ip, meta.dst_ip) {
             (false, Some(IpAddr::V4(_))) => (true, false),
             (false, Some(IpAddr::V6(v))) if v.to_ipv4_mapped().is_none() => (false, true),
-            _ => (true, self.dns.is_ipv6()),
+            _ => (
+                true,
+                self.dns_view
+                    .as_ref()
+                    .map_or_else(|| self.dns.is_ipv6(), |v| v.ipv6),
+            ),
         };
         let mut socks: [Option<Arc<UdpSocket>>; 4] = Default::default();
         if v4 {
@@ -280,6 +325,8 @@ impl OutboundHandler for DirectOutbound {
             egress_gen: AtomicU64::new(crate::dns::current_egress_generation()),
             sock_added: Notify::new(),
             dns: self.dns.clone(),
+            dns_view: self.dns_view.clone(),
+            rule_sets: self.rule_sets.clone(),
             local_ports: self.local_ports.clone(),
             block_private: meta.block_private_egress,
         };

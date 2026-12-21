@@ -26,10 +26,12 @@ The Halo HTTP/2 carrier multiplexes proxy streams as full-duplex HTTP/2 `POST` s
 
 ## 2. Server & Client Flow Control and Pooling
 
-| Parameter | Value (`v0.17.1`) | Rationale |
+| Parameter | Value (`0.19.0+`) | Rationale |
 | --- | --- | --- |
+| Downlink Flow-Control Windows | `8 MiB` stream / `32 MiB` conn | High-BDP downlink throughput (`400+ Mbps`) across long-haul links |
+| Asymmetric Upload Bounds | `2 MiB` server stream RX / `256 KiB` client send buffer | Bounds client-to-server upload queueing on asymmetric uplinks |
 | Server `MAX_CONCURRENT_STREAMS` | `256` | Prevents unbounded per-connection stream flooding (`h2_server_handshake`) |
-| Client `H2_POOL_WIDTH` | `4` TCP/TLS connections | Parallelizes TLS record encryption & TCP congestion windows |
+| Client `H2_POOL_WIDTH` | `4` general + `1` dedicated `fast_lane` | Parallelizes TLS/TCP CWND while isolating interactive traffic from bulk flows |
 | Client Max Active Streams / Conn | `64` | Avoids head-of-line saturation on a single TCP connection |
 | Connection Rotation (`rot_max_age`) | `600..1620 s` (per-key derived) | Limits long-lived flow correlation |
 | Connection Rotation (`rot_max_bytes`) | `512..1022 MiB` (per-key derived) | Bounds per-connection byte volume |

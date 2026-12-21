@@ -132,7 +132,8 @@ mod win {
         }
     }
     fn resolve_pid(pid: u32, now: u64) -> Option<Arc<ProcessInfo>> {
-        static CACHE: OnceLock<Mutex<LruCache<u32, (u64, Arc<ProcessInfo>)>>> = OnceLock::new();
+        type PidCache = LruCache<u32, (u64, Arc<ProcessInfo>)>;
+        static CACHE: OnceLock<Mutex<PidCache>> = OnceLock::new();
         let cache =
             CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())));
         if let Some((ts, i)) = cache.lock().get(&pid) {

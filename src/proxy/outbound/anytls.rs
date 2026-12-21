@@ -732,11 +732,10 @@ impl SessionPool {
         let mut idle: Vec<(u64, usize)> = pool
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| {
-                (s.shared.active.load(Acquire) == 0).then(|| (s.shared.idle_ms.load(Acquire), i))
-            })
+            .filter(|(_, s)| s.shared.active.load(Acquire) == 0)
+            .map(|(i, s)| (s.shared.idle_ms.load(Acquire), i))
             .collect();
-        idle.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        idle.sort_unstable_by_key(|&(since, _)| std::cmp::Reverse(since));
         let mut any = false;
         for (rank, (since, idx)) in idle.into_iter().enumerate() {
             if rank >= max_idle
@@ -775,23 +774,22 @@ impl AnyTlsOutbound {
         dns: Arc<DnsResolver>,
         conc: bool,
     ) -> Arc<Self> {
-        Self::build(
-            cfg,
-            dns,
-            conc,
-            secs(cfg.idle_session_timeout.unwrap_or(30).max(5)).as_millis() as u64,
-            secs(5),
-            secs(10),
-        )
-    }
-    pub fn with_timeouts_for_test(
-        cfg: &ProxyConfig,
-        dns: Arc<DnsResolver>,
-        idle_ms: u64,
-        reused: Duration,
-        fresh: Duration,
-    ) -> Result<Arc<Self>> {
-        Ok(Self::build(cfg, dns, true, idle_ms, reused, fresh))
+        let extra_u64 = |k: &str| -> Option<u64> {
+            cfg.extra.get(k).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+        };
+        let idle_ms = extra_u64("idle-session-timeout-ms").unwrap_or_else(|| {
+            secs(cfg.idle_session_timeout.unwrap_or(30).max(5)).as_millis() as u64
+        });
+        let reused_to = extra_u64("reused-stream-timeout-ms")
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| secs(5));
+        let fresh_to = extra_u64("fresh-stream-timeout-ms")
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| secs(10));
+        Self::build(cfg, dns, conc, idle_ms, reused_to, fresh_to)
     }
     fn build(
         cfg: &ProxyConfig,
@@ -905,13 +903,12 @@ impl AnyTlsOutbound {
                             }
                             if sh.active.load(Acquire) == 0 && sh.pong_ms.load(Relaxed) == 0 {
                                 let since = sh.idle_ms.load(Acquire);
-                                if since == 0
+                                if (since == 0
                                     || now.saturating_sub(since) < tmo
-                                    || now.saturating_sub(sh.rx_ms.load(Relaxed)) < HB_IDLE_MS
+                                    || now.saturating_sub(sh.rx_ms.load(Relaxed)) < HB_IDLE_MS)
+                                    && best_idle.is_none_or(|(b, _)| since > b)
                                 {
-                                    if best_idle.is_none_or(|(b, _)| since > b) {
-                                        best_idle = Some((since, i));
-                                    }
+                                    best_idle = Some((since, i));
                                 }
                             }
                         }

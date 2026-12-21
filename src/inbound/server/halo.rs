@@ -205,9 +205,12 @@ fn same_assoc_target(map: &DashMap<u16, Option<TargetAddr>>, aid: u16, src: &Tar
         .is_some_and(|t| t.as_ref().is_some_and(|a| *a == *src))
 }
 
+const HALO_STREAM_FALLBACK_AID: u16 = 1;
+
 struct HaloUdpSessions {
     sessions: FastMap<u16, (ServerUdpDispatcher<u16>, FragAssembler, Option<TargetAddr>)>,
     assoc_targets: Arc<DashMap<u16, Option<TargetAddr>>>,
+    never_compact_aid: Option<u16>,
     resp_tx: mpsc::Sender<(u16, Vec<u8>, TargetAddr)>,
     tun: Arc<Tunnel>,
     cfg: ListenerConfig,
@@ -230,12 +233,14 @@ impl HaloUdpSessions {
         cfg: ListenerConfig,
         tun: Arc<Tunnel>,
         cancel: CancellationToken,
+        never_compact_aid: Option<u16>,
     ) -> HaloUdpInit {
         let (resp_tx, resp_rx) = mpsc::channel(1024);
         let assoc_targets = Arc::new(DashMap::new());
         let me = Self {
             sessions: FastMap::default(),
             assoc_targets: assoc_targets.clone(),
+            never_compact_aid,
             resp_tx,
             tun,
             cfg,
@@ -285,7 +290,12 @@ impl HaloUdpSessions {
                 tel.udp_queue_drops.fetch_add(1, Relaxed);
                 return;
             }
-            self.assoc_targets.insert(aid, Some(addr.clone()));
+            let cached_init = if self.never_compact_aid == Some(aid) {
+                None
+            } else {
+                Some(addr.clone())
+            };
+            self.assoc_targets.insert(aid, cached_init.clone());
             tel.udp_sessions_opened.fetch_add(1, Relaxed);
             tel.udp_sessions_active.fetch_add(1, Relaxed);
             let (disp, reasm, _) = self.sessions.entry(aid).or_insert_with(|| {
@@ -301,27 +311,41 @@ impl HaloUdpSessions {
                         self.cancel.child_token(),
                     ),
                     FragAssembler::default(),
-                    Some(addr.clone()),
+                    cached_init,
                 )
             });
             (disp, reasm, addr)
         };
         if fc <= 1 {
             let _ = disp.send(addr, payload).await;
-        } else if let Some((full, ca)) = reasm.insert(pid, fid, fc, Some(addr.clone()), payload) {
-            tel.udp_frags_reassembled.fetch_add(1, Relaxed);
-            let _ = disp.send(ca.unwrap_or(addr), &full).await;
+        } else {
+            let assembled = reasm.insert(pid, fid, fc, Some(addr.clone()), payload);
+            let exp = reasm.drain_expired();
+            if exp > 0 {
+                tel.udp_frag_timeouts.fetch_add(exp, Relaxed);
+            }
+            if let Some((full, ca)) = assembled {
+                tel.udp_frags_reassembled.fetch_add(1, Relaxed);
+                let _ = disp.send(ca.unwrap_or(addr), &full).await;
+            }
         }
     }
 
     fn sweep_idle(&mut self) {
+        let mut frag_exp = 0u64;
         let expired: Vec<u16> = self
             .sessions
-            .iter()
-            .filter_map(|(&aid, (disp, _, _))| {
+            .iter_mut()
+            .filter_map(|(&aid, (disp, reasm, _))| {
+                frag_exp += reasm.drain_expired();
                 (disp.idle_ms() >= SERVER_UDP_IDLE_TIMEOUT_MS).then_some(aid)
             })
             .collect();
+        if frag_exp > 0 {
+            HaloTelemetry::global()
+                .udp_frag_timeouts
+                .fetch_add(frag_exp, Relaxed);
+        }
         for aid in expired {
             if let Some((d, _, _)) = self.sessions.remove(&aid) {
                 d.teardown();
@@ -335,8 +359,15 @@ impl HaloUdpSessions {
 
     fn teardown_all(self) {
         let n = self.sessions.len() as u64;
-        for (_, (d, _, _)) in self.sessions {
+        let mut frag_exp = 0u64;
+        for (_, (d, mut reasm, _)) in self.sessions {
+            frag_exp += reasm.drain_expired();
             d.teardown();
+        }
+        if frag_exp > 0 {
+            HaloTelemetry::global()
+                .udp_frag_timeouts
+                .fetch_add(frag_exp, Relaxed);
         }
         if n > 0 {
             HaloTelemetry::global()
@@ -358,8 +389,14 @@ async fn run_halo_udp_stream(
 ) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(outer);
     let child_cancel = cancel.child_token();
-    let (mut table, assoc_w, mut resp_rx) =
-        HaloUdpSessions::new(peer, user, cfg, tun, child_cancel.clone());
+    let (mut table, assoc_w, mut resp_rx) = HaloUdpSessions::new(
+        peer,
+        user,
+        cfg,
+        tun,
+        child_cancel.clone(),
+        Some(HALO_STREAM_FALLBACK_AID),
+    );
 
     let read_fut = async {
         let mut sweep = tokio::time::interval(Duration::from_secs(30));
@@ -501,7 +538,7 @@ fn spawn_halo_quic_udp(
     cancel: CancellationToken,
 ) {
     let (mut table, tx_assocs, mut resp_rx) =
-        HaloUdpSessions::new(peer, user, cfg, tun, cancel.clone());
+        HaloUdpSessions::new(peer, user, cfg, tun, cancel.clone(), None);
 
     // Dedicated TX task: never blocked by cold DNS/dial inside RX loop.
     {

@@ -12,7 +12,7 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 ## Highlights
 
 - **Single Binary, Client & Server**: Ships full client + server in one LTO binary (`~13 MiB` on Windows; fully static musl binaries on Linux), or compile slim single-role binaries with `--no-default-features --features client` / `--features server`.
-- **Native Halo v1 Protocol**: Multi-carrier encrypted proxy protocol serving **QUIC / HTTP/3** (Extended CONNECT), **HTTP/2** (high-BDP `4 MiB` / `16 MiB` pooled), and **TCP + HTTP/1.1 Upgrade** (zero-double-encryption TLS 1.3 raw record splice) on the same endpoint — with **`0.11%`** steady-state wire overhead, EKM connection-bound anti-replay auth, CDN mode (`halo-cdn`), Salamander UDP obfuscation, live port hopping, `fast_lane` interactive QoS isolation, and dynamic `auto` carrier racing. See [docs/halo/overview.md](docs/halo/overview.md).
+- **Native Halo v1 Protocol**: Multi-carrier encrypted proxy protocol serving **QUIC / HTTP/3** (Extended CONNECT), **HTTP/2** (high-BDP `8 MiB` / `32 MiB` pooled), and **TCP + HTTP/1.1 Upgrade** (zero-double-encryption TLS 1.3 raw record splice) on the same endpoint — with **`0.11%`** steady-state wire overhead, EKM connection-bound anti-replay auth, CDN mode (`halo-cdn`), Salamander UDP obfuscation, live port hopping, `fast_lane` interactive QoS isolation, and dynamic `auto` carrier racing. See [docs/halo/overview.md](docs/halo/overview.md).
 - **Full Modern Protocol Interoperability**: Native client outbounds and server `listeners:` across 9 protocol families (Halo v1, VLESS REALITY / XTLS-Vision / XUDP, Hysteria2, TUIC v5, AnyTLS v2, Shadowsocks Classic + 2022 EIH, Trojan, VMess AEAD, HTTP / SOCKS5 / Mixed).
 - **Sub-100 ns Core Engines**:
   - **RuleEngine**: Zero-alloc stack `HostLower`, flat reverse-label suffix radix-trie, and 64-bit bitsets (`~57 ns` 50k domain match, `~11 ns` IPv4).
@@ -27,7 +27,7 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 | Protocol | Client (`proxies:`) | Server (`listeners:`) | Transports & Key Capabilities | UDP Relay |
 | :--- | :---: | :---: | :--- | :--- |
-| **Halo v1** (`halo`) | Yes | Yes | `auto` / `quic` (H3 Extended CONNECT + BBR/Cubic/NewReno + Salamander + port hopping + `fast_lane`) / `h2` (`4 MiB`/`16 MiB` pooled, `halo-cdn`) / `tcp` (`halo-splice` TLS 1.3 raw splice); EKM auth + active-probe decoy/fallback | Native QUIC DATAGRAM (`FragAssembler`) + Stream-UDP |
+| **Halo v1** (`halo`) | Yes | Yes | `auto` / `quic` (H3 Extended CONNECT + BBR/Cubic/NewReno + Salamander + port hopping + `fast_lane`) / `h2` (`8 MiB`/`32 MiB` pooled, `halo-cdn`) / `tcp` (`halo-splice` TLS 1.3 raw splice); EKM auth + active-probe decoy/fallback | Native QUIC DATAGRAM (`FragAssembler`) + Stream-UDP |
 | **VLESS** (`vless`) | Yes | Yes | TCP, TLS, WS, H2, gRPC, HTTPUpgrade, **XTLS-Vision**, pure-Rust **REALITY** (client uTLS `517B` padding + server decoy fallback) | Standard UDP + **XUDP** (zero-spawn mux) |
 | **Hysteria2** (`hysteria2` / `hy2`) | Yes | Yes | QUIC (BBR / Brutal), optional **Salamander** UDP obfuscation, QPACK Huffman auth, `4 MiB` UDP buffers | Native QUIC DATAGRAM (fragmented) |
 | **TUIC v5** (`tuic`) | Yes | Yes | QUIC (BBR / Cubic / NewReno), EKM token auth, `4 MiB` UDP buffers | Native QUIC DATAGRAM + Stream (`quic`) |
@@ -336,7 +336,7 @@ Complete protocol specification, security analysis, test vectors, and benchmarks
 | [wire-format.md](docs/halo/wire-format.md) | Frame layout, flags, padding, and `0xfe` FastStream framing |
 | [state-machine.md](docs/halo/state-machine.md) | Stream lifecycle (`Framed` -> `Passthrough` / `RawSplice` / `FastStream`) |
 | [transport-tcp.md](docs/halo/transport-tcp.md) | HTTP/1.1 Upgrade carrier and TLS 1.3 raw record splice |
-| [transport-h2.md](docs/halo/transport-h2.md) | HTTP/2 carrier pooling (`4 MiB`/`16 MiB` windows, `64 KiB` frames, CDN mode) |
+| [transport-h2.md](docs/halo/transport-h2.md) | HTTP/2 carrier pooling (`8 MiB`/`32 MiB` windows, `fast_lane`, CDN mode) |
 | [transport-quic.md](docs/halo/transport-quic.md) | QUIC / HTTP/3 carrier, CC selection, `fast_lane` QoS, and dynamic `auto` racing |
 | [udp.md](docs/halo/udp.md) | Native QUIC DATAGRAM fragmentation and Stream-UDP fallback |
 | [security.md](docs/halo/security.md) | Threat model, DoS bounds, decoy responses, and EKM vs CDN tradeoffs |
@@ -353,7 +353,7 @@ Complete protocol specification, security analysis, test vectors, and benchmarks
 cargo fmt -- --config newline_style=Unix
 
 # Static analysis
-cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+cargo clippy --locked --all-targets -- -D warnings
 
 # Feature gate checks
 cargo check --locked --no-default-features --features client

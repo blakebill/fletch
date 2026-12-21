@@ -12,7 +12,10 @@ use {
         classify_tun_packet, is_ip_fragment, run_tcp_shard_batched, run_udp_worker,
         DnsHijackMatcher, IpFragReassembler, PacketPool, TunPacketRoute as R, TunTxSink,
     },
-    std::{thread, time::Duration},
+    std::{
+        thread,
+        time::{Duration, Instant},
+    },
     system_tcp::{
         derive_nat_v4, derive_nat_v6, run_system_tcp_self_probe, SystemTcpAction as A,
         SystemTcpHandle, SystemTcpNat,
@@ -157,6 +160,7 @@ fn spawn_wintun_reader(
             let (wh, mut loc) = (wait_u as HANDLE, Vec::with_capacity(128));
             let mut bs = vec![Vec::with_capacity(SB); shards];
             let mut reasm = IpFragReassembler::default();
+            let mut last_reasm_sweep = Instant::now();
             let rec = |b: Vec<u8>, l: &mut Vec<Vec<u8>>| {
                 if l.len() < 128 && b.capacity() <= 16_384 {
                     l.push(b);
@@ -252,6 +256,10 @@ fn spawn_wintun_reader(
                         }
                     }
                 }
+                if last_reasm_sweep.elapsed() >= Duration::from_secs(2) {
+                    reasm.sweep_expired();
+                    last_reasm_sweep = Instant::now();
+                }
                 unsafe {
                     let _ = WaitForSingleObject(wh, 50);
                 }
@@ -294,11 +302,14 @@ pub async fn start_tun(
     cfg.inet6_address = v6.iter().map(ToString::to_string).collect();
     let (dns_ip, mtu) = (derive_tun_dns_ip(v4), normalize_tun_mtu(cfg.mtu));
     let dll = ensure_wintun_dll(workdir, &tun.dns).await.map_err(te)?;
+    let dev_open = dev.clone();
     let ad = Arc::new(
-        WintunLibrary::load(&dll)
-            .map_err(te)?
-            .create_or_open_adapter(&dev, "Wintun")
-            .map_err(te)?,
+        tokio::task::spawn_blocking(move || {
+            WintunLibrary::load(&dll)?.create_or_open_adapter(&dev_open, "Wintun")
+        })
+        .await
+        .map_err(|e| te(anyhow!("Wintun adapter open task failed: {e}")))?
+        .map_err(te)?,
     );
     cfg.mtu = mtu;
     tun.tun_mtu.store(mtu, Release);
@@ -342,7 +353,7 @@ pub async fn start_tun(
             route.mark_firewall_rule_installed();
         }
         let hj = DnsHijackMatcher::from_tun_config(&cfg, v6.is_some());
-        match SystemTcpHandle::start(tv4, nv4, v6a, hj, tun.clone(), sd.clone()) {
+        match SystemTcpHandle::start(tv4, nv4, v6a, hj, tun.clone(), sd.clone()).await {
             Ok(h) => {
                 h.nat
                     .set_broadcast_v4((v4.prefix_len() <= 30).then(|| v4.broadcast()));

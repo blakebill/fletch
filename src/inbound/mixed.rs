@@ -1,5 +1,7 @@
 use {
-    super::{canon_ip, FakeRev, UdpRelayPool, UdpRelayPoolHandle},
+    super::{
+        canon_ip, FakeRev, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
+    },
     crate::{
         common::{
             stream::{tune_tcp_stream, AbortOnDropTcpStream, BoxedStream, PrefixedStream},
@@ -9,7 +11,6 @@ use {
         },
         klog_debug, klog_warn,
         log_store::LogLevel::Info,
-        proxy::OutboundHandler,
         transport::tls::accept_tls,
         tunnel::{ProxyHandshake, Tunnel},
     },
@@ -32,12 +33,13 @@ use {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream, UdpSocket},
         spawn,
-        sync::Notify,
+        sync::{Notify, Semaphore},
         time::{sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
 };
 const HS_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MIXED_TCP_CONNS: usize = 4096;
 #[inline]
 fn eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -199,6 +201,7 @@ pub async fn start_mixed_listener_with_opts(
         "mixed_ready",
         "Mixed proxy listening at {local}"
     );
+    let sem = Arc::new(Semaphore::new(MAX_MIXED_TCP_CONNS));
     spawn(async move {
         loop {
             let res = tokio::select! { _ = sd.cancelled() => break, r = ln.accept() => r };
@@ -207,9 +210,14 @@ pub async fn start_mixed_listener_with_opts(
                 sleep(Duration::from_millis(50)).await;
                 continue;
             };
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                klog_debug!("mixed connection cap reached, dropping {peer}");
+                continue;
+            };
             tune_tcp_stream(&s);
             let (t, c, o) = (tun.clone(), sd.clone(), opts.clone());
             spawn(async move {
+                let _permit = permit;
                 if let Err(e) = handle_client(s, peer, o, t, c).await {
                     klog_debug!("mixed client {peer} closed: {e:#}");
                 }
@@ -463,52 +471,44 @@ async fn handle_socks5(
     }
 }
 
-type Socks5PreRoutedUdp = (
-    Arc<dyn OutboundHandler>,
-    String,
-    String,
-    String,
-    Option<IpAddr>,
-);
-
 #[allow(clippy::too_many_arguments)]
 async fn socks5_dial_and_send_udp(
     ph: UdpRelayPoolHandle,
     udp: Arc<UdpSocket>,
     fk: Arc<RwLock<FakeRev>>,
     sweep: Arc<Notify>,
+    tcp_ip: IpAddr,
+    opts: Arc<MixedListenerOptions>,
+    user: Option<String>,
     cli: SocketAddr,
-    mut meta: Metadata,
-    f_orig: Option<IpAddr>,
-    pre_routed: Option<Socks5PreRoutedUdp>,
+    raw: TargetAddr,
+    pre_routed: Option<Box<PreRoutedUdp>>,
     payload: Vec<u8>,
 ) {
-    let (ob, rt, rp, slot_key, pinned) = match pre_routed {
-        Some(v) => v,
-        None => {
-            let (ob, rt, rp) = ph.tun().resolve_route(&mut meta).await;
-            let name = ob.name();
-            if eq_ci(name, "REJECT") || eq_ci(name, "REJECT-DROP") {
-                return;
-            }
-            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                ph.tun().dns.lookup_cached_ips_any(&meta.dst_host)
-            } else {
-                Vec::new()
-            };
-            let (slot_key, pinned) = fk.write().plan_udp_slot(ob.name(), &meta, f_orig, &pre_ips);
-            (ob, rt, rp, slot_key, pinned)
-        }
+    let Some(pre) = ph
+        .resolve_pre_routed(pre_routed, &raw, &payload, Some(&fk), true, || {
+            opts.make_meta(
+                Udp,
+                "Socks5",
+                SocketAddr::new(tcp_ip, cli.port()),
+                user,
+                raw.clone(),
+            )
+        })
+        .await
+    else {
+        return;
     };
-    let (us, fk_rx) = (udp.clone(), fk.clone());
+    let (us, fk_rx, pinned) = (udp.clone(), fk.clone(), pre.pinned);
     let Ok(Some((ob_name, relay, act))) = ph
         .get_or_dial(
-            slot_key,
+            pre.slot_key.clone(),
             pinned.is_some(),
-            ob,
-            rt,
-            rp,
-            &meta,
+            pre.ob.clone(),
+            pre.rt.clone(),
+            pre.rp.clone(),
+            pre.route_gen,
+            &pre.meta,
             Some(sweep),
             move |st, pkt| {
                 let (us, fk_rx) = (us.clone(), fk_rx.clone());
@@ -533,16 +533,11 @@ async fn socks5_dial_and_send_udp(
         return;
     };
     if ph
-        .send_payload(&ob_name, &relay, &act, &meta.target_addr(), &payload)
+        .send_payload(&ob_name, &relay, &act, &pre.meta.target_addr(), &payload)
         .await
         .is_ok()
     {
-        if let Some(fip) = f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty()) {
-            let ips = ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
-            if !ips.is_empty() {
-                fk.write().record_cached_ips(fip, meta.dst_port, &ips);
-            }
-        }
+        ph.record_fake_post_send(&pre, &fk);
     }
 }
 
@@ -556,96 +551,28 @@ struct UdpAssoc {
     pool: UdpRelayPool,
 }
 impl UdpAssoc {
-    async fn dispatch(
-        &self,
-        cli: SocketAddr,
-        raw: TargetAddr,
-        data: &[u8],
-        first: bool,
-    ) -> Result<()> {
-        let mut meta = self.opts.make_meta(
-            Udp,
-            "Socks5",
-            SocketAddr::new(self.tcp.ip(), cli.port()),
-            self.user.clone(),
-            raw.clone(),
-        );
-        if let Err(e) = self.pool.tun.prepare_udp_meta(&mut meta, Some(data)) {
-            return e_if(first, e);
-        }
-        let f_orig = meta
-            .is_fake_ip
-            .then(|| match &raw {
-                Ip(sa) => Some(sa.ip()),
-                Domain(h, _) => h.parse().ok(),
-            })
-            .flatten();
-        if !self.pool.has_slow_queue(&raw) {
-            if let Some((ob, rt, rp)) = self.pool.tun.try_resolve_route_fast(&mut meta) {
-                let name = ob.name();
-                if eq_ci(name, "REJECT") || eq_ci(name, "REJECT-DROP") {
-                    return e_if(first, anyhow!("UDP rejected by {name}"));
-                }
-                let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                    self.pool.tun.dns.lookup_cached_ips_any(&meta.dst_host)
-                } else {
-                    Vec::new()
-                };
-                let (slot_key, pinned) =
-                    self.fake
-                        .write()
-                        .plan_udp_slot(ob.name(), &meta, f_orig, &pre_ips);
-                let eff_target = meta.target_addr();
-                if self.pool.is_outbound_target_fast(&ob, &eff_target) {
-                    if let Some((relay, act)) = self.pool.try_get_warm(&slot_key, &ob) {
-                        if let Some(res) = self.pool.try_send_payload_fast(
-                            &slot_key,
-                            &relay,
-                            &act,
-                            &eff_target,
-                            data,
-                        ) {
-                            if res.is_ok() {
-                                if let Some(fip) =
-                                    f_orig.filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
-                                {
-                                    let ips =
-                                        self.pool.tun.dns.lookup_cached_ips_any(&meta.dst_host);
-                                    if !ips.is_empty() {
-                                        self.fake.write().record_cached_ips(
-                                            fip,
-                                            meta.dst_port,
-                                            &ips,
-                                        );
-                                    }
-                                }
-                            }
-                            return Ok(());
-                        }
-                        let ph = self.pool.handle();
-                        let fk = self.fake.clone();
-                        let payload = data.to_vec();
-                        self.pool
-                            .run_or_enqueue_slow(raw, payload.len(), async move {
-                                if ph
-                                    .send_payload(&slot_key, &relay, &act, &eff_target, &payload)
-                                    .await
-                                    .is_ok()
-                                {
-                                    if let Some(fip) = f_orig
-                                        .filter(|_| pinned.is_none() && !meta.dst_host.is_empty())
-                                    {
-                                        let ips =
-                                            ph.tun().dns.lookup_cached_ips_any(&meta.dst_host);
-                                        if !ips.is_empty() {
-                                            fk.write().record_cached_ips(fip, meta.dst_port, &ips);
-                                        }
-                                    }
-                                }
-                            });
-                        return Ok(());
-                    }
-                }
+    fn dispatch(&self, cli: SocketAddr, raw: TargetAddr, data: &[u8], first: bool) -> Result<()> {
+        match self.pool.try_dispatch_fast(
+            &raw,
+            data,
+            Some(&self.fake),
+            true,
+            || {
+                self.opts.make_meta(
+                    Udp,
+                    "Socks5",
+                    SocketAddr::new(self.tcp.ip(), cli.port()),
+                    self.user.clone(),
+                    raw.clone(),
+                )
+            },
+            || {},
+        ) {
+            FastDispatchOutcome::SentFast(_) | FastDispatchOutcome::EnqueuedWarm => Ok(()),
+            FastDispatchOutcome::PrepareErr(e) => e_if(first, e),
+            FastDispatchOutcome::Rejected(name) => e_if(first, anyhow!("UDP rejected by {name}")),
+            FastDispatchOutcome::NeedDial(pre) => {
+                let raw_clone = raw.clone();
                 self.pool.run_or_enqueue_slow(
                     raw,
                     data.len(),
@@ -654,32 +581,18 @@ impl UdpAssoc {
                         self.udp.clone(),
                         self.fake.clone(),
                         self.sweep.clone(),
+                        self.tcp.ip(),
+                        self.opts.clone(),
+                        self.user.clone(),
                         cli,
-                        meta,
-                        f_orig,
-                        Some((ob, rt, rp, slot_key, pinned)),
+                        raw_clone,
+                        pre,
                         data.to_vec(),
                     ),
                 );
-                return Ok(());
+                Ok(())
             }
         }
-        self.pool.run_or_enqueue_slow(
-            raw,
-            data.len(),
-            socks5_dial_and_send_udp(
-                self.pool.handle(),
-                self.udp.clone(),
-                self.fake.clone(),
-                self.sweep.clone(),
-                cli,
-                meta,
-                f_orig,
-                None,
-                data.to_vec(),
-            ),
-        );
-        Ok(())
     }
 }
 
@@ -701,7 +614,7 @@ async fn handle_socks5_udp(
         user,
         fake: Arc::new(RwLock::new(FakeRev::default())),
         sweep: Arc::new(Notify::new()),
-        pool: UdpRelayPool::new(tun, CancellationToken::new()),
+        pool: UdpRelayPool::new(tun, sd.child_token()),
     };
     loop {
         tokio::select! {
@@ -713,7 +626,7 @@ async fn handle_socks5_udp(
             { let Ok((t, o)) = TargetAddr::parse_socks5_slice(&buf[3..n]) else { continue };
                 if t.port() == 0 { continue; }
                 let first = peer_lock.replace(src).is_none();
-                if let Err(e) = st.dispatch(src, t, &buf[3 + o..n], first).await {
+                if let Err(e) = st.dispatch(src, t, &buf[3 + o..n], first) {
                     if first { ret = Err(e); break; } } }
             Ok(_) => {} Err(e) if transient_udp(&e) => {}
             Err(e) => { if peer_lock.is_none() { ret = Err(e.into()); } break; } } }

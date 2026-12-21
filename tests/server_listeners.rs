@@ -5338,7 +5338,7 @@ listeners:
             "explicit udp-relay-mode: quic must NEVER switch to H2 stream UDP"
         );
         assert!(
-            q_rx < 52 && q_rx >= 20,
+            (20..52).contains(&q_rx),
             "explicit udp-relay-mode: quic should observe raw ~35% UDP drop, got {q_rx}/60"
         );
         proxy_quic.stop();
@@ -5476,15 +5476,6 @@ listeners:
 
     // ---- (c) N6 continuous sending (<50ms cadence) across server mapping expiry ----
     {
-        struct RefreshResetGuard(u64);
-        impl Drop for RefreshResetGuard {
-            fn drop(&mut self) {
-                fletch::proxy::outbound::halo::set_halo_udp_refresh_ms_for_test(self.0);
-            }
-        }
-        let _refresh_guard =
-            RefreshResetGuard(fletch::proxy::outbound::halo::set_halo_udp_refresh_ms_for_test(350));
-
         // (c1) Fault-injected Halo QUIC server clearing assoc table after packet #6
         {
             let mock_q_port = free_port();
@@ -5571,7 +5562,7 @@ listeners:
             });
 
             let ob_mq = h.outbound(&format!(
-                "name: halo-v0182-c-quic\ntype: halo\nserver: 127.0.0.1\nport: {mock_q_port}\npassword: \"{halo_pw}\"\nnetwork: quic\nudp-relay-mode: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+                "name: halo-v0182-c-quic\ntype: halo\nserver: 127.0.0.1\nport: {mock_q_port}\npassword: \"{halo_pw}\"\nnetwork: quic\nudp-relay-mode: quic\nudp-addr-refresh-ms: 350\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
             ));
             let target = TargetAddr::Ip(udp_echo);
             let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
@@ -5730,7 +5721,7 @@ listeners:
             });
 
             let ob_ms = h.outbound(&format!(
-                "name: halo-v0182-c-stream\ntype: halo\nserver: 127.0.0.1\nport: {mock_s_port}\npassword: \"{halo_pw}\"\nnetwork: tcp\nudp-relay-mode: stream\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+                "name: halo-v0182-c-stream\ntype: halo\nserver: 127.0.0.1\nport: {mock_s_port}\npassword: \"{halo_pw}\"\nnetwork: tcp\nudp-relay-mode: stream\nudp-addr-refresh-ms: 350\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
             ));
             let target = TargetAddr::Ip(udp_echo);
             let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
@@ -6016,7 +6007,8 @@ impl SplitHaloFaultProxy {
                                 if cur_mode == TEST_UDP_DROP_ALL {
                                     continue;
                                 }
-                                if cur_mode == TEST_UDP_DROP35 && (180..=1150).contains(&rn) {
+                                if cur_mode == TEST_UDP_DROP35 && rn >= 180 && (rbuf[0] & 0x80) == 0
+                                {
                                     let idx = s_rx.fetch_add(1, Ordering::Relaxed) + 1;
                                     if matches!(idx % 20, 0 | 3 | 6 | 9 | 11 | 14 | 17) {
                                         continue;
@@ -6068,59 +6060,6 @@ impl SplitHaloFaultProxy {
 
     fn stop(&self) {
         self.sd.cancel();
-    }
-}
-
-struct HaloTestKnobsGuard {
-    prev_refresh: u64,
-    prev_drain: u64,
-    prev_reprobe: u64,
-}
-
-impl HaloTestKnobsGuard {
-    fn set(refresh_ms: Option<u64>, drain_ms: Option<u64>, reprobe_ms: Option<u64>) -> Self {
-        use fletch::proxy::outbound::halo::{
-            set_halo_udp_handoff_drain_ms_for_test, set_halo_udp_refresh_ms_for_test,
-            set_halo_udp_reprobe_ms_for_test,
-        };
-        let prev_refresh = if let Some(v) = refresh_ms {
-            set_halo_udp_refresh_ms_for_test(v)
-        } else {
-            0
-        };
-        let prev_drain = if let Some(v) = drain_ms {
-            set_halo_udp_handoff_drain_ms_for_test(v)
-        } else {
-            0
-        };
-        let prev_reprobe = if let Some(v) = reprobe_ms {
-            set_halo_udp_reprobe_ms_for_test(v)
-        } else {
-            0
-        };
-        Self {
-            prev_refresh,
-            prev_drain,
-            prev_reprobe,
-        }
-    }
-}
-
-impl Drop for HaloTestKnobsGuard {
-    fn drop(&mut self) {
-        use fletch::proxy::outbound::halo::{
-            set_halo_udp_handoff_drain_ms_for_test, set_halo_udp_refresh_ms_for_test,
-            set_halo_udp_reprobe_ms_for_test,
-        };
-        if self.prev_refresh > 0 {
-            set_halo_udp_refresh_ms_for_test(self.prev_refresh);
-        }
-        if self.prev_drain > 0 {
-            set_halo_udp_handoff_drain_ms_for_test(self.prev_drain);
-        }
-        if self.prev_reprobe > 0 {
-            set_halo_udp_reprobe_ms_for_test(self.prev_reprobe);
-        }
     }
 }
 
@@ -6225,7 +6164,6 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
     use std::time::Instant;
 
     init_crypto_provider();
-    let _knobs = HaloTestKnobsGuard::set(None, Some(300), Some(400));
     let udp_echo = start_udp_echo_server().await;
     let target = TargetAddr::Ip(udp_echo);
     let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
@@ -6244,7 +6182,7 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
 
         let name = "halo-h1-row1-5a";
         let ob = h_h2.outbound(&format!(
-            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 200\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 200\nudp-handoff-drain-ms: 300\nudp-reprobe-ms: 400\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
             proxy.port
         ));
         let relay = ob.dial_udp(&meta).await.unwrap().conn;
@@ -6309,7 +6247,7 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
 
         let name = "halo-h1-row2-3";
         let ob = h_h2.outbound(&format!(
-            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 350\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 350\nudp-handoff-drain-ms: 300\nudp-reprobe-ms: 400\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
             proxy.port
         ));
         let relay = ob.dial_udp(&meta).await.unwrap().conn;
@@ -6466,7 +6404,7 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
 
         let name = "halo-h1-row4-sf";
         let ob = h_sf1.outbound(&format!(
-            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: quic\nudp-relay-mode: auto\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: quic\nudp-relay-mode: auto\nudp-handoff-drain-ms: 300\nudp-reprobe-ms: 400\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
             proxy.port
         ));
         let relay = ob.dial_udp(&meta).await.unwrap().conn;
@@ -6540,7 +6478,7 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
         let proxy = SplitHaloFaultProxy::start(p_c, p_c).await;
         let name = "halo-h1-row5b-cancel";
         let ob = h_c.outbound(&format!(
-            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 200\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 200\nudp-handoff-drain-ms: 300\nudp-reprobe-ms: 400\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
             proxy.port
         ));
         let relay = ob.dial_udp(&meta).await.unwrap().conn;
@@ -6606,7 +6544,6 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
     use std::time::Instant;
 
     init_crypto_provider();
-    let _knobs = HaloTestKnobsGuard::set(None, Some(250), Some(300));
     let bg_sd = CancellationToken::new();
     let udp_echo = start_udp_echo_server().await;
     let target = TargetAddr::Ip(udp_echo);
@@ -6723,7 +6660,7 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
         let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
         let name = "halo-h2-sib";
         let ob = h_srv.outbound(&format!(
-            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
             proxy.port
         ));
         // Dial r1 and r2 back-to-back so both attach to the same QuicConn
@@ -6786,6 +6723,7 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
                     let _ = r.send_to(&pkt, &t).await;
                     let _ =
                         tokio::time::timeout(Duration::from_millis(12), r.recv_from(&mut b)).await;
+                    tokio::time::sleep(Duration::from_millis(3)).await;
                 }
             })
         };
@@ -6810,6 +6748,20 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
             .map(|x| x["reprobeBackoffMs"].as_u64().unwrap_or(0))
             .max()
             .unwrap_or(0);
+        let false_recoveries: usize = arr
+            .iter()
+            .flat_map(|x| x["transitions"].as_array().into_iter().flatten())
+            .filter(|t| {
+                matches!(
+                    t["reason"].as_str(),
+                    Some("probe-recovered" | "conn-recovered")
+                )
+            })
+            .count();
+        assert_eq!(
+            false_recoveries, 0,
+            "0 false probe-recovered/conn-recovered transitions allowed while TEST_UDP_DROP35 is active: {s_end}"
+        );
         assert!(
             total_probes >= 2,
             "expected >=2 reprobe cycles across siblings, got {total_probes}: {s_end}"
@@ -6826,7 +6778,7 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
         let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
         let name = "halo-h2-cycles";
         let ob = h_srv.outbound(&format!(
-            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 200\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 200\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
             proxy.port
         ));
         let relay = ob.dial_udp(&meta).await.unwrap().conn;
@@ -7594,7 +7546,6 @@ async fn halo_j1_end_to_end_tun_session_continuity_any_vs_strict_source() {
     use tokio::net::UdpSocket;
 
     init_crypto_provider();
-    let _knobs = HaloTestKnobsGuard::set(None, Some(2_000), Some(300));
     let bg_sd = CancellationToken::new();
 
     // 1. Remote Any-Source UDP Echo Server (delays "LATE:" packets by 120ms, logs observed (seq, peer))
@@ -7770,6 +7721,8 @@ proxies:
     password: "{pw}"
     network: auto
     auto-cooldown-ms: 250
+    udp-handoff-drain-ms: 2000
+    udp-reprobe-ms: 300
     sni: localhost
     skip-cert-verify: true
     udp: true
@@ -7780,6 +7733,8 @@ proxies:
     password: "{pw}"
     network: auto
     auto-cooldown-ms: 250
+    udp-handoff-drain-ms: 2000
+    udp-reprobe-ms: 300
     sni: localhost
     skip-cert-verify: true
     udp: true
@@ -8211,4 +8166,1334 @@ rules:
     proxy_any.stop();
     proxy_strict.stop();
     h_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_h2_v0190_idle_cancelled_and_dropped_probe_owner_takeover_and_recovery() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let udp_echo = start_udp_echo_server().await;
+    let target = TargetAddr::Ip(udp_echo);
+    let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let p_srv = free_port();
+    let h_srv = start_halo_single_listener(p_srv, &pw, "auto").await;
+    let mut buf = [0u8; 2048];
+
+    // ---- Sub-case 1: Idle probe owner stays alive & silent -> sibling takes over after 2s lease ----
+    {
+        let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
+        let name = "halo-h2-v0190-idle";
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r1 = ob.dial_udp(&meta).await.unwrap().conn;
+        let r2 = ob.dial_udp(&meta).await.unwrap().conn;
+        for (tag, r) in [("I1W", &r1), ("I2W", &r2)] {
+            r.send_to(tag.as_bytes(), &target).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], tag.as_bytes());
+        }
+        let s0 = find_halo_pool_snap(name).unwrap();
+        let sess0 = s0["udpSessions"].as_array().unwrap();
+        assert_eq!(sess0.len(), 2);
+        assert_eq!(
+            sess0[0]["quicConnId"], sess0[1]["quicConnId"],
+            "r1 and r2 must share 1 QuicConn: {s0}"
+        );
+
+        // 35% drop -> both r1 and r2 in fallback
+        drive_udp_to_fallback(&proxy, name, &r1, &target, "I1D").await;
+        r2.send_to(&make_udp_pkt("I2-SW:", 120), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        let s_fb = find_halo_pool_snap(name).unwrap();
+        assert_eq!(s_fb["udpSessions"][0]["state"], "fallback");
+        assert_eq!(s_fb["udpSessions"][1]["state"], "fallback");
+
+        // Link recovers; wait past cooldown & reprobe backoff
+        proxy.set_udp_mode(TEST_UDP_PASS);
+        tokio::time::sleep(Duration::from_millis(420)).await;
+
+        // r1 sends 1 packet entering probing_primary, then stays alive and completely silent
+        r1.send_to(&make_udp_pkt("I1-PROBE-1:", 220), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r1.recv_from(&mut buf)).await;
+        let s_p1 = find_halo_pool_snap(name).unwrap();
+        assert_eq!(s_p1["udpSessions"][0]["state"], "probing_primary");
+        assert_eq!(s_p1["udpSessions"][0]["probeAttempts"], 1);
+
+        // Monitor concurrent probing_primary count while r2 sends 100 packets spaced 35ms apart
+        let stop_mon = Arc::new(AtomicBool::new(false));
+        let max_concurrent_probers = Arc::new(AtomicU32::new(0));
+        let (sm, mcp) = (stop_mon.clone(), max_concurrent_probers.clone());
+        let mon = tokio::spawn(async move {
+            while !sm.load(Ordering::Relaxed) {
+                if let Some(s) = find_halo_pool_snap(name) {
+                    if let Some(arr) = s["udpSessions"].as_array() {
+                        let cnt = arr
+                            .iter()
+                            .filter(|x| x["state"] == "probing_primary")
+                            .count() as u32;
+                        mcp.fetch_max(cnt, Ordering::Relaxed);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        for i in 0u32..100 {
+            let t_step = Instant::now();
+            let pkt = make_udp_pkt(&format!("I2-ACT:{i:03}:"), 220);
+            r2.send_to(&pkt, &target).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(25), r2.recv_from(&mut buf)).await;
+            let rem = Duration::from_millis(35).saturating_sub(t_step.elapsed());
+            if !rem.is_zero() {
+                tokio::time::sleep(rem).await;
+            }
+        }
+        stop_mon.store(true, Ordering::Relaxed);
+        let _ = mon.await;
+
+        // (a) <= 1 concurrent probing_primary during the lease window
+        assert!(
+            max_concurrent_probers.load(Ordering::Relaxed) <= 1,
+            "at most 1 concurrent probing_primary allowed on shared QuicConn"
+        );
+
+        let s_end = find_halo_pool_snap(name).unwrap();
+        let arr_end = s_end["udpSessions"].as_array().unwrap();
+        // (b) No stale probe owner left stuck in probing_primary(probeAttempts==1) + r1 expired
+        assert!(
+            arr_end
+                .iter()
+                .all(|s| s["state"] != "probing_primary" || s["probeAttempts"] != 1),
+            "idle prober must not remain stuck in probing_primary: {s_end}"
+        );
+        let r1_trs = arr_end[0]["transitions"].as_array().unwrap();
+        assert!(
+            r1_trs.iter().any(|t| {
+                t["from"] == "probing_primary"
+                    && t["to"] == "fallback"
+                    && t["reason"] == "probe-lease-expired"
+            }),
+            "r1 must record probing_primary -> fallback (probe-lease-expired): {s_end}"
+        );
+        // (c) Active sibling r2 fully recovered to primary
+        assert_eq!(
+            arr_end[1]["state"], "primary",
+            "active sibling r2 must take over and recover primary: {s_end}"
+        );
+
+        // (d) Waking r1 afterwards promotes r1 cleanly via conn-recovered without disturbing r2
+        for k in 0u32..3 {
+            let tag = format!("I1-WAKE:{k}:");
+            let pkt = make_udp_pkt(&tag, 140);
+            r1.send_to(&pkt, &target).await.unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut got = false;
+            while Instant::now() < dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, r1.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if buf[..n].starts_with(tag.as_bytes()) {
+                    got = true;
+                    break;
+                }
+            }
+            assert!(got, "woken r1 missed packet {k}");
+        }
+        for k in 0u32..3 {
+            let tag = format!("I2-STILL:{k}:");
+            let pkt = make_udp_pkt(&tag, 140);
+            r2.send_to(&pkt, &target).await.unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut got = false;
+            while Instant::now() < dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (n, _) = tokio::time::timeout(rem, r2.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if buf[..n].starts_with(tag.as_bytes()) {
+                    got = true;
+                    break;
+                }
+            }
+            assert!(got, "r2 disturbed after r1 wakeup on packet {k}");
+        }
+        let s_wake = find_halo_pool_snap(name).unwrap();
+        let arr_wake = s_wake["udpSessions"].as_array().unwrap();
+        assert_eq!(arr_wake[0]["state"], "primary");
+        assert_eq!(arr_wake[1]["state"], "primary");
+        assert!(
+            arr_wake[0]["transitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| {
+                    t["from"] == "fallback"
+                        && t["to"] == "primary"
+                        && t["reason"] == "conn-recovered"
+                }),
+            "woken r1 must promote via conn-recovered: {s_wake}"
+        );
+        proxy.stop();
+    }
+
+    // ---- Sub-case 2: Dropped/closed prober immediate handover (<500ms) ----
+    {
+        let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
+        let name = "halo-h2-v0190-drop";
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r1 = ob.dial_udp(&meta).await.unwrap().conn;
+        let r2 = ob.dial_udp(&meta).await.unwrap().conn;
+        for (tag, r) in [("D1W", &r1), ("D2W", &r2)] {
+            r.send_to(tag.as_bytes(), &target).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], tag.as_bytes());
+        }
+        let s0 = find_halo_pool_snap(name).unwrap();
+        let sess0 = s0["udpSessions"].as_array().unwrap();
+        assert_eq!(sess0.len(), 2);
+        assert_eq!(sess0[0]["quicConnId"], sess0[1]["quicConnId"]);
+
+        drive_udp_to_fallback(&proxy, name, &r1, &target, "D1D").await;
+        r2.send_to(&make_udp_pkt("D2-SW:", 120), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        proxy.set_udp_mode(TEST_UDP_PASS);
+        tokio::time::sleep(Duration::from_millis(420)).await;
+
+        // r1 enters probing_primary, then immediately drops!
+        r1.send_to(&make_udp_pkt("D1-PROBE:", 220), &target)
+            .await
+            .unwrap();
+        assert_eq!(
+            find_halo_pool_snap(name).unwrap()["udpSessions"][0]["state"],
+            "probing_primary"
+        );
+        let t_drop = Instant::now();
+        drop(r1);
+
+        // r2 must take over immediately (<< 500ms, never waiting 2s!) and recover primary
+        let mut takeover_dt = None;
+        let mut r2_primary = false;
+        for i in 0u32..40 {
+            let pkt = make_udp_pkt(&format!("D2-TAKE:{i:02}:"), 220);
+            r2.send_to(&pkt, &target).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(25), r2.recv_from(&mut buf)).await;
+            if let Some(s) = find_halo_pool_snap(name) {
+                if let Some(st) = s["udpSessions"][0]["state"].as_str() {
+                    if (st == "probing_primary" || st == "primary") && takeover_dt.is_none() {
+                        takeover_dt = Some(t_drop.elapsed());
+                    }
+                    if st == "primary" {
+                        r2_primary = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let dt = takeover_dt.expect("r2 must take over probing after r1 drops");
+        assert!(
+            dt < Duration::from_millis(500),
+            "dropped prober handover must happen immediately (<500ms), took {dt:?}"
+        );
+        assert!(
+            r2_primary,
+            "r2 must recover primary after taking over from dropped r1: {:?}",
+            find_halo_pool_snap(name)
+        );
+        proxy.stop();
+    }
+
+    // ---- Sub-case 3: Un-paced zero-sleep coalesced bursts + quic-demoted expiry under 35% drop ----
+    {
+        let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
+        let name = "halo-h2-v0190-burst";
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r1 = ob.dial_udp(&meta).await.unwrap().conn;
+        let r2 = ob.dial_udp(&meta).await.unwrap().conn;
+        for (tag, r) in [("B1W", &r1), ("B2W", &r2)] {
+            r.send_to(tag.as_bytes(), &target).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], tag.as_bytes());
+        }
+        let s0 = find_halo_pool_snap(name).unwrap();
+        let sess0 = s0["udpSessions"].as_array().unwrap();
+        assert_eq!(sess0.len(), 2);
+        assert_eq!(sess0[0]["quicConnId"], sess0[1]["quicConnId"]);
+
+        // Drive r1 into fallback under 35% drop; r2 switches via quic-demoted
+        drive_udp_to_fallback(&proxy, name, &r1, &target, "B1D").await;
+        r2.send_to(&make_udp_pkt("B2-SW:", 120), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        let s_fb = find_halo_pool_snap(name).unwrap();
+        assert_eq!(s_fb["udpSessions"][0]["state"], "fallback");
+        assert_eq!(s_fb["udpSessions"][1]["state"], "fallback");
+
+        // Drain echoes concurrently while blasting zero-sleep 220B bursts across cooldown expiry
+        let drain_sd = CancellationToken::new();
+        let spawn_drain = |r: Arc<dyn fletch::proxy::PacketRelay>, sd: CancellationToken| {
+            tokio::spawn(async move {
+                let mut b = [0u8; 2048];
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = sd.cancelled() => break,
+                        res = r.recv_from(&mut b) => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let d1 = spawn_drain(r1.clone(), drain_sd.clone());
+        let d2 = spawn_drain(r2.clone(), drain_sd.clone());
+
+        for round in 0u32..2 {
+            // Wait past both auto-cooldown-ms (250ms, triggering needs_canary) and reprobe (300ms)
+            tokio::time::sleep(Duration::from_millis(360)).await;
+            let blast = |r: Arc<dyn fletch::proxy::PacketRelay>,
+                         t: TargetAddr,
+                         tag: &'static str| async move {
+                for i in 0u32..72 {
+                    let pkt = make_udp_pkt(&format!("{tag}:{round}:{i:03}:"), 220);
+                    let _ = r.send_to(&pkt, &t).await;
+                }
+            };
+            tokio::join!(
+                blast(r1.clone(), target.clone(), "BR1"),
+                blast(r2.clone(), target.clone(), "BR2"),
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        for (tag, r) in [("B1-CHK:", &r1), ("B2-CHK:", &r2)] {
+            let _ = r.send_to(&make_udp_pkt(tag, 220), &target).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drain_sd.cancel();
+        let _ = tokio::join!(d1, d2);
+
+        let s_burst = find_halo_pool_snap(name).unwrap();
+        let arr_b = s_burst["udpSessions"].as_array().unwrap();
+        let total_probes: u64 = arr_b
+            .iter()
+            .map(|x| x["probeAttempts"].as_u64().unwrap_or(0))
+            .sum();
+        assert!(
+            total_probes >= 1,
+            "zero-sleep burst after cooldown expiry must attempt >=1 probe: {s_burst}"
+        );
+        for (idx, sess) in arr_b.iter().enumerate() {
+            assert_ne!(
+                sess["state"], "primary",
+                "session {idx} must not falsely recover to primary under active TEST_UDP_DROP35: {s_burst}"
+            );
+        }
+        let false_recoveries: usize = arr_b
+            .iter()
+            .flat_map(|x| x["transitions"].as_array().into_iter().flatten())
+            .filter(|t| {
+                matches!(
+                    t["reason"].as_str(),
+                    Some("probe-recovered" | "conn-recovered")
+                )
+            })
+            .count();
+        assert_eq!(
+            false_recoveries, 0,
+            "zero-sleep coalesced bursts under TEST_UDP_DROP35 must produce 0 probe-recovered/conn-recovered transitions: {s_burst}"
+        );
+        proxy.stop();
+    }
+
+    h_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_h2_v0190_delta_weak_upgrade_last_arc_drop_barrier_and_no_poll_recovery() {
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let udp_echo = start_udp_echo_server().await;
+    let target = TargetAddr::Ip(udp_echo);
+    let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let p_srv = free_port();
+    let h_srv = start_halo_single_listener(p_srv, &pw, "auto").await;
+    let mut buf = [0u8; 2048];
+
+    // ---- Part 1a: Concurrent unexpired-lease owner drop vs sibling send_to (no deadlock) ----
+    {
+        let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
+        let name = "halo-h2-v0190-bar-unexp";
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r1 = ob.dial_udp(&meta).await.unwrap().conn;
+        let r2 = ob.dial_udp(&meta).await.unwrap().conn;
+        for (tag, r) in [("BU1W", &r1), ("BU2W", &r2)] {
+            r.send_to(tag.as_bytes(), &target).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], tag.as_bytes());
+        }
+        let s0 = find_halo_pool_snap(name).unwrap();
+        let sess0 = s0["udpSessions"].as_array().unwrap();
+        assert_eq!(sess0.len(), 2);
+        assert_eq!(sess0[0]["quicConnId"], sess0[1]["quicConnId"]);
+
+        drive_udp_to_fallback(&proxy, name, &r1, &target, "BU1D").await;
+        r2.send_to(&make_udp_pkt("BU2-SW:", 120), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        proxy.set_udp_mode(TEST_UDP_PASS);
+        tokio::time::sleep(Duration::from_millis(420)).await;
+
+        r1.send_to(&make_udp_pkt("BU1-P:", 220), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r1.recv_from(&mut buf)).await;
+        assert_eq!(
+            find_halo_pool_snap(name).unwrap()["udpSessions"][0]["state"],
+            "probing_primary"
+        );
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (b1, b2, r2_c, t_c) = (barrier.clone(), barrier, r2.clone(), target.clone());
+        let t_drop = tokio::spawn(async move {
+            b1.wait().await;
+            drop(r1);
+        });
+        let t_r2 = tokio::spawn(async move {
+            b2.wait().await;
+            r2_c.send_to(&make_udp_pkt("BU2-HIT:", 220), &t_c).await
+        });
+        let (res_drop, res_r2) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(t_drop, t_r2) })
+                .await
+                .expect("concurrent drop(r1) + r2.send_to must never deadlock");
+        res_drop.unwrap();
+        res_r2.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+
+        // After r1 dropped, r2 takes over probing immediately on its next send (if not already)
+        r2.send_to(&make_udp_pkt("BU2-NEXT:", 220), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        let s_next = find_halo_pool_snap(name).unwrap();
+        let arr_next = s_next["udpSessions"].as_array().unwrap();
+        assert_eq!(arr_next.len(), 1, "dropped r1 must be pruned: {s_next}");
+        assert!(
+            matches!(
+                arr_next[0]["state"].as_str(),
+                Some("probing_primary" | "primary")
+            ),
+            "r2 must immediately enter probing_primary after r1 drop: {s_next}"
+        );
+
+        let mut r2_primary = arr_next[0]["state"] == "primary";
+        for i in 0u32..40 {
+            if r2_primary {
+                break;
+            }
+            let pkt = make_udp_pkt(&format!("BU2-REC:{i:02}:"), 220);
+            r2.send_to(&pkt, &target).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(25), r2.recv_from(&mut buf)).await;
+            if find_halo_pool_snap(name)
+                .and_then(|s| {
+                    s["udpSessions"][0]["state"]
+                        .as_str()
+                        .map(|v| v == "primary")
+                })
+                .unwrap_or(false)
+            {
+                r2_primary = true;
+                break;
+            }
+        }
+        assert!(
+            r2_primary,
+            "r2 must recover primary after unexpired-lease concurrent drop: {:?}",
+            find_halo_pool_snap(name)
+        );
+        proxy.stop();
+    }
+
+    // ---- Part 1b: Pure read-only telemetry proof + expired-lease takeover & drop ----
+    {
+        let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
+        let name = "halo-h2-v0190-bar-exp";
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r1 = ob.dial_udp(&meta).await.unwrap().conn;
+        let r2 = ob.dial_udp(&meta).await.unwrap().conn;
+        for (tag, r) in [("BE1W", &r1), ("BE2W", &r2)] {
+            r.send_to(tag.as_bytes(), &target).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], tag.as_bytes());
+        }
+        let s0 = find_halo_pool_snap(name).unwrap();
+        let sess0 = s0["udpSessions"].as_array().unwrap();
+        assert_eq!(sess0.len(), 2);
+        assert_eq!(sess0[0]["quicConnId"], sess0[1]["quicConnId"]);
+
+        drive_udp_to_fallback(&proxy, name, &r1, &target, "BE1D").await;
+        r2.send_to(&make_udp_pkt("BE2-SW:", 120), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        proxy.set_udp_mode(TEST_UDP_PASS);
+        tokio::time::sleep(Duration::from_millis(420)).await;
+
+        // r1 enters probing_primary; sleep 2,100ms past UDP_REPROBE_WINDOW_MS
+        r1.send_to(&make_udp_pkt("BE1-P:", 220), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r1.recv_from(&mut buf)).await;
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+
+        // Read-only telemetry proof: polling telemetry MUST NOT mutate or expire r1's probing_primary state!
+        let s_ro = find_halo_pool_snap(name).unwrap();
+        assert_eq!(
+            s_ro["udpSessions"][0]["state"], "probing_primary",
+            "read-only telemetry snapshot must NOT mutate/expire r1's probing state: {s_ro}"
+        );
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (b1, b2, r2_c, t_c) = (barrier.clone(), barrier, r2.clone(), target.clone());
+        let t_drop = tokio::spawn(async move {
+            b1.wait().await;
+            drop(r1);
+        });
+        let t_r2 = tokio::spawn(async move {
+            b2.wait().await;
+            r2_c.send_to(&make_udp_pkt("BE2-TAKE:", 220), &t_c).await
+        });
+        let (res_drop, res_r2) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(t_drop, t_r2) })
+                .await
+                .expect("concurrent expired-lease takeover + drop(r1) must never deadlock");
+        res_drop.unwrap();
+        res_r2.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+
+        let s_take = find_halo_pool_snap(name).unwrap();
+        let arr_take = s_take["udpSessions"].as_array().unwrap();
+        assert_eq!(arr_take.len(), 1, "dropped r1 must be pruned: {s_take}");
+        assert_eq!(
+            arr_take[0]["state"], "probing_primary",
+            "r2 must claim probing_primary on expired takeover: {s_take}"
+        );
+        assert_eq!(arr_take[0]["probeAttempts"], 1);
+
+        let mut r2_primary = false;
+        for i in 0u32..40 {
+            let pkt = make_udp_pkt(&format!("BE2-REC:{i:02}:"), 220);
+            r2.send_to(&pkt, &target).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(25), r2.recv_from(&mut buf)).await;
+            if find_halo_pool_snap(name)
+                .and_then(|s| {
+                    s["udpSessions"][0]["state"]
+                        .as_str()
+                        .map(|v| v == "primary")
+                })
+                .unwrap_or(false)
+            {
+                r2_primary = true;
+                break;
+            }
+        }
+        let s_done = find_halo_pool_snap(name).unwrap();
+        assert!(
+            r2_primary,
+            "r2 must complete recovery to primary after expired takeover: {s_done}"
+        );
+        assert_eq!(
+            s_done["udpSessions"][0]["probeAttempts"], 1,
+            "r1's old token must not release r2's new lease (would force re-probe): {s_done}"
+        );
+        let r2_exp_cnt = s_done["udpSessions"][0]["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["reason"] == "probe-lease-expired")
+            .count();
+        assert_eq!(
+            r2_exp_cnt, 0,
+            "r2 must have 0 probe-lease-expired transitions after r1's old token drops: {s_done}"
+        );
+        proxy.stop();
+    }
+
+    // ---- Part 2: Zero-telemetry-polling sibling recovery proof ----
+    {
+        let proxy = SplitHaloFaultProxy::start(p_srv, p_srv).await;
+        let name = "halo-h2-v0190-nopoll";
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 250\nudp-handoff-drain-ms: 250\nudp-reprobe-ms: 300\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+            proxy.port
+        ));
+        let r1 = ob.dial_udp(&meta).await.unwrap().conn;
+        let r2 = ob.dial_udp(&meta).await.unwrap().conn;
+        for (tag, r) in [("NP1W", &r1), ("NP2W", &r2)] {
+            r.send_to(tag.as_bytes(), &target).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], tag.as_bytes());
+        }
+        let s0 = find_halo_pool_snap(name).unwrap();
+        let sess0 = s0["udpSessions"].as_array().unwrap();
+        assert_eq!(sess0.len(), 2);
+        assert_eq!(sess0[0]["quicConnId"], sess0[1]["quicConnId"]);
+
+        drive_udp_to_fallback(&proxy, name, &r1, &target, "NP1D").await;
+        r2.send_to(&make_udp_pkt("NP2-SW:", 120), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r2.recv_from(&mut buf)).await;
+        let s_fb = find_halo_pool_snap(name).unwrap();
+        assert_eq!(s_fb["udpSessions"][0]["state"], "fallback");
+        assert_eq!(s_fb["udpSessions"][1]["state"], "fallback");
+
+        proxy.set_udp_mode(TEST_UDP_PASS);
+        tokio::time::sleep(Duration::from_millis(420)).await;
+
+        // ZERO find_halo_pool_snap / pools_json() calls from here until after r2's 100-packet loop
+        let t_probe_start = Instant::now();
+        r1.send_to(&make_udp_pkt("NP1-PROBE:", 220), &target)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(120), r1.recv_from(&mut buf)).await;
+
+        for i in 0u32..100 {
+            let t_step = Instant::now();
+            let pkt = make_udp_pkt(&format!("NP2-ACT:{i:03}:"), 220);
+            r2.send_to(&pkt, &target).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(25), r2.recv_from(&mut buf)).await;
+            let rem = Duration::from_millis(35).saturating_sub(t_step.elapsed());
+            if !rem.is_zero() {
+                tokio::time::sleep(rem).await;
+            }
+        }
+
+        let snap_elapsed_ms = t_probe_start.elapsed().as_millis() as u64;
+        let s_end = find_halo_pool_snap(name).unwrap();
+        let arr_end = s_end["udpSessions"].as_array().unwrap();
+        assert_eq!(arr_end.len(), 2);
+        assert_eq!(
+            arr_end[0]["state"], "fallback",
+            "idle r1 must already be fallback (expired by business-path send_to): {s_end}"
+        );
+        assert_eq!(
+            arr_end[1]["state"], "primary",
+            "active r2 must recover primary with zero telemetry polling: {s_end}"
+        );
+
+        let r1_trs = arr_end[0]["transitions"].as_array().unwrap();
+        let r2_trs = arr_end[1]["transitions"].as_array().unwrap();
+        let r1_probe_ts = r1_trs
+            .iter()
+            .rev()
+            .find(|t| {
+                t["from"] == "fallback"
+                    && t["to"] == "probing_primary"
+                    && t["reason"] == "reprobe-timer"
+            })
+            .and_then(|t| t["tsMs"].as_u64())
+            .expect("r1 must record fallback -> probing_primary (reprobe-timer)");
+        let r1_expire_ts = r1_trs
+            .iter()
+            .rev()
+            .find(|t| {
+                t["from"] == "probing_primary"
+                    && t["to"] == "fallback"
+                    && t["reason"] == "probe-lease-expired"
+            })
+            .and_then(|t| t["tsMs"].as_u64())
+            .expect("r1 must record probing_primary -> fallback (probe-lease-expired)");
+        let r2_reprobe_ts = r2_trs
+            .iter()
+            .rev()
+            .find(|t| {
+                t["from"] == "fallback"
+                    && t["to"] == "probing_primary"
+                    && t["reason"] == "reprobe-timer"
+            })
+            .and_then(|t| t["tsMs"].as_u64())
+            .expect("r2 must record fallback -> probing_primary (reprobe-timer)");
+
+        assert!(
+            r1_expire_ts.abs_diff(r2_reprobe_ts) <= 50,
+            "r1 probe-lease-expired tsMs ({r1_expire_ts}) must match r2 reprobe-timer tsMs ({r2_reprobe_ts}): {s_end}"
+        );
+        let expire_age_before_snap_ms =
+            snap_elapsed_ms.saturating_sub(r1_expire_ts.saturating_sub(r1_probe_ts));
+        assert!(
+            expire_age_before_snap_ms >= 800,
+            "r1 lease expiry must occur >=800ms before post-loop snapshot (age={expire_age_before_snap_ms}ms, snap_elapsed={snap_elapsed_ms}ms): {s_end}"
+        );
+        proxy.stop();
+    }
+
+    h_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quality_v0190_halo_telemetry_readonly_and_concurrency_safety() {
+    use fletch::transport::halo::HaloTelemetry;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    init_crypto_provider();
+    let udp_echo = start_udp_echo_server().await;
+    let target = TargetAddr::Ip(udp_echo);
+    let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let p_srv = free_port();
+    let h_srv = start_halo_single_listener(p_srv, &pw, "auto").await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let st = stop.clone();
+        readers.push(tokio::spawn(async move {
+            let mut iters = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                let _ = HaloTelemetry::global().pools_json();
+                let _ = HaloTelemetry::global().sessions_json();
+                iters += 1;
+                if iters.is_multiple_of(32) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            iters
+        }));
+    }
+
+    let mut buf = [0u8; 512];
+    for i in 0u32..30 {
+        let name = format!("halo-tel-conc-{i}");
+        let ob = h_srv.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: auto\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        ));
+        let r = ob.dial_udp(&meta).await.unwrap().conn;
+        r.send_to(b"TEL-PING", &target).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), r.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"TEL-PING");
+        drop(r);
+        drop(ob);
+    }
+
+    stop.store(true, Ordering::Release);
+    for t in readers {
+        let iters = tokio::time::timeout(Duration::from_secs(3), t)
+            .await
+            .expect("telemetry reader task must never deadlock")
+            .unwrap();
+        assert!(iters > 0);
+    }
+    h_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quality_v0190_quic_idle_close_on_drop_and_egress_change() {
+    use fletch::transport::h2::encode_h3_response_headers;
+
+    init_crypto_provider();
+    let dummy_h = ServerTestHarness::start("mode: direct\n").await;
+    let target = TargetAddr::Domain("example.com".into(), 443);
+    let meta = Metadata::from_target(Network::Tcp, "Test", None, target);
+
+    // ---- (1) Hysteria2: OwnedQuicBiStream keeps conn alive; drop & egress bump close promptly (<1s) ----
+    {
+        let port = free_port();
+        let q_ep = build_mock_halo_quic_endpoint(port);
+        let (conn_closed_tx, mut conn_closed_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let ep_srv = q_ep.clone();
+        let bg_sd = CancellationToken::new();
+        let sd_srv = bg_sd.clone();
+        tokio::spawn(async move {
+            let mut cid = 0u32;
+            loop {
+                let inc = tokio::select! {
+                    _ = sd_srv.cancelled() => break,
+                    r = ep_srv.accept() => match r {
+                        Some(i) => i,
+                        None => break,
+                    }
+                };
+                cid += 1;
+                let my_id = cid;
+                let tx = conn_closed_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    let c_auth = conn.clone();
+                    tokio::spawn(async move {
+                        let mut first = true;
+                        while let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
+                            if first {
+                                first = false;
+                                let mut tmp = [0u8; 1024];
+                                let _ = recv.read(&mut tmp).await;
+                                let resp = encode_h3_response_headers(
+                                    "233",
+                                    &[("hysteria-udp", "true"), ("hysteria-cc-rx", "0")],
+                                );
+                                let _ = send.write_all(&resp).await;
+                                let _ = send.finish();
+                            } else {
+                                tokio::spawn(async move {
+                                    let mut hdr = [0u8; 256];
+                                    let _ = recv.read(&mut hdr).await;
+                                    // Hy2 TCP OK response: status=0, msg_len=0, pad_len=0
+                                    let _ = send.write_all(&[0u8, 0u8, 0u8]).await;
+                                    let mut b = [0u8; 256];
+                                    while let Ok(Some(n)) = recv.read(&mut b).await {
+                                        if send.write_all(&b[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    conn.closed().await;
+                    let _ = tx.send(my_id);
+                });
+            }
+        });
+
+        // (1a) In-flight stream keeps QUIC conn alive after outbound drop, then closes in <1s on stream drop
+        let ob1 = dummy_h.outbound(&format!(
+            "name: hy2-q01-drop\ntype: hysteria2\nserver: 127.0.0.1\nport: {port}\npassword: \"secret\"\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        let mut s1 = ob1.dial_tcp(&meta).await.unwrap().stream;
+        s1.write_all(b"HY2-ALIVE-1").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"HY2-ALIVE-1");
+        drop(ob1);
+        // Connection MUST remain alive while s1 is open
+        s1.write_all(b"HY2-ALIVE-2").await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"HY2-ALIVE-2");
+        drop(s1);
+        let closed_1 = tokio::time::timeout(Duration::from_secs(1), conn_closed_rx.recv())
+            .await
+            .expect(
+                "Hysteria2 idle QUIC conn must close promptly (<1s) after stream & outbound drop",
+            )
+            .unwrap();
+        assert_eq!(closed_1, 1);
+
+        // (1b) bump_egress_generation() closes stale pooled conn promptly (<1s) on next dial
+        let ob2 = dummy_h.outbound(&format!(
+            "name: hy2-q01-egress\ntype: hysteria2\nserver: 127.0.0.1\nport: {port}\npassword: \"secret\"\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        let s2 = ob2.dial_tcp(&meta).await.unwrap().stream;
+        drop(s2);
+        fletch::dns::bump_egress_generation();
+        let s3 = ob2.dial_tcp(&meta).await.unwrap().stream;
+        let closed_2 = tokio::time::timeout(Duration::from_secs(1), conn_closed_rx.recv())
+            .await
+            .expect("stale Hysteria2 QUIC conn must close promptly (<1s) on egress generation swap")
+            .unwrap();
+        assert_eq!(closed_2, 2);
+        drop(s3);
+        drop(ob2);
+        let closed_3 = tokio::time::timeout(Duration::from_secs(1), conn_closed_rx.recv())
+            .await
+            .expect("replacement Hysteria2 QUIC conn must close promptly (<1s) on drop")
+            .unwrap();
+        assert_eq!(closed_3, 3);
+
+        bg_sd.cancel();
+        q_ep.close(0u32.into(), b"done");
+    }
+
+    // ---- (2) Halo QUIC: PriorityQuicBiStream._owner + HaloOutbound drop closes conn promptly (<1s) ----
+    {
+        let port = free_port();
+        let pw = generate_keygen_output(KeygenCommand::Halo)
+            .trim()
+            .to_string();
+        let q_ep = build_mock_halo_quic_endpoint(port);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let ep_srv = q_ep.clone();
+        tokio::spawn(async move {
+            let Some(inc) = ep_srv.accept().await else {
+                return;
+            };
+            let Ok(conn) = inc.await else { return };
+            let c_auth = conn.clone();
+            tokio::spawn(async move {
+                let mut first = true;
+                while let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
+                    if first {
+                        first = false;
+                        let mut tmp = [0u8; 1024];
+                        let _ = recv.read(&mut tmp).await;
+                        let resp = encode_h3_response_headers("200", &[]);
+                        let _ = send.write_all(&resp).await;
+                        let _ = send.finish();
+                    } else {
+                        tokio::spawn(async move {
+                            let mut b = [0u8; 512];
+                            let Ok(Some(n)) = recv.read(&mut b).await else {
+                                return;
+                            };
+                            if n > 0 {
+                                let _ = send.write_all(b"HALO-OK").await;
+                            }
+                            while let Ok(Some(k)) = recv.read(&mut b).await {
+                                if send.write_all(&b[..k]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            conn.closed().await;
+            let _ = closed_tx.send(());
+        });
+
+        let ob = dummy_h.outbound(&format!(
+            "name: halo-q01-drop\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\n"
+        ));
+        let mut s = ob.dial_tcp(&meta).await.unwrap().stream;
+        s.write_all(b"PING").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"HALO-OK");
+        drop(ob);
+        // Active PriorityQuicBiStream._owner keeps conn alive after HaloOutbound drop
+        s.write_all(b"STILL-UP").await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"STILL-UP");
+        drop(s);
+        tokio::time::timeout(Duration::from_secs(1), closed_rx)
+            .await
+            .expect("Halo QUIC conn must close promptly (<1s) after last stream & outbound drop")
+            .unwrap();
+        q_ep.close(0u32.into(), b"done");
+    }
+
+    dummy_h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quality_v0190_halo_udp_fallback_aid_multi_target_fidelity() {
+    use tokio::net::UdpSocket;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let p_srv = free_port();
+    let h_srv = start_halo_single_listener(p_srv, &pw, "auto").await;
+
+    // Overflow Target A delays echo by 50ms so Target B is sent BEFORE Target A's reply returns!
+    let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr_a = sock_a.local_addr().unwrap();
+    {
+        let (s, sd) = (sock_a.clone(), bg_sd.clone());
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            loop {
+                let (n, peer) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = s.recv_from(&mut b) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let data = b[..n].to_vec();
+                let s2 = s.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = s2.send_to(&data, peer).await;
+                });
+            }
+        });
+    }
+    let addr_b = start_udp_echo_server().await;
+    let ta = TargetAddr::Ip(addr_a);
+    let tb = TargetAddr::Ip(addr_b);
+    let meta = Metadata::from_target(Network::Udp, "Test", None, ta.clone());
+
+    // ---- (1) Stream UDP: fill 255 dedicated AIDs, then overflow A & B share aid == 1 ----
+    {
+        let ob = h_srv.outbound(&format!(
+            "name: halo-h05-stream\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: h2\nudp-relay-mode: stream\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        ));
+        let relay = ob.dial_udp(&meta).await.unwrap().conn;
+        for port in 19_000u16..19_255u16 {
+            let dummy = TargetAddr::Ip(([127, 0, 0, 1], port).into());
+            relay.send_to(b"FILL", &dummy).await.unwrap();
+        }
+        relay.send_to(b"OVF-STREAM-A", &ta).await.unwrap();
+        relay.send_to(b"OVF-STREAM-B", &tb).await.unwrap();
+        let mut got_a = false;
+        let mut got_b = false;
+        let mut buf = [0u8; 512];
+        for _ in 0..2 {
+            let (n, src) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+                .await
+                .expect("stream overflow reply timeout")
+                .unwrap();
+            match &buf[..n] {
+                b"OVF-STREAM-A" => {
+                    assert_eq!(
+                        src, ta,
+                        "stream aid==1 must preserve exact src for target A"
+                    );
+                    got_a = true;
+                }
+                b"OVF-STREAM-B" => {
+                    assert_eq!(
+                        src, tb,
+                        "stream aid==1 must preserve exact src for target B"
+                    );
+                    got_b = true;
+                }
+                other => panic!("unexpected stream overflow payload: {other:?}"),
+            }
+        }
+        assert!(got_a && got_b);
+    }
+
+    // ---- (2) QUIC UDP: fill 128 dedicated AIDs, then overflow A (delayed 50ms) & B share fallback_aid ----
+    {
+        let ob = h_srv.outbound(&format!(
+            "name: halo-h05-quic\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: quic\nudp-relay-mode: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        ));
+        let relay = ob.dial_udp(&meta).await.unwrap().conn;
+        for port in 19_300u16..19_428u16 {
+            let dummy = TargetAddr::Ip(([127, 0, 0, 1], port).into());
+            relay.send_to(b"FILL", &dummy).await.unwrap();
+        }
+        relay.send_to(b"OVF-QUIC-A", &ta).await.unwrap();
+        relay.send_to(b"OVF-QUIC-B", &tb).await.unwrap();
+        let mut got_a = false;
+        let mut got_b = false;
+        let mut buf = [0u8; 512];
+        for _ in 0..2 {
+            let (n, src) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+                .await
+                .expect("QUIC overflow reply timeout")
+                .unwrap();
+            match &buf[..n] {
+                b"OVF-QUIC-A" => {
+                    assert_eq!(
+                        src, ta,
+                        "QUIC fallback_aid must preserve exact src for target A"
+                    );
+                    got_a = true;
+                }
+                b"OVF-QUIC-B" => {
+                    assert_eq!(
+                        src, tb,
+                        "QUIC fallback_aid must preserve exact src for target B"
+                    );
+                    got_b = true;
+                }
+                other => panic!("unexpected QUIC overflow payload: {other:?}"),
+            }
+        }
+        assert!(got_a && got_b);
+    }
+
+    bg_sd.cancel();
+    h_srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quality_v0190_halo_1000_cycle_degrade_recover_stress() {
+    use fletch::transport::{
+        h2::encode_h3_response_headers,
+        halo::{decode_halo_quic_dgram, encode_halo_quic_dgrams, HaloTelemetry},
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let udp_echo = start_udp_echo_server().await;
+    let target = TargetAddr::Ip(udp_echo);
+    let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+
+    // Real Halo H2 listener for fallback + deterministic mock Halo QUIC server for exact PID bursts
+    let p_h2 = free_port();
+    let p_q = free_port();
+    let h_h2 = start_halo_single_listener(p_h2, &pw, "h2").await;
+    let q_ep = build_mock_halo_quic_endpoint(p_q);
+    {
+        let (ep_srv, sd_srv) = (q_ep.clone(), bg_sd.clone());
+        tokio::spawn(async move {
+            let inc = tokio::select! {
+                _ = sd_srv.cancelled() => return,
+                r = ep_srv.accept() => match r {
+                    Some(i) => i,
+                    None => return,
+                }
+            };
+            let Ok(conn) = inc.await else { return };
+            let c_auth = conn.clone();
+            tokio::spawn(async move {
+                if let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
+                    let mut tmp = [0u8; 1024];
+                    let _ = recv.read(&mut tmp).await;
+                    let resp = encode_h3_response_headers("200", &[]);
+                    let _ = send.write_all(&resp).await;
+                    let _ = send.finish();
+                }
+            });
+            let mut srv_pid = 1u16;
+            loop {
+                let raw = tokio::select! {
+                    _ = sd_srv.cancelled() => break,
+                    r = conn.read_datagram() => match r {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    }
+                };
+                let Some((aid, _pid, _fid, _fc, _opt_addr, payload)) = decode_halo_quic_dgram(&raw)
+                else {
+                    continue;
+                };
+                if let Some(rest) = payload.strip_prefix(b"DROP:") {
+                    // 20 packets advancing +2 per packet (50% PID loss across >=2 eval windows)
+                    for idx in 0u16..20 {
+                        srv_pid = srv_pid.wrapping_add(2);
+                        let body = if idx == 19 {
+                            [b"DROP-DONE:".as_slice(), rest].concat()
+                        } else {
+                            b"D".to_vec()
+                        };
+                        if let Ok(pkts) = encode_halo_quic_dgrams(&body, aid, srv_pid, None, 1200) {
+                            for p in pkts {
+                                let _ = conn.send_datagram(p);
+                            }
+                        }
+                    }
+                } else if let Some(rest) = payload.strip_prefix(b"CLEAN:") {
+                    // 21 consecutive clean PIDs (0% loss -> immediate udp_recovered_seq update)
+                    for idx in 0u16..21 {
+                        srv_pid = srv_pid.wrapping_add(1);
+                        let body = if idx == 20 {
+                            [b"CLEAN-DONE:".as_slice(), rest].concat()
+                        } else {
+                            b"C".to_vec()
+                        };
+                        if let Ok(pkts) = encode_halo_quic_dgrams(&body, aid, srv_pid, None, 1200) {
+                            for p in pkts {
+                                let _ = conn.send_datagram(p);
+                            }
+                        }
+                    }
+                } else {
+                    srv_pid = srv_pid.wrapping_add(1);
+                    if let Ok(pkts) = encode_halo_quic_dgrams(payload, aid, srv_pid, None, 1200) {
+                        for p in pkts {
+                            let _ = conn.send_datagram(p);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let proxy = SplitHaloFaultProxy::start(p_q, p_h2).await;
+    let name = "halo-stress-1000";
+    let ob = h_h2.outbound(&format!(
+        "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {}\npassword: \"{pw}\"\nnetwork: auto\nauto-cooldown-ms: 1\nudp-handoff-drain-ms: 1\nudp-reprobe-ms: 1\nsni: localhost\nskip-cert-verify: true\nudp: true\n",
+        proxy.port
+    ));
+    let relay = ob.dial_udp(&meta).await.unwrap().conn;
+    let mut buf = [0u8; 2048];
+    let recv_until_prefix = |relay: Arc<dyn fletch::proxy::PacketRelay>,
+                             prefix: Vec<u8>,
+                             mut buf: Vec<u8>| async move {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            let rem = dl.saturating_duration_since(Instant::now());
+            let (n, _) = tokio::time::timeout(rem, relay.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {:?}",
+                        String::from_utf8_lossy(&prefix)
+                    )
+                })
+                .unwrap();
+            if buf[..n].starts_with(&prefix) {
+                return buf;
+            }
+        }
+        panic!(
+            "did not receive expected prefix {:?}",
+            String::from_utf8_lossy(&prefix)
+        );
+    };
+
+    // Warm primary
+    relay.send_to(b"WARM:0", &target).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"WARM:0");
+
+    let base_sessions = HaloTelemetry::global()
+        .udp_sessions_active
+        .load(Ordering::Relaxed);
+    let mut rbuf = vec![0u8; 2048];
+    let t0 = Instant::now();
+
+    for cyc in 1u64..=1_000 {
+        // 1. Trigger deterministic 50% PID loss burst -> primary demoted
+        relay
+            .send_to(format!("DROP:{cyc}").as_bytes(), &target)
+            .await
+            .unwrap();
+        rbuf =
+            recv_until_prefix(relay.clone(), format!("DROP-DONE:{cyc}").into_bytes(), rbuf).await;
+
+        // 2. Send fallback packet -> Primary -> Fallback (H2 stream UDP)
+        let fb_tag = format!("FB:{cyc}");
+        relay.send_to(fb_tag.as_bytes(), &target).await.unwrap();
+        rbuf = recv_until_prefix(relay.clone(), fb_tag.into_bytes(), rbuf).await;
+
+        // 3. Advance monotonic clock >= 2ms past auto-cooldown-ms(1) & udp-reprobe-ms(1)
+        let wait_t0 = Instant::now();
+        while wait_t0.elapsed() < Duration::from_millis(2) {
+            tokio::task::yield_now().await;
+        }
+
+        // 4. Send CLEAN trigger -> Fallback -> ProbingPrimary -> 21 clean PIDs -> recovered
+        relay
+            .send_to(format!("CLEAN:{cyc}").as_bytes(), &target)
+            .await
+            .unwrap();
+        rbuf = recv_until_prefix(
+            relay.clone(),
+            format!("CLEAN-DONE:{cyc}").into_bytes(),
+            rbuf,
+        )
+        .await;
+
+        // 5. Promote ProbingPrimary -> Primary & verify QUIC primary echo
+        let prom_tag = format!("PROM:{cyc}");
+        relay.send_to(prom_tag.as_bytes(), &target).await.unwrap();
+        rbuf = recv_until_prefix(relay.clone(), prom_tag.into_bytes(), rbuf).await;
+
+        if cyc.is_multiple_of(100) || cyc == 1_000 {
+            let snap = find_halo_pool_snap(name).unwrap();
+            let sess = &snap["udpSessions"][0];
+            assert_eq!(
+                sess["state"], "primary",
+                "cycle {cyc} must finish in primary: {snap}"
+            );
+            assert_eq!(
+                snap["quicHealthState"], "healthy",
+                "cycle {cyc} must promote quicHealthState to healthy: {snap}"
+            );
+            assert_eq!(
+                sess["probeAttempts"], cyc,
+                "cycle {cyc} probeAttempts mismatch: {snap}"
+            );
+            assert_eq!(
+                sess["hasActiveFallback"], false,
+                "cycle {cyc} must not leak active fallback: {snap}"
+            );
+            let cur_sessions = HaloTelemetry::global()
+                .udp_sessions_active
+                .load(Ordering::Relaxed);
+            assert!(
+                cur_sessions <= base_sessions + 2,
+                "cycle {cyc} leaked UDP sessions (cur={cur_sessions}, base={base_sessions})"
+            );
+        }
+    }
+
+    let elapsed = t0.elapsed();
+    let final_snap = find_halo_pool_snap(name).unwrap();
+    assert_eq!(final_snap["udpSessions"][0]["probeAttempts"], 1_000);
+    assert_eq!(final_snap["udpSessions"][0]["state"], "primary");
+    assert_eq!(final_snap["quicHealthState"], "healthy");
+    eprintln!("[STRESS-1000] completed 1000 full Halo degrade->fallback->reprobe->recover cycles in {elapsed:?}");
+
+    drop(relay);
+    drop(ob);
+    bg_sd.cancel();
+    proxy.stop();
+    q_ep.close(0u32.into(), b"done");
+    h_h2.shutdown().await;
 }

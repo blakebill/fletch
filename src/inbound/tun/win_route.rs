@@ -388,21 +388,20 @@ mod imp {
         watcher: Option<EgressWatcher>,
     }
     impl TunRouteGuard {
-        pub fn mark_firewall_rule_installed(&self) {
-            self.fw.store(true, Release);
+        fn update_journal(&self, f: impl FnOnce(&mut TunOwnershipJournal)) {
             if let Some((ref p, ref jm)) = self.journal {
                 let mut j = jm.lock();
-                j.firewall_rule = true;
+                f(&mut j);
                 persist_journal(p, &j);
             }
         }
+        pub fn mark_firewall_rule_installed(&self) {
+            self.fw.store(true, Release);
+            self.update_journal(|j| j.firewall_rule = true);
+        }
         pub fn clear_firewall_rule_installed(&self) {
             self.fw.store(false, Release);
-            if let Some((ref p, ref jm)) = self.journal {
-                let mut j = jm.lock();
-                j.firewall_rule = false;
-                persist_journal(p, &j);
-            }
+            self.update_journal(|j| j.firewall_rule = false);
         }
         pub fn install(
             luid_val: u64,
@@ -443,6 +442,17 @@ mod imp {
                 auto_route.then_some(5),
             );
             let _ = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut ifx) };
+            if let Some(wd) = workdir {
+                let jp = wd.join(JOURNAL_FILE);
+                let init = TunOwnershipJournal {
+                    pid: std::process::id(),
+                    luid: luid_val,
+                    if_target: dev.to_string(),
+                    ..Default::default()
+                };
+                persist_journal(&jp, &init);
+                g.journal = Some((jp, Mutex::new(init)));
+            }
             let created_v4 =
                 add_unicast_addr(&luid, V4(v4.addr()), v4.prefix_len(), "IPv4", &mut g.addrs)?;
             set_if_mtu_metric(&luid, AF_INET, mtu, met);
@@ -460,15 +470,12 @@ mod imp {
                     }
                 }
             });
-            let mut journal = TunOwnershipJournal {
-                pid: std::process::id(),
-                luid: luid_val,
-                created_v4: created_v4.then_some((v4.addr(), v4.prefix_len())),
-                created_v6: v6
+            g.update_journal(|j| {
+                j.created_v4 = created_v4.then_some((v4.addr(), v4.prefix_len()));
+                j.created_v6 = v6
                     .filter(|_| created_v6)
-                    .map(|n| (n.addr(), n.prefix_len())),
-                ..Default::default()
-            };
+                    .map(|n| (n.addr(), n.prefix_len()));
+            });
             if !dns.is_empty() {
                 let dns6 = v6
                     .filter(|_| v6_ok)
@@ -479,12 +486,17 @@ mod imp {
                 } else {
                     Vec::new()
                 };
+                g.update_journal(|j| {
+                    j.prev_dns_v4 = prev4.clone();
+                    j.prev_dns_v6 = prev6.clone();
+                    j.dns_v4_touched = true;
+                    j.dns_v6_touched = dns6.is_some();
+                });
                 let (tgt, v6_set) = configure_dns(dev, ifx, dns, dns6);
-                journal.if_target = tgt.clone();
-                journal.prev_dns_v4 = prev4.clone();
-                journal.prev_dns_v6 = prev6.clone();
-                journal.dns_v4_touched = true;
-                journal.dns_v6_touched = v6_set;
+                g.update_journal(|j| {
+                    j.if_target = tgt.clone();
+                    j.dns_v6_touched = v6_set;
+                });
                 g.dns = Some((
                     tgt,
                     prev4.iter().map(ToString::to_string).collect(),
@@ -493,15 +505,15 @@ mod imp {
                 ));
             }
             if auto_route {
+                g.update_journal(|j| j.split_v4 = true);
                 add_split_route(&luid, false, &mut g.routes)?;
-                journal.split_v4 = true;
                 T4.store(true, Relaxed);
                 if v4e == 0 {
                     klog_warn!("[TUN] IPv4 auto-route has no physical egress");
                 }
                 if v6_ok {
+                    g.update_journal(|j| j.split_v6 = true);
                     add_split_route(&luid, true, &mut g.routes)?;
-                    journal.split_v6 = true;
                     T6.store(true, Relaxed);
                     if v6e == 0 {
                         klog_info!("[TUN] IPv6 auto-route has no physical egress");
@@ -510,11 +522,6 @@ mod imp {
             } else {
                 purge_split_routes_for_luid(luid_val, false);
                 purge_split_routes_for_luid(luid_val, true);
-            }
-            if let Some(wd) = workdir {
-                let jp = wd.join(JOURNAL_FILE);
-                persist_journal(&jp, &journal);
-                g.journal = Some((jp, Mutex::new(journal)));
             }
             Ok(g)
         }

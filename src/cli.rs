@@ -20,6 +20,7 @@ pub fn default_unpack_output_path(input: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum GeodataCommand {
     Compile {
         workdir: PathBuf,

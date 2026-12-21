@@ -2,6 +2,7 @@ use super::{
     accept_post_tls_network, accept_stream_transport, bind_server_tcp, build_listener_tls,
     collect_listener_uuids, make_server_meta, run_server_udp_stream, spawn_tcp_accept_loop,
     ServerUdpDispatcher, ServerUdpStreamMode, StreamAcceptConfig, HS_TIMEOUT,
+    SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{stream::BoxedStream as BoxS, Network, TargetAddr},
@@ -21,7 +22,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, BufMut, BytesMut};
-use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
@@ -229,8 +230,11 @@ async fn handle_vless_xudp(
     let (resp_tx, mut resp_rx) = mpsc::channel::<(u16, Vec<u8>, TargetAddr)>(256);
 
     let read_fut = async {
+        const MAX_VLESS_XUDP_SUBS: usize = 256;
         let mut subs: HashMap<u16, (ServerUdpDispatcher<u16>, Option<TargetAddr>)> = HashMap::new();
         let mut buf = BytesMut::with_capacity(16 * 1024);
+        let mut sweep = tokio::time::interval(Duration::from_secs(30));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             while let XudpParse::Ready(f) = parse_xudp_frame(&buf) {
                 match f.status {
@@ -238,6 +242,21 @@ async fn handle_vless_xudp(
                         subs.remove(&f.sid);
                     }
                     1 | 2 => {
+                        if !subs.contains_key(&f.sid) && subs.len() >= MAX_VLESS_XUDP_SUBS {
+                            subs.retain(|_, (d, _)| {
+                                d.sweep_dead();
+                                d.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                            });
+                            if subs.len() >= MAX_VLESS_XUDP_SUBS {
+                                if let Some(old) = subs
+                                    .iter()
+                                    .max_by_key(|(_, (d, _))| d.idle_ms())
+                                    .map(|(k, _)| *k)
+                                {
+                                    subs.remove(&old);
+                                }
+                            }
+                        }
                         let (disp, last_target) = subs.entry(f.sid).or_insert_with(|| {
                             (
                                 ServerUdpDispatcher::with_tx(
@@ -269,8 +288,19 @@ async fn handle_vless_xudp(
                 buf.advance(f.frame_end);
             }
             buf.reserve(8192);
-            if matches!(rd.read_buf(&mut buf).await, Ok(0) | Err(_)) {
-                break;
+            tokio::select! {
+                biased;
+                _ = sweep.tick() => {
+                    subs.retain(|_, (d, _)| {
+                        d.sweep_dead();
+                        d.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                    });
+                }
+                r = rd.read_buf(&mut buf) => {
+                    if matches!(r, Ok(0) | Err(_)) {
+                        break;
+                    }
+                }
             }
         }
     };
@@ -300,11 +330,24 @@ async fn handle_vless_xudp(
         }
     };
 
-    tokio::select! {
-        biased;
-        _ = child_cancel.cancelled() => {}
-        _ = read_fut => {}
-        _ = write_fut => {}
+    let mut read_done = false;
+    let half_close = tokio::time::sleep(Duration::from_secs(86400));
+    tokio::pin!(read_fut);
+    tokio::pin!(write_fut);
+    tokio::pin!(half_close);
+    loop {
+        tokio::select! {
+            biased;
+            _ = child_cancel.cancelled() => break,
+            _ = &mut read_fut, if !read_done => {
+                read_done = true;
+                half_close
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_millis(250));
+            }
+            _ = &mut write_fut => break,
+            _ = &mut half_close, if read_done => break,
+        }
     }
     child_cancel.cancel();
     Ok(())
@@ -374,7 +417,7 @@ pub async fn start_vless_listener(
             };
             match mode.as_ref() {
                 VlessAcceptMode::Reality(state, ac) => {
-                    match accept_reality(s, state, &tn.dns, HS_TIMEOUT).await? {
+                    match accept_reality(s, state, &tn.dns, HS_TIMEOUT, sd.clone()).await? {
                         RealityAcceptOutcome::FallbackHandled => Ok(()),
                         RealityAcceptOutcome::Authenticated(rtls) => {
                             if matches!(ac.network.as_str(), "" | "tcp") {

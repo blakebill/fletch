@@ -25,7 +25,7 @@ use {
     std::{
         path::{Path, PathBuf},
         sync::{
-            atomic::{AtomicU64, Ordering::Relaxed},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             Arc, OnceLock,
         },
         time::{Duration, SystemTime},
@@ -67,7 +67,8 @@ impl ServerCertVerifier for NoVerify {
 }
 pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
     crate::init_crypto_provider();
-    static CACHE: OnceLock<DashMap<(bool, Vec<Vec<u8>>), Arc<ClientConfig>>> = OnceLock::new();
+    type ClientCfgCache = DashMap<(bool, Vec<Vec<u8>>), Arc<ClientConfig>>;
+    static CACHE: OnceLock<ClientCfgCache> = OnceLock::new();
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     let cache = CACHE.get_or_init(DashMap::new);
     let alpn: Vec<Vec<u8>> = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
@@ -189,12 +190,34 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
+type CertReloadState = RwLock<(Arc<CertifiedKey>, Option<SystemTime>, Option<SystemTime>)>;
+
+fn reload_cert_files(cp: &Path, kp: &Path, state: &CertReloadState) {
+    let (cm, km) = (file_mtime(cp), file_mtime(kp));
+    let unchanged = {
+        let guard = state.read();
+        guard.1 == cm && guard.2 == km
+    };
+    if unchanged {
+        return;
+    }
+    let (Ok(cb), Ok(kb)) = (std::fs::read(cp), std::fs::read(kp)) else {
+        return;
+    };
+    if let Ok(ck) = load_certified_key_from_pem(&cb, &kb) {
+        let mut w = state.write();
+        *w = (ck, cm, km);
+        crate::klog_info!("[TLS] Hot-reloaded certificate {}", cp.display());
+    }
+}
+
 #[derive(Debug)]
 struct HotReloadCertResolver {
     files: Option<(PathBuf, PathBuf)>,
     interval_secs: u64,
     last_check: AtomicU64,
-    state: RwLock<(Arc<CertifiedKey>, Option<SystemTime>, Option<SystemTime>)>,
+    reloading: Arc<AtomicBool>,
+    state: Arc<CertReloadState>,
 }
 
 impl HotReloadCertResolver {
@@ -225,7 +248,8 @@ impl HotReloadCertResolver {
                         files: None,
                         interval_secs: opts.reload_interval_secs,
                         last_check: AtomicU64::new(unix_secs()),
-                        state: RwLock::new((ck, None, None)),
+                        reloading: Arc::new(AtomicBool::new(false)),
+                        state: Arc::new(RwLock::new((ck, None, None))),
                     })
                 } else {
                     let cp = resolve_cert_path(c, &opts.workdir);
@@ -240,7 +264,8 @@ impl HotReloadCertResolver {
                         files: Some((cp, kp)),
                         interval_secs: opts.reload_interval_secs,
                         last_check: AtomicU64::new(unix_secs()),
-                        state: RwLock::new((ck, cm, km)),
+                        reloading: Arc::new(AtomicBool::new(false)),
+                        state: Arc::new(RwLock::new((ck, cm, km))),
                     })
                 }
             }
@@ -250,7 +275,8 @@ impl HotReloadCertResolver {
                     files: None,
                     interval_secs: opts.reload_interval_secs,
                     last_check: AtomicU64::new(unix_secs()),
-                    state: RwLock::new((ck, None, None)),
+                    reloading: Arc::new(AtomicBool::new(false)),
+                    state: Arc::new(RwLock::new((ck, None, None))),
                 })
             }
             _ => {
@@ -263,33 +289,49 @@ impl HotReloadCertResolver {
         let Some((cp, kp)) = &self.files else {
             return;
         };
+        if self.interval_secs == 0 {
+            reload_cert_files(cp, kp, &self.state);
+            return;
+        }
         let now = unix_secs();
-        let prev = self.last_check.load(Relaxed);
-        if self.interval_secs > 0 && now.saturating_sub(prev) < self.interval_secs {
+        let prev = self.last_check.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < self.interval_secs {
             return;
         }
         if self
             .last_check
-            .compare_exchange(prev, now, Relaxed, Relaxed)
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
         {
             return;
         }
-        let (cm, km) = (file_mtime(cp), file_mtime(kp));
-        let unchanged = {
-            let guard = self.state.read();
-            guard.1 == cm && guard.2 == km
-        };
-        if unchanged {
+        if self
+            .reloading
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
-        let (Ok(cb), Ok(kb)) = (std::fs::read(cp), std::fs::read(kp)) else {
-            return;
-        };
-        if let Ok(ck) = load_certified_key_from_pem(&cb, &kb) {
-            let mut w = self.state.write();
-            *w = (ck, cm, km);
-            crate::klog_info!("[TLS] Hot-reloaded certificate {}", cp.display());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (cp, kp, state, flag) = (
+                cp.clone(),
+                kp.clone(),
+                self.state.clone(),
+                self.reloading.clone(),
+            );
+            handle.spawn_blocking(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag(flag);
+                reload_cert_files(&cp, &kp, &state);
+            });
+        } else {
+            reload_cert_files(cp, kp, &self.state);
+            self.reloading.store(false, Ordering::Release);
         }
     }
 }

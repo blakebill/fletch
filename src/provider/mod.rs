@@ -11,7 +11,13 @@ use crate::transport::{
     tcp::dial_direct_tcp,
     tls::{connect_tls, TlsOptions},
 };
-use crate::{dns::DnsResolver, hub::ProviderControllerHook, tunnel::Tunnel};
+use crate::{
+    dns::DnsResolver,
+    hub::{ProviderControllerHook, StagedProviders},
+    proxy::group::DynamicProviderLookup,
+    rules::RuleSetLookup,
+    tunnel::Tunnel,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use http_body_util::{BodyExt, Empty, Limited};
@@ -23,14 +29,18 @@ use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
 use sha2::{Digest as _, Sha256};
 use std::{
+    any::Any,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+use std::{
     collections::HashMap,
     future::Future,
     ops::Deref,
     path::{Component, Path, PathBuf},
-};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
 type PReg = Arc<ProxyProviderRegistry>;
@@ -219,6 +229,20 @@ impl ProviderMeta {
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
+    pub(crate) fn clone_shell(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            vehicle_type: self.vehicle_type.clone(),
+            cache_path: self.cache_path.clone(),
+            updated_at: RwLock::new(self.updated_at.read().clone()),
+            kind: self.kind,
+            url: self.url.clone(),
+            interval: self.interval,
+            path_error: self.path_error.clone(),
+            source_sig: RwLock::new(*self.source_sig.read()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
     pub(crate) fn is_http(&self) -> bool {
         self.vehicle_type == "HTTP"
     }
@@ -361,11 +385,12 @@ pub fn resolve_provider_path_checked(
 pub fn resolve_provider_path(w: &Path, s: &str, n: &str, c: Option<&str>, e: &str) -> PathBuf {
     resolve_provider_path_checked(w, s, n, c, e, false).unwrap_or_else(|_| def_path(w, s, n, e))
 }
+pub(crate) type RebuiltRegistry<E> = (HashMap<String, Arc<E>>, Vec<Arc<E>>, Vec<Arc<E>>);
 pub(crate) fn rebuild_registry<C: PartialEq, E: Deref<Target = ProviderMeta>>(
     cfgs: &HashMap<String, C>,
     mut reuse: impl FnMut(&str, &C) -> Option<Arc<E>>,
     mut make: impl FnMut(String, &C) -> Arc<E>,
-) -> (HashMap<String, Arc<E>>, Vec<Arc<E>>, Vec<Arc<E>>) {
+) -> RebuiltRegistry<E> {
     let (mut map, mut fresh, mut reused) = (HashMap::with_capacity(cfgs.len()), vec![], vec![]);
     for (n, c) in cfgs {
         if let Some(old) = reuse(n, c).filter(|e| e.is_source_unchanged()) {
@@ -387,11 +412,23 @@ struct ProviderEpoch {
     tcp_concurrent: bool,
     cancel: CancellationToken,
 }
+struct PreparedReload {
+    proxies: PReg,
+    rules: RReg,
+    proxy_cfgs: HashMap<String, ProxyProviderConfig>,
+    rule_cfgs: HashMap<String, RuleProviderConfig>,
+    tcp_concurrent: bool,
+    fresh_proxies: Vec<(Arc<ProxyProviderEntry>, bool)>,
+    reused_proxies: PVec,
+    fresh_rules: Vec<(Arc<RuleProviderEntry>, bool)>,
+    reused_rules: RVec,
+}
 pub struct ProviderManager {
     workdir: PathBuf,
     tunnel: Arc<Tunnel>,
     shutdown: RwLock<CancellationToken>,
     epoch: RwLock<ProviderEpoch>,
+    epoch_seq: AtomicU64,
 }
 fn load_disk<E: Deref<Target = ProviderMeta>>(
     es: Vec<Arc<E>>,
@@ -498,26 +535,23 @@ impl ProviderManager {
             tunnel,
             shutdown: RwLock::new(shutdown),
             epoch: RwLock::new(epoch),
+            epoch_seq: AtomicU64::new(1),
         })
     }
-    async fn finish_epoch(
+    async fn run_epoch_tasks(
         &self,
-        (fp, rp): (PVec, PVec),
-        (fr, rr): (RVec, RVec),
+        fp: Vec<(Arc<ProxyProviderEntry>, bool)>,
+        rp: PVec,
+        fr: Vec<(Arc<RuleProviderEntry>, bool)>,
+        rr: RVec,
         tc: bool,
         stop: CancellationToken,
-        swap: Option<(PReg, RReg)>,
     ) {
-        let fp = load_disk(fp, "proxy", |e| e.load_from_disk(&self.tunnel.dns, tc));
-        let fr = load_disk(fr, "rule", |e| e.load_from_disk(&self.tunnel.geo));
-        match swap {
-            Some((p, r)) => self.tunnel.set_providers(p, r),
-            None => self.tunnel.sync_all_groups(),
-        }
-        let (t1, t2, t3) = (
+        let (t1, t2, t3, stop_cb) = (
             self.tunnel.clone(),
             self.tunnel.clone(),
             self.tunnel.clone(),
+            stop.clone(),
         );
         let p_fut = async {
             run_group(
@@ -529,10 +563,16 @@ impl ProviderManager {
                     let t = t1.clone();
                     async move { e.refresh(&t.dns, tc).await }
                 },
-                move || t2.sync_all_groups(),
+                move || {
+                    if !stop_cb.is_cancelled() {
+                        t2.sync_all_groups();
+                    }
+                },
             )
             .await;
-            self.tunnel.sync_all_groups();
+            if !stop.is_cancelled() {
+                self.tunnel.sync_all_groups();
+            }
         };
         let r_fut = run_group(
             fr,
@@ -547,9 +587,30 @@ impl ProviderManager {
         );
         tokio::join!(p_fut, r_fut);
     }
+    async fn finish_epoch(
+        &self,
+        (fp, rp): (PVec, PVec),
+        (fr, rr): (RVec, RVec),
+        tc: bool,
+        stop: CancellationToken,
+        my_seq: u64,
+        swap: Option<(PReg, RReg)>,
+    ) {
+        let fp = load_disk(fp, "proxy", |e| e.load_from_disk(&self.tunnel.dns, tc));
+        let fr = load_disk(fr, "rule", |e| e.load_from_disk(&self.tunnel.geo));
+        if stop.is_cancelled() || self.epoch_seq.load(Ordering::Acquire) != my_seq {
+            return;
+        }
+        match swap {
+            Some((p, r)) => self.tunnel.set_providers(p, r),
+            None => self.tunnel.sync_all_groups(),
+        }
+        self.run_epoch_tasks(fp, rp, fr, rr, tc, stop).await;
+    }
     pub async fn start(self: &Arc<Self>, shutdown: CancellationToken) {
-        let (fp, fr, tc, stop) = {
+        let (fp, fr, tc, stop, my_seq) = {
             let mut ep = self.epoch.write();
+            let my_seq = self.epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
             ep.cancel.cancel();
             ep.cancel = shutdown.child_token();
             (
@@ -557,10 +618,11 @@ impl ProviderManager {
                 ep.rules.entries(),
                 ep.tcp_concurrent,
                 ep.cancel.clone(),
+                my_seq,
             )
         };
         *self.shutdown.write() = shutdown;
-        self.finish_epoch((fp, vec![]), (fr, vec![]), tc, stop, None)
+        self.finish_epoch((fp, vec![]), (fr, vec![]), tc, stop, my_seq, None)
             .await;
     }
 }
@@ -590,10 +652,81 @@ impl ProviderControllerHook for ProviderManager {
         }?;
         Some(e.refresh(&self.tunnel.dns, &self.tunnel.geo).await)
     }
+    fn prepare_reload_providers(
+        &self,
+        cfg: &RawConfig,
+    ) -> Option<(StagedProviders, Box<dyn Any + Send + Sync>)> {
+        let (ps, fp, rp, rs, fr, rr) = {
+            let ep = self.epoch.read();
+            let (ps, fp, rp) = ProxyProviderRegistry::from_previous(
+                &cfg.proxy_providers,
+                &self.workdir,
+                Some((&ep.proxies, &ep.proxy_cfgs, ep.tcp_concurrent)),
+                cfg.tcp_concurrent,
+            );
+            let (rs, fr, rr) = RuleProviderRegistry::from_previous(
+                &cfg.rule_providers,
+                &self.workdir,
+                self.tunnel.geo.clone(),
+                Some((&ep.rules, &ep.rule_cfgs)),
+            );
+            (ps, fp, rp, rs, fr, rr)
+        };
+        let fresh_proxies = load_disk(fp, "proxy", |e| {
+            e.load_from_disk(&self.tunnel.dns, cfg.tcp_concurrent)
+        });
+        let fresh_rules = load_disk(fr, "rule", |e| e.load_from_disk(&self.tunnel.geo));
+        let lookups: StagedProviders = (
+            ps.clone() as Arc<dyn DynamicProviderLookup>,
+            rs.clone() as Arc<dyn RuleSetLookup>,
+        );
+        let prepared = PreparedReload {
+            proxies: ps,
+            rules: rs,
+            proxy_cfgs: cfg.proxy_providers.clone(),
+            rule_cfgs: cfg.rule_providers.clone(),
+            tcp_concurrent: cfg.tcp_concurrent,
+            fresh_proxies,
+            reused_proxies: rp,
+            fresh_rules,
+            reused_rules: rr,
+        };
+        Some((lookups, Box::new(prepared)))
+    }
+    async fn commit_prepared_reload(&self, staged: Box<dyn Any + Send + Sync>) {
+        let Ok(prep) = staged.downcast::<PreparedReload>() else {
+            return;
+        };
+        let stop = self.shutdown.read().child_token();
+        let next = ProviderEpoch {
+            proxies: prep.proxies,
+            rules: prep.rules,
+            proxy_cfgs: prep.proxy_cfgs,
+            rule_cfgs: prep.rule_cfgs,
+            tcp_concurrent: prep.tcp_concurrent,
+            cancel: stop.clone(),
+        };
+        {
+            let mut ep = self.epoch.write();
+            let _ = self.epoch_seq.fetch_add(1, Ordering::AcqRel);
+            std::mem::replace(&mut *ep, next).cancel.cancel();
+        }
+        self.tunnel.sync_all_groups();
+        self.run_epoch_tasks(
+            prep.fresh_proxies,
+            prep.reused_proxies,
+            prep.fresh_rules,
+            prep.reused_rules,
+            prep.tcp_concurrent,
+            stop,
+        )
+        .await;
+    }
     async fn reload_providers(&self, cfg: &RawConfig) {
         let stop = self.shutdown.read().child_token();
-        let (ps, rs, fp, rp, fr, rr) = {
+        let (ps, rs, fp, rp, fr, rr, my_seq) = {
             let mut ep = self.epoch.write();
+            let my_seq = self.epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
             let (ps, fp, rp) = ProxyProviderRegistry::from_previous(
                 &cfg.proxy_providers,
                 &self.workdir,
@@ -615,9 +748,16 @@ impl ProviderControllerHook for ProviderManager {
                 cancel: stop.clone(),
             };
             std::mem::replace(&mut *ep, next).cancel.cancel();
-            (ps, rs, fp, rp, fr, rr)
+            (ps, rs, fp, rp, fr, rr, my_seq)
         };
-        self.finish_epoch((fp, rp), (fr, rr), cfg.tcp_concurrent, stop, Some((ps, rs)))
-            .await;
+        self.finish_epoch(
+            (fp, rp),
+            (fr, rr),
+            cfg.tcp_concurrent,
+            stop,
+            my_seq,
+            Some((ps, rs)),
+        )
+        .await;
     }
 }
