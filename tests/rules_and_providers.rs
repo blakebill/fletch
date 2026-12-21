@@ -1951,10 +1951,47 @@ proxies:
         init_crypto_provider();
         let htmp = tempfile::tempdir().unwrap();
         let hgeo = Arc::new(GeoDatabase::open(htmp.path()));
-        let hdns =
-            fletch::dns::DnsResolver::new(&Default::default(), &Default::default(), hgeo, false);
+        let hdns = fletch::dns::DnsResolver::new(
+            &Default::default(),
+            &Default::default(),
+            hgeo.clone(),
+            false,
+        );
         let hob = fletch::proxy::outbound::build_outbound(&halo_uri, hdns, true).unwrap();
         assert_eq!(hob.name(), "halo-hybrid");
+
+        let halo_alias = parse_single_share_link(
+            "halo://TIncnymQpGkqP-jE3Uqp32HpLFAVCTZ-sa1y9XoZk84@203.0.113.10:443?network=tcp&udp_mode=quic&obfs=salamander&obfs_password=obfsKey&port_hop_interval=30&path=/&allow_insecure=YES#halo-alias",
+        )
+        .unwrap();
+        assert_eq!(halo_alias.network.as_deref(), Some("tcp"));
+        assert_eq!(halo_alias.udp_relay_mode.as_deref(), Some("quic"));
+        assert_eq!(halo_alias.obfs.as_deref(), Some("salamander"));
+        assert_eq!(halo_alias.obfs_password.as_deref(), Some("obfsKey"));
+        assert_eq!(halo_alias.skip_cert_verify, Some(true));
+        assert!(halo_alias.h2_opts.is_none());
+        assert_eq!(
+            halo_alias
+                .extra
+                .get("port-hop-interval")
+                .and_then(|v| v.as_str()),
+            Some("30")
+        );
+        let hdns2 = fletch::dns::DnsResolver::new(
+            &Default::default(),
+            &Default::default(),
+            hgeo.clone(),
+            false,
+        );
+        let hob2 = fletch::proxy::outbound::build_outbound(&halo_alias, hdns2, true).unwrap();
+        assert_eq!(hob2.name(), "halo-alias");
+
+        let halo_h2 = parse_single_share_link(
+            "halo://TIncnymQpGkqP-jE3Uqp32HpLFAVCTZ-sa1y9XoZk84@203.0.113.10:443?network=h2&flow=halo-cdn#halo-h2",
+        )
+        .unwrap();
+        assert_eq!(halo_h2.network.as_deref(), Some("h2"));
+        assert_eq!(halo_h2.flow.as_deref(), Some("halo-cdn"));
     }
 
     // 4. Multi-frame + RFC 8878 skippable-frame Zstd `.mrs` parsing

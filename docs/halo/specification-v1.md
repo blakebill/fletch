@@ -73,3 +73,46 @@ Starting in Fletch `0.19.0`, legacy `0.17.x`/`0.18.x` capability probing (`x-hal
 | `auto-cooldown-ms` | Client (`extra`) | `1000..120000` (optional override) | Manual QUIC failure cooldown duration |
 | `obfs` / `obfs-password` | Client / Server | `salamander` + shared key (optional) | Optional QUIC UDP packet obfuscation |
 | `hop-interval` / `ports` | Client | seconds + port range (optional) | Optional QUIC UDP port hopping |
+
+## 4. Share Link URI (`halo://`) & Client Display Taxonomy
+
+### 4.1 Canonical `halo://` URI Format
+
+```text
+halo://<url-encoded-password>@<host>[:<port>][?<query>][#<url-encoded-name>]
+```
+
+- **Default Port**: `443` when omitted.
+- **Credentials**: URL-encoded master key in userinfo (empty password **MUST** be rejected).
+- **Defaults Omitted on Export**: Clients exporting `halo://` links **SHOULD** omit default or redundant parameters (`network=auto`, `flow=auto`, `udp-relay-mode=auto`, `flow=halo-splice` when `network=tcp`, `udp-relay-mode=stream` when `network` is `h2` or `tcp`, and `path=/`).
+
+| Query Key (Canonical / Export) | Accepted Aliases | Values / Normalization | Notes |
+| --- | --- | --- | --- |
+| `type` *(export)* / `network` | `network`, `type`, `net` | `auto` (default), `quic` (`h3`), `h2`, `tcp` | Defaults to `h2` when `flow=halo-cdn` and omitted |
+| `flow` | `flow` | `auto` (default), `halo-splice` (`splice`), `halo-cdn` (`cdn`) | `network: tcp` already uses TLS 1.3 raw splice even with `flow: auto` |
+| `udp-relay-mode` | `udp_relay_mode`, `udp-mode`, `udp_mode` | `auto` (default), `quic` (`native`), `stream` (`h2`, `tcp`) | See `docs/halo/udp.md` matrix |
+| `sni` | `peer` | Hostname | Omit on export when identical to `<host>` |
+| `alpn` | `alpn` | Comma-separated list (e.g. `h3`) | Outer QUIC ALPN override |
+| `path` / `host` | `path`, `host` | Custom disguise path (`!= "/"`) + comma-separated H2 hosts | Blank or `/` uses key-derived polymorphic path |
+| `obfs` / `obfs-password` | `obfs_password` | `salamander` + shared key | QUIC UDP packet obfuscation |
+| `port-hop-interval` | `port_hop_interval` | Non-negative integer seconds (`0` disables) | Optional QUIC port hopping |
+| `insecure` | `allowInsecure`, `allow_insecure` | `1`, `true`, `yes` (case-insensitive) | Skip TLS certificate verification |
+
+### 4.2 Canonical Client Display Feature Tags
+
+GUI and CLI clients displaying Halo node summaries **SHOULD** render a uniform uppercase feature-tag list (both in badge strips and address/metadata summaries) without mixing protocol prefixes (`HALO-`) or colons (`UDP:`):
+
+| Effective Configuration | Canonical Feature Tags |
+| --- | --- |
+| `network: auto`, `flow: auto`, `udp-relay-mode: auto` | `AUTO` |
+| `network: auto`, `udp-relay-mode: stream` (hybrid) | `AUTO`, `UDP-STREAM` |
+| `network: auto`, `udp-relay-mode: quic` | `AUTO`, `UDP-QUIC` |
+| `network: auto`, `flow: halo-splice` | `AUTO`, `SPLICE` |
+| `network: quic`, `udp-relay-mode: auto` | `QUIC` |
+| `network: quic`, `udp-relay-mode: quic` / `stream` | `QUIC`, `UDP-QUIC` / `QUIC`, `UDP-STREAM` |
+| `network: h2`, `flow: auto` | `H2` |
+| `network: h2` (or `auto`), `flow: halo-cdn` | `H2`, `CDN` |
+| `network: tcp` (`flow: auto` or `halo-splice`) | `TCP` |
+
+- `UDP-STREAM` is omitted when `network` is `h2` or `tcp` (Stream-UDP is already the fixed carrier behavior), and all `UDP-*` tags are omitted when `udp: false`.
+- `TLS` is omitted as a separate Halo tag because TLS 1.3 / QUIC encryption is mandatory across all Halo v1 carriers.

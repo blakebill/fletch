@@ -473,8 +473,10 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
             c.tls = Some(true);
             c.flow = ne("flow");
             c.obfs = ne("obfs");
-            c.obfs_password = ne("obfs-password");
-            c.udp_relay_mode = q2("udp-relay-mode", "udp_relay_mode").cloned();
+            c.obfs_password = q2("obfs-password", "obfs_password").cloned();
+            c.udp_relay_mode = q2("udp-relay-mode", "udp_relay_mode")
+                .or_else(|| q2("udp-mode", "udp_mode"))
+                .cloned();
             c.congestion_controller = q2("congestion-controller", "congestion_control").cloned();
             for k in [
                 "port-hop-interval",
@@ -483,7 +485,8 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
                 "auto-headstart-ms",
                 "auto-cooldown-ms",
             ] {
-                if let Some(v) = ne(k) {
+                let alt = k.replace('-', "_");
+                if let Some(v) = ne(k).or_else(|| ne(&alt)) {
                     c.extra.insert(k.into(), serde_yaml::Value::String(v));
                 }
             }
@@ -515,13 +518,21 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
         other => bail!("unsupported share link scheme: {other}"),
     };
     if cfg.proto == "halo" {
-        if let Some(raw_net) = q2("type", "net") {
+        if let Some(raw_net) = q
+            .get("network")
+            .filter(|s| !s.is_empty())
+            .or_else(|| q2("type", "net"))
+        {
             let nl = raw_net.trim().to_ascii_lowercase();
             if !nl.is_empty() {
                 cfg.network = Some(nl);
             }
         }
-        if let Some(p) = q.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(p) = q
+            .get("path")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "/")
+        {
             cfg.h2_opts = Some(H2Opts {
                 path: p.to_string(),
                 host: q.get("host").map(|h| csv(h)).unwrap_or_default(),
@@ -552,7 +563,10 @@ pub fn parse_single_share_link(link: &str) -> Result<ProxyConfig> {
     if let Some(a) = q.get("alpn").and_then(|s| ne_csv(s)) {
         cfg.alpn = Some(a);
     }
-    if q2("allowinsecure", "insecure").is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes")) {
+    if q2("allowinsecure", "insecure")
+        .or_else(|| q.get("allow_insecure").filter(|s| !s.is_empty()))
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
         cfg.skip_cert_verify = Some(true);
     }
     Ok(cfg)
