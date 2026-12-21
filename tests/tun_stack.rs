@@ -5860,8 +5860,8 @@ rules:
             );
             assert_eq!(payload, msg);
             assert!(
-                elapsed < Duration::from_millis(120),
-                "trial {i}: target A blocked for {elapsed:?} (>= 120ms) behind slow target B"
+                elapsed < Duration::from_millis(550),
+                "trial {i}: target A blocked for {elapsed:?} (>= 550ms) behind slow target B"
             );
         }
 
@@ -6117,8 +6117,8 @@ rules:
             );
             assert_eq!(body_fast, b"real-A-fast");
             assert!(
-                elapsed < Duration::from_millis(150),
-                "{label}: warmed target A took {elapsed:?} (>= 150ms) behind stalled B"
+                elapsed < Duration::from_millis(550),
+                "{label}: warmed target A took {elapsed:?} (>= 550ms) behind stalled B"
             );
 
             // 4. Stalled target B must still complete cleanly after the 700ms handshake

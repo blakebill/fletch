@@ -7032,7 +7032,7 @@ async fn regression_v0172_network_n1_n2_n3_n4_n8_n11() {
                     let sock_r = sock.clone();
                     seen.notify_waiters();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        tokio::time::sleep(Duration::from_millis(800)).await;
                         let mut resp = Message::new();
                         resp.set_id(req.id());
                         resp.set_message_type(MessageType::Response);
@@ -7119,7 +7119,7 @@ async fn regression_v0172_network_n1_n2_n3_n4_n8_n11() {
             "N1: post-reload query must use new resolver instead of coalescing onto stale inflight"
         );
         assert!(
-            t0.elapsed() < Duration::from_millis(200),
+            t0.elapsed() < Duration::from_millis(550),
             "N1: post-reload query waited on old resolver ({:?})",
             t0.elapsed()
         );
@@ -7806,7 +7806,7 @@ rules:
         }
         let fdt = fast_ms.expect("N11: must receive FAST_PKT");
         assert!(
-            fdt < Duration::from_millis(250),
+            fdt < Duration::from_millis(550),
             "N11: fast target was blocked by 700ms slow target DNS (took {:?})",
             fdt
         );

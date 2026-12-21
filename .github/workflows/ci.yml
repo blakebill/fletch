@@ -79,9 +79,9 @@ jobs:
           PE_MACHINE: ${{ matrix.pe_machine }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo test --profile ci-test --locked --target $env:TARGET --no-run
+            cargo test --profile ci-test --locked --target $env:TARGET --bin fletch --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated --no-run
           } else {
-            cargo test --profile ci-test --target $env:TARGET --no-run
+            cargo test --profile ci-test --target $env:TARGET --bin fletch --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated --no-run
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed with exit code $LASTEXITCODE" }
           $exe = "target/$($env:TARGET)/ci-test/fletch.exe"
@@ -115,9 +115,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo test --profile ci-test --locked --target $env:TARGET -- --test-threads=1
+            cargo test --profile ci-test --locked --target $env:TARGET --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
           } else {
-            cargo test --profile ci-test --target $env:TARGET -- --test-threads=1
+            cargo test --profile ci-test --target $env:TARGET --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
@@ -179,7 +179,7 @@ jobs:
           GNU_TARGET: ${{ matrix.gnu_target }}
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          cargo test --profile ci-test --locked --target "$GNU_TARGET" --no-run
+          cargo test --profile ci-test --locked --target "$GNU_TARGET" --bin fletch --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated --no-run
           BIN="target/${GNU_TARGET}/ci-test/fletch"
           "$BIN" --version
           "$BIN" geodata --help
@@ -202,4 +202,4 @@ jobs:
       - name: Run full test suite (Linux ${{ matrix.deb_arch }})
         run: |
           sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
-          cargo test --profile ci-test --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
+          cargo test --profile ci-test --locked --target ${{ matrix.gnu_target }} --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1

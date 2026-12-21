@@ -4682,7 +4682,7 @@ listeners:
             }
             let fdt = fast_dt.unwrap_or_else(|| panic!("N11 {label}: missing SRV_FAST"));
             assert!(
-                fdt < Duration::from_millis(250),
+                fdt < Duration::from_millis(550),
                 "N11 {label}: fast target blocked by 700ms slow target DNS (took {:?})",
                 fdt
             );

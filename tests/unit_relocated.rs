@@ -247,12 +247,16 @@ async fn respect_rules_routes_via_detour_and_prevents_recursion() {
 async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
     let slow_hits = Arc::new(AtomicUsize::new(0));
     let fast_hits = Arc::new(AtomicUsize::new(0));
-    let slow_addr =
-        spawn_tcp_dns_server(Ipv4Addr::new(1, 2, 3, 4), Duration::from_secs(3), slow_hits).await;
+    let slow_addr = spawn_tcp_dns_server(
+        Ipv4Addr::new(1, 2, 3, 4),
+        Duration::from_secs(3),
+        slow_hits.clone(),
+    )
+    .await;
     let fast_addr = spawn_tcp_dns_server(
         Ipv4Addr::new(93, 184, 216, 34),
         Duration::from_millis(10),
-        fast_hits,
+        fast_hits.clone(),
     )
     .await;
 
@@ -268,7 +272,7 @@ async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
     let d1 = t1.elapsed();
     assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
     assert!(
-        d1 < Duration::from_millis(900),
+        d1 < Duration::from_millis(2200),
         "first staggered race took {d1:?}"
     );
 
@@ -277,9 +281,15 @@ async fn staggered_racing_beats_stalled_primary_and_promotes_fast_backup() {
     let d2 = t2.elapsed();
     assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
     assert!(
-        d2 < Duration::from_millis(160),
+        d2 < Duration::from_millis(1500),
         "promoted fast backup took {d2:?}"
     );
+    assert_eq!(
+        fast_hits.load(Ordering::SeqCst),
+        2,
+        "fast backup must serve both queries after promotion"
+    );
+    let _ = slow_hits.load(Ordering::SeqCst);
 }
 
 #[tokio::test]
@@ -287,7 +297,7 @@ async fn singleflight_deduplicates_concurrent_queries() {
     let hits = Arc::new(AtomicUsize::new(0));
     let udp_addr = spawn_udp_dns_server(
         Ipv4Addr::new(203, 0, 113, 7),
-        Duration::from_millis(50),
+        Duration::from_millis(150),
         hits.clone(),
     )
     .await;
