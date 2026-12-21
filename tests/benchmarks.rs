@@ -2154,17 +2154,18 @@ listeners:
     if std::env::var_os("FLETCH_WRITE_BENCH_JSON")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
+        let ver_tag = format!("v{}", fletch::cli::FLETCH_VERSION.replace('.', ""));
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let docs_json = manifest_dir
             .join("docs")
             .join("benchmarks")
-            .join("benchmarks_v0171.json");
+            .join(format!("benchmarks_{ver_tag}.json"));
         if let Some(parent) = docs_json.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&docs_json, &pretty).unwrap();
         if let Some(ws_root) = manifest_dir.parent() {
-            let ws_json = ws_root.join("results_halo_v0171.json");
+            let ws_json = ws_root.join(format!("results_halo_{ver_tag}.json"));
             std::fs::write(&ws_json, &pretty).unwrap();
         }
     }

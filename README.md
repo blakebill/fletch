@@ -39,9 +39,9 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 ---
 
-## Performance Benchmarks (`v0.17.1`)
+## Performance Benchmarks
 
-### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box
+### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box (`v0.17.1`)
 
 Same-host Windows `x86_64` apples-to-apples comparison using standalone release OS processes in seeded randomized order (`SOCKS5 Driver -> Standalone Client Process -> Standalone Server Process -> Local TCP Target`, identical self-signed TLS 1.3 cert, `32 MiB` 1x median of 3 runs, `4 x 16 MiB` 4x median of 3 runs, `32` warm 64B echoes, `16 x 16` concurrent short requests):
 
@@ -80,23 +80,23 @@ Reproduce the 3-kernel comparison locally (set `MIHOMO_BIN` and `SINGBOX_BIN` if
 cargo test --release --test benchmarks bench_v0171_three_kernel_comparison -- --ignored --nocapture --test-threads=1
 ```
 
-### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix
+### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix (`v0.19.0`)
 
-In-process Windows `x86_64` loopback comparison (`Fletch 0.17.1` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
+In-process Windows `x86_64` loopback comparison (`Fletch 0.19.0` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
 
 | Protocol | Cold TTFB P50 / P99 | Warm TTFB P50 / P99 | 1x Throughput | 4x Throughput | UDP RTT P50 / Jitter |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `direct` (baseline) | 0.21 / 0.34 ms | 0.20 / 0.29 ms | 4,763.04 MB/s | 10,018.79 MB/s | 0.04 / 0.01 ms |
-| `halo-tcp-splice` | 1.90 / 1.99 ms | 1.65 / 1.99 ms | **1,347.75 MB/s** | **2,485.13 MB/s** | 0.06 / 0.03 ms |
-| `vless-reality-vision` | 0.82 / 1.01 ms | 0.75 / 0.91 ms | 1,355.27 MB/s | 2,324.67 MB/s | 0.05 / 0.02 ms |
-| `halo-h2` | 1.82 / 2.45 ms | **0.36 / 0.41 ms** | 1,214.44 MB/s | **1,703.43 MB/s** | 0.06 / 0.03 ms |
-| `halo-auto-dynamic` | 2.34 / 2.69 ms | 0.41 / 0.45 ms | 547.23 MB/s | **812.06 MB/s** | 0.12 / 0.03 ms |
-| `halo-quic-bbr` | 1.94 / 2.28 ms | 0.38 / 0.45 ms | 524.68 MB/s | 767.35 MB/s | **0.06 / 0.03 ms** |
-| `tuic-v5` | 2.03 / 2.18 ms | 0.35 / 0.42 ms | 534.56 MB/s | 572.32 MB/s | 0.11 / 0.04 ms |
-| `hysteria2-bbr` | 2.17 / 2.33 ms | 0.38 / 0.70 ms | 517.40 MB/s | 551.76 MB/s | 0.09 / 0.04 ms |
+| `direct` (baseline) | 0.27 / 0.29 ms | 0.25 / 0.31 ms | 1,223.71 MB/s | 9,485.42 MB/s | 0.02 / 0.01 ms |
+| `vless-reality-vision` | 0.87 / 0.89 ms | 0.84 / 0.94 ms | 1,665.94 MB/s | **3,894.74 MB/s** | 0.05 / 0.02 ms |
+| `halo-tcp-splice` | 1.68 / 1.91 ms | 0.38 / 1.78 ms | **2,016.59 MB/s** | **2,650.15 MB/s** | 0.05 / 0.03 ms |
+| `halo-h2` | 1.63 / 1.77 ms | 0.39 / 0.44 ms | 1,317.05 MB/s | **1,957.93 MB/s** | 0.09 / 0.06 ms |
+| `halo-quic-bbr` | 1.83 / 2.08 ms | **0.33 / 0.44 ms** | 715.10 MB/s | **1,003.58 MB/s** | 0.06 / 0.03 ms |
+| `halo-auto-dynamic` | 2.04 / 2.45 ms | 0.36 / 0.49 ms | 632.57 MB/s | 867.41 MB/s | 0.10 / 0.04 ms |
+| `tuic-v5` | 1.68 / 1.88 ms | 0.36 / 0.46 ms | 730.71 MB/s | 704.09 MB/s | **0.05 / 0.03 ms** |
+| `hysteria2-bbr` | 1.77 / 1.88 ms | 0.35 / 0.43 ms | 656.24 MB/s | 715.67 MB/s | **0.05 / 0.02 ms** |
 
-- **Halo steady-state wire overhead**: `1.0011x` (`0.11%` across 100 MB payload).
-- **Halo interactive QoS isolation**: `1.09 / 1.46 ms` interactive P50/P99 under `786.79 MB/s` of 4x concurrent bulk traffic.
+- **Halo steady-state wire overhead**: `1.0012x` (`0.12%` across 100 MB payload, `574` unconditional `FastStream`s).
+- **Halo interactive QoS isolation**: `0.69 / 1.26 ms` interactive P50/P99 under `1,088.20 MB/s` of 4x concurrent bulk traffic.
 - **Core engine microbenchmarks**: RuleEngine 50k domain `57 ns` / IPv4 `11 ns`; `fletch.fgd` zero-copy `mmap` GeoIP `22.6 ns` / GeoSite `49.9–73.8 ns`; Fake-IP wire fast-path `28.1 ns` (`35.5M qps`); VMess x86 SHA-NI KDF `102.2 ns`.
 
 Reproduce locally:
