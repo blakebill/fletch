@@ -143,7 +143,7 @@ Download directly from [GitHub Releases](https://github.com/blakebill/fletch/rel
 | Debian / Ubuntu | `amd64` / `arm64` | `fletch_<ver>_amd64.deb`, `fletch_<ver>_arm64.deb` |
 | Generic Linux (static musl) | `amd64` / `arm64` | `fletch-linux-amd64-v<ver>.tar.gz`, `fletch-linux-arm64-v<ver>.tar.gz` |
 
-### 3. Build from Source (Windows / Linux / macOS)
+### 3. Build from Source (Windows / Linux)
 
 Requires Rust stable (`edition = "2021"`) and a C compiler for `ring` / `blake3`:
 
