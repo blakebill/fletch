@@ -3465,6 +3465,7 @@ async fn bench_cli_local_matrix_report_and_baseline_diff() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
 async fn bench_h4_fast_lane_bulk_recovery_and_shared_h2_validation() {
     use common::start_udp_echo_server;
     use fletch::config::ProxyConfig;

@@ -1766,11 +1766,26 @@ impl UdpRelayCore {
     }
 
     fn snapshot_json(&self, now_ms: u64) -> JsonValue {
-        let (state, probe_attempts, reprobe_backoff_ms) = {
+        let (raw_state, probe_tok, probe_attempts, reprobe_backoff_ms) = {
             let ph = self.phase.lock();
-            (ph.state, ph.probe_attempts, ph.reprobe_backoff_ms)
+            (
+                ph.state,
+                ph.probe_token,
+                ph.probe_attempts,
+                ph.reprobe_backoff_ms,
+            )
         };
         let p = self.primary.lock().clone();
+        let state = if raw_state == UDP_STATE_PROBING
+            && !p
+                .conn
+                .extra
+                .has_active_probe_lease(self.relay_id, probe_tok, now_ms)
+        {
+            UDP_STATE_FALLBACK
+        } else {
+            raw_state
+        };
         let active_fb = self.active_fb.lock().clone();
         let retired_fb = self.retired_fb.lock().clone();
         let drain_ms = self.dial.udp_handoff_drain_ms;
@@ -1847,62 +1862,55 @@ impl UdpRelayCore {
         now_ms: u64,
         needs_canary: bool,
     ) -> bool {
-        let (claimed, evicted, dropped_canary) = {
+        if self.phase.lock().state != UDP_STATE_FALLBACK {
+            return false;
+        }
+        let (claimed_tok, rseq, start_epoch, evicted, dropped_canary) = {
             let mut lease = primary.conn.extra.udp_probe_lease.lock();
             let active_other = lease.as_ref().is_some_and(|cur| {
                 cur.owner_id != self.relay_id && now_ms < cur.deadline_ms && cur.alive.load(Acquire)
             });
             if active_other {
-                (false, None, None)
+                (0, 0, 0, None, None)
             } else {
                 let (evicted, mut stolen_canary) = match lease.take() {
                     Some(old) => (Some((old.owner_id, old.token, old.owner)), old.canary_guard),
                     None => (None, None),
                 };
-                let mut ph = self.phase.lock();
-                if ph.state != UDP_STATE_FALLBACK {
-                    (false, evicted, stolen_canary)
+                let canary_res = if needs_canary {
+                    stolen_canary
+                        .take()
+                        .or_else(|| self.dial.quic_health.try_claim_canary())
+                        .map(Some)
                 } else {
-                    let canary_res = if needs_canary {
-                        stolen_canary
-                            .take()
-                            .or_else(|| self.dial.quic_health.try_claim_canary())
-                            .map(Some)
-                    } else {
-                        Some(None)
-                    };
-                    if let Some(canary_guard) = canary_res {
-                        let new_tok = primary
-                            .conn
-                            .extra
-                            .next_probe_token
-                            .fetch_add(1, Relaxed)
-                            .saturating_add(1);
-                        primary.conn.extra.udp_loss_degraded.store(true, Release);
-                        let rseq = primary
-                            .conn
-                            .extra
-                            .udp_pid_reset_seq
-                            .fetch_add(1, AcqRel)
-                            .saturating_add(1);
-                        ph.state = UDP_STATE_PROBING;
-                        ph.probe_token = new_tok;
-                        ph.probe_rem_pkts = UDP_REPROBE_MAX_PKTS.saturating_sub(1);
-                        ph.probe_start_epoch = primary.conn.extra.udp_loss_epoch.load(Acquire);
-                        ph.probe_reset_seq = rseq;
-                        ph.probe_attempts = ph.probe_attempts.saturating_add(1);
-                        *lease = Some(UdpProbeLease {
-                            owner_id: self.relay_id,
-                            token: new_tok,
-                            deadline_ms: now_ms.saturating_add(UDP_REPROBE_WINDOW_MS),
-                            owner: Arc::downgrade(self),
-                            alive: self.alive.clone(),
-                            canary_guard,
-                        });
-                        (true, evicted, stolen_canary)
-                    } else {
-                        (false, evicted, stolen_canary)
-                    }
+                    Some(None)
+                };
+                if let Some(canary_guard) = canary_res {
+                    let new_tok = primary
+                        .conn
+                        .extra
+                        .next_probe_token
+                        .fetch_add(1, Relaxed)
+                        .saturating_add(1);
+                    primary.conn.extra.udp_loss_degraded.store(true, Release);
+                    let rseq = primary
+                        .conn
+                        .extra
+                        .udp_pid_reset_seq
+                        .fetch_add(1, AcqRel)
+                        .saturating_add(1);
+                    let start_epoch = primary.conn.extra.udp_loss_epoch.load(Acquire);
+                    *lease = Some(UdpProbeLease {
+                        owner_id: self.relay_id,
+                        token: new_tok,
+                        deadline_ms: now_ms.saturating_add(UDP_REPROBE_WINDOW_MS),
+                        owner: Arc::downgrade(self),
+                        alive: self.alive.clone(),
+                        canary_guard,
+                    });
+                    (new_tok, rseq, start_epoch, evicted, stolen_canary)
+                } else {
+                    (0, 0, 0, evicted, stolen_canary)
                 }
             }
         };
@@ -1919,7 +1927,28 @@ impl UdpRelayCore {
                 }
             }
         }
-        if !claimed {
+        if claimed_tok == 0 {
+            return false;
+        }
+        let entered = {
+            let mut ph = self.phase.lock();
+            if ph.state != UDP_STATE_FALLBACK {
+                false
+            } else {
+                ph.state = UDP_STATE_PROBING;
+                ph.probe_token = claimed_tok;
+                ph.probe_rem_pkts = UDP_REPROBE_MAX_PKTS.saturating_sub(1);
+                ph.probe_start_epoch = start_epoch;
+                ph.probe_reset_seq = rseq;
+                ph.probe_attempts = ph.probe_attempts.saturating_add(1);
+                true
+            }
+        };
+        if !entered {
+            primary
+                .conn
+                .extra
+                .release_probe_lease(self.relay_id, claimed_tok);
             return false;
         }
         self.record_transition("fallback", "probing_primary", "reprobe-timer");

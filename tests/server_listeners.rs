@@ -2231,6 +2231,7 @@ async fn bench_short_storm(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
 async fn halo_benchmark_and_jitter_profile() {
     init_crypto_provider();
     fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);

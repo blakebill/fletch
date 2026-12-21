@@ -72,18 +72,18 @@ jobs:
           $global:LASTEXITCODE = 0
           exit 0
 
-      - name: Build fletch.exe (ci-test, ${{ matrix.win_arch }})
+      - name: Build fletch.exe and test binaries (ci-test, ${{ matrix.win_arch }})
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
           PE_MACHINE: ${{ matrix.pe_machine }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo build --profile ci-test --locked --target $env:TARGET
+            cargo test --profile ci-test --locked --target $env:TARGET --no-run
           } else {
-            cargo build --profile ci-test --target $env:TARGET
+            cargo test --profile ci-test --target $env:TARGET --no-run
           }
-          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed with exit code $LASTEXITCODE" }
           $exe = "target/$($env:TARGET)/ci-test/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           if (-not (Test-Path "LICENSE")) { throw "Missing LICENSE file" }
@@ -132,12 +132,10 @@ jobs:
         include:
           - deb_arch: amd64
             runner: ubuntu-24.04
-            musl_target: x86_64-unknown-linux-musl
             gnu_target: x86_64-unknown-linux-gnu
             run_lints: true
           - deb_arch: arm64
             runner: ubuntu-24.04-arm
-            musl_target: aarch64-unknown-linux-musl
             gnu_target: aarch64-unknown-linux-gnu
             run_lints: false
     steps:
@@ -149,16 +147,11 @@ jobs:
       - name: Validate shell scripts
         run: bash -n scripts/install.sh scripts/package-deb.sh
 
-      - name: Install musl-tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: ${{ matrix.gnu_target }},${{ matrix.musl_target }}
+          targets: ${{ matrix.gnu_target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -181,15 +174,13 @@ jobs:
           cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features client
           cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features server
 
-      - name: Build static Linux binary and verify Debian package (${{ matrix.deb_arch }})
+      - name: Build binary, tests, and verify Debian package (${{ matrix.deb_arch }})
         env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-          MUSL_TARGET: ${{ matrix.musl_target }}
+          GNU_TARGET: ${{ matrix.gnu_target }}
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          cargo build --profile ci-test --locked --target "$MUSL_TARGET"
-          BIN="target/${MUSL_TARGET}/ci-test/fletch"
+          cargo test --profile ci-test --locked --target "$GNU_TARGET" --no-run
+          BIN="target/${GNU_TARGET}/ci-test/fletch"
           "$BIN" --version
           "$BIN" geodata --help
           "$BIN" keygen reality
