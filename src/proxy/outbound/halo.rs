@@ -23,7 +23,7 @@ use crate::transport::{
 use dashmap::DashMap;
 use futures_util::future::join_all;
 use http::{HeaderValue, Method, Request, Uri};
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use rand::Rng;
 use serde_json::{json, Value as JsonValue};
 use std::{
@@ -732,6 +732,13 @@ impl HaloQuicExtra {
         let g = self.udp_probe_lease.lock();
         g.as_ref().is_some_and(|cur| {
             cur.owner_id == owner_id && cur.token == token && now_ms < cur.deadline_ms
+        })
+    }
+
+    fn other_probe_lease_active(&self, caller_id: u64, now_ms: u64) -> bool {
+        let g = self.udp_probe_lease.lock();
+        g.as_ref().is_some_and(|cur| {
+            cur.owner_id != caller_id && now_ms < cur.deadline_ms && cur.alive.load(Acquire)
         })
     }
 }
@@ -1765,27 +1772,9 @@ impl UdpRelayCore {
         }
     }
 
-    fn snapshot_json(&self, now_ms: u64) -> JsonValue {
-        let (raw_state, probe_tok, probe_attempts, reprobe_backoff_ms) = {
-            let ph = self.phase.lock();
-            (
-                ph.state,
-                ph.probe_token,
-                ph.probe_attempts,
-                ph.reprobe_backoff_ms,
-            )
-        };
+    fn snapshot_json(&self, now_ms: u64, phase_snap: (u8, u64, u64)) -> JsonValue {
+        let (state, probe_attempts, reprobe_backoff_ms) = phase_snap;
         let p = self.primary.lock().clone();
-        let state = if raw_state == UDP_STATE_PROBING
-            && !p
-                .conn
-                .extra
-                .has_active_probe_lease(self.relay_id, probe_tok, now_ms)
-        {
-            UDP_STATE_FALLBACK
-        } else {
-            raw_state
-        };
         let active_fb = self.active_fb.lock().clone();
         let retired_fb = self.retired_fb.lock().clone();
         let drain_ms = self.dial.udp_handoff_drain_ms;
@@ -1862,98 +1851,132 @@ impl UdpRelayCore {
         now_ms: u64,
         needs_canary: bool,
     ) -> bool {
-        if self.phase.lock().state != UDP_STATE_FALLBACK {
+        if self.phase.lock().state != UDP_STATE_FALLBACK
+            || primary
+                .conn
+                .extra
+                .other_probe_lease_active(self.relay_id, now_ms)
+        {
             return false;
         }
-        let (claimed_tok, rseq, start_epoch, evicted, dropped_canary) = {
-            let mut lease = primary.conn.extra.udp_probe_lease.lock();
-            let active_other = lease.as_ref().is_some_and(|cur| {
-                cur.owner_id != self.relay_id && now_ms < cur.deadline_ms && cur.alive.load(Acquire)
-            });
-            if active_other {
-                (0, 0, 0, None, None)
-            } else {
-                let (evicted, mut stolen_canary) = match lease.take() {
-                    Some(old) => (Some((old.owner_id, old.token, old.owner)), old.canary_guard),
-                    None => (None, None),
-                };
-                let canary_res = if needs_canary {
-                    stolen_canary
-                        .take()
-                        .or_else(|| self.dial.quic_health.try_claim_canary())
-                        .map(Some)
+        let mut evicted_owner: Option<Arc<UdpRelayCore>> = None;
+        let mut evicted_weak: Option<Weak<UdpRelayCore>> = None;
+        let mut evicted_alive: Option<Arc<AtomicBool>> = None;
+        let mut dropped_canary: Option<OwnedFlagGuard> = None;
+        let mut evicted_expired = false;
+        let (claimed_tok, entered) = {
+            let _hand = self.dial.udp_phase_lock.write();
+            let (claimed_tok, rseq, start_epoch, evicted) = {
+                let mut lease = primary.conn.extra.udp_probe_lease.lock();
+                let active_other = lease.as_ref().is_some_and(|cur| {
+                    cur.owner_id != self.relay_id
+                        && now_ms < cur.deadline_ms
+                        && cur.alive.load(Acquire)
+                });
+                if active_other {
+                    (0, 0, 0, None)
                 } else {
-                    Some(None)
-                };
-                if let Some(canary_guard) = canary_res {
-                    let new_tok = primary
-                        .conn
-                        .extra
-                        .next_probe_token
-                        .fetch_add(1, Relaxed)
-                        .saturating_add(1);
-                    primary.conn.extra.udp_loss_degraded.store(true, Release);
-                    let rseq = primary
-                        .conn
-                        .extra
-                        .udp_pid_reset_seq
-                        .fetch_add(1, AcqRel)
-                        .saturating_add(1);
-                    let start_epoch = primary.conn.extra.udp_loss_epoch.load(Acquire);
-                    *lease = Some(UdpProbeLease {
-                        owner_id: self.relay_id,
-                        token: new_tok,
-                        deadline_ms: now_ms.saturating_add(UDP_REPROBE_WINDOW_MS),
-                        owner: Arc::downgrade(self),
-                        alive: self.alive.clone(),
-                        canary_guard,
-                    });
-                    (new_tok, rseq, start_epoch, evicted, stolen_canary)
-                } else {
-                    (0, 0, 0, evicted, stolen_canary)
+                    let (evicted, mut stolen_canary) = match lease.take() {
+                        Some(old) => {
+                            evicted_alive = Some(old.alive);
+                            (Some((old.owner_id, old.token, old.owner)), old.canary_guard)
+                        }
+                        None => (None, None),
+                    };
+                    let canary_res = if needs_canary {
+                        stolen_canary
+                            .take()
+                            .or_else(|| self.dial.quic_health.try_claim_canary())
+                            .map(Some)
+                    } else {
+                        Some(None)
+                    };
+                    dropped_canary = stolen_canary;
+                    if let Some(canary_guard) = canary_res {
+                        let new_tok = primary
+                            .conn
+                            .extra
+                            .next_probe_token
+                            .fetch_add(1, Relaxed)
+                            .saturating_add(1);
+                        primary.conn.extra.udp_loss_degraded.store(true, Release);
+                        let rseq = primary
+                            .conn
+                            .extra
+                            .udp_pid_reset_seq
+                            .fetch_add(1, AcqRel)
+                            .saturating_add(1);
+                        let start_epoch = primary.conn.extra.udp_loss_epoch.load(Acquire);
+                        *lease = Some(UdpProbeLease {
+                            owner_id: self.relay_id,
+                            token: new_tok,
+                            deadline_ms: now_ms.saturating_add(UDP_REPROBE_WINDOW_MS),
+                            owner: Arc::downgrade(self),
+                            alive: self.alive.clone(),
+                            canary_guard,
+                        });
+                        (new_tok, rseq, start_epoch, evicted)
+                    } else {
+                        (0, 0, 0, evicted)
+                    }
                 }
+            };
+            if let Some((old_id, old_tok, old_weak)) = evicted {
+                if old_id != self.relay_id {
+                    if let Some(old_arc) = old_weak.upgrade() {
+                        evicted_expired = old_arc.expire_probing_phase_only(
+                            old_tok,
+                            now_ms,
+                            false,
+                            "probe-lease-expired",
+                        );
+                        evicted_owner = Some(old_arc);
+                    }
+                }
+                evicted_weak = Some(old_weak);
+            }
+            if claimed_tok == 0 {
+                (0, false)
+            } else {
+                let ok = {
+                    let mut ph = self.phase.lock();
+                    if !self.alive.load(Acquire) || ph.state != UDP_STATE_FALLBACK {
+                        false
+                    } else {
+                        ph.state = UDP_STATE_PROBING;
+                        ph.probe_token = claimed_tok;
+                        ph.probe_rem_pkts = UDP_REPROBE_MAX_PKTS.saturating_sub(1);
+                        ph.probe_start_epoch = start_epoch;
+                        ph.probe_reset_seq = rseq;
+                        ph.probe_attempts = ph.probe_attempts.saturating_add(1);
+                        true
+                    }
+                };
+                if ok {
+                    self.record_transition("fallback", "probing_primary", "reprobe-timer");
+                }
+                (claimed_tok, ok)
             }
         };
-        drop(dropped_canary);
-        if let Some((old_id, old_tok, old_weak)) = evicted {
-            if old_id != self.relay_id {
-                if let Some(old_owner) = old_weak.upgrade() {
-                    old_owner.expire_probing_for_token(
-                        old_tok,
-                        now_ms,
-                        false,
-                        "probe-lease-expired",
-                    );
-                }
-            }
-        }
-        if claimed_tok == 0 {
-            return false;
-        }
-        let entered = {
-            let mut ph = self.phase.lock();
-            if ph.state != UDP_STATE_FALLBACK {
-                false
-            } else {
-                ph.state = UDP_STATE_PROBING;
-                ph.probe_token = claimed_tok;
-                ph.probe_rem_pkts = UDP_REPROBE_MAX_PKTS.saturating_sub(1);
-                ph.probe_start_epoch = start_epoch;
-                ph.probe_reset_seq = rseq;
-                ph.probe_attempts = ph.probe_attempts.saturating_add(1);
-                true
-            }
-        };
-        if !entered {
+        if claimed_tok != 0 && !entered {
             primary
                 .conn
                 .extra
                 .release_probe_lease(self.relay_id, claimed_tok);
-            return false;
         }
-        self.record_transition("fallback", "probing_primary", "reprobe-timer");
-        self.switch_notify.notify_waiters();
-        true
+        if evicted_expired {
+            if let Some(ref old_arc) = evicted_owner {
+                old_arc.switch_notify.notify_waiters();
+            }
+        }
+        if entered {
+            self.switch_notify.notify_waiters();
+        }
+        drop(evicted_owner);
+        drop(evicted_weak);
+        drop(evicted_alive);
+        drop(dropped_canary);
+        entered
     }
 
     fn move_active_fb_to_retired(&self) {
@@ -2008,20 +2031,20 @@ impl UdpRelayCore {
         self.switch_notify.notify_waiters();
     }
 
-    fn expire_probing_for_token(
+    fn expire_probing_phase_only(
         &self,
         expected_tok: u64,
         now_ms: u64,
         stamp_conn_fail: bool,
         reason: &'static str,
-    ) {
+    ) -> bool {
         if expected_tok == 0 {
-            return;
+            return false;
         }
         {
             let mut ph = self.phase.lock();
             if ph.state != UDP_STATE_PROBING || ph.probe_token != expected_tok {
-                return;
+                return false;
             }
             ph.state = UDP_STATE_FALLBACK;
             ph.probe_token = 0;
@@ -2035,6 +2058,20 @@ impl UdpRelayCore {
             }
             ph.switched_at_ms = now_ms;
         }
+        self.record_transition("probing_primary", "fallback", reason);
+        true
+    }
+
+    fn expire_probing_for_token(
+        &self,
+        expected_tok: u64,
+        now_ms: u64,
+        stamp_conn_fail: bool,
+        reason: &'static str,
+    ) {
+        if !self.expire_probing_phase_only(expected_tok, now_ms, stamp_conn_fail, reason) {
+            return;
+        }
         let primary = self.primary.lock().clone();
         primary
             .conn
@@ -2047,7 +2084,6 @@ impl UdpRelayCore {
                 .udp_last_reprobe_ms
                 .store(now_ms, Release);
         }
-        self.record_transition("probing_primary", "fallback", reason);
         self.switch_notify.notify_waiters();
     }
 
@@ -2854,6 +2890,7 @@ struct HaloDial {
     h2_ewma_ms: AtomicU64,
     last_reason: SyncMutex<&'static str>,
     udp_relays: SyncMutex<Vec<Weak<UdpRelayCore>>>,
+    udp_phase_lock: SyncRwLock<()>,
 }
 
 impl HaloPoolInspect for HaloDial {
@@ -2869,9 +2906,18 @@ impl HaloPoolInspect for HaloDial {
                 .filter(|r| r.alive.load(Acquire))
                 .collect()
         };
+        let mut phase_snaps = Vec::with_capacity(live_relays.len());
+        {
+            let _g = self.udp_phase_lock.read();
+            for r in &live_relays {
+                let ph = r.phase.lock();
+                phase_snaps.push((ph.state, ph.probe_attempts, ph.reprobe_backoff_ms));
+            }
+        }
         let udp_sessions: Vec<JsonValue> = live_relays
             .into_iter()
-            .map(|r| r.snapshot_json(now_ms))
+            .zip(phase_snaps)
+            .map(|(r, snap)| r.snapshot_json(now_ms, snap))
             .collect();
         json!({
             "name": self.core.name,
@@ -2926,24 +2972,45 @@ impl HaloDial {
         };
         for r in relays {
             let primary = r.primary.lock().clone();
-            let expired = {
-                let mut lease = primary.conn.extra.udp_probe_lease.lock();
-                let stale = lease
-                    .as_ref()
-                    .is_some_and(|cur| now_ms >= cur.deadline_ms || !cur.alive.load(Acquire));
-                if stale {
-                    lease.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(old) = expired {
-                let (tok, owner) = (old.token, old.owner.clone());
-                drop(old);
-                if let Some(o) = owner.upgrade() {
-                    o.expire_probing_for_token(tok, now_ms, false, "probe-lease-expired");
+            let mut expired_owner: Option<Arc<UdpRelayCore>> = None;
+            let mut expired_weak: Option<Weak<UdpRelayCore>> = None;
+            let mut expired_alive: Option<Arc<AtomicBool>> = None;
+            let mut dropped_canary: Option<OwnedFlagGuard> = None;
+            let mut did_expire = false;
+            {
+                let _hand = self.udp_phase_lock.write();
+                let expired = {
+                    let mut lease = primary.conn.extra.udp_probe_lease.lock();
+                    let stale = lease
+                        .as_ref()
+                        .is_some_and(|cur| now_ms >= cur.deadline_ms || !cur.alive.load(Acquire));
+                    if stale {
+                        lease.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = expired {
+                    let tok = old.token;
+                    expired_alive = Some(old.alive);
+                    dropped_canary = old.canary_guard;
+                    if let Some(o) = old.owner.upgrade() {
+                        did_expire =
+                            o.expire_probing_phase_only(tok, now_ms, false, "probe-lease-expired");
+                        expired_owner = Some(o);
+                    }
+                    expired_weak = Some(old.owner);
                 }
             }
+            if did_expire {
+                if let Some(ref o) = expired_owner {
+                    o.switch_notify.notify_waiters();
+                }
+            }
+            drop(expired_owner);
+            drop(expired_weak);
+            drop(expired_alive);
+            drop(dropped_canary);
         }
     }
 
@@ -4359,6 +4426,7 @@ impl HaloOutbound {
             h2_ewma_ms: AtomicU64::new(0),
             last_reason: SyncMutex::new("init"),
             udp_relays: SyncMutex::new(Vec::new()),
+            udp_phase_lock: SyncRwLock::new(()),
         });
         HaloTelemetry::global().register_pool(Arc::downgrade(&p) as Weak<dyn HaloPoolInspect>);
         Ok(Arc::new(Self { p }))

@@ -5425,8 +5425,15 @@ listeners:
         let late_pkt = make_200b("LATE-ECHO:120ms:");
         relay.send_to(&late_pkt, &t_delayed).await.unwrap();
 
+        let h2_before_b = h2_dials();
         // Push past window 2 in a tight burst (<5ms << 120ms) so demotion happens long before echo
         for i in 29u32..=56 {
+            if find_pool(b_name)
+                .and_then(|p| p["quicHealthState"].as_str().map(|s| s == "demoted"))
+                .unwrap_or(false)
+            {
+                break;
+            }
             let mut pkt = format!("B2:{i:02}:").into_bytes();
             pkt.resize(450, b'Y');
             relay.send_to(&pkt, &t_echo).await.unwrap();
@@ -5449,7 +5456,6 @@ listeners:
         // Stop dropping so the 120ms-delayed primary echo is guaranteed to arrive
         proxy_b.set_mode(MODE_PASS);
         // Trigger fallback switch to H2 stream UDP using silent target (fb sends nothing back)
-        let h2_before_b = h2_dials();
         relay
             .send_to(b"TRIGGER-FB-SILENT", &t_silent)
             .await
@@ -5457,6 +5463,10 @@ listeners:
         assert!(
             h2_dials() > h2_before_b,
             "fallback H2 stream must be opened on silent trigger packet"
+        );
+        assert_eq!(
+            find_pool(b_name).unwrap()["udpSessions"][0]["state"],
+            "fallback"
         );
 
         // Send NOTHING new; recv_from must wake and return the 120ms-delayed primary QUIC echo!
