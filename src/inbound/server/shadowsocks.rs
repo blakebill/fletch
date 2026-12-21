@@ -1,6 +1,6 @@
 use super::{
     bind_server_tcp, bind_server_udp, make_server_meta, spawn_tcp_accept_loop, ServerUdpDispatcher,
-    HS_TIMEOUT, SERVER_UDP_IDLE_TIMEOUT_MS,
+    HS_TIMEOUT,
 };
 use crate::{
     common::{
@@ -29,7 +29,6 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap, io::Result as IoRes, net::SocketAddr, num::NonZeroUsize, sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, ReadBuf},
@@ -603,7 +602,7 @@ pub async fn start_shadowsocks_listener(
                 mpsc::channel::<((SocketAddr, u64), Vec<u8>, TargetAddr)>(256);
             let mut sessions: HashMap<(SocketAddr, u64), SsUdpSession> = HashMap::new();
             let mut buf = vec![0u8; 65535];
-            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            let mut sweep = tokio::time::interval(cfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -612,7 +611,7 @@ pub async fn start_shadowsocks_listener(
                     _ = sweep.tick() => {
                         sessions.retain(|_, s| {
                             s.disp.sweep_dead();
-                            s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                            !s.disp.is_idle_expired()
                         });
                     }
                     Some(((peer, csid), data, src)) = resp_rx.recv() => {
@@ -635,7 +634,7 @@ pub async fn start_shadowsocks_listener(
                         if !sessions.contains_key(&skey) && sessions.len() >= MAX_SS_UDP_SESSIONS {
                             sessions.retain(|_, s| {
                                 s.disp.sweep_dead();
-                                s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                                !s.disp.is_idle_expired()
                             });
                             if sessions.len() >= MAX_SS_UDP_SESSIONS {
                                 if let Some(old) = sessions

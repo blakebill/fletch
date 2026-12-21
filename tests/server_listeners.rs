@@ -4705,7 +4705,7 @@ async fn regression_v0172_n6_100s_idle_and_n10_90s_downlink_longevity() {
     let udp_echo_a = start_udp_echo_server().await;
     let udp_echo_b = start_udp_echo_server().await;
 
-    // Helper: UDP downlink streamer that receives ONE uplink packet and then pushes 1 pkt/s for 98s
+    // Helper: UDP downlink streamer that receives ONE uplink packet and then pushes 10 pkt/s for 4.2s
     async fn spawn_downlink_streamer(sd: CancellationToken) -> SocketAddr {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = sock.local_addr().unwrap();
@@ -4722,8 +4722,8 @@ async fn regression_v0172_n6_100s_idle_and_n10_90s_downlink_longevity() {
                 let s2 = sock.clone();
                 let sd2 = sd.clone();
                 tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(1));
-                    for seq in 1u32..=98 {
+                    let mut tick = tokio::time::interval(Duration::from_millis(100));
+                    for seq in 1u32..=42 {
                         tokio::select! {
                             _ = sd2.cancelled() => break,
                             _ = tick.tick() => {
@@ -4759,6 +4759,7 @@ listeners:
     self-signed: true
     servername: localhost
     udp: true
+    udp-idle-timeout: 2
   - name: tuic-long
     type: tuic
     listen: 127.0.0.1
@@ -4768,6 +4769,7 @@ listeners:
     self-signed: true
     servername: localhost
     udp: true
+    udp-idle-timeout: 2
   - name: hy2-long
     type: hysteria2
     listen: 127.0.0.1
@@ -4776,6 +4778,7 @@ listeners:
     self-signed: true
     servername: localhost
     udp: true
+    udp-idle-timeout: 2
   - name: ss-long
     type: shadowsocks
     listen: 127.0.0.1
@@ -4783,15 +4786,16 @@ listeners:
     cipher: 2022-blake3-aes-128-gcm
     password: "{ss_pw}"
     udp: true
+    udp-idle-timeout: 2
 "#
     );
     let h = ServerTestHarness::start(&yaml).await;
 
     let ob_halo_quic_n6 = h.outbound(&format!(
-        "name: halo-quic-n6\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        "name: halo-quic-n6\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\nudp-addr-refresh-ms: 600\n"
     ));
     let ob_halo_h2_n6 = h.outbound(&format!(
-        "name: halo-h2-n6\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
+        "name: halo-h2-n6\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: localhost\nskip-cert-verify: true\nudp: true\nudp-addr-refresh-ms: 600\n"
     ));
     let ob_halo_quic_n10 = h.outbound(&format!(
         "name: halo-quic-n10\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: localhost\nskip-cert-verify: true\nudp: true\n"
@@ -4829,17 +4833,17 @@ listeners:
                 tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf)).await??;
             anyhow::ensure!(&buf[..n] == msg.as_bytes(), "{label}: warmup A mismatch");
         }
-        // Keep Target B active every 2s for 101s while Target A stays completely silent
+        // Keep Target B active every 250ms for 3.6s (> 2s server udp-idle-timeout + 1s sweep) while Target A stays completely silent
         let idle_start = Instant::now();
         let mut seq = 0u32;
-        while idle_start.elapsed() < Duration::from_secs(101) {
+        while idle_start.elapsed() < Duration::from_millis(3_600) {
             seq += 1;
             let msg = format!("B-keep-{seq}");
             relay.send_to(msg.as_bytes(), &tb).await?;
             let (n, _) =
                 tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf)).await??;
             anyhow::ensure!(&buf[..n] == msg.as_bytes(), "{label}: active B mismatch");
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         // Resume Target A: BOTH consecutive probes must succeed on the very first attempt (0 timeouts)
         for probe in [b"A-resume-1".as_slice(), b"A-resume-2".as_slice()] {
@@ -4849,7 +4853,7 @@ listeners:
                     .await
                     .map_err(|_| {
                         anyhow::anyhow!(
-                            "N6 {label}: Target A timed out after 101s idle on probe {:?}",
+                            "N6 {label}: Target A timed out after server idle sweep on probe {:?}",
                             String::from_utf8_lossy(probe)
                         )
                     })??;
@@ -4871,13 +4875,13 @@ listeners:
         let target = TargetAddr::Ip(streamer);
         let meta = Metadata::from_target(Network::Udp, "Test", None, target.clone());
         let relay = ob.dial_udp(&meta).await?.conn;
-        // Single uplink packet only; zero uplink traffic for the entire 92s+ downlink stream
+        // Single uplink packet only; zero uplink traffic across >1.8x server udp-idle-timeout
         relay.send_to(b"START", &target).await?;
         let t0 = Instant::now();
         let mut buf = [0u8; 256];
         let mut count = 0u32;
-        while t0.elapsed() < Duration::from_secs(92) {
-            let (n, _) = tokio::time::timeout(Duration::from_secs(6), relay.recv_from(&mut buf))
+        while t0.elapsed() < Duration::from_millis(3_600) {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
                 .await
                 .map_err(|_| {
                     anyhow::anyhow!(
@@ -4890,8 +4894,8 @@ listeners:
             }
         }
         anyhow::ensure!(
-            count >= 85,
-            "N10 {label}: expected >=85 continuous downlink packets over 92s, got {count}"
+            count >= 30,
+            "N10 {label}: expected >=30 continuous downlink packets over 3.6s, got {count}"
         );
         Ok(())
     }

@@ -2,7 +2,6 @@ use super::{
     accept_post_tls_network, accept_stream_transport, bind_server_tcp, build_listener_tls,
     collect_listener_uuids, make_server_meta, run_server_udp_stream, spawn_tcp_accept_loop,
     ServerUdpDispatcher, ServerUdpStreamMode, StreamAcceptConfig, HS_TIMEOUT,
-    SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{stream::BoxedStream as BoxS, Network, TargetAddr},
@@ -233,7 +232,7 @@ async fn handle_vless_xudp(
         const MAX_VLESS_XUDP_SUBS: usize = 256;
         let mut subs: HashMap<u16, (ServerUdpDispatcher<u16>, Option<TargetAddr>)> = HashMap::new();
         let mut buf = BytesMut::with_capacity(16 * 1024);
-        let mut sweep = tokio::time::interval(Duration::from_secs(30));
+        let mut sweep = tokio::time::interval(cfg.udp_sweep_interval());
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             while let XudpParse::Ready(f) = parse_xudp_frame(&buf) {
@@ -245,7 +244,7 @@ async fn handle_vless_xudp(
                         if !subs.contains_key(&f.sid) && subs.len() >= MAX_VLESS_XUDP_SUBS {
                             subs.retain(|_, (d, _)| {
                                 d.sweep_dead();
-                                d.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                                !d.is_idle_expired()
                             });
                             if subs.len() >= MAX_VLESS_XUDP_SUBS {
                                 if let Some(old) = subs
@@ -293,7 +292,7 @@ async fn handle_vless_xudp(
                 _ = sweep.tick() => {
                     subs.retain(|_, (d, _)| {
                         d.sweep_dead();
-                        d.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                        !d.is_idle_expired()
                     });
                 }
                 r = rd.read_buf(&mut buf) => {

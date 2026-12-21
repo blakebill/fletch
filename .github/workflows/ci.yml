@@ -72,19 +72,19 @@ jobs:
           $global:LASTEXITCODE = 0
           exit 0
 
-      - name: Build fletch.exe (release, ${{ matrix.win_arch }})
+      - name: Build fletch.exe (ci-test, ${{ matrix.win_arch }})
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
           PE_MACHINE: ${{ matrix.pe_machine }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo build --release --locked --target $env:TARGET
+            cargo build --profile ci-test --locked --target $env:TARGET
           } else {
-            cargo build --release --target $env:TARGET
+            cargo build --profile ci-test --target $env:TARGET
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-          $exe = "target/$($env:TARGET)/release/fletch.exe"
+          $exe = "target/$($env:TARGET)/ci-test/fletch.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           if (-not (Test-Path "LICENSE")) { throw "Missing LICENSE file" }
           $fs = [System.IO.File]::OpenRead($exe)
@@ -109,15 +109,15 @@ jobs:
           $global:LASTEXITCODE = 0
           exit 0
 
-      - name: Run full release test suite (Windows ${{ matrix.win_arch }})
+      - name: Run full test suite (Windows ${{ matrix.win_arch }})
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
         run: |
           if (Test-Path "Cargo.lock") {
-            cargo test --release --locked --target $env:TARGET -- --test-threads=1
+            cargo test --profile ci-test --locked --target $env:TARGET -- --test-threads=1
           } else {
-            cargo test --release --target $env:TARGET -- --test-threads=1
+            cargo test --profile ci-test --target $env:TARGET -- --test-threads=1
           }
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
@@ -173,13 +173,13 @@ jobs:
           test ! -e assets/wintun_amd64.dll
           test ! -e assets/wintun_arm64.dll
           cargo fmt --check -- --config newline_style=Unix
-          cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+          cargo clippy --profile ci-test --locked --target ${{ matrix.gnu_target }} --all-targets -- -D clippy::correctness -D clippy::suspicious
 
       - name: Check client and server feature gates
         if: matrix.run_lints
         run: |
-          cargo check --locked --no-default-features --features client
-          cargo check --locked --no-default-features --features server
+          cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features client
+          cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features server
 
       - name: Build static Linux binary and verify Debian package (${{ matrix.deb_arch }})
         env:
@@ -188,8 +188,8 @@ jobs:
           MUSL_TARGET: ${{ matrix.musl_target }}
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
-          cargo build --release --locked --target "$MUSL_TARGET"
-          BIN="target/${MUSL_TARGET}/release/fletch"
+          cargo build --profile ci-test --locked --target "$MUSL_TARGET"
+          BIN="target/${MUSL_TARGET}/ci-test/fletch"
           "$BIN" --version
           "$BIN" geodata --help
           "$BIN" keygen reality
@@ -208,7 +208,7 @@ jobs:
           sudo grep -q "# user-customized" /etc/fletch/config.yaml
           sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
 
-      - name: Run full release test suite (Linux ${{ matrix.deb_arch }})
+      - name: Run full test suite (Linux ${{ matrix.deb_arch }})
         run: |
           sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
-          cargo test --release --locked --target ${{ matrix.gnu_target }} -- --test-threads=1
+          cargo test --profile ci-test --locked --target ${{ matrix.gnu_target }} -- --test-threads=1

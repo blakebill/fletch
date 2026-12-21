@@ -101,7 +101,7 @@ In-process Windows `x86_64` loopback comparison (`Fletch 0.19.0` release LTO bin
 
 Reproduce locally:
 ```bash
-cargo test --release --test benchmarks bench_v0171_halo -- --nocapture --test-threads=1
+cargo test --release --test benchmarks bench_v0171_halo -- --ignored --nocapture --test-threads=1
 ```
 
 ---

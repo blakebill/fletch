@@ -1,7 +1,7 @@
 use super::{
     bind_server_tcp, build_listener_tls, collect_listener_passwords, make_server_meta,
     parse_listener_fallback, spawn_quic_server, spawn_tcp_accept_loop, ServerUdpDispatcher,
-    HS_TIMEOUT, SERVER_UDP_IDLE_TIMEOUT_MS,
+    HS_TIMEOUT,
 };
 use crate::{
     common::{
@@ -338,7 +338,7 @@ impl HaloUdpSessions {
             .iter_mut()
             .filter_map(|(&aid, (disp, reasm, _))| {
                 frag_exp += reasm.drain_expired();
-                (disp.idle_ms() >= SERVER_UDP_IDLE_TIMEOUT_MS).then_some(aid)
+                disp.is_idle_expired().then_some(aid)
             })
             .collect();
         if frag_exp > 0 {
@@ -399,7 +399,7 @@ async fn run_halo_udp_stream(
     );
 
     let read_fut = async {
-        let mut sweep = tokio::time::interval(Duration::from_secs(30));
+        let mut sweep = tokio::time::interval(table.cfg.udp_sweep_interval());
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             loop {
@@ -588,7 +588,7 @@ fn spawn_halo_quic_udp(
 
     // Dedicated RX task with explicit idle session teardown.
     tokio::spawn(async move {
-        let mut sweep = tokio::time::interval(Duration::from_secs(30));
+        let mut sweep = tokio::time::interval(table.cfg.udp_sweep_interval());
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {

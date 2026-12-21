@@ -1,6 +1,5 @@
 use super::{
     collect_listener_uuids, make_server_meta, spawn_quic_server, ServerUdpDispatcher, HS_TIMEOUT,
-    SERVER_UDP_IDLE_TIMEOUT_MS,
 };
 use crate::{
     common::{Network, TargetAddr},
@@ -148,7 +147,7 @@ async fn handle_tuic_connection(
             let (resp_tx, mut resp_rx) = mpsc::channel::<(u16, Vec<u8>, TargetAddr)>(256);
             let mut sessions: HashMap<u16, TuicUdpSession> = HashMap::new();
             let mut next_pid: u16 = 1;
-            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            let mut sweep = tokio::time::interval(dcfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -157,7 +156,7 @@ async fn handle_tuic_connection(
                     _ = sweep.tick() => {
                         sessions.retain(|_, s| {
                             s.disp.sweep_dead();
-                            s.disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                            !s.disp.is_idle_expired()
                         });
                     }
                     Some((assoc_id, data, src)) = resp_rx.recv() => {

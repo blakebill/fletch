@@ -214,8 +214,19 @@ cfg_struct!(ListenerConfig {
     ws_opts: Option<WsOpts>, h2_opts: Option<H2Opts>, http_opts: Option<HttpOpts>,
     grpc_opts: Option<GrpcOpts>,
     #[serde(alias = "reality-opts")] reality_config: Option<RealityServerConfig>,
-    padding_scheme: Option<StringOrVec> });
+    padding_scheme: Option<StringOrVec>,
+    udp_idle_timeout: Option<u64> });
 impl ListenerConfig {
+    #[inline]
+    pub fn udp_idle_timeout_ms(&self) -> u64 {
+        self.udp_idle_timeout
+            .filter(|&s| s > 0)
+            .map_or(60_000, |s| s.saturating_mul(1_000))
+    }
+    #[inline]
+    pub fn udp_sweep_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis((self.udp_idle_timeout_ms() / 2).clamp(250, 30_000))
+    }
     pub fn effective_network(&self) -> &str {
         self.network.as_deref().unwrap_or("tcp")
     }

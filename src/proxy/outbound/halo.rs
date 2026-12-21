@@ -1507,11 +1507,11 @@ impl PacketRelay for HaloQuicUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
         let now_ms = mono_ms();
         let refresh_ms = self.addr_refresh_ms;
+        let idle_resend_ms = UDP_TARGET_IDLE_RESEND_MS.min(refresh_ms.saturating_mul(2));
         let (assoc_id, with_addr) = {
             let mut map = self.targets.lock();
             if let Some((aid, cnt, last_sent_ms, last_addr_ms)) = map.get_mut(target) {
-                let idle_resumed =
-                    now_ms.saturating_sub(*last_sent_ms) >= UDP_TARGET_IDLE_RESEND_MS;
+                let idle_resumed = now_ms.saturating_sub(*last_sent_ms) >= idle_resend_ms;
                 *last_sent_ms = now_ms;
                 let wa = if idle_resumed {
                     *cnt = 1;
@@ -2684,29 +2684,29 @@ impl PacketRelay for HaloStreamUdpRelay {
         }
         let now_ms = mono_ms();
         let refresh_ms = *addr_refresh_ms;
-        let (assoc_id, with_addr) = if let Some((aid, last_sent_ms, last_addr_ms)) =
-            targets.get_mut(target)
-        {
-            let idle_resumed = now_ms.saturating_sub(*last_sent_ms) >= UDP_TARGET_IDLE_RESEND_MS;
-            *last_sent_ms = now_ms;
-            let addr_stale = now_ms.saturating_sub(*last_addr_ms) >= refresh_ms;
-            let wa = idle_resumed || addr_stale;
-            if wa {
-                *last_addr_ms = now_ms;
-            }
-            (*aid, wa)
-        } else if targets.len() < 255 {
-            let aid = (*next_assoc).max(UDP_FALLBACK_STREAM_AID + 1);
-            *next_assoc = aid.wrapping_add(1).max(UDP_FALLBACK_STREAM_AID + 1);
-            targets.insert(target.clone(), (aid, now_ms, now_ms));
-            self.shared_assocs.insert(aid, target.clone());
-            (aid, true)
-        } else {
-            self.shared_assocs
-                .entry(UDP_FALLBACK_STREAM_AID)
-                .or_insert_with(|| target.clone());
-            (UDP_FALLBACK_STREAM_AID, true)
-        };
+        let idle_resend_ms = UDP_TARGET_IDLE_RESEND_MS.min(refresh_ms.saturating_mul(2));
+        let (assoc_id, with_addr) =
+            if let Some((aid, last_sent_ms, last_addr_ms)) = targets.get_mut(target) {
+                let idle_resumed = now_ms.saturating_sub(*last_sent_ms) >= idle_resend_ms;
+                *last_sent_ms = now_ms;
+                let addr_stale = now_ms.saturating_sub(*last_addr_ms) >= refresh_ms;
+                let wa = idle_resumed || addr_stale;
+                if wa {
+                    *last_addr_ms = now_ms;
+                }
+                (*aid, wa)
+            } else if targets.len() < 255 {
+                let aid = (*next_assoc).max(UDP_FALLBACK_STREAM_AID + 1);
+                *next_assoc = aid.wrapping_add(1).max(UDP_FALLBACK_STREAM_AID + 1);
+                targets.insert(target.clone(), (aid, now_ms, now_ms));
+                self.shared_assocs.insert(aid, target.clone());
+                (aid, true)
+            } else {
+                self.shared_assocs
+                    .entry(UDP_FALLBACK_STREAM_AID)
+                    .or_insert_with(|| target.clone());
+                (UDP_FALLBACK_STREAM_AID, true)
+            };
         let prev_len = buf.len();
         if let Err(e) = encode_halo_stream_udp(buf, assoc_id, with_addr.then_some(target), data) {
             buf.truncate(prev_len);

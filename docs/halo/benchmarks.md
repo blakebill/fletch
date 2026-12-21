@@ -5,7 +5,7 @@ Raw machine-readable results for Fletch `0.19.0` are stored in [`benchmarks_v019
 ## 1. Reproducible Command
 
 ```powershell
-cargo test --release --manifest-path fletch/Cargo.toml --test benchmarks bench_v0171_halo -- --nocapture --test-threads=1
+cargo test --release --manifest-path fletch/Cargo.toml --test benchmarks bench_v0171_halo -- --ignored --nocapture --test-threads=1
 ```
 
 - **Environment**: Windows `x86_64`, Fletch `0.19.0` release LTO binary (`fletch.exe` `15,059,456` bytes / `14.36 MiB`), single-process multi-threaded Tokio runtime (`4` workers), loopback + in-process L4 TCP/UDP impairment proxy.

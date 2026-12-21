@@ -51,7 +51,6 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const HS_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const SERVER_UDP_IDLE_TIMEOUT_MS: u64 = 60_000;
 const MAX_SERVER_TCP_CONNS: usize = 4096;
 const MAX_SERVER_QUIC_CONNS: usize = 2048;
 
@@ -720,6 +719,16 @@ impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
     }
 
     #[inline]
+    pub(crate) fn is_idle_expired(&self) -> bool {
+        self.idle_ms() >= self.listener.udp_idle_timeout_ms()
+    }
+
+    #[inline]
+    pub(crate) fn sweep_interval(&self) -> Duration {
+        Duration::from_millis((self.listener.udp_idle_timeout_ms() / 4).clamp(250, 15_000))
+    }
+
+    #[inline]
     pub(crate) fn sweep_dead(&self) {
         self.pool.sweep_dead();
     }
@@ -923,7 +932,7 @@ pub(crate) async fn run_server_udp_stream(
         }
     };
     let dead_notify = disp.dead_notify();
-    let mut sweep = tokio::time::interval(Duration::from_secs(15));
+    let mut sweep = tokio::time::interval(disp.sweep_interval());
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut read_done = false;
     let half_close = tokio::time::sleep(Duration::from_secs(86400));
@@ -937,7 +946,7 @@ pub(crate) async fn run_server_udp_stream(
             _ = dead_notify.notified() => disp.sweep_dead(),
             _ = sweep.tick() => {
                 disp.sweep_dead();
-                if disp.idle_ms() >= SERVER_UDP_IDLE_TIMEOUT_MS {
+                if disp.is_idle_expired() {
                     break;
                 }
             }

@@ -1,6 +1,6 @@
 use super::{
     collect_listener_passwords, make_server_meta, spawn_quic_server, ServerUdpDispatcher,
-    HS_TIMEOUT, SERVER_UDP_IDLE_TIMEOUT_MS,
+    HS_TIMEOUT,
 };
 use crate::{
     common::{Network, TargetAddr},
@@ -22,7 +22,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use bytes::{BufMut, BytesMut};
-use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -164,7 +164,7 @@ async fn handle_hy2_connection(
             let mut sessions: HashMap<u32, (ServerUdpDispatcher<u32>, FragAssembler)> =
                 HashMap::new();
             let mut next_pid: u16 = 1;
-            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            let mut sweep = tokio::time::interval(d_cfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -173,7 +173,7 @@ async fn handle_hy2_connection(
                     _ = sweep.tick() => {
                         sessions.retain(|_, (disp, _)| {
                             disp.sweep_dead();
-                            disp.idle_ms() < SERVER_UDP_IDLE_TIMEOUT_MS
+                            !disp.is_idle_expired()
                         });
                     }
                     Some((sid, data, src)) = resp_rx.recv() => {
