@@ -142,6 +142,28 @@ pub trait OutboundHandler: Send + Sync {
     fn expand_relay_group(&self) -> Option<Vec<Arc<dyn OutboundHandler>>> {
         None
     }
+    fn relay_candidates(&self, _m: &Metadata) -> Option<Vec<Arc<dyn OutboundHandler>>> {
+        None
+    }
+    fn record_relay_feedback(
+        &self,
+        _m: &Metadata,
+        _tag: &str,
+        _ok: bool,
+        _el: std::time::Duration,
+        _err: Option<&anyhow::Error>,
+    ) {
+    }
+    fn smart_inspect_json(&self, _limit: usize) -> Option<serde_json::Value> {
+        None
+    }
+    fn smart_decisions_json(&self, _limit: usize) -> Option<Vec<serde_json::Value>> {
+        None
+    }
+    fn inherit_runtime_state(&self, _prev: &dyn OutboundHandler) {}
+    fn export_smart_engine_any(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
     fn delay_history(&self) -> Option<&DelayHistory> {
         None
     }

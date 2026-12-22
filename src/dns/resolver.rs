@@ -772,6 +772,10 @@ impl DnsResolver {
         r
     }
     #[inline]
+    pub fn geodata(&self) -> &Arc<GeoDatabase> {
+        &self.geo
+    }
+    #[inline]
     pub(crate) fn current_config_view(&self) -> Arc<DnsConfigView> {
         self.cfg.load_full()
     }

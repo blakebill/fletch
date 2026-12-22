@@ -775,6 +775,22 @@ impl Tunnel {
             *self.tun_stack.write() = stack;
         }
         *self.config.write() = cfg;
+        let state_pairs: Vec<(Handler, Handler)> = {
+            let latest_prev = self.routing_snapshot();
+            let prev_map = latest_prev.proxies.read();
+            let next_map = next_snap.proxies.read();
+            next_map
+                .iter()
+                .filter_map(|(name, new_h)| {
+                    prev_map
+                        .get(name)
+                        .map(|old_h| (new_h.clone(), old_h.clone()))
+                })
+                .collect()
+        };
+        for (new_h, old_h) in state_pairs {
+            new_h.inherit_runtime_state(old_h.as_ref());
+        }
         let prev_dp_ptr = prev_snap
             .dynamic_providers
             .as_ref()

@@ -11,15 +11,17 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 ## Highlights
 
-- **Single Binary, Client & Server**: Ships full client + server in one LTO binary (`~13 MiB` on Windows; fully static musl binaries on Linux), or compile slim single-role binaries with `--no-default-features --features client` / `--features server`.
-- **Native Halo v1 Protocol**: Multi-carrier encrypted proxy protocol serving **QUIC / HTTP/3** (Extended CONNECT), **HTTP/2** (high-BDP `8 MiB` / `32 MiB` pooled), and **TCP + HTTP/1.1 Upgrade** (zero-double-encryption TLS 1.3 raw record splice) on the same endpoint — with **`0.11%`** steady-state wire overhead, EKM connection-bound anti-replay auth, CDN mode (`halo-cdn`), Salamander UDP obfuscation, live port hopping, `fast_lane` interactive QoS isolation, and dynamic `auto` carrier racing. See [docs/halo/overview.md](docs/halo/overview.md).
-- **Full Modern Protocol Interoperability**: Native client outbounds and server `listeners:` across 9 protocol families (Halo v1, VLESS REALITY / XTLS-Vision / XUDP, Hysteria2, TUIC v5, AnyTLS v2, Shadowsocks Classic + 2022 EIH, Trojan, VMess AEAD, HTTP / SOCKS5 / Mixed).
+- **Single Binary, Client & Server**: Ships full client + server in one LTO binary (`14.81 MiB` on Windows; fully static musl binaries on Linux), or compile slim single-role binaries with `--no-default-features --features client` / `--features server`.
+- **Native Halo v1 Protocol**: Multi-carrier encrypted proxy protocol serving **QUIC / HTTP/3** (1-RTT pipelined Extended CONNECT, dual-regime BBR/Cubic/NewReno), **HTTP/2** (`0xfe` FastStream + `h2FastLane` QoS + pooled `halo-cdn`), and **TCP + HTTP/1.1 Upgrade** (standby-pooled zero-double-encryption TLS 1.3 raw record splice) on the same endpoint — with **`0.02%`** steady-state wire overhead (`1.0002x`), EKM connection-bound anti-replay auth, Salamander UDP obfuscation, live port hopping, `fast_lane` interactive QoS isolation, and RTT-adaptive dynamic `auto` carrier racing. See [docs/halo/overview.md](docs/halo/overview.md).
+- **Smart Selection v2 (`type: smart`)**: Zero-config adaptive proxy routing featuring 3-tier target bucketing (14 built-in service ecosystems like `@google`/`@github`/`@openai`, `eTLD+1` normalization, and zero-copy `.fgd` direct-IP ASN grouping), passive transfer-speed scoring (`>= 256 KiB` & `>= 80 ms` anti-noise gate, zero active probe traffic), hysteresis anti-flap stickiness, 2-way staggered hedged failover, automatic retries + feedback writeback in `type: relay` groups and `dialer-proxy` (`underlying-proxy`) chains, `EGRESS_GENERATION` penalty decay, hot-reload state preservation, and real-time `/smart/decisions` & `/proxies/{name}/smart` observability APIs. See [docs/smart.md](docs/smart.md).
+- **Full Modern Protocol Interoperability**: Native client outbounds and server `listeners:` across 9 protocol families (Halo v1, VLESS REALITY / XTLS-Vision / XUDP, Hysteria2, TUIC v5, AnyTLS v2 with 4-way session mux & on-demand slab growth, Shadowsocks Classic + 2022 EIH, Trojan, VMess AEAD, HTTP / SOCKS5 / Mixed).
 - **Sub-100 ns Core Engines**:
-  - **RuleEngine**: Zero-alloc stack `HostLower`, flat reverse-label suffix radix-trie, and 64-bit bitsets (`~57 ns` 50k domain match, `~11 ns` IPv4).
-  - **4-in-1 `fletch.fgd` v2 GeoData**: Zero-copy `mmap` on Windows & 64-bit Unix (`0 KB` mount RAM delta, `~23 ns` GeoIP, `~50 ns` GeoSite) with lazy `.mmdb` fallback and built-in offline compiler.
-  - **DNS & Fake-IP**: Singleflight staggered racing over DoH (HTTP/2 pooled), DoT, TCP, and UDP, plus a 16-slot epoch-guarded `thread_local!` Fake-IP wire fast-path (`~28 ns` / `35.5M qps`).
+  - **RuleEngine**: Zero-alloc stack `HostLower`, flat reverse-label suffix radix-trie, and 64-bit bitsets (`26.9 ns` 50k mixed rules, `43.5 ns` 5k domain match).
+  - **Smart v2 Bucketing & Resolution**: `derive_smart_bucket` in `39.8 ns` (`@google` ecosystem), `45.9 ns` (`eTLD+1`), `81.7 ns` (`.fgd` ASN); `MemberSource` candidate resolution in `26.4 ns`.
+  - **4-in-1 `fletch.fgd` v2 GeoData**: Zero-copy `mmap` on Windows & 64-bit Unix (`~0–4 KB` mount RAM delta, `25.9 ns` GeoIP, `49.7 ns` GeoSite) with lazy `.mmdb` fallback and built-in offline compiler.
+  - **DNS & Fake-IP**: Singleflight staggered racing over DoH (HTTP/2 pooled), DoT, TCP, and UDP, plus a 16-slot epoch-guarded `thread_local!` Fake-IP wire fast-path (`27.9 ns` / `35.90M qps`).
   - **Windows Wintun TUN**: External `wintun.dll` lookup (`<workdir>` / executable directory / system `PATH`) with automatic SHA-256-verified on-demand download from `wintun.net` (`amd64` & `arm64`), pure-Rust sharded `smoltcp` userspace stack by default (`MTU 9000`, crash-safe on Windows 11 24H2) and opt-in `system` TCP NAT stack.
-- **Zero-Downtime Operations**: Atomic config hot-reload (`PUT /configs`), live `listeners:` rebinding with rollback, TLS certificate `mtime` hot-reload, Clash/Mihomo-compatible REST & WebSocket API, and dedicated `/halo/*` observability endpoints.
+- **Zero-Downtime Operations & Server Hardening**: Atomic config hot-reload (`PUT /configs` & Unix `SIGHUP` via `systemctl reload fletch`) preserving Smart v2 learned state, live `listeners:` rebinding with rollback, TLS certificate `mtime` hot-reload, default-on post-DNS `block-private-egress` SSRF protection for public server listeners, Clash/Mihomo-compatible REST & WebSocket API, and dedicated `/halo/*` & `/smart/*` observability endpoints.
 
 ---
 
@@ -41,7 +43,7 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 ## Performance Benchmarks
 
-### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box (`v0.17.1`)
+### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box (`v0.22.0`)
 
 Same-host Windows `x86_64` apples-to-apples comparison using standalone release OS processes in seeded randomized order (`SOCKS5 Driver -> Standalone Client Process -> Standalone Server Process -> Local TCP Target`, identical self-signed TLS 1.3 cert, `32 MiB` 1x median of 3 runs, `4 x 16 MiB` 4x median of 3 runs, `32` warm 64B echoes, `16 x 16` concurrent short requests):
 
@@ -49,55 +51,56 @@ Same-host Windows `x86_64` apples-to-apples comparison using standalone release 
 
 | Kernel | Language / Build | Binary Size | Active Client RSS | Active Server RSS |
 | :--- | :--- | ---: | ---: | ---: |
-| **Fletch `0.17.1`** | Rust (single LTO binary, `ring`) | **13.17 MiB** (`1.0x`) | **11.9 – 14.4 MiB** | **12.1 – 16.2 MiB** |
-| `Mihomo Meta v1.19.34` | Go 1.26 (`windows-amd64-v3`) | 58.30 MiB (`4.4x`) | 32.3 – 34.1 MiB | 32.8 – 34.7 MiB |
-| `sing-box 1.14.6` | Go 1.26 (`windows-amd64` + `libcronet.dll`) | 88.03 MiB (`6.7x`) | 44.0 – 45.6 MiB | 44.2 – 45.4 MiB |
+| **Fletch `0.22.0`** | Rust (single LTO binary, `ring`) | **14.81 MiB** (`1.0x`) | **12.2 – 14.6 MiB** | **12.0 – 15.8 MiB** |
+| `Mihomo Meta v1.19.34` | Go 1.26 (`windows-amd64-v3`) | 58.30 MiB (`3.9x`) | 32.2 – 34.3 MiB | 32.9 – 35.0 MiB |
+| `sing-box 1.14.6` | Go 1.26 (`windows-amd64` + `libcronet.dll`) | 88.03 MiB (`5.9x`) | 44.1 – 46.3 MiB | 44.3 – 44.7 MiB |
 
 #### End-to-End Speed & Latency
 
 | Protocol | Kernel | 1x Throughput | 4x Throughput | Warm TTFB P50 / P99 | 16-Conc QPS | Client RSS |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **VLESS + TLS + Vision** | **Fletch `0.17.1`** | **1,103.94 MB/s** | **3,181.59 MB/s** | 1.75 / 2.34 ms | 2,895 req/s | **12.3 MiB** |
-| | `sing-box 1.14.6` | 883.82 MB/s | 2,198.97 MB/s | 1.45 / 2.24 ms | 3,332 req/s | 44.4 MiB |
-| | `Mihomo v1.19.34` | 685.58 MB/s | 1,819.26 MB/s | **1.36 / 1.61 ms** | **3,526 req/s** | 32.3 MiB |
-| **AnyTLS v2** | **Fletch `0.17.1`** | **1,130.68 MB/s** | 2,574.30 MB/s | **0.54** / 0.74 ms | 7,081 req/s | **12.7 MiB** |
-| | `sing-box 1.14.6` | 853.98 MB/s | **2,692.06 MB/s** | 0.59 / **0.67 ms** | 7,223 req/s | 44.0 MiB |
-| | `Mihomo v1.19.34` | 748.27 MB/s | 1,891.63 MB/s | 0.68 / 0.81 ms | **7,692 req/s** | 33.0 MiB |
-| **Hysteria2** (QUIC BBR)\* | **Fletch `0.17.1`** | **552.85 MB/s** | **582.24 MB/s** | **0.60 / 0.79 ms** | 5,409 req/s | **12.3 MiB** |
-| | `sing-box 1.14.6` | 15.43 MB/s | 16.14 MB/s | 0.76 / 0.87 ms | **7,473 req/s** | 45.6 MiB |
-| | `Mihomo v1.19.34` | 14.87 MB/s | 16.10 MB/s | 0.67 / 0.85 ms | 7,390 req/s | 33.8 MiB |
-| **TUIC v5** (QUIC BBR)\* | **Fletch `0.17.1`** | **539.03 MB/s** | **635.44 MB/s** | **0.62** / 0.89 ms | **9,387 req/s** | **12.2 MiB** |
-| | `sing-box 1.14.6` | 15.39 MB/s | 16.12 MB/s | 0.69 / **0.83 ms** | 7,264 req/s | 44.8 MiB |
-| | `Mihomo v1.19.34` | 15.43 MB/s | 16.01 MB/s | 0.70 / 0.87 ms | 7,550 req/s | 34.1 MiB |
-| **Halo v1** (Fletch native) | `halo-tcp-splice` | 1,054.21 MB/s | **3,252.03 MB/s** | 1.83 / 2.31 ms | 3,767 req/s | **11.9 MiB** |
-| | `halo-h2` | 1,024.08 MB/s | 2,569.03 MB/s | 0.63 / 0.84 ms | 8,575 req/s | 14.4 MiB |
-| | `halo-quic-bbr` | 562.55 MB/s | 1,685.50 MB/s | 0.62 / 0.76 ms | **8,830 req/s** | 13.4 MiB |
+| **VLESS + TLS + Vision** | **Fletch `0.22.0`** | **1,002.21 MB/s** | **2,793.92 MB/s** | 1.63 / 2.09 ms | 1,995 req/s | **13.6 MiB** |
+| | `sing-box 1.14.6` | 670.10 MB/s | 1,560.73 MB/s | 1.46 / 2.04 ms | **4,430 req/s** | 46.3 MiB |
+| | `Mihomo v1.19.34` | 551.47 MB/s | 1,000.74 MB/s | **1.25 / 1.55 ms** | 2,728 req/s | 32.2 MiB |
+| **AnyTLS v2** | **Fletch `0.22.0`** | 567.81 MB/s | 1,613.37 MB/s | **0.58** / 0.90 ms | 8,292 req/s | **12.9 MiB** |
+| | `sing-box 1.14.6` | **828.74 MB/s** | 2,124.11 MB/s | 0.60 / **0.74 ms** | **9,624 req/s** | 44.7 MiB |
+| | `Mihomo v1.19.34` | 717.83 MB/s | **2,480.75 MB/s** | 0.61 / 1.07 ms | 8,459 req/s | 33.3 MiB |
+| **Hysteria2** (QUIC BBR)\* | **Fletch `0.22.0`** | **536.42 MB/s** | **588.23 MB/s** | **0.60 / 0.71 ms** | **9,507 req/s** | **12.2 MiB** |
+| | `sing-box 1.14.6` | 15.87 MB/s | 16.61 MB/s | 0.76 / 0.99 ms | 9,054 req/s | 45.1 MiB |
+| | `Mihomo v1.19.34` | 15.78 MB/s | 16.76 MB/s | 0.66 / 0.80 ms | 9,162 req/s | 34.3 MiB |
+| **TUIC v5** (QUIC BBR)\* | **Fletch `0.22.0`** | **542.66 MB/s** | **626.82 MB/s** | **0.64** / 0.81 ms | **10,465 req/s** | **12.2 MiB** |
+| | `sing-box 1.14.6` | 15.90 MB/s | 16.71 MB/s | 0.66 / 0.78 ms | 8,319 req/s | 44.1 MiB |
+| | `Mihomo v1.19.34` | 16.39 MB/s | 17.03 MB/s | 0.65 / **0.76 ms** | 8,769 req/s | 33.8 MiB |
+| **Halo v1** (Fletch native) | `halo-tcp-splice` | 1,102.51 MB/s | 2,043.21 MB/s | 0.76 / 1.36 ms | 3,086 req/s | **14.1 MiB** |
+| | `halo-h2` | **1,282.98 MB/s** | **3,107.85 MB/s** | **0.61** / 1.46 ms | 6,219 req/s | 14.6 MiB |
+| | `halo-quic-bbr` | 563.82 MB/s | 1,740.13 MB/s | 0.63 / 1.17 ms | **10,483 req/s** | 14.2 MiB |
 
-> \* **Note on Windows QUIC throughput**: Both `Mihomo` and `sing-box` use Go's `quic-go` (`sing-quic`), whose Windows pacing loop hits the default `15.625 ms` OS timer granularity (`~256 KiB / 15.6 ms ≈ 16 MB/s` on high-speed Windows loopback) and Winsock's `64 KiB` default UDP buffers. Fletch runs Rust `quinn` with explicit `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers (and 4-connection QUIC striping in `halo-quic-bbr`), sustaining `539–563 MB/s` (1x) and up to `1,685.50 MB/s` (4x) on the same Windows host. On Linux, `quic-go` throughput is significantly higher than on Windows.
+> \* **Note on Windows QUIC throughput**: Both `Mihomo` and `sing-box` use Go's `quic-go` (`sing-quic`), whose Windows pacing loop hits the default `15.625 ms` OS timer granularity (`~256 KiB / 15.6 ms ≈ 16–17 MB/s` on high-speed Windows loopback) and Winsock's `64 KiB` default UDP buffers. Fletch runs Rust `quinn` with explicit `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers (and 4-connection QUIC striping in `halo-quic-bbr`), sustaining `536–564 MB/s` (1x) and up to `1,740.13 MB/s` (4x) on the same Windows host. On Linux, `quic-go` throughput is significantly higher than on Windows.
 
 Reproduce the 3-kernel comparison locally (set `MIHOMO_BIN` and `SINGBOX_BIN` if located elsewhere):
 ```bash
 cargo test --release --test benchmarks bench_v0171_three_kernel_comparison -- --ignored --nocapture --test-threads=1
 ```
 
-### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix (`v0.19.0`)
+### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix (`v0.22.0`)
 
-In-process Windows `x86_64` loopback comparison (`Fletch 0.19.0` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
+In-process Windows `x86_64` loopback comparison (`Fletch 0.22.0` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
 
 | Protocol | Cold TTFB P50 / P99 | Warm TTFB P50 / P99 | 1x Throughput | 4x Throughput | UDP RTT P50 / Jitter |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `direct` (baseline) | 0.27 / 0.29 ms | 0.25 / 0.31 ms | 1,223.71 MB/s | 9,485.42 MB/s | 0.02 / 0.01 ms |
-| `vless-reality-vision` | 0.87 / 0.89 ms | 0.84 / 0.94 ms | 1,665.94 MB/s | **3,894.74 MB/s** | 0.05 / 0.02 ms |
-| `halo-tcp-splice` | 1.68 / 1.91 ms | 0.38 / 1.78 ms | **2,016.59 MB/s** | **2,650.15 MB/s** | 0.05 / 0.03 ms |
-| `halo-h2` | 1.63 / 1.77 ms | 0.39 / 0.44 ms | 1,317.05 MB/s | **1,957.93 MB/s** | 0.09 / 0.06 ms |
-| `halo-quic-bbr` | 1.83 / 2.08 ms | **0.33 / 0.44 ms** | 715.10 MB/s | **1,003.58 MB/s** | 0.06 / 0.03 ms |
-| `halo-auto-dynamic` | 2.04 / 2.45 ms | 0.36 / 0.49 ms | 632.57 MB/s | 867.41 MB/s | 0.10 / 0.04 ms |
-| `tuic-v5` | 1.68 / 1.88 ms | 0.36 / 0.46 ms | 730.71 MB/s | 704.09 MB/s | **0.05 / 0.03 ms** |
-| `hysteria2-bbr` | 1.77 / 1.88 ms | 0.35 / 0.43 ms | 656.24 MB/s | 715.67 MB/s | **0.05 / 0.02 ms** |
+| `direct` (baseline) | 0.27 / 0.35 ms | 0.17 / 0.27 ms | 4,369.67 MB/s | 9,238.94 MB/s | 0.02 / 0.01 ms |
+| `vless-reality-vision` | 0.79 / 1.00 ms | 0.74 / 0.88 ms | **1,896.81 MB/s** | **3,368.42 MB/s** | **0.05 / 0.02 ms** |
+| `halo-tcp-splice` | 2.16 / 3.01 ms | 0.31 / 2.19 ms | 1,783.64 MB/s | **2,433.65 MB/s** | 0.05 / 0.03 ms |
+| `halo-h2` | 1.52 / 2.25 ms | 0.34 / 12.52 ms | 552.00 MB/s | 1,729.71 MB/s | 0.07 / 0.03 ms |
+| `halo-auto-dynamic` | 1.64 / 1.75 ms | 0.32 / **0.42 ms** | 556.97 MB/s | **907.52 MB/s** | 0.06 / 0.02 ms |
+| `halo-quic-bbr` | 1.78 / 2.13 ms | 0.35 / 0.47 ms | 579.37 MB/s | 872.73 MB/s | 0.06 / 0.03 ms |
+| `halo-quic-cubic` | 1.66 / 1.85 ms | 0.32 / 0.79 ms | 542.14 MB/s | 796.86 MB/s | **0.05 / 0.02 ms** |
+| `tuic-v5` | 1.62 / 1.84 ms | **0.26** / 11.51 ms | 595.38 MB/s | 582.91 MB/s | **0.05 / 0.02 ms** |
+| `hysteria2-bbr` | 1.87 / 2.01 ms | 0.30 / 11.10 ms | 482.81 MB/s | 557.92 MB/s | **0.05 / 0.02 ms** |
 
-- **Halo steady-state wire overhead**: `1.0012x` (`0.12%` across 100 MB payload, `574` unconditional `FastStream`s).
-- **Halo interactive QoS isolation**: `0.69 / 1.26 ms` interactive P50/P99 under `1,088.20 MB/s` of 4x concurrent bulk traffic.
-- **Core engine microbenchmarks**: RuleEngine 50k domain `57 ns` / IPv4 `11 ns`; `fletch.fgd` zero-copy `mmap` GeoIP `22.6 ns` / GeoSite `49.9–73.8 ns`; Fake-IP wire fast-path `28.1 ns` (`35.5M qps`); VMess x86 SHA-NI KDF `102.2 ns`.
+- **Halo steady-state wire overhead**: `1.0002x` (`0.02%` across `410.86 MB` payload, `602` `FastStream`s + `34` passthrough switches, `0` auth/replay/frame failures).
+- **Halo interactive QoS isolation**: `0.92 / 1.49 ms` interactive P50/P99 under `897.68 MB/s` of 4x concurrent bulk traffic (`0.32 / 0.59 ms` idle).
+- **Core engine & Smart v2 microbenchmarks**: RuleEngine 50k mixed rules `26.9 ns` (`43.5 ns` 5k domain); Smart v2 `derive_smart_bucket` `39.8 ns` (`@google`) / `45.9 ns` (`eTLD+1`) / `81.7 ns` (`.fgd` ASN) and `MemberSource` resolution `26.4 ns`; `fletch.fgd` zero-copy `mmap` GeoIP `25.9 ns` / GeoSite `49.7 ns`; Fake-IP wire fast-path `27.9 ns` (`35.90M qps`); Windows Socket-to-PID warm lookup `9.6 ns`; VMess x86 SHA-NI KDF `104.4 ns`.
 
 Reproduce locally:
 ```bash
@@ -110,7 +113,7 @@ cargo test --release --test benchmarks bench_v0171_halo -- --ignored --nocapture
 
 ### 1. Debian / Ubuntu Online One-Click Install (Server & Client)
 
-Automatically detects `amd64` / `arm64`, downloads the matching `.deb` (or static `.tar.gz`), verifies `SHA256SUMS.txt`, configures `99-fletch.conf` (`8 MiB` UDP socket buffers for QUIC), and registers `fletch.service` (`systemd`):
+Automatically detects `amd64` / `arm64`, downloads the matching `.deb` (or static `.tar.gz`), verifies `SHA256SUMS.txt`, configures `99-fletch.conf` (`16 MiB` UDP/TCP socket buffers + Linux BBR/FQ congestion control), and registers `fletch.service` (`systemd`, with `ExecReload=/bin/kill -HUP $MAINPID` for zero-downtime reloads):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash
@@ -120,7 +123,7 @@ Additional installer options (see [scripts/install.sh](scripts/install.sh)):
 
 ```bash
 # Pin a specific release tag
-curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.19.0
+curl -fsSL https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo bash -s -- --version v0.22.0
 
 # Private repository (with GitHub PAT)
 curl -fsSL -H "Authorization: Bearer <TOKEN>" https://raw.githubusercontent.com/blakebill/fletch/main/scripts/install.sh | sudo GITHUB_TOKEN=<TOKEN> bash
@@ -205,12 +208,13 @@ cargo build --release --locked --no-default-features --features server
      - MATCH,DIRECT
    ```
 
-   > **Firewall note**: `network: auto` serves **UDP (QUIC/H3)** and **TCP (H2 / Splice)** on the same port. Open both `443/tcp` and `443/udp` in your host firewall and cloud security group.
+   > **Security & Reload note**: Public server listeners (`listen: "*"`) enable post-DNS `block-private-egress: true` by default to prevent SSRF and DNS rebinding (set `block-private-egress: false` on a listener only when LAN/VPC egress is intentionally required). `network: auto` serves **UDP (QUIC/H3)** and **TCP (H2 / Splice)** on the same port—open both `443/tcp` and `443/udp` in your host firewall.
 
-3. **Validate and start `systemd` service**:
+3. **Validate, start, and reload `systemd` service**:
    ```bash
    sudo fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
    sudo systemctl enable --now fletch
+   sudo systemctl reload fletch   # Zero-downtime SIGHUP graceful config reload
    sudo journalctl -u fletch -f
    ```
 
@@ -286,7 +290,7 @@ fletch -c config.yaml
 ## Core Subsystems & Controller API
 
 - **Routing Rules**: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-WILDCARD`, `DOMAIN-REGEX`, `IP-CIDR`, `SRC-IP-CIDR`, `IP-ASN`, `SRC-IP-ASN`, `GEOIP`, `GEOSITE`, `DST-PORT`, `SRC-PORT`, `NETWORK`, `IN-TYPE`, `IN-NAME`, `IN-PORT`, `IN-USER`, `PROCESS-NAME`, `PROCESS-PATH`, `RULE-SET`, composite `AND` / `OR` / `NOT`, and `MATCH`.
-- **Policy Groups & Providers**: `select`, `url-test`, `fallback`, `load-balance`, `relay`, and `smart` (EWMA latency/failover ranking with feedback persistence & preferred pin); HTTP/file `proxy-providers` and `rule-providers` (YAML / text / zstd MRS v1).
+- **Policy Groups & Providers**: `select`, `url-test`, `fallback`, `load-balance`, `relay`, and **Smart Selection v2** (`smart`: 14-ecosystem/`eTLD+1`/`.fgd`-ASN bucketing, passive throughput scoring, hysteresis stickiness, 2-way staggered hedged failover, automatic retries for `relay` & node-level `dialer-proxy` / `underlying-proxy`, and reload state preservation — see [docs/smart.md](docs/smart.md)); HTTP/file `proxy-providers` and `rule-providers` (YAML / text / zstd MRS v1).
 - **DNS & GeoData**: Upstream DoH (`https://`, HTTP/2 pooled), DoT (`tls://`), TCP (`tcp://`), and UDP (`udp://`); Fake-IP pool; `hosts`; scoped `proxy-server-nameserver`; zero-copy `mmap` 4-in-1 `fletch.fgd` v2 with lazy `.mmdb` fallback.
 - **Controller REST & WebSocket API** (`external-controller`, optional `secret` Bearer auth, static `external-ui` at `/ui`):
 
@@ -294,6 +298,7 @@ fletch -c config.yaml
 | :--- | :--- |
 | **Core & Config** | `GET /`, `GET /version`, `GET /configs`, `PATCH /configs`, `PUT /configs` (atomic hot-reload) |
 | **Proxies & Rules** | `GET /proxies`, `GET/PUT /proxies/{name}`, `GET /proxies/{name}/delay`, `GET /group/{name}/delay`, `GET /rules` |
+| **Smart v2 Observability** | `GET /smart/decisions` (`?group=&limit=`), `GET /proxies/{name}/smart` (`?limit=`, `Cache-Control: no-store`) |
 | **Providers** | `GET /providers/proxies`, `PUT /providers/proxies/{name}`, `GET /providers/rules`, `PUT /providers/rules/{name}` |
 | **Connections & Streams** | `GET/DELETE /connections`, `DELETE /connections/{id}`, `GET /traffic` (WS/NDJSON), `GET /logs` (WS/NDJSON) |
 | **Fletch Extensions** | `GET /fletch/info`, `GET/DELETE /fletch/dns/records`, `POST /cache/dns/flush`, `POST /cache/fakeip/flush`, `POST /fletch/geodata/{compile,reload}`, `GET /fletch/dial-feedback` |
@@ -324,7 +329,17 @@ Options:
 
 ---
 
-## Halo v1 Documentation
+## Documentation
+
+| Guide | Scope |
+| :--- | :--- |
+| [`docs/configuration.md`](docs/configuration.md) | Client configuration, outbounds, share links, `dialer-proxy`, rules, DNS/Fake-IP, TUN, and providers |
+| [`docs/server.md`](docs/server.md) | Multi-protocol server `listeners:`, TLS hot-reload, SSRF hardening (`block-private-egress`), and Linux `systemd`/BBR operations |
+| [`docs/smart.md`](docs/smart.md) | **Smart Selection v2** adaptive routing, bucketing, passive throughput scoring, hedged failover, and decision observability |
+| [`docs/api-and-cli.md`](docs/api-and-cli.md) | Controller REST/WebSocket API, GeoData `.fgd` v2 compiler, `keygen`, and `fletch bench` CLI reference |
+| [`docs/halo/overview.md`](docs/halo/overview.md) | Complete 13-file Halo v1 protocol specification, security analysis, test vectors, and `v0.22.0` benchmarks |
+
+### Halo v1 Protocol Reference
 
 Complete protocol specification, security analysis, test vectors, and benchmarks live under [`docs/halo/`](docs/halo/overview.md):
 

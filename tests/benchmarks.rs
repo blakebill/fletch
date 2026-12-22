@@ -1185,6 +1185,90 @@ async fn bench_v0140_hundred_x_hotpaths() {
         mu_ns / mc_ns.max(1.0)
     );
 
+    // 3b. Smart v2 derive_smart_bucket (Ecosystem / eTLD+1 / .fgd ASN)
+    {
+        use fletch::geodata::fgd::{compile_fgd_v2_with_asn_bytes, FgdAsnInput};
+        use fletch::proxy::group::smart_engine::derive_smart_bucket;
+
+        let asn_tmp = tempfile::tempdir().unwrap();
+        let asn_in = FgdAsnInput {
+            v4: vec![(
+                u32::from(Ipv4Addr::new(142, 250, 0, 0)),
+                u32::from(Ipv4Addr::new(142, 250, 255, 255)),
+                15169,
+            )],
+            v6: vec![],
+        };
+        let (fgd_bytes, _, _, asn_cnt) = compile_fgd_v2_with_asn_bytes(&[], &[], Some(&asn_in));
+        assert!(asn_cnt >= 1);
+        std::fs::write(asn_tmp.path().join("fletch.fgd"), &fgd_bytes).unwrap();
+        let geo_asn = GeoDatabase::open(asn_tmp.path());
+
+        let meta_eco = Metadata::from_target(
+            Network::Tcp,
+            "bench",
+            None,
+            TargetAddr::Domain("rr3---sn-i3b7kn7d.googlevideo.com".to_string(), 443),
+        );
+        let meta_etld = Metadata::from_target(
+            Network::Tcp,
+            "bench",
+            None,
+            TargetAddr::Domain("cdn1.sub.example.co.jp".to_string(), 443),
+        );
+        let meta_asn = Metadata::from_target(
+            Network::Tcp,
+            "bench",
+            None,
+            TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(142, 250, 10, 1)),
+                443,
+            )),
+        );
+        assert_eq!(derive_smart_bucket(&meta_eco, Some(&geo_asn)), "@google");
+        assert_eq!(
+            derive_smart_bucket(&meta_etld, Some(&geo_asn)),
+            "example.co.jp"
+        );
+        assert_eq!(derive_smart_bucket(&meta_asn, Some(&geo_asn)), "asn:15169");
+
+        const BUCKET_ITERS: usize = 100_000;
+        let t_eco = Instant::now();
+        for _ in 0..BUCKET_ITERS {
+            black_box(derive_smart_bucket(
+                black_box(&meta_eco),
+                Some(black_box(&geo_asn)),
+            ));
+        }
+        let eco_ns = t_eco.elapsed().as_nanos() as f64 / BUCKET_ITERS as f64;
+
+        let t_etld = Instant::now();
+        for _ in 0..BUCKET_ITERS {
+            black_box(derive_smart_bucket(
+                black_box(&meta_etld),
+                Some(black_box(&geo_asn)),
+            ));
+        }
+        let etld_ns = t_etld.elapsed().as_nanos() as f64 / BUCKET_ITERS as f64;
+
+        let t_asn = Instant::now();
+        for _ in 0..BUCKET_ITERS {
+            black_box(derive_smart_bucket(
+                black_box(&meta_asn),
+                Some(black_box(&geo_asn)),
+            ));
+        }
+        let asn_ns = t_asn.elapsed().as_nanos() as f64 / BUCKET_ITERS as f64;
+
+        println!(
+            "[3b. Smart v2 derive_smart_bucket (Ecosystem / eTLD+1 / .fgd ASN)]\n  Ecosystem (@google)         : {eco_ns:.1} ns/op ({:.2} M ops/s)\n  eTLD+1 (example.co.jp)      : {etld_ns:.1} ns/op ({:.2} M ops/s)\n  .fgd ASN (asn:15169)        : {asn_ns:.1} ns/op ({:.2} M ops/s)",
+            1000.0 / eco_ns.max(0.01),
+            1000.0 / etld_ns.max(0.01),
+            1000.0 / asn_ns.max(0.01)
+        );
+        drop(geo_asn);
+    }
+
     // 4. Windows find_process_for_socket Micro-TTL Snapshot Cache (burst lookup)
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ln_addr = ln.local_addr().unwrap();
@@ -2822,7 +2906,8 @@ async fn bench_v0171_three_kernel_comparison() {
     });
     let pretty = serde_json::to_string_pretty(&report).unwrap();
     if let Some(ws_root) = manifest_dir.parent() {
-        let out_path = ws_root.join("results_3kernel_v0171.json");
+        let ver_tag = format!("v{}", fletch::cli::FLETCH_VERSION.replace('.', ""));
+        let out_path = ws_root.join(format!("results_3kernel_{ver_tag}.json"));
         std::fs::write(&out_path, &pretty).unwrap();
     }
     println!("=== V0171_THREE_KERNEL_BENCHMARK ===\n{pretty}");

@@ -181,6 +181,8 @@ pub async fn start_controller(
             || json_err(SC::NOT_FOUND, format!("proxy '{n}' not found")), |p| Json(p.info_json()).into_response())))
             .put(put_proxy_select))
         .route("/proxies/{name}/delay", get(get_proxy_delay)).route("/group/{name}/delay", get(get_group_delay))
+        .route("/proxies/{name}/smart", get(get_proxy_smart))
+        .route("/smart/decisions", get(get_smart_decisions))
         .route("/connections", get(h!(s => Json(s.tunnel.connections.snapshot())))
             .delete(h!(s => { s.tunnel.connections.close_all(); NC })))
         .route("/connections/{id}", delete(h!(s, id => { let _ = s.tunnel.connections.close_one(&id); NC })))
@@ -715,6 +717,55 @@ async fn get_logs(State(s): S, Query(q): Query<StreamQ>, ws: WsOpt) -> Response 
             },
         ),
     )
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SmartQ {
+    group: Option<String>,
+    limit: Option<usize>,
+}
+async fn get_smart_decisions(State(s): S, Query(q): Query<SmartQ>) -> Response {
+    let limit = q.limit.unwrap_or(128).clamp(1, 512);
+    let group_filter = q.group.as_deref().map(str::trim).filter(|g| !g.is_empty());
+    let mut entries: Vec<(String, crate::routing::Handler)> = {
+        let snap = s.tunnel.routing_snapshot();
+        let map = snap.proxies.read();
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut groups, mut decisions) = (Vec::new(), Vec::new());
+    for (name, h) in entries {
+        if group_filter.is_some_and(|g| g != name) {
+            continue;
+        }
+        if let Some(decs) = h.smart_decisions_json(limit) {
+            groups.push(json!({
+                "name": name,
+                "now": h.current_selected().unwrap_or_default(),
+            }));
+            decisions.extend(decs);
+        }
+    }
+    decisions.sort_by(|a, b| {
+        let ta = a.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
+        let sa = a.get("sequence").and_then(|v| v.as_u64()).unwrap_or(0);
+        let sb = b.get("sequence").and_then(|v| v.as_u64()).unwrap_or(0);
+        tb.cmp(&ta).then_with(|| sb.cmp(&sa))
+    });
+    decisions.truncate(limit);
+    json_no_store(json!({ "groups": groups, "decisions": decisions }))
+}
+async fn get_proxy_smart(State(s): S, Path(n): P, Query(q): Query<SmartQ>) -> Response {
+    let limit = q.limit.unwrap_or(128).clamp(1, 512);
+    match s
+        .tunnel
+        .get_proxy(&n)
+        .and_then(|h| h.smart_inspect_json(limit))
+    {
+        Some(val) => json_no_store(val),
+        None => json_err(SC::NOT_FOUND, format!("smart proxy group '{n}' not found")),
+    }
 }
 async fn get_dial_feedback(Query(q): Query<StreamQ>) -> Response {
     let since = match q.since.as_deref() {

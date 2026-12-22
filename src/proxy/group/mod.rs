@@ -170,6 +170,41 @@ impl OutboundHandler for WeakGroupMember {
     fn expand_relay_group(&self) -> Option<Vec<Handler>> {
         self.weak.upgrade().and_then(|h| h.expand_relay_group())
     }
+    fn relay_candidates(&self, m: &Metadata) -> Option<Vec<Handler>> {
+        self.weak.upgrade().and_then(|h| h.relay_candidates(m))
+    }
+    fn record_relay_feedback(
+        &self,
+        m: &Metadata,
+        tag: &str,
+        ok: bool,
+        el: std::time::Duration,
+        err: Option<&anyhow::Error>,
+    ) {
+        if let Some(h) = self.weak.upgrade() {
+            h.record_relay_feedback(m, tag, ok, el, err);
+        }
+    }
+    fn smart_inspect_json(&self, limit: usize) -> Option<serde_json::Value> {
+        self.weak
+            .upgrade()
+            .and_then(|h| h.smart_inspect_json(limit))
+    }
+    fn smart_decisions_json(&self, limit: usize) -> Option<Vec<serde_json::Value>> {
+        self.weak
+            .upgrade()
+            .and_then(|h| h.smart_decisions_json(limit))
+    }
+    fn inherit_runtime_state(&self, prev: &dyn OutboundHandler) {
+        if let Some(h) = self.weak.upgrade() {
+            h.inherit_runtime_state(prev);
+        }
+    }
+    fn export_smart_engine_any(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.weak
+            .upgrade()
+            .and_then(|h| h.export_smart_engine_any())
+    }
     async fn dial_tcp(&self, m: &Metadata) -> Result<DialedTcp> {
         self.resolve().dial_tcp(m).await
     }
@@ -734,6 +769,8 @@ impl PolicyGroup {
                 for c in &cs {
                     flatten(c, m, d + 1, out)?;
                 }
+            } else if h.relay_candidates(m).is_some() {
+                out.push(h.clone());
             } else if let Some(c) = h.select_relay_member(m) {
                 flatten(&c, m, d + 1, out)?;
             } else {
@@ -752,11 +789,162 @@ impl PolicyGroup {
         }
         Ok(leaves)
     }
-    async fn dial_relay(
-        &self,
-        mut stream: Option<BoxedStream>,
-        meta: &Metadata,
-    ) -> Result<DialedTcp> {
+    fn build_hop_meta(&self, nh: &Handler, meta: &Metadata) -> Result<Metadata> {
+        let (srv, port) = nh.relay_endpoint(meta).ok_or_else(|| {
+            anyhow!(
+                "relay '{}' hop '{}' has no chainable endpoint",
+                self.base.name,
+                nh.name()
+            )
+        })?;
+        let c = srv.trim().trim_start_matches('[').trim_end_matches(']');
+        let tgt = c
+            .parse::<IpAddr>()
+            .map(|ip| TargetAddr::Ip(SocketAddr::new(ip, port)))
+            .unwrap_or_else(|_| TargetAddr::Domain(c.into(), port));
+        Ok(Metadata::from_target(Network::Tcp, "Relay", None, tgt))
+    }
+    fn dial_relay_from<'a>(
+        &'a self,
+        hops: &'a [Handler],
+        incoming: Option<BoxedStream>,
+        meta: &'a Metadata,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<DialedTcp>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(hop) = hops.first() else {
+                return match incoming {
+                    Some(s) => self.base.fallback.dial_tcp_over(s, meta).await,
+                    None => self.base.fallback.dial_tcp(meta).await,
+                };
+            };
+            if hops.len() == 1 {
+                return match incoming {
+                    Some(s) => hop.dial_tcp_over(s, meta).await,
+                    None => hop.dial_tcp(meta).await,
+                };
+            }
+            let (next, rest) = (&hops[1], &hops[1..]);
+            if incoming.is_none() {
+                let next_meta = if hops.len() == 2 {
+                    meta.clone()
+                } else {
+                    self.build_hop_meta(&hops[2], meta)?
+                };
+                if let Some(next_cands) = next.relay_candidates(&next_meta) {
+                    let mut last_err = None;
+                    for nc in next_cands.into_iter().take(3) {
+                        if nc.name() == next.name() {
+                            continue;
+                        }
+                        let mut sub = Vec::with_capacity(hops.len());
+                        sub.push(hop.clone());
+                        sub.push(nc.clone());
+                        sub.extend_from_slice(&hops[2..]);
+                        let t0 = std::time::Instant::now();
+                        match self.dial_relay_from(&sub, None, meta).await {
+                            Ok(mut d) => {
+                                next.record_relay_feedback(
+                                    &next_meta,
+                                    nc.name(),
+                                    true,
+                                    t0.elapsed(),
+                                    None,
+                                );
+                                if let Some(pos) = d.chain.iter().position(|x| x == nc.name()) {
+                                    if d.chain.get(pos + 1).map(String::as_str) != Some(next.name())
+                                    {
+                                        d.chain.insert(pos + 1, next.name().into());
+                                    }
+                                }
+                                return Ok(d);
+                            }
+                            Err(e) => {
+                                next.record_relay_feedback(
+                                    &next_meta,
+                                    nc.name(),
+                                    false,
+                                    t0.elapsed(),
+                                    Some(&e),
+                                );
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    return Err(last_err.unwrap_or_else(|| {
+                        anyhow!(
+                            "all relay candidates failed on '{}' in relay '{}'",
+                            next.name(),
+                            self.base.name
+                        )
+                    }));
+                }
+            }
+            let hm = self.build_hop_meta(next, meta)?;
+            if incoming.is_none() {
+                if let Some(cands) = hop.relay_candidates(&hm) {
+                    let mut last_err = None;
+                    for cand in cands.into_iter().take(3) {
+                        let t0 = std::time::Instant::now();
+                        let d0 = match cand.dial_tcp(&hm).await {
+                            Ok(d) => d,
+                            Err(e) => {
+                                hop.record_relay_feedback(
+                                    &hm,
+                                    cand.name(),
+                                    false,
+                                    t0.elapsed(),
+                                    Some(&e),
+                                );
+                                last_err = Some(e);
+                                continue;
+                            }
+                        };
+                        match self.dial_relay_from(rest, Some(d0.stream), meta).await {
+                            Ok(mut tail) => {
+                                hop.record_relay_feedback(
+                                    &hm,
+                                    cand.name(),
+                                    true,
+                                    t0.elapsed(),
+                                    None,
+                                );
+                                tail.chain.extend(d0.chain);
+                                if tail.chain.last().map(String::as_str) != Some(hop.name()) {
+                                    tail.chain.push(hop.name().into());
+                                }
+                                return Ok(tail);
+                            }
+                            Err(e) => {
+                                hop.record_relay_feedback(
+                                    &hm,
+                                    cand.name(),
+                                    false,
+                                    t0.elapsed(),
+                                    Some(&e),
+                                );
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    return Err(last_err.unwrap_or_else(|| {
+                        anyhow!(
+                            "all relay candidates failed on '{}' in relay '{}'",
+                            hop.name(),
+                            self.base.name
+                        )
+                    }));
+                }
+            }
+            let d0 = match incoming {
+                Some(s) => hop.dial_tcp_over(s, &hm).await?,
+                None => hop.dial_tcp(&hm).await?,
+            };
+            let mut tail = self.dial_relay_from(rest, Some(d0.stream), meta).await?;
+            tail.chain.extend(d0.chain);
+            Ok(tail)
+        })
+    }
+    async fn dial_relay(&self, stream: Option<BoxedStream>, meta: &Metadata) -> Result<DialedTcp> {
         run_with_group_depth(&self.base.name, async {
             let leaves = self.relay_leaves(meta)?;
             if leaves.is_empty() {
@@ -765,40 +953,9 @@ impl PolicyGroup {
                     None => self.base.fallback.dial_tcp(meta).await,
                 };
             }
-            let (mut needs_first, mut chain) = (false, Vec::with_capacity(leaves.len() + 1));
-            for (i, hop) in leaves.iter().enumerate() {
-                let hm = if let Some(nh) = leaves.get(i + 1) {
-                    let (srv, port) = nh.relay_endpoint(meta).ok_or_else(|| {
-                        anyhow!(
-                            "relay '{}' hop '{}' has no chainable endpoint",
-                            self.base.name,
-                            nh.name()
-                        )
-                    })?;
-                    let c = srv.trim().trim_start_matches('[').trim_end_matches(']');
-                    let tgt = c
-                        .parse::<IpAddr>()
-                        .map(|ip| TargetAddr::Ip(SocketAddr::new(ip, port)))
-                        .unwrap_or_else(|_| TargetAddr::Domain(c.into(), port));
-                    Metadata::from_target(Network::Tcp, "Relay", None, tgt)
-                } else {
-                    meta.clone()
-                };
-                let d = match stream.take() {
-                    Some(s) => hop.dial_tcp_over(s, &hm).await?,
-                    None => hop.dial_tcp(&hm).await?,
-                };
-                (stream, needs_first) = (Some(d.stream), d.needs_handshake_on_first_write);
-                let mut next = d.chain;
-                next.extend(chain);
-                chain = next;
-            }
-            chain.push(self.base.name.clone());
-            Ok(DialedTcp {
-                stream: stream.unwrap(),
-                chain,
-                needs_handshake_on_first_write: needs_first,
-            })
+            let mut out = self.dial_relay_from(&leaves, stream, meta).await?;
+            out.chain.push(self.base.name.clone());
+            Ok(out)
         })
         .await
     }

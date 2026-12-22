@@ -1,11 +1,13 @@
 use {
     parking_lot::Mutex,
     std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         hash::{BuildHasherDefault, Hasher},
-        time::{Duration, Instant},
+        net::IpAddr,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     },
 };
+const MAX_DECISIONS: usize = 128;
 #[derive(Default)]
 struct FastHasher(u64);
 impl Hasher for FastHasher {
@@ -83,6 +85,9 @@ pub struct MemberStats {
     pub first_byte_samples: i32,
     pub first_byte_ewma_ms: f64,
     pub first_byte_fail_rate: f64,
+    pub throughput_samples: i32,
+    pub ewma_kbps: f64,
+    pub peak_kbps: f64,
     jitter_prior_ms: f64,
 }
 impl MemberStats {
@@ -185,6 +190,15 @@ impl MemberStats {
         {
             c += (el.as_secs() / 60) as f64 * 5.0;
         }
+        if s.throughput_samples > 0 && s.ewma_kbps.is_finite() && s.ewma_kbps > 0.0 {
+            if s.ewma_kbps >= 32_768.0 {
+                let ratio = (s.ewma_kbps / 32_768.0).clamp(1.0, 8.0);
+                let bonus = (ratio.log2() / 3.0).clamp(0.0, 1.0) * o.throughput_bonus_ms;
+                c = (c - bonus).max(1.0);
+            } else if s.ewma_kbps < 4_096.0 {
+                c += ((4_096.0 - s.ewma_kbps) / 4_096.0).clamp(0.0, 1.0) * 120.0;
+            }
+        }
         if c.is_finite() {
             c
         } else {
@@ -207,6 +221,9 @@ pub struct SmartOptions {
     pub rtt_weight: f64,
     pub first_byte_weight: f64,
     pub jitter_weight: f64,
+    pub hysteresis_ratio: f64,
+    pub hysteresis_abs_ms: f64,
+    pub throughput_bonus_ms: f64,
 }
 impl Default for SmartOptions {
     fn default() -> Self {
@@ -215,11 +232,18 @@ impl Default for SmartOptions {
 }
 impl SmartOptions {
     pub fn for_mode(mode: &str) -> Self {
-        let (r, f, g, hl, ttl, ex, rw, fw, jw) = match mode.trim().to_ascii_lowercase().as_str() {
-            "latency" => (1.35, 60.0, 2.0, 180, 240, 120.0, 0.55, 0.35, 0.10),
-            "stable" => (1.80, 120.0, 2.4, 600, 1800, 45.0, 0.35, 0.30, 0.35),
-            _ => (1.5, 80.0, 2.0, 300, 600, 90.0, 0.45, 0.35, 0.20),
-        };
+        let (r, f, g, hl, ttl, ex, rw, fw, jw, hr, ha, tb) =
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "latency" => (
+                    1.35, 60.0, 2.0, 180, 240, 120.0, 0.55, 0.35, 0.10, 0.18, 20.0, 20.0,
+                ),
+                "stable" => (
+                    1.80, 120.0, 2.4, 600, 1800, 45.0, 0.35, 0.30, 0.35, 0.35, 50.0, 35.0,
+                ),
+                _ => (
+                    1.5, 80.0, 2.0, 300, 600, 90.0, 0.45, 0.35, 0.20, 0.25, 35.0, 45.0,
+                ),
+            };
         Self {
             soft_fail_ratio: r,
             soft_fail_floor_ms: f,
@@ -234,8 +258,208 @@ impl SmartOptions {
             rtt_weight: rw,
             first_byte_weight: fw,
             jitter_weight: jw,
+            hysteresis_ratio: hr,
+            hysteresis_abs_ms: ha,
+            throughput_bonus_ms: tb,
         }
     }
+}
+#[derive(Debug, Clone)]
+struct SmartDecisionEvent {
+    sequence: u64,
+    timestamp: i64,
+    group: String,
+    bucket: String,
+    raw_host: String,
+    network: SmartNetwork,
+    selected: String,
+    previous: Option<String>,
+    reason: String,
+    selected_cost: Option<f64>,
+    previous_cost: Option<f64>,
+    rtt_ms: Option<f64>,
+    throughput_kbps: Option<f64>,
+}
+impl SmartDecisionEvent {
+    fn to_json(&self, fallback_group: &str) -> serde_json::Value {
+        let group = if self.group.is_empty() {
+            fallback_group
+        } else {
+            self.group.as_str()
+        };
+        serde_json::json!({
+            "sequence": self.sequence,
+            "timestamp": self.timestamp,
+            "group": group,
+            "bucket": self.bucket,
+            "rawHost": self.raw_host,
+            "network": self.network.as_str(),
+            "selected": self.selected,
+            "previous": self.previous,
+            "reason": self.reason,
+            "selectedCost": self.selected_cost,
+            "previousCost": self.previous_cost,
+            "rttMs": self.rtt_ms,
+            "throughputKbps": self.throughput_kbps,
+        })
+    }
+}
+#[inline]
+fn is_two_part_ccsld(s: &str) -> bool {
+    matches!(
+        s,
+        "co.jp"
+            | "co.uk"
+            | "com.hk"
+            | "com.tw"
+            | "com.sg"
+            | "com.au"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "co.kr"
+            | "com.br"
+            | "co.in"
+            | "com.mx"
+            | "com.nz"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "ne.jp"
+            | "or.jp"
+    )
+}
+fn bucket_for_domain(low: &str) -> String {
+    let bytes = low.as_bytes();
+    let Some(dot1) = bytes.iter().rposition(|&b| b == b'.') else {
+        return low.to_string();
+    };
+    let dot2 = bytes[..dot1].iter().rposition(|&b| b == b'.');
+    let etld1 = match dot2 {
+        None => low,
+        Some(d2) => {
+            let tail = &low[d2 + 1..];
+            if is_two_part_ccsld(tail) {
+                match bytes[..d2].iter().rposition(|&b| b == b'.') {
+                    Some(d3) => &low[d3 + 1..],
+                    None => low,
+                }
+            } else {
+                tail
+            }
+        }
+    };
+    if let Some(eco) = match etld1 {
+        "youtube.com"
+        | "youtu.be"
+        | "googlevideo.com"
+        | "ytimg.com"
+        | "ggpht.com"
+        | "gstatic.com"
+        | "googleapis.com"
+        | "googleusercontent.com"
+        | "gvt1.com"
+        | "gvt2.com"
+        | "1e100.net" => Some("@google"),
+        "apple.com" | "icloud.com" | "mzstatic.com" | "cdn-apple.com" | "aaplimg.com" => {
+            Some("@apple")
+        }
+        "microsoft.com"
+        | "live.com"
+        | "office.com"
+        | "office365.com"
+        | "bing.com"
+        | "msn.com"
+        | "microsoftonline.com"
+        | "azureedge.net"
+        | "visualstudio.com" => Some("@microsoft"),
+        "github.com" | "githubusercontent.com" | "githubassets.com" | "ghcr.io" => Some("@github"),
+        "openai.com" | "chatgpt.com" | "oaistatic.com" | "oaiusercontent.com" => Some("@openai"),
+        "anthropic.com" | "claude.ai" => Some("@anthropic"),
+        "telegram.org" | "t.me" | "tdesktop.com" | "telegra.ph" | "telesco.pe" => Some("@telegram"),
+        "netflix.com" | "nflxvideo.net" | "nflximg.net" | "nflxso.net" | "nflxext.com" => {
+            Some("@netflix")
+        }
+        "facebook.com" | "fbcdn.net" | "instagram.com" | "cdninstagram.com" | "whatsapp.com"
+        | "whatsapp.net" | "threads.net" => Some("@meta"),
+        "x.com" | "twitter.com" | "twimg.com" | "t.co" => Some("@x"),
+        "discord.com" | "discordapp.com" | "discordapp.net" | "discord.gg" => Some("@discord"),
+        "spotify.com" | "scdn.co" | "spotifycdn.com" => Some("@spotify"),
+        "twitch.tv" | "ttvnw.net" | "jtvnw.net" => Some("@twitch"),
+        "steampowered.com" | "steamcommunity.com" | "steamstatic.com" | "steamcontent.com" => {
+            Some("@steam")
+        }
+        _ if etld1.starts_with("google.") => Some("@google"),
+        _ => None,
+    } {
+        return eco.to_string();
+    }
+    if let Some(d2) = dot2 {
+        let tail = &low[d2 + 1..];
+        if let Some((sld, cc)) = tail.split_once('.') {
+            if cc.len() == 2 && matches!(sld, "co" | "com") {
+                let prefix = &low[..d2];
+                if prefix == "google" || prefix.ends_with(".google") {
+                    return "@google".to_string();
+                }
+            }
+        }
+    }
+    etld1.to_string()
+}
+pub fn derive_smart_bucket(
+    meta: &crate::common::Metadata,
+    geo: Option<&crate::geodata::GeoDatabase>,
+) -> String {
+    let host = meta
+        .effective_host()
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let ip = if !host.is_empty() {
+        if host.len() <= 256 {
+            let mut buf = [0u8; 256];
+            let (mut has_colon, mut all_v4) = (false, true);
+            for (d, &s) in buf[..host.len()].iter_mut().zip(host.as_bytes()) {
+                has_colon |= s == b':';
+                all_v4 &= s.is_ascii_digit() || s == b'.';
+                *d = s.to_ascii_lowercase();
+            }
+            let low = std::str::from_utf8(&buf[..host.len()]).unwrap_or("");
+            if !has_colon && !all_v4 {
+                return bucket_for_domain(low);
+            }
+            match low.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => return bucket_for_domain(low),
+            }
+        } else {
+            let low = host.to_ascii_lowercase();
+            match low.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => return bucket_for_domain(&low),
+            }
+        }
+    } else {
+        meta.dst_ip
+    };
+    if let Some(ip) = ip {
+        if let Some(asn) = geo.and_then(|g| g.lookup_asn(ip)).filter(|&a| a > 0) {
+            return format!("asn:{asn}");
+        }
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                format!("v4:{}.{}.{}.0/24", o[0], o[1], o[2])
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                format!("v6:{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+            }
+        };
+    }
+    String::new()
 }
 #[derive(Default)]
 struct EngineInner {
@@ -245,6 +469,11 @@ struct EngineInner {
     stats: [Vec<MemberStats>; 2],
     hosts: FastMap<String, (Instant, u16)>,
     targets: FastMap<String, (Instant, Vec<(u16, MemberStats)>)>,
+    last_selected: FastMap<String, (Instant, String)>,
+    decisions: VecDeque<SmartDecisionEvent>,
+    decision_seq: u64,
+    group_name: String,
+    last_egress_gen: u64,
     preferred: Option<usize>,
     scratch: Vec<(usize, f64, f64, i32)>,
 }
@@ -256,11 +485,15 @@ impl SmartEngine {
         let e = Self {
             inner: Mutex::new(EngineInner {
                 opts,
+                last_egress_gen: crate::dns::resolver::current_egress_generation(),
                 ..Default::default()
             }),
         };
         e.sync_members(tags);
         e
+    }
+    pub fn set_mode(&self, mode: &str) {
+        self.inner.lock().opts = SmartOptions::for_mode(mode);
     }
     pub fn sync_members(&self, tags: &[String]) {
         self.inner.lock().sync_members(tags);
@@ -387,6 +620,204 @@ impl SmartEngine {
     pub(crate) fn select_top_idx(&self, h: &str, n: SmartNetwork) -> Option<usize> {
         self.scored(h, n, |s| s.scratch.first().map(|r| r.0))
     }
+    pub fn record_throughput_for(
+        &self,
+        tgt: &str,
+        net: SmartNetwork,
+        tag: &str,
+        bytes: u64,
+        active: Duration,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let kbps = nonneg((bytes as f64 * 8.0) / active.as_secs_f64().max(0.001) / 1000.0);
+        if kbps <= 0.0 {
+            return;
+        }
+        self.inner.lock().update(tgt, net, tag, |m, _, _| {
+            if m.throughput_samples == 0 {
+                m.ewma_kbps = kbps;
+            } else {
+                let a = if kbps > m.ewma_kbps { 0.45 } else { 0.15 };
+                m.ewma_kbps = m.ewma_kbps * (1.0 - a) + kbps * a;
+            }
+            m.peak_kbps = m.peak_kbps.max(kbps);
+            m.throughput_samples = (m.throughput_samples + 1).min(1000);
+        });
+    }
+    pub fn hedge_delay_ms(&self, tag: &str) -> Duration {
+        let s = self.inner.lock();
+        let Some(&i) = s.tag_idx.get(tag) else {
+            return Duration::from_millis(260);
+        };
+        let m = &s.stats[SmartNetwork::Tcp as usize][i];
+        if !m.alive || m.consecutive_fails > 0 {
+            Duration::from_millis(120)
+        } else if m.samples > 0 && m.ewma_ms.is_finite() && m.ewma_ms > 0.0 {
+            Duration::from_millis((m.ewma_ms * 1.8).clamp(180.0, 600.0) as u64)
+        } else {
+            Duration::from_millis(260)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_selection_decision(
+        &self,
+        group: &str,
+        bucket: &str,
+        raw_host: &str,
+        net: SmartNetwork,
+        selected: &str,
+        reason_hint: Option<&str>,
+        rtt_ms: Option<f64>,
+    ) {
+        let s = &mut *self.inner.lock();
+        if !group.is_empty() && s.group_name != group {
+            s.group_name = group.to_string();
+        }
+        let is_notable = matches!(
+            reason_hint,
+            Some(
+                "hedged_win"
+                    | "hard_fail"
+                    | "soft_fail_latency"
+                    | "first_byte_fail"
+                    | "relay_retry"
+                    | "manual_pin"
+                    | "egress_reset"
+            )
+        );
+        let is_fail_or_meta = matches!(
+            reason_hint,
+            Some("hard_fail" | "soft_fail_latency" | "first_byte_fail" | "egress_reset")
+        );
+        let key_src = if !bucket.is_empty() { bucket } else { raw_host };
+        let key_str = with_key(key_src, net, |k| k.map(str::to_owned));
+        let prev = key_str
+            .as_deref()
+            .and_then(|k| s.last_selected.get(k))
+            .map(|(_, tag)| tag.clone());
+        let switched = prev.as_deref().is_some_and(|p| p != selected);
+        let first_bind = prev.is_none() && !selected.is_empty() && !is_fail_or_meta;
+        if !first_bind && !switched && !is_notable {
+            return;
+        }
+        let reason = match reason_hint {
+            Some(r) if !r.is_empty() => r.to_string(),
+            _ if prev.is_none() => "initial_bind".to_string(),
+            _ => "better_score".to_string(),
+        };
+        let now = Instant::now();
+        let event_prev = prev.filter(|p| p != selected);
+        let (selected_cost, throughput_kbps) =
+            s.member_cost_and_kbps(key_str.as_deref(), net, selected, now);
+        let previous_cost = event_prev
+            .as_deref()
+            .and_then(|p| s.member_cost_and_kbps(key_str.as_deref(), net, p, now).0);
+        if !selected.is_empty() && !is_fail_or_meta {
+            if let Some(k) = key_str {
+                if let Some(v) = s.last_selected.get_mut(&k) {
+                    *v = (now, selected.to_string());
+                } else {
+                    if s.last_selected.len() >= s.opts.max_hosts.max(64) {
+                        evict_oldest(&mut s.last_selected);
+                    }
+                    s.last_selected.insert(k, (now, selected.to_string()));
+                }
+            }
+        }
+        s.push_decision(SmartDecisionEvent {
+            sequence: 0,
+            timestamp: 0,
+            group: group.to_string(),
+            bucket: bucket.to_string(),
+            raw_host: raw_host.to_string(),
+            network: net,
+            selected: selected.to_string(),
+            previous: event_prev,
+            reason,
+            selected_cost,
+            previous_cost,
+            rtt_ms: rtt_ms.filter(|v| v.is_finite()).map(|v| v.max(0.0)),
+            throughput_kbps,
+        });
+    }
+    pub fn decisions_json(&self, group: &str, limit: usize) -> Vec<serde_json::Value> {
+        let s = self.inner.lock();
+        s.decisions_json_inner(group, limit)
+    }
+    pub fn inspect_json(&self, group: &str, mode: &str, limit: usize) -> serde_json::Value {
+        let (s, now) = (&mut *self.inner.lock(), Instant::now());
+        if !group.is_empty() && s.group_name != group {
+            s.group_name = group.to_string();
+        }
+        let mut members = Vec::with_capacity(s.tags.len());
+        for i in 0..s.tags.len() {
+            s.stats[SmartNetwork::Tcp as usize][i].decay(now, &s.opts);
+            s.stats[SmartNetwork::Udp as usize][i].decay(now, &s.opts);
+            let t = &s.stats[SmartNetwork::Tcp as usize][i];
+            let u = &s.stats[SmartNetwork::Udp as usize][i];
+            let cost = t.cost(now, &s.opts);
+            members.push(serde_json::json!({
+                "tag": t.tag,
+                "alive": t.alive,
+                "ewmaRttMs": nonneg(t.ewma_ms),
+                "firstByteMs": nonneg(t.first_byte_ewma_ms),
+                "throughputKbps": nonneg(t.ewma_kbps),
+                "peakKbps": nonneg(t.peak_kbps),
+                "jitterMs": nonneg(t.jitter_ms),
+                "failureRate": nonneg(t.failure_rate),
+                "consecutiveFails": t.consecutive_fails,
+                "penalty": nonneg(t.penalty),
+                "cost": cost,
+                "samples": t.samples,
+                "throughputSamples": t.throughput_samples,
+                "urlTestLatencyMs": t.url_test_latency_ms,
+                "udpEwmaRttMs": nonneg(u.ewma_ms),
+                "udpAlive": u.alive,
+            }));
+        }
+        let mut raw_buckets: Vec<(&'static str, &str, &str, u64)> = s
+            .hosts
+            .iter()
+            .filter_map(|(k, &(ts, idx))| {
+                let elapsed = now.saturating_duration_since(ts);
+                if elapsed > s.opts.host_sticky_ttl || k.len() < 2 {
+                    return None;
+                }
+                let net_str = if k.as_bytes()[0] == b'u' {
+                    "udp"
+                } else {
+                    "tcp"
+                };
+                let selected = s.tags.get(idx as usize)?.as_str();
+                let ttl_rem_ms = s.opts.host_sticky_ttl.saturating_sub(elapsed).as_millis() as u64;
+                Some((net_str, &k[1..], selected, ttl_rem_ms))
+            })
+            .collect();
+        raw_buckets.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        let buckets: Vec<serde_json::Value> = raw_buckets
+            .into_iter()
+            .map(|(network, bucket, selected, ttl_rem_ms)| {
+                serde_json::json!({
+                    "network": network,
+                    "bucket": bucket,
+                    "selected": selected,
+                    "ttlRemainingMs": ttl_rem_ms,
+                })
+            })
+            .collect();
+        let decisions = s.decisions_json_inner(group, limit);
+        serde_json::json!({
+            "group": group,
+            "mode": mode,
+            "preferred": s.preferred.map(|i| s.tags[i].as_str()).unwrap_or(""),
+            "egressGeneration": crate::dns::resolver::current_egress_generation(),
+            "members": members,
+            "buckets": buckets,
+            "decisions": decisions,
+        })
+    }
     pub fn snapshot(&self, net: SmartNetwork) -> Vec<MemberStats> {
         let (s, now) = (&mut *self.inner.lock(), Instant::now());
         s.stats[net as usize]
@@ -465,6 +896,7 @@ impl EngineInner {
                     if self.targets.len() >= self.opts.max_targets {
                         if let Some(old) = evict_oldest(&mut self.targets) {
                             self.hosts.remove(&old);
+                            self.last_selected.remove(&old);
                         }
                     }
                     self.targets.insert(k.into(), (now, Vec::new()));
@@ -483,7 +915,101 @@ impl EngineInner {
             }
         });
     }
+    fn push_decision(&mut self, mut ev: SmartDecisionEvent) {
+        self.decision_seq = self.decision_seq.saturating_add(1);
+        ev.sequence = self.decision_seq;
+        ev.timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        if self.decisions.len() >= MAX_DECISIONS {
+            self.decisions.pop_front();
+        }
+        self.decisions.push_back(ev);
+    }
+    fn decisions_json_inner(&self, group: &str, limit: usize) -> Vec<serde_json::Value> {
+        self.decisions
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|ev| ev.to_json(group))
+            .collect()
+    }
+    fn member_cost_and_kbps(
+        &mut self,
+        key: Option<&str>,
+        net: SmartNetwork,
+        tag: &str,
+        now: Instant,
+    ) -> (Option<f64>, Option<f64>) {
+        let Some(&idx) = self.tag_idx.get(tag) else {
+            return (None, None);
+        };
+        let m = &mut self.stats[net as usize][idx];
+        m.decay(now, &self.opts);
+        let mut sc = m.cost(now, &self.opts);
+        let mut kbps = (m.throughput_samples > 0 && m.ewma_kbps.is_finite() && m.ewma_kbps > 0.0)
+            .then_some(m.ewma_kbps);
+        if let Some(k) = key {
+            if let Some((_, ts)) = self.targets.get_mut(k) {
+                if let Ok(p) = ts.binary_search_by_key(&(idx as u16), |x| x.0) {
+                    let l = &mut ts[p].1;
+                    let n = l.attempts + l.first_byte_attempts;
+                    if n > 0 {
+                        l.decay(now, &self.opts);
+                        let c = (n as f64 * 0.09375).min(0.75);
+                        sc = sc * (1.0 - c) + l.cost(now, &self.opts) * c;
+                    }
+                    if l.throughput_samples > 0 && l.ewma_kbps.is_finite() && l.ewma_kbps > 0.0 {
+                        kbps = Some(l.ewma_kbps);
+                    }
+                }
+            }
+        }
+        (sc.is_finite().then_some(sc), kbps)
+    }
     fn score_rows(&mut self, host: &str, net: SmartNetwork) {
+        let cur_gen = crate::dns::resolver::current_egress_generation();
+        if self.last_egress_gen != 0 && cur_gen != self.last_egress_gen {
+            self.last_egress_gen = cur_gen;
+            for v in &mut self.stats {
+                for m in v.iter_mut() {
+                    m.penalty *= 0.25;
+                    if m.penalty < 0.05 {
+                        m.penalty = 0.0;
+                        m.last_penalty_decay = None;
+                    }
+                    m.alive = true;
+                    m.consecutive_fails = m.consecutive_fails.min(1);
+                }
+            }
+            for (_, ts) in self.targets.values_mut() {
+                for (_, m) in ts.iter_mut() {
+                    m.penalty *= 0.25;
+                    if m.penalty < 0.05 {
+                        m.penalty = 0.0;
+                        m.last_penalty_decay = None;
+                    }
+                    m.alive = true;
+                    m.consecutive_fails = m.consecutive_fails.min(1);
+                }
+            }
+            let group = self.group_name.clone();
+            self.push_decision(SmartDecisionEvent {
+                sequence: 0,
+                timestamp: 0,
+                group,
+                bucket: String::new(),
+                raw_host: String::new(),
+                network: net,
+                selected: String::new(),
+                previous: None,
+                reason: "egress_reset".to_string(),
+                selected_cost: None,
+                previous_cost: None,
+                rtt_ms: None,
+                throughput_kbps: None,
+            });
+        }
         with_key(host, net, |key| {
             let (
                 now,
@@ -542,13 +1068,37 @@ impl EngineInner {
                 };
             }
             scratch.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            let (lim, sticky) = (
-                min_b * 2.0 + 50.0,
-                key.and_then(|k| hosts.get(k))
-                    .filter(|(t, _)| now.saturating_duration_since(*t) <= opts.host_sticky_ttl)
-                    .map(|(_, i)| *i as usize),
-            );
-            for want in [sticky, *preferred].into_iter().flatten() {
+            let lim = min_b * 2.0 + 50.0;
+            let sticky = key
+                .and_then(|k| hosts.get(k))
+                .filter(|(t, _)| now.saturating_duration_since(*t) <= opts.host_sticky_ttl)
+                .map(|(_, i)| *i as usize);
+            if let Some(want) = sticky {
+                if let Some(p) = scratch.iter().position(|r| r.0 == want) {
+                    let sticky_base = scratch[p].2;
+                    let local_healthy = tlist
+                        .as_deref()
+                        .and_then(|ts| {
+                            ts.binary_search_by_key(&(want as u16), |x| x.0)
+                                .ok()
+                                .map(|i| &ts[i].1)
+                        })
+                        .is_none_or(|l| l.consecutive_fails == 0 && l.penalty < 0.5);
+                    let healthy = members
+                        .get(want)
+                        .is_some_and(|m| m.alive && m.consecutive_fails == 0 && m.penalty < 0.5)
+                        && local_healthy;
+                    if p > 0 && healthy && sticky_base <= lim {
+                        let challenger_wins = min_b <= sticky_base * (1.0 - opts.hysteresis_ratio)
+                            && (sticky_base - min_b) >= opts.hysteresis_abs_ms;
+                        if !challenger_wins {
+                            let it = scratch.remove(p);
+                            scratch.insert(0, it);
+                        }
+                    }
+                }
+            }
+            if let Some(want) = *preferred {
                 if let Some(p) = scratch
                     .iter()
                     .position(|r| r.0 == want)
@@ -568,7 +1118,10 @@ fn evict_oldest<V>(m: &mut FastMap<String, (Instant, V)>) -> Option<String> {
 }
 fn with_key<R>(tgt: &str, net: SmartNetwork, f: impl FnOnce(Option<&str>) -> R) -> R {
     let (t, pfx) = (
-        tgt.trim().trim_end_matches('.'),
+        tgt.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.'),
         if net == SmartNetwork::Tcp { b't' } else { b'u' },
     );
     if t.is_empty() {

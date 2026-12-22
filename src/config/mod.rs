@@ -117,6 +117,7 @@ cfg_struct!(ProxyConfig {
     (cipher, uuid, network, sni, servername, client_fingerprint, flow, packet_encoding,
      plugin, obfs, congestion_controller, udp_relay_mode): Option<String>,
     #[serde(deserialize_with = "de_opt_string_lenient")] (password, username, obfs_password, up, down): Option<String>,
+    #[serde(alias = "underlying-proxy", deserialize_with = "de_opt_string_lenient")] dialer_proxy: Option<String>,
     #[serde(rename = "alterId", alias = "alter-id", deserialize_with = "de_opt_u16_lenient")] alter_id: Option<u16>,
     #[serde(deserialize_with = "de_opt_string_vec_lenient")] alpn: Option<Vec<String>>,
     #[serde(deserialize_with = "de_opt_bool_lenient")] (tls, skip_cert_verify, udp, disable_reuse): Option<bool>,
@@ -789,6 +790,7 @@ pub fn validate_config(cfg: &RawConfig) -> Result<()> {
         }
     }
     validate_listeners(&cfg.listeners, &known)?;
+    validate_dialer_proxy_acyclic(cfg)?;
     validate_proxy_group_acyclic(cfg)
 }
 
@@ -1011,6 +1013,55 @@ fn validate_listener_uuids(
     }
     if cnt == 0 {
         bail!("listener '{}' ({proto}) requires uuid or users", l.name);
+    }
+    Ok(())
+}
+
+fn validate_dialer_proxy_acyclic(cfg: &RawConfig) -> Result<()> {
+    let mut next: HashMap<&str, &str> = HashMap::new();
+    for p in &cfg.proxies {
+        if let Some(dp) = p
+            .dialer_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if dp == p.name {
+                bail!("proxy '{}' dialer-proxy cannot reference itself", p.name);
+            }
+            next.insert(p.name.as_str(), dp);
+        }
+    }
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(next.len());
+    for &start in next.keys() {
+        if state.get(start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut cur = start;
+        loop {
+            state.insert(cur, 1);
+            path.push(cur);
+            let Some(&nx) = next.get(cur) else {
+                break;
+            };
+            match state.get(nx).copied().unwrap_or(0) {
+                1 => {
+                    let idx = path.iter().position(|&x| x == nx).unwrap_or(0);
+                    let mut cycle = path[idx..].to_vec();
+                    cycle.push(nx);
+                    bail!(
+                        "cyclic dialer-proxy reference detected: {}",
+                        cycle.join(" -> ")
+                    );
+                }
+                2 => break,
+                _ => cur = nx,
+            }
+        }
+        for n in path {
+            state.insert(n, 2);
+        }
     }
     Ok(())
 }

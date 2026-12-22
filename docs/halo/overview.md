@@ -9,8 +9,8 @@
    - **HTTP/2** (TCP + TLS 1.3 ALPN `h2`, multiplexed `POST` streams, CDN-compatible when `flow: halo-cdn` is enabled).
    - **TCP + HTTP/1.1 Upgrade** (TCP + TLS 1.3 ALPN `http/1.1` `Upgrade: websocket` with zero-double-encryption TLS 1.3 raw record splicing).
 2. **Low Overhead Data Plane**:
-   - After initial connection authentication and brief polymorphic traffic morphing, streams transition to **FastStream** (`0xfe` header on authenticated QUIC carriers), **Passthrough** (`FRAME_SWITCH_PASSTHROUGH`), or **RawSplice** (`FRAME_SWITCH_DIRECT` for inner TLS 1.3 over TCP).
-   - Measured steady-state wire-to-payload ratio in `v0.17.1` is **1.0011x** (`0.11%` framing overhead).
+   - After initial connection authentication and brief polymorphic traffic morphing, streams transition to **FastStream** (`0xfe` header on authenticated QUIC and HTTP/2 carriers), **Passthrough** (`FRAME_SWITCH_PASSTHROUGH`), or **RawSplice** (`FRAME_SWITCH_DIRECT` for inner TLS 1.3 over TCP).
+   - Measured steady-state wire-to-payload ratio in `v0.22.0` is **1.0002x** (`0.02%` framing overhead).
 3. **Active-Probe & Replay Resistance**:
    - Unauthenticated requests on TCP/H2/H3 receive realistic HTTP decoy responses (or bounded upstream reverse-proxy fallback) with zero protocol-specific error strings.
    - Default **EKM mode** (`0x01`) binds every authentication token to the outer TLS/QUIC connection via RFC 5705 / RFC 8446 Exported Keying Material (`EXPORTER-halo-v1`), defeating cross-connection relay and replay.
@@ -34,9 +34,9 @@
 | [security.md](security.md) | Threat model, handshake/decoy DoS bounds, EKM vs CDN tradeoffs, morphing limits |
 | [compatibility.md](compatibility.md) | Halo `0.19.0+` wire baseline, breaking cleanup notes, and forward extension rules |
 | [test-vectors.md](test-vectors.md) | Deterministic byte-exact cryptographic and wire test vectors |
-| [benchmarks.md](benchmarks.md) | Reproducible 4-protocol, auth scaling, QoS, and L4 impairment benchmark methodology & `v0.17.1` results |
+| [benchmarks.md](benchmarks.md) | Reproducible 4-protocol, auth scaling, QoS, and L4 impairment benchmark methodology & `v0.22.0` results |
 
-## 3. Source Code Mapping (Fletch `0.17.1`)
+## 3. Source Code Mapping (Fletch `0.22.0`)
 
 - Core wire codec, auth, replay cache, telemetry, and `HaloStream` state machine: `fletch/src/transport/halo.rs`
 - Client outbound, carrier pools, dynamic/fixed `Auto` racing, QoS, UDP relays: `fletch/src/proxy/outbound/halo.rs`

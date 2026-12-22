@@ -133,6 +133,30 @@ impl OutboundHandler for LazyNamedFallback {
     fn select_relay_member(&self, _: &Metadata) -> Option<Handler> {
         Some(self.res())
     }
+    fn relay_candidates(&self, m: &Metadata) -> Option<Vec<Handler>> {
+        let _g = enter_sync_group_depth()?;
+        self.res().relay_candidates(m)
+    }
+    fn record_relay_feedback(
+        &self,
+        m: &Metadata,
+        tag: &str,
+        ok: bool,
+        el: std::time::Duration,
+        err: Option<&anyhow::Error>,
+    ) {
+        if let Some(_g) = enter_sync_group_depth() {
+            self.res().record_relay_feedback(m, tag, ok, el, err);
+        }
+    }
+    fn smart_inspect_json(&self, limit: usize) -> Option<serde_json::Value> {
+        let _g = enter_sync_group_depth()?;
+        self.res().smart_inspect_json(limit)
+    }
+    fn smart_decisions_json(&self, limit: usize) -> Option<Vec<serde_json::Value>> {
+        let _g = enter_sync_group_depth()?;
+        self.res().smart_decisions_json(limit)
+    }
     async fn dial_tcp(&self, m: &Metadata) -> Result<DialedTcp> {
         run_with_group_depth(&self.name, async { self.res().dial_tcp(m).await }).await
     }
@@ -152,6 +176,191 @@ impl OutboundHandler for LazyNamedFallback {
     ) -> Option<Handler> {
         Some(Arc::new(Self {
             name: self.name.clone(),
+            reg: Arc::downgrade(registry),
+            dyn_p: Arc::downgrade(dyn_slot),
+        }))
+    }
+}
+
+struct DialerProxyOutbound {
+    inner: Handler,
+    dialer_name: String,
+    reg: Weak<RwLock<ProxyRegistry>>,
+    dyn_p: Weak<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+}
+
+impl DialerProxyOutbound {
+    fn resolve_dialer(&self) -> Handler {
+        let from_reg = self.reg.upgrade().and_then(|r| {
+            let reg = r.read();
+            reg.get(&self.dialer_name)
+                .or_else(|| canonical_builtin_proxy(&self.dialer_name).and_then(|c| reg.get(c)))
+                .cloned()
+        });
+        from_reg
+            .or_else(|| {
+                self.dyn_p.upgrade().and_then(|d| {
+                    d.read()
+                        .as_ref()
+                        .and_then(|p| p.find_proxy(&self.dialer_name))
+                })
+            })
+            .unwrap_or_else(|| MissingOutbound::not_found(&self.dialer_name))
+    }
+}
+
+#[async_trait]
+impl OutboundHandler for DialerProxyOutbound {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn proto_type(&self) -> &str {
+        self.inner.proto_type()
+    }
+    fn is_registry_group(&self) -> bool {
+        true
+    }
+    fn support_udp(&self) -> bool {
+        false
+    }
+    fn delay_history(&self) -> Option<&crate::proxy::DelayHistory> {
+        self.inner.delay_history()
+    }
+    fn delay_history_arc(&self) -> Option<Arc<crate::proxy::DelayHistory>> {
+        self.inner.delay_history_arc()
+    }
+    fn last_delay(&self, u: &str) -> Option<u16> {
+        self.inner.last_delay(u)
+    }
+    fn record_delay(&self, u: &str, d: u16) {
+        self.inner.record_delay(u, d);
+    }
+    fn info_json(&self) -> ProxyInfoJson {
+        let mut info = self.inner.info_json();
+        info.udp = false;
+        info
+    }
+    fn relay_endpoint(&self, m: &Metadata) -> Option<(String, u16)> {
+        self.inner.relay_endpoint(m)
+    }
+    async fn dial_tcp_over(&self, s: BoxedStream, m: &Metadata) -> Result<DialedTcp> {
+        self.inner.dial_tcp_over(s, m).await
+    }
+    async fn dial_udp(&self, _m: &Metadata) -> Result<DialedUdp> {
+        anyhow::bail!(
+            "UDP unsupported over dialer-proxy '{}' -> '{}'",
+            self.inner.name(),
+            self.dialer_name
+        )
+    }
+    async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
+        run_with_group_depth(self.inner.name(), async {
+            let (srv, port) = self.inner.relay_endpoint(meta).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "proxy '{}' ({}) cannot use dialer-proxy '{}' (no chainable endpoint)",
+                    self.inner.name(),
+                    self.inner.proto_type(),
+                    self.dialer_name
+                )
+            })?;
+            let hop_meta = Metadata::from_target(
+                Network::Tcp,
+                "DialerProxy",
+                None,
+                parse_target_hp(&srv, port),
+            );
+            let underlying = self.resolve_dialer();
+            if let Some(cands) = underlying.relay_candidates(&hop_meta) {
+                let mut last_err = None;
+                for cand in cands.into_iter().take(3) {
+                    let t0 = std::time::Instant::now();
+                    let d = match cand.dial_tcp(&hop_meta).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            underlying.record_relay_feedback(
+                                &hop_meta,
+                                cand.name(),
+                                false,
+                                t0.elapsed(),
+                                Some(&e),
+                            );
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    match self.inner.dial_tcp_over(d.stream, meta).await {
+                        Ok(mut out) => {
+                            underlying.record_relay_feedback(
+                                &hop_meta,
+                                cand.name(),
+                                true,
+                                t0.elapsed(),
+                                None,
+                            );
+                            out.chain.extend(d.chain);
+                            if out.chain.last().map(String::as_str) != Some(underlying.name()) {
+                                out.chain.push(underlying.name().into());
+                            }
+                            return Ok(out);
+                        }
+                        Err(e) => {
+                            underlying.record_relay_feedback(
+                                &hop_meta,
+                                cand.name(),
+                                false,
+                                t0.elapsed(),
+                                Some(&e),
+                            );
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!(
+                        "all dialer-proxy '{}' candidates failed for '{}'",
+                        self.dialer_name,
+                        self.inner.name()
+                    )
+                }));
+            }
+            let d = underlying.dial_tcp(&hop_meta).await?;
+            let mut out = self.inner.dial_tcp_over(d.stream, meta).await?;
+            out.chain.extend(d.chain);
+            Ok(out)
+        })
+        .await
+    }
+    fn bind_routing_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn RuleSetLookup>>,
+    ) -> Option<Handler> {
+        let inner = self
+            .inner
+            .bind_routing_snapshot(dns_view, local_ports, rule_sets)?;
+        Some(Arc::new(Self {
+            inner,
+            dialer_name: self.dialer_name.clone(),
+            reg: self.reg.clone(),
+            dyn_p: self.dyn_p.clone(),
+        }))
+    }
+    fn fork_for_snapshot(
+        &self,
+        dns_view: &Arc<crate::dns::DnsConfigView>,
+        local_ports: &Arc<RwLock<HashSet<u16>>>,
+        rule_sets: &Option<Arc<dyn RuleSetLookup>>,
+        registry: &Arc<RwLock<ProxyRegistry>>,
+        dyn_slot: &Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    ) -> Option<Handler> {
+        let inner = self
+            .inner
+            .fork_for_snapshot(dns_view, local_ports, rule_sets, registry, dyn_slot)
+            .unwrap_or_else(|| self.inner.clone());
+        Some(Arc::new(Self {
+            inner,
+            dialer_name: self.dialer_name.clone(),
             reg: Arc::downgrade(registry),
             dyn_p: Arc::downgrade(dyn_slot),
         }))
@@ -209,6 +418,33 @@ impl OutboundHandler for SnapshotPinnedHandler {
         self.inner
             .expand_relay_group()
             .map(|v| v.into_iter().map(|h| self.pin(h)).collect())
+    }
+    fn relay_candidates(&self, meta: &Metadata) -> Option<Vec<Handler>> {
+        self.inner
+            .relay_candidates(meta)
+            .map(|v| v.into_iter().map(|h| self.pin(h)).collect())
+    }
+    fn record_relay_feedback(
+        &self,
+        meta: &Metadata,
+        tag: &str,
+        ok: bool,
+        el: std::time::Duration,
+        err: Option<&anyhow::Error>,
+    ) {
+        self.inner.record_relay_feedback(meta, tag, ok, el, err);
+    }
+    fn smart_inspect_json(&self, limit: usize) -> Option<serde_json::Value> {
+        self.inner.smart_inspect_json(limit)
+    }
+    fn smart_decisions_json(&self, limit: usize) -> Option<Vec<serde_json::Value>> {
+        self.inner.smart_decisions_json(limit)
+    }
+    fn inherit_runtime_state(&self, prev: &dyn OutboundHandler) {
+        self.inner.inherit_runtime_state(prev);
+    }
+    fn export_smart_engine_any(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.inner.export_smart_engine_any()
     }
     fn delay_history(&self) -> Option<&crate::proxy::DelayHistory> {
         self.inner.delay_history()
@@ -412,7 +648,20 @@ pub(crate) fn build_proxy_registry_with_dns_view(
             rule_providers.clone(),
             cfg.tcp_concurrent,
         ) {
-            Ok(h) => {
+            Ok(mut h) => {
+                if let Some(dp) = p
+                    .dialer_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    h = Arc::new(DialerProxyOutbound {
+                        inner: h,
+                        dialer_name: dp.into(),
+                        reg: Arc::downgrade(&registry),
+                        dyn_p: Arc::downgrade(&dyn_slot),
+                    });
+                }
                 static_names.push(p.name.clone());
                 staged.insert(p.name.clone(), h);
             }
@@ -472,7 +721,7 @@ pub(crate) fn build_proxy_registry_with_dns_view(
             g.group_type.trim().to_ascii_lowercase(),
         );
         let group: Handler = match gt.as_str() {
-            "smart" => SmartGroup::new(
+            "smart" => SmartGroup::new_with_geo(
                 g.name.clone(),
                 g.mode.clone().unwrap_or_else(|| "balanced".into()),
                 url,
@@ -481,6 +730,7 @@ pub(crate) fn build_proxy_registry_with_dns_view(
                 icon,
                 src,
                 fb,
+                Some(dns.geodata().clone()),
             ),
             s => {
                 let kind = match s {

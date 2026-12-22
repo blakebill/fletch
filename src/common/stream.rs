@@ -205,10 +205,12 @@ impl ConnCounters {
 }
 
 pub type StreamCb = Box<dyn FnOnce(Option<&io::Error>, Duration) + Send + Sync>;
+pub type ThroughputCb = Box<dyn FnOnce(u64, Duration) + Send + Sync>;
 #[derive(Default)]
 pub struct StreamObserveHooks {
     pub on_first_write: Option<StreamCb>,
     pub on_first_byte: Option<StreamCb>,
+    pub on_close_throughput: Option<ThroughputCb>,
 }
 
 pub struct FirstByteObserveStream {
@@ -216,8 +218,12 @@ pub struct FirstByteObserveStream {
     created_at: Option<Instant>,
     write_at: Option<Instant>,
     armed_at: Option<Instant>,
+    rx_bytes: u64,
+    first_rx_at: Option<Instant>,
+    last_rx_at: Option<Instant>,
     on_first_write: Option<StreamCb>,
     on_first_byte: Option<StreamCb>,
+    on_close_throughput: Option<ThroughputCb>,
 }
 impl FirstByteObserveStream {
     pub fn new(
@@ -229,6 +235,7 @@ impl FirstByteObserveStream {
             StreamObserveHooks {
                 on_first_write: None,
                 on_first_byte: Some(Box::new(cb)),
+                on_close_throughput: None,
             },
         )
     }
@@ -238,14 +245,37 @@ impl FirstByteObserveStream {
             created_at: h.on_first_byte.is_some().then(Instant::now),
             write_at: None,
             armed_at: None,
+            rx_bytes: 0,
+            first_rx_at: None,
+            last_rx_at: None,
             on_first_write: h.on_first_write,
             on_first_byte: h.on_first_byte,
+            on_close_throughput: h.on_close_throughput,
         }
     }
     fn fire(slot: &mut Option<StreamCb>, err: Option<&io::Error>, since: Option<Instant>) {
         if let Some(cb) = slot.take() {
             cb(err, since.map_or(Duration::ZERO, |t| t.elapsed()));
         }
+    }
+    fn fire_throughput(&mut self) {
+        if let Some(cb) = self.on_close_throughput.take() {
+            if self.rx_bytes >= 256 * 1024 {
+                if let Some(active) = self
+                    .last_rx_at
+                    .zip(self.first_rx_at)
+                    .map(|(l, f)| l.saturating_duration_since(f))
+                    .filter(|&d| d >= Duration::from_millis(80))
+                {
+                    cb(self.rx_bytes, active);
+                }
+            }
+        }
+    }
+}
+impl Drop for FirstByteObserveStream {
+    fn drop(&mut self) {
+        self.fire_throughput();
     }
 }
 impl AsyncRead for FirstByteObserveStream {
@@ -255,7 +285,7 @@ impl AsyncRead for FirstByteObserveStream {
         b: &mut ReadBuf<'_>,
     ) -> Poll<IoResult<()>> {
         let t = self.get_mut();
-        if t.on_first_byte.is_none() || b.remaining() == 0 {
+        if (t.on_first_byte.is_none() && t.on_close_throughput.is_none()) || b.remaining() == 0 {
             return Pin::new(&mut t.inner).poll_read(cx, b);
         }
         let (before, res, since) = (
@@ -264,16 +294,33 @@ impl AsyncRead for FirstByteObserveStream {
             t.armed_at.or(t.created_at),
         );
         match &res {
-            Poll::Ready(Ok(())) if b.filled().len() > before => {
-                Self::fire(&mut t.on_first_byte, None, since)
+            Poll::Ready(Ok(())) => {
+                let delta = b.filled().len().saturating_sub(before);
+                if delta > 0 {
+                    if t.on_close_throughput.is_some() {
+                        t.rx_bytes = t.rx_bytes.saturating_add(delta as u64);
+                        let now = Instant::now();
+                        t.first_rx_at.get_or_insert(now);
+                        t.last_rx_at = Some(now);
+                    }
+                    Self::fire(&mut t.on_first_byte, None, since);
+                } else {
+                    t.fire_throughput();
+                    if t.on_first_byte.is_some() {
+                        if t.armed_at.is_some() || t.on_first_write.is_some() {
+                            t.on_first_write = None;
+                            let e = io::Error::new(K::UnexpectedEof, "eof before first byte");
+                            Self::fire(&mut t.on_first_byte, Some(&e), since);
+                        } else {
+                            t.on_first_byte = None;
+                        }
+                    }
+                }
             }
-            Poll::Ready(Ok(())) if t.armed_at.is_some() || t.on_first_write.is_some() => {
-                t.on_first_write = None;
-                let e = io::Error::new(K::UnexpectedEof, "eof before first byte");
-                Self::fire(&mut t.on_first_byte, Some(&e), since);
+            Poll::Ready(Err(e)) => {
+                t.fire_throughput();
+                Self::fire(&mut t.on_first_byte, Some(e), since);
             }
-            Poll::Ready(Ok(())) => t.on_first_byte = None,
-            Poll::Ready(Err(e)) => Self::fire(&mut t.on_first_byte, Some(e), since),
             Poll::Pending => {}
         }
         res
