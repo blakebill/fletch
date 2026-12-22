@@ -10935,280 +10935,284 @@ rules:
     h.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn halo_v0210_ecmp_pinning_fastlane_zero_bloat_sharded_udp_0rtt_replay_and_gso() {
-    use fletch::transport::halo::{
-        derive_0rtt_bind_key, derive_master_key, encode_0rtt_auth_token_at, encode_auth_token_at,
-        HaloServerAuth, HaloTelemetry, AUTH_MODE_0RTT, AUTH_MODE_EKM, HALO_BENCH_TCP_TARGET,
-        HALO_ECHO_TARGET,
-    };
-    use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::Ordering;
+async fn start_ecmp_udp_proxy<F>(up_port: u16, delay_for_idx: F, sd: CancellationToken) -> u16
+where
+    F: Fn(usize) -> u64 + Send + Sync + 'static,
+{
+    use std::collections::HashMap;
     use std::time::Instant;
     use tokio::net::UdpSocket;
 
-    async fn start_ecmp_udp_proxy<F>(up_port: u16, delay_for_idx: F, sd: CancellationToken) -> u16
-    where
-        F: Fn(usize) -> u64 + Send + Sync + 'static,
-    {
-        type DelayedPktTx = tokio::sync::mpsc::UnboundedSender<(Instant, Vec<u8>)>;
-        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let port = cli_sock.local_addr().unwrap().port();
-        let up_addr: SocketAddr = ([127, 0, 0, 1], up_port).into();
-        let delay_fn = Arc::new(delay_for_idx);
-        tokio::spawn(async move {
-            let mut peers: HashMap<SocketAddr, (u64, DelayedPktTx)> = HashMap::new();
-            let mut next_idx = 0usize;
-            let mut buf = vec![0u8; 65535];
-            loop {
-                let (n, peer) = tokio::select! {
-                    _ = sd.cancelled() => break,
-                    r = cli_sock.recv_from(&mut buf) => match r {
-                        Ok(v) => v,
-                        Err(_) => break,
+    type DelayedPktTx = tokio::sync::mpsc::UnboundedSender<(Instant, Vec<u8>)>;
+    let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let port = cli_sock.local_addr().unwrap().port();
+    let up_addr: SocketAddr = ([127, 0, 0, 1], up_port).into();
+    let delay_fn = Arc::new(delay_for_idx);
+    tokio::spawn(async move {
+        let mut peers: HashMap<SocketAddr, (u64, DelayedPktTx)> = HashMap::new();
+        let mut next_idx = 0usize;
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (n, peer) = tokio::select! {
+                _ = sd.cancelled() => break,
+                r = cli_sock.recv_from(&mut buf) => match r {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            };
+            let (one_way_ms, tx) = if let Some((ms, tx)) = peers.get(&peer) {
+                (*ms, tx.clone())
+            } else {
+                let one_way_ms = delay_fn(next_idx);
+                next_idx += 1;
+                let up_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                up_sock.connect(up_addr).await.unwrap();
+                let (c2s_tx, mut c2s_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                let (s2c_tx, mut s2c_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                peers.insert(peer, (one_way_ms, c2s_tx.clone()));
+
+                let (up_send, sd_c2s) = (up_sock.clone(), sd.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let (rel, pkt) = tokio::select! {
+                            _ = sd_c2s.cancelled() => break,
+                            r = c2s_rx.recv() => match r {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        };
+                        if one_way_ms > 0 {
+                            let now = Instant::now();
+                            if rel > now {
+                                tokio::select! {
+                                    _ = sd_c2s.cancelled() => break,
+                                    _ = tokio::time::sleep(rel - now) => {}
+                                }
+                            }
+                        }
+                        let _ = up_send.send(&pkt).await;
                     }
-                };
-                let (one_way_ms, tx) = if let Some((ms, tx)) = peers.get(&peer) {
-                    (*ms, tx.clone())
-                } else {
-                    let one_way_ms = delay_fn(next_idx);
-                    next_idx += 1;
-                    let up_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-                    up_sock.connect(up_addr).await.unwrap();
-                    let (c2s_tx, mut c2s_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
-                    let (s2c_tx, mut s2c_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
-                    peers.insert(peer, (one_way_ms, c2s_tx.clone()));
+                });
 
-                    let (up_send, sd_c2s) = (up_sock.clone(), sd.clone());
-                    tokio::spawn(async move {
-                        loop {
-                            let (rel, pkt) = tokio::select! {
-                                _ = sd_c2s.cancelled() => break,
-                                r = c2s_rx.recv() => match r {
-                                    Some(v) => v,
-                                    None => break,
-                                }
-                            };
-                            if one_way_ms > 0 {
-                                let now = Instant::now();
-                                if rel > now {
-                                    tokio::select! {
-                                        _ = sd_c2s.cancelled() => break,
-                                        _ = tokio::time::sleep(rel - now) => {}
-                                    }
+                let (cli_send, sd_s2c) = (cli_sock.clone(), sd.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let (rel, pkt) = tokio::select! {
+                            _ = sd_s2c.cancelled() => break,
+                            r = s2c_rx.recv() => match r {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        };
+                        if one_way_ms > 0 {
+                            let now = Instant::now();
+                            if rel > now {
+                                tokio::select! {
+                                    _ = sd_s2c.cancelled() => break,
+                                    _ = tokio::time::sleep(rel - now) => {}
                                 }
                             }
-                            let _ = up_send.send(&pkt).await;
                         }
-                    });
+                        let _ = cli_send.send_to(&pkt, peer).await;
+                    }
+                });
 
-                    let (cli_send, sd_s2c) = (cli_sock.clone(), sd.clone());
-                    tokio::spawn(async move {
-                        loop {
-                            let (rel, pkt) = tokio::select! {
-                                _ = sd_s2c.cancelled() => break,
-                                r = s2c_rx.recv() => match r {
-                                    Some(v) => v,
-                                    None => break,
-                                }
-                            };
-                            if one_way_ms > 0 {
-                                let now = Instant::now();
-                                if rel > now {
-                                    tokio::select! {
-                                        _ = sd_s2c.cancelled() => break,
-                                        _ = tokio::time::sleep(rel - now) => {}
-                                    }
-                                }
+                let (up_rx, sd_rx) = (up_sock.clone(), sd.clone());
+                tokio::spawn(async move {
+                    let mut rbuf = vec![0u8; 65535];
+                    loop {
+                        let rn = tokio::select! {
+                            _ = sd_rx.cancelled() => break,
+                            r = up_rx.recv(&mut rbuf) => match r {
+                                Ok(v) => v,
+                                Err(_) => break,
                             }
-                            let _ = cli_send.send_to(&pkt, peer).await;
+                        };
+                        let rel = if one_way_ms > 0 {
+                            Instant::now() + Duration::from_millis(one_way_ms)
+                        } else {
+                            Instant::now()
+                        };
+                        if s2c_tx.send((rel, rbuf[..rn].to_vec())).is_err() {
+                            break;
                         }
-                    });
+                    }
+                });
 
-                    let (up_rx, sd_rx) = (up_sock.clone(), sd.clone());
-                    tokio::spawn(async move {
-                        let mut rbuf = vec![0u8; 65535];
-                        loop {
-                            let rn = tokio::select! {
-                                _ = sd_rx.cancelled() => break,
-                                r = up_rx.recv(&mut rbuf) => match r {
-                                    Ok(v) => v,
-                                    Err(_) => break,
-                                }
-                            };
-                            let rel = if one_way_ms > 0 {
-                                Instant::now() + Duration::from_millis(one_way_ms)
-                            } else {
-                                Instant::now()
-                            };
-                            if s2c_tx.send((rel, rbuf[..rn].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                    });
+                (one_way_ms, c2s_tx)
+            };
+            let rel = if one_way_ms > 0 {
+                Instant::now() + Duration::from_millis(one_way_ms)
+            } else {
+                Instant::now()
+            };
+            let _ = tx.send((rel, buf[..n].to_vec()));
+        }
+    });
+    port
+}
 
-                    (one_way_ms, c2s_tx)
-                };
-                let rel = if one_way_ms > 0 {
-                    Instant::now() + Duration::from_millis(one_way_ms)
-                } else {
-                    Instant::now()
-                };
-                let _ = tx.send((rel, buf[..n].to_vec()));
-            }
-        });
-        port
-    }
+async fn bench_204(ob: &Arc<dyn OutboundHandler>) {
+    use fletch::transport::halo::HALO_BENCH_TCP_TARGET;
 
-    async fn bench_204(ob: &Arc<dyn OutboundHandler>) {
-        let meta = Metadata::from_target(
-            Network::Tcp,
-            "Bench204",
-            None,
-            TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
-        );
-        let mut s = ob.dial_tcp(&meta).await.expect("bench 204 dial").stream;
-        s.write_all(
-            b"GET /generate_204 HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n",
-        )
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "Bench204",
+        None,
+        TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
+    );
+    let mut s = ob.dial_tcp(&meta).await.expect("bench 204 dial").stream;
+    s.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n")
         .await
         .expect("bench 204 write");
-        s.flush().await.expect("bench 204 flush");
-        let mut resp = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut resp))
-            .await
-            .expect("bench 204 timeout")
-            .expect("bench 204 read");
-        let end = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("204 header end");
-        assert!(
-            resp[..end].starts_with(b"HTTP/1.1 204"),
-            "expected 204, got {:?}",
-            String::from_utf8_lossy(&resp[..end])
-        );
-        assert!(resp[end + 4..].is_empty(), "204 body must be empty");
-    }
+    s.flush().await.expect("bench 204 flush");
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut resp))
+        .await
+        .expect("bench 204 timeout")
+        .expect("bench 204 read");
+    let end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("204 header end");
+    assert!(
+        resp[..end].starts_with(b"HTTP/1.1 204"),
+        "expected 204, got {:?}",
+        String::from_utf8_lossy(&resp[..end])
+    );
+    assert!(resp[end + 4..].is_empty(), "204 body must be empty");
+}
 
-    async fn bench_down(ob: &Arc<dyn OutboundHandler>, bytes: usize) {
-        let meta = Metadata::from_target(
-            Network::Tcp,
-            "BenchDown",
-            None,
-            TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
-        );
-        let mut s = ob.dial_tcp(&meta).await.expect("bench down dial").stream;
-        let req = format!(
-            "GET /__down?bytes={bytes} HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n"
-        );
-        s.write_all(req.as_bytes()).await.expect("bench down write");
-        s.flush().await.expect("bench down flush");
-        let mut hdr = Vec::with_capacity(512);
-        let mut tmp = vec![0u8; 64 * 1024];
-        let mut body_len = 0usize;
-        let mut hdr_done = false;
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let n = s.read(&mut tmp).await.expect("bench down read");
-                if n == 0 {
-                    break;
-                }
-                if !hdr_done {
-                    hdr.extend_from_slice(&tmp[..n]);
-                    if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
-                        assert!(
-                            hdr[..pos].starts_with(b"HTTP/1.1 200"),
-                            "expected 200 for /__down, got {:?}",
-                            String::from_utf8_lossy(&hdr[..pos])
-                        );
-                        let rem = &hdr[pos + 4..];
-                        assert!(
-                            rem.iter().all(|&b| b == 0x42),
-                            "bench down initial body byte mismatch"
-                        );
-                        body_len += rem.len();
-                        hdr_done = true;
-                    }
-                } else {
-                    assert!(
-                        tmp[..n].iter().all(|&b| b == 0x42),
-                        "bench down body byte mismatch"
-                    );
-                    body_len += n;
-                }
+async fn bench_down(ob: &Arc<dyn OutboundHandler>, bytes: usize) {
+    use fletch::transport::halo::HALO_BENCH_TCP_TARGET;
+
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "BenchDown",
+        None,
+        TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
+    );
+    let mut s = ob.dial_tcp(&meta).await.expect("bench down dial").stream;
+    let req = format!(
+        "GET /__down?bytes={bytes} HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.expect("bench down write");
+    s.flush().await.expect("bench down flush");
+    let mut hdr = Vec::with_capacity(512);
+    let mut tmp = vec![0u8; 64 * 1024];
+    let mut body_len = 0usize;
+    let mut hdr_done = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let n = s.read(&mut tmp).await.expect("bench down read");
+            if n == 0 {
+                break;
             }
-        })
-        .await
-        .expect("bench down timeout");
-        assert!(hdr_done, "missing HTTP header in /__down response");
-        assert_eq!(body_len, bytes, "bench down body length mismatch");
-    }
-
-    async fn bench_up(ob: &Arc<dyn OutboundHandler>, bytes: usize) {
-        let meta = Metadata::from_target(
-            Network::Tcp,
-            "BenchUp",
-            None,
-            TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
-        );
-        let mut s = ob.dial_tcp(&meta).await.expect("bench up dial").stream;
-        let hdr = format!(
-            "POST /__up HTTP/1.1\r\nHost: 198.18.0.0:1\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n"
-        );
-        s.write_all(hdr.as_bytes()).await.expect("bench up hdr");
-        let chunk = vec![0x5Au8; 64 * 1024];
-        let mut rem = bytes;
-        while rem > 0 {
-            let take = rem.min(chunk.len());
-            s.write_all(&chunk[..take]).await.expect("bench up body");
-            rem -= take;
+            if !hdr_done {
+                hdr.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                    assert!(
+                        hdr[..pos].starts_with(b"HTTP/1.1 200"),
+                        "expected 200 for /__down, got {:?}",
+                        String::from_utf8_lossy(&hdr[..pos])
+                    );
+                    let rem = &hdr[pos + 4..];
+                    assert!(
+                        rem.iter().all(|&b| b == 0x42),
+                        "bench down initial body byte mismatch"
+                    );
+                    body_len += rem.len();
+                    hdr_done = true;
+                }
+            } else {
+                assert!(
+                    tmp[..n].iter().all(|&b| b == 0x42),
+                    "bench down body byte mismatch"
+                );
+                body_len += n;
+            }
         }
-        s.flush().await.expect("bench up flush");
-        let mut resp = Vec::new();
-        tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut resp))
-            .await
-            .expect("bench up timeout")
-            .expect("bench up read");
-        let end = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("up header end");
-        assert!(
-            resp[..end].starts_with(b"HTTP/1.1 200"),
-            "expected 200 for /__up, got {:?}",
-            String::from_utf8_lossy(&resp[..end])
-        );
-        assert_eq!(&resp[end + 4..], b"ok", "expected 'ok' from /__up");
-    }
+    })
+    .await
+    .expect("bench down timeout");
+    assert!(hdr_done, "missing HTTP header in /__down response");
+    assert_eq!(body_len, bytes, "bench down body length mismatch");
+}
 
-    async fn duplex_echo_split(
-        rd: &mut (impl tokio::io::AsyncRead + Unpin),
-        wr: &mut (impl tokio::io::AsyncWrite + Unpin),
-        payload: &[u8],
-    ) {
-        let mut got = vec![0u8; payload.len()];
-        let w_fut = async {
-            wr.write_all(payload).await?;
-            wr.flush().await
-        };
-        let r_fut = async {
-            rd.read_exact(&mut got).await?;
-            Ok::<_, std::io::Error>(())
-        };
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::try_join!(w_fut, r_fut)
-        })
-        .await
-        .expect("duplex echo timeout")
-        .expect("duplex echo io");
-        assert_eq!(got, payload, "duplex echo byte-for-byte mismatch");
+async fn bench_up(ob: &Arc<dyn OutboundHandler>, bytes: usize) {
+    use fletch::transport::halo::HALO_BENCH_TCP_TARGET;
+
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "BenchUp",
+        None,
+        TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
+    );
+    let mut s = ob.dial_tcp(&meta).await.expect("bench up dial").stream;
+    let hdr = format!(
+        "POST /__up HTTP/1.1\r\nHost: 198.18.0.0:1\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(hdr.as_bytes()).await.expect("bench up hdr");
+    let chunk = vec![0x5Au8; 64 * 1024];
+    let mut rem = bytes;
+    while rem > 0 {
+        let take = rem.min(chunk.len());
+        s.write_all(&chunk[..take]).await.expect("bench up body");
+        rem -= take;
     }
+    s.flush().await.expect("bench up flush");
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut resp))
+        .await
+        .expect("bench up timeout")
+        .expect("bench up read");
+    let end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("up header end");
+    assert!(
+        resp[..end].starts_with(b"HTTP/1.1 200"),
+        "expected 200 for /__up, got {:?}",
+        String::from_utf8_lossy(&resp[..end])
+    );
+    assert_eq!(&resp[end + 4..], b"ok", "expected 'ok' from /__up");
+}
+
+async fn duplex_echo_split(
+    rd: &mut (impl tokio::io::AsyncRead + Unpin),
+    wr: &mut (impl tokio::io::AsyncWrite + Unpin),
+    payload: &[u8],
+) {
+    let mut got = vec![0u8; payload.len()];
+    let w_fut = async {
+        wr.write_all(payload).await?;
+        wr.flush().await
+    };
+    let r_fut = async {
+        rd.read_exact(&mut got).await?;
+        Ok::<_, std::io::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(w_fut, r_fut)
+    })
+    .await
+    .expect("duplex echo timeout")
+    .expect("duplex echo io");
+    assert_eq!(got, payload, "duplex echo byte-for-byte mismatch");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0210_quic_0rtt_resumption_replay_and_1rtt_fallback() {
+    use fletch::transport::halo::{
+        derive_0rtt_bind_key, derive_master_key, encode_0rtt_auth_token_at, encode_auth_token_at,
+        HaloServerAuth, HaloTelemetry, AUTH_MODE_0RTT, AUTH_MODE_EKM,
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     init_crypto_provider();
-    let bg_sd = CancellationToken::new();
     let halo_pw = generate_keygen_output(KeygenCommand::Halo)
         .trim()
         .to_string();
@@ -11218,11 +11222,10 @@ async fn halo_v0210_ecmp_pinning_fastlane_zero_bloat_sharded_udp_0rtt_replay_and
     let udp_echo = start_udp_echo_server().await;
 
     // ==================== (a) QUIC 0-RTT Resumption, Anti-Replay & Seamless 1-RTT Fallback ====================
-    {
-        let zr_sni = "zr-v0210.halo.test";
-        let p_a = free_port();
-        let h_a = ServerTestHarness::start(&format!(
-            r#"
+    let zr_sni = "zr-v0210.halo.test";
+    let p_a = free_port();
+    let h_a = ServerTestHarness::start(&format!(
+        r#"
 log-level: silent
 listeners:
   - name: halo-v0210-zr-a
@@ -11234,126 +11237,125 @@ listeners:
     self-signed: true
     udp: true
 "#
-        ))
-        .await;
+    ))
+    .await;
 
-        let ob_a1 = h_a.outbound(&format!(
+    let ob_a1 = h_a.outbound(&format!(
             "name: halo-v0210-0rtt-warm\ntype: halo\nserver: 127.0.0.1\nport: {p_a}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: {zr_sni}\nskip-cert-verify: true\nudp: true\n"
         ));
-        assert_tcp_echo(&ob_a1, tcp_echo, b"v0210-0rtt-warmup").await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_tcp_echo(&ob_a1, tcp_echo, b"v0210-0rtt-warmup").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
-        let tel = HaloTelemetry::global();
-        let zr_srv_before = tel.zero_rtt_accepted.load(Ordering::Relaxed);
-        let perf_before = tel.performance_json()["quicZeroRttAccepted"]
-            .as_u64()
-            .unwrap_or(0);
+    let tel = HaloTelemetry::global();
+    let zr_srv_before = tel.zero_rtt_accepted.load(Ordering::Relaxed);
+    let perf_before = tel.performance_json()["quicZeroRttAccepted"]
+        .as_u64()
+        .unwrap_or(0);
 
-        let ob_a2_name = "halo-v0210-0rtt-resumed";
-        let ob_a2 = h_a.outbound(&format!(
+    let ob_a2_name = "halo-v0210-0rtt-resumed";
+    let ob_a2 = h_a.outbound(&format!(
             "name: {ob_a2_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_a}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: {zr_sni}\nskip-cert-verify: true\nudp: true\n"
         ));
-        assert_tcp_echo(&ob_a2, tcp_echo, b"v0210-0rtt-resumed-echo").await;
-        bench_204(&ob_a2).await;
+    assert_tcp_echo(&ob_a2, tcp_echo, b"v0210-0rtt-resumed-echo").await;
+    bench_204(&ob_a2).await;
 
-        let dl = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < dl && tel.zero_rtt_accepted.load(Ordering::Relaxed) <= zr_srv_before
-        {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        let snap_zr = find_halo_pool_snap(ob_a2_name).expect("0-RTT pool snapshot");
-        assert!(
-            snap_zr["quicZeroRttConns"].as_u64().unwrap_or(0) >= 1,
-            "resumed QUIC outbound must report quicZeroRttConns >= 1: {snap_zr}"
-        );
-        assert!(
-            tel.zero_rtt_accepted.load(Ordering::Relaxed) > zr_srv_before,
-            "HaloTelemetry::zero_rtt_accepted must increase on 0-RTT resumption"
-        );
-        assert!(
-            tel.performance_json()["quicZeroRttAccepted"]
-                .as_u64()
-                .unwrap_or(0)
-                > perf_before,
-            "performance_json().quicZeroRttAccepted must reflect accepted 0-RTT auth"
-        );
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl && tel.zero_rtt_accepted.load(Ordering::Relaxed) <= zr_srv_before {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let snap_zr = find_halo_pool_snap(ob_a2_name).expect("0-RTT pool snapshot");
+    assert!(
+        snap_zr["quicZeroRttConns"].as_u64().unwrap_or(0) >= 1,
+        "resumed QUIC outbound must report quicZeroRttConns >= 1: {snap_zr}"
+    );
+    assert!(
+        tel.zero_rtt_accepted.load(Ordering::Relaxed) > zr_srv_before,
+        "HaloTelemetry::zero_rtt_accepted must increase on 0-RTT resumption"
+    );
+    assert!(
+        tel.performance_json()["quicZeroRttAccepted"]
+            .as_u64()
+            .unwrap_or(0)
+            > perf_before,
+        "performance_json().quicZeroRttAccepted must reflect accepted 0-RTT auth"
+    );
 
-        // Direct unit check on HaloServerAuth::verify_quic_token_at (fresh, replay, +/-120s skew, sni_bind mismatch)
-        let auth = HaloServerAuth::new(vec![("u1".into(), halo_pw.clone())], false).unwrap();
-        let sni_bind = derive_0rtt_bind_key(zr_sni);
-        let wrong_bind = derive_0rtt_bind_key("wrong-sni.halo.test");
-        let now = 1_750_000_000u64;
-        let tok_ok = encode_0rtt_auth_token_at(&mk, &sni_bind, now, [0x11; 8]);
-        let res_ok = auth.verify_quic_token_at(&tok_ok, None, &sni_bind, now);
-        assert!(
-            matches!(res_ok, Some((ref u, _, m)) if u == "u1" && m == AUTH_MODE_0RTT),
-            "valid 0-RTT token must verify once"
-        );
+    // Direct unit check on HaloServerAuth::verify_quic_token_at (fresh, replay, +/-120s skew, sni_bind mismatch)
+    let auth = HaloServerAuth::new(vec![("u1".into(), halo_pw.clone())], false).unwrap();
+    let sni_bind = derive_0rtt_bind_key(zr_sni);
+    let wrong_bind = derive_0rtt_bind_key("wrong-sni.halo.test");
+    let now = 1_750_000_000u64;
+    let tok_ok = encode_0rtt_auth_token_at(&mk, &sni_bind, now, [0x11; 8]);
+    let res_ok = auth.verify_quic_token_at(&tok_ok, None, &sni_bind, now);
+    assert!(
+        matches!(res_ok, Some((ref u, _, m)) if u == "u1" && m == AUTH_MODE_0RTT),
+        "valid 0-RTT token must verify once"
+    );
 
-        let replay_before = tel.auth_fail_replay.load(Ordering::Relaxed);
-        assert!(
-            auth.verify_quic_token_at(&tok_ok, None, &sni_bind, now)
-                .is_none(),
-            "immediate replay of 0-RTT token must be rejected"
-        );
-        assert!(
-            tel.auth_fail_replay.load(Ordering::Relaxed) > replay_before,
-            "replayed 0-RTT token must increment auth_fail_replay"
-        );
+    let replay_before = tel.auth_fail_replay.load(Ordering::Relaxed);
+    assert!(
+        auth.verify_quic_token_at(&tok_ok, None, &sni_bind, now)
+            .is_none(),
+        "immediate replay of 0-RTT token must be rejected"
+    );
+    assert!(
+        tel.auth_fail_replay.load(Ordering::Relaxed) > replay_before,
+        "replayed 0-RTT token must increment auth_fail_replay"
+    );
 
-        let skew_before = tel.auth_fail_skew.load(Ordering::Relaxed);
-        let tok_past = encode_0rtt_auth_token_at(&mk, &sni_bind, now - 121, [0x22; 8]);
-        let tok_future = encode_0rtt_auth_token_at(&mk, &sni_bind, now + 121, [0x33; 8]);
-        assert!(
-            auth.verify_quic_token_at(&tok_past, None, &sni_bind, now)
-                .is_none(),
-            "0-RTT token older than -120s must fail"
-        );
-        assert!(
-            auth.verify_quic_token_at(&tok_future, None, &sni_bind, now)
-                .is_none(),
-            "0-RTT token newer than +120s must fail"
-        );
-        assert!(
-            tel.auth_fail_skew.load(Ordering::Relaxed) >= skew_before + 2,
-            "out-of-window skew must increment auth_fail_skew"
-        );
+    let skew_before = tel.auth_fail_skew.load(Ordering::Relaxed);
+    let tok_past = encode_0rtt_auth_token_at(&mk, &sni_bind, now - 121, [0x22; 8]);
+    let tok_future = encode_0rtt_auth_token_at(&mk, &sni_bind, now + 121, [0x33; 8]);
+    assert!(
+        auth.verify_quic_token_at(&tok_past, None, &sni_bind, now)
+            .is_none(),
+        "0-RTT token older than -120s must fail"
+    );
+    assert!(
+        auth.verify_quic_token_at(&tok_future, None, &sni_bind, now)
+            .is_none(),
+        "0-RTT token newer than +120s must fail"
+    );
+    assert!(
+        tel.auth_fail_skew.load(Ordering::Relaxed) >= skew_before + 2,
+        "out-of-window skew must increment auth_fail_skew"
+    );
 
-        let mac_before = tel.auth_fail_mac.load(Ordering::Relaxed);
-        let tok_mis = encode_0rtt_auth_token_at(&mk, &sni_bind, now, [0x44; 8]);
-        assert!(
-            auth.verify_quic_token_at(&tok_mis, None, &wrong_bind, now)
-                .is_none(),
-            "mismatched sni_bind must fail MAC verification"
-        );
-        assert!(
-            tel.auth_fail_mac.load(Ordering::Relaxed) > mac_before,
-            "mismatched sni_bind must increment auth_fail_mac"
-        );
+    let mac_before = tel.auth_fail_mac.load(Ordering::Relaxed);
+    let tok_mis = encode_0rtt_auth_token_at(&mk, &sni_bind, now, [0x44; 8]);
+    assert!(
+        auth.verify_quic_token_at(&tok_mis, None, &wrong_bind, now)
+            .is_none(),
+        "mismatched sni_bind must fail MAC verification"
+    );
+    assert!(
+        tel.auth_fail_mac.load(Ordering::Relaxed) > mac_before,
+        "mismatched sni_bind must increment auth_fail_mac"
+    );
 
-        let ekm = [0xABu8; 32];
-        let tok_ekm = encode_auth_token_at(&mk, &ekm, false, now, [0x55; 8]);
-        assert!(
-            auth.verify_quic_token_at(&tok_ekm, None, &sni_bind, now)
-                .is_none(),
-            "AUTH_MODE_EKM without EKM must be rejected"
-        );
-        assert!(
-            matches!(
-                auth.verify_quic_token_at(&tok_ekm, Some(&ekm), &sni_bind, now),
-                Some((ref u, _, m)) if u == "u1" && m == AUTH_MODE_EKM
-            ),
-            "AUTH_MODE_EKM with valid EKM must succeed"
-        );
+    let ekm = [0xABu8; 32];
+    let tok_ekm = encode_auth_token_at(&mk, &ekm, false, now, [0x55; 8]);
+    assert!(
+        auth.verify_quic_token_at(&tok_ekm, None, &sni_bind, now)
+            .is_none(),
+        "AUTH_MODE_EKM without EKM must be rejected"
+    );
+    assert!(
+        matches!(
+            auth.verify_quic_token_at(&tok_ekm, Some(&ekm), &sni_bind, now),
+            Some((ref u, _, m)) if u == "u1" && m == AUTH_MODE_EKM
+        ),
+        "AUTH_MODE_EKM with valid EKM must succeed"
+    );
 
-        drop(ob_a1);
-        drop(ob_a2);
-        h_a.shutdown().await;
+    drop(ob_a1);
+    drop(ob_a2);
+    h_a.shutdown().await;
 
-        // Freshly restarted Server B (same SNI & password, fresh TLS server ticket key -> rejects Server A's 0-RTT ticket)
-        let p_b = free_port();
-        let h_b = ServerTestHarness::start(&format!(
-            r#"
+    // Freshly restarted Server B (same SNI & password, fresh TLS server ticket key -> rejects Server A's 0-RTT ticket)
+    let p_b = free_port();
+    let h_b = ServerTestHarness::start(&format!(
+        r#"
 log-level: silent
 listeners:
   - name: halo-v0210-zr-b
@@ -11365,37 +11367,169 @@ listeners:
     self-signed: true
     udp: true
 "#
-        ))
-        .await;
+    ))
+    .await;
 
-        let ekm_before = tel.auth_ok_ekm.load(Ordering::Relaxed);
-        let ob_b_name = "halo-v0210-1rtt-fallback";
-        let ob_b = h_b.outbound(&format!(
+    let ekm_before = tel.auth_ok_ekm.load(Ordering::Relaxed);
+    let ob_b_name = "halo-v0210-1rtt-fallback";
+    let ob_b = h_b.outbound(&format!(
             "name: {ob_b_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_b}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: {zr_sni}\nskip-cert-verify: true\nudp: true\n"
         ));
-        assert_tcp_echo(&ob_b, tcp_echo, b"v0210-1rtt-fallback-tcp").await;
-        assert_udp_echo(&ob_b, udp_echo, b"v0210-1rtt-fallback-udp").await;
+    assert_tcp_echo(&ob_b, tcp_echo, b"v0210-1rtt-fallback-tcp").await;
+    assert_udp_echo(&ob_b, udp_echo, b"v0210-1rtt-fallback-udp").await;
 
-        let dl_ekm = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < dl_ekm && tel.auth_ok_ekm.load(Ordering::Relaxed) <= ekm_before {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        let snap_fb = find_halo_pool_snap(ob_b_name).expect("1-RTT fallback snapshot");
-        assert_eq!(
-            snap_fb["quicZeroRttConns"].as_u64(),
-            Some(0),
-            "Server B with fresh ticket key must reject Server A's 0-RTT ticket: {snap_fb}"
-        );
+    let dl_ekm = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl_ekm && tel.auth_ok_ekm.load(Ordering::Relaxed) <= ekm_before {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let snap_fb = find_halo_pool_snap(ob_b_name).expect("1-RTT fallback snapshot");
+    assert_eq!(
+        snap_fb["quicZeroRttConns"].as_u64(),
+        Some(0),
+        "Server B with fresh ticket key must reject Server A's 0-RTT ticket: {snap_fb}"
+    );
+    assert!(
+        tel.auth_ok_ekm.load(Ordering::Relaxed) > ekm_before,
+        "rejected 0-RTT must fall back cleanly to AUTH_MODE_EKM"
+    );
+
+    drop(ob_b);
+    h_b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0210_ecmp_rtt_pinning_and_fastlane_promotion() {
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+
+    let p_main = free_port();
+    let h_main = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: halo-v0210-ecmp-main
+    type: halo
+    listen: 127.0.0.1
+    port: {p_main}
+    password: "{halo_pw}"
+    self-signed: true
+    udp: true
+"#
+    ))
+    .await;
+
+    // ==================== (b) ECMP RTT-Aware Path Pinning & fast_lane Promotion ====================
+    // (b1) Slow initial source port (+50ms RTT) vs fast subsequent ports (0ms) -> maybe_reroll_slow_ecmp swaps it out
+    let p_ecmp1 =
+        start_ecmp_udp_proxy(p_main, |idx| if idx == 0 { 25 } else { 0 }, bg_sd.clone()).await;
+    let ecmp1_name = "halo-v0210-ecmp-reroll";
+    let ob_ecmp1 = h_main.outbound(&format!(
+            "name: {ecmp1_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ecmp1}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: ecmp1-v0210.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+    let snap0 = find_halo_pool_snap(ecmp1_name).expect("ecmp pool registered");
+    for field in [
+        "quicMinRttMs",
+        "quicFastLaneRttMs",
+        "quicEcmpSwaps",
+        "quicZeroRttConns",
+    ] {
         assert!(
-            tel.auth_ok_ekm.load(Ordering::Relaxed) > ekm_before,
-            "rejected 0-RTT must fall back cleanly to AUTH_MODE_EKM"
+            snap0.get(field).and_then(|v| v.as_u64()).is_some(),
+            "pool_snapshot() missing u64 field '{field}': {snap0}"
         );
-
-        drop(ob_b);
-        h_b.shutdown().await;
     }
 
-    // Shared main Halo listener for (b), (c), (d)
+    // Echo #1 creates general[0] (~50ms); Echo #2 triggers fast_lane prewarm (0ms)
+    assert_tcp_echo(&ob_ecmp1, tcp_echo, b"v0210-ecmp1-a").await;
+    assert_tcp_echo(&ob_ecmp1, tcp_echo, b"v0210-ecmp1-b").await;
+    let dl_fl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl_fl {
+        if find_halo_pool_snap(ecmp1_name).is_some_and(|s| s["quicFastLane"] == true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Trigger warm hits so maybe_reroll_slow_ecmp detects slow general[0] and swaps it out
+    let dl_sw = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl_sw {
+        assert_tcp_echo(&ob_ecmp1, tcp_echo, b"v0210-ecmp1-probe").await;
+        if find_halo_pool_snap(ecmp1_name)
+            .is_some_and(|s| s["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let snap_e1 = find_halo_pool_snap(ecmp1_name).unwrap();
+    assert!(
+        snap_e1["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1,
+        "ECMP reroll must swap out +50ms slow initial path: {snap_e1}"
+    );
+    assert_eq!(
+        snap_e1["quicFastLane"], true,
+        "fast_lane must stay populated: {snap_e1}"
+    );
+    let fl_rtt1 = snap_e1["quicFastLaneRttMs"].as_u64().unwrap_or(999);
+    assert!(
+        fl_rtt1 > 0 && fl_rtt1 < 40,
+        "fast_lane must pin fast path (<40ms), got {fl_rtt1}ms: {snap_e1}"
+    );
+
+    // (b2) Slow fast_lane source port (+50ms RTT) vs fast general[0] (0ms) -> maybe_promote_fastest_to_fast_lane swaps fast conn onto fast_lane
+    let p_ecmp2 =
+        start_ecmp_udp_proxy(p_main, |idx| if idx == 1 { 25 } else { 0 }, bg_sd.clone()).await;
+    let ecmp2_name = "halo-v0210-ecmp-promote";
+    let ob_ecmp2 = h_main.outbound(&format!(
+            "name: {ecmp2_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ecmp2}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: ecmp2-v0210.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+    assert_tcp_echo(&ob_ecmp2, tcp_echo, b"v0210-ecmp2-a").await;
+    assert_tcp_echo(&ob_ecmp2, tcp_echo, b"v0210-ecmp2-b").await;
+    let dl_fl2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl_fl2 {
+        if find_halo_pool_snap(ecmp2_name).is_some_and(|s| s["quicFastLane"] == true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Interactive UDP dial hits pick_fast_lane() -> maybe_promote_fastest_to_fast_lane()
+    assert_udp_echo(&ob_ecmp2, udp_echo, b"v0210-ecmp2-promote-udp").await;
+    let snap_e2 = find_halo_pool_snap(ecmp2_name).unwrap();
+    assert!(
+        snap_e2["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1,
+        "maybe_promote_fastest_to_fast_lane must promote faster general conn: {snap_e2}"
+    );
+    let fl_rtt2 = snap_e2["quicFastLaneRttMs"].as_u64().unwrap_or(999);
+    assert!(
+        fl_rtt2 > 0 && fl_rtt2 < 40,
+        "promoted fast_lane must have RTT < 40ms, got {fl_rtt2}ms: {snap_e2}"
+    );
+    drop(ob_ecmp1);
+    drop(ob_ecmp2);
+    bg_sd.cancel();
+    h_main.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0210_fastlane_bulk_isolation_sharded_udp_and_salamander_gso() {
+    use fletch::transport::halo::HALO_ECHO_TARGET;
+    use std::collections::HashSet;
+    use std::time::Instant;
+    use tokio::net::UdpSocket;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+
     let p_main = free_port();
     let h_main = ServerTestHarness::start(&format!(
         r#"
@@ -11411,94 +11545,6 @@ listeners:
 "#
     ))
     .await;
-
-    // ==================== (b) ECMP RTT-Aware Path Pinning & fast_lane Promotion ====================
-    {
-        // (b1) Slow initial source port (+50ms RTT) vs fast subsequent ports (0ms) -> maybe_reroll_slow_ecmp swaps it out
-        let p_ecmp1 =
-            start_ecmp_udp_proxy(p_main, |idx| if idx == 0 { 25 } else { 0 }, bg_sd.clone()).await;
-        let ecmp1_name = "halo-v0210-ecmp-reroll";
-        let ob_ecmp1 = h_main.outbound(&format!(
-            "name: {ecmp1_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ecmp1}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: ecmp1-v0210.halo.test\nskip-cert-verify: true\nudp: true\n"
-        ));
-        let snap0 = find_halo_pool_snap(ecmp1_name).expect("ecmp pool registered");
-        for field in [
-            "quicMinRttMs",
-            "quicFastLaneRttMs",
-            "quicEcmpSwaps",
-            "quicZeroRttConns",
-        ] {
-            assert!(
-                snap0.get(field).and_then(|v| v.as_u64()).is_some(),
-                "pool_snapshot() missing u64 field '{field}': {snap0}"
-            );
-        }
-
-        // Echo #1 creates general[0] (~50ms); Echo #2 triggers fast_lane prewarm (0ms)
-        assert_tcp_echo(&ob_ecmp1, tcp_echo, b"v0210-ecmp1-a").await;
-        assert_tcp_echo(&ob_ecmp1, tcp_echo, b"v0210-ecmp1-b").await;
-        let dl_fl = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < dl_fl {
-            if find_halo_pool_snap(ecmp1_name).is_some_and(|s| s["quicFastLane"] == true) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Trigger warm hits so maybe_reroll_slow_ecmp detects slow general[0] and swaps it out
-        let dl_sw = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < dl_sw {
-            assert_tcp_echo(&ob_ecmp1, tcp_echo, b"v0210-ecmp1-probe").await;
-            if find_halo_pool_snap(ecmp1_name)
-                .is_some_and(|s| s["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        let snap_e1 = find_halo_pool_snap(ecmp1_name).unwrap();
-        assert!(
-            snap_e1["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1,
-            "ECMP reroll must swap out +50ms slow initial path: {snap_e1}"
-        );
-        assert_eq!(
-            snap_e1["quicFastLane"], true,
-            "fast_lane must stay populated: {snap_e1}"
-        );
-        let fl_rtt1 = snap_e1["quicFastLaneRttMs"].as_u64().unwrap_or(999);
-        assert!(
-            fl_rtt1 > 0 && fl_rtt1 < 40,
-            "fast_lane must pin fast path (<40ms), got {fl_rtt1}ms: {snap_e1}"
-        );
-
-        // (b2) Slow fast_lane source port (+50ms RTT) vs fast general[0] (0ms) -> maybe_promote_fastest_to_fast_lane swaps fast conn onto fast_lane
-        let p_ecmp2 =
-            start_ecmp_udp_proxy(p_main, |idx| if idx == 1 { 25 } else { 0 }, bg_sd.clone()).await;
-        let ecmp2_name = "halo-v0210-ecmp-promote";
-        let ob_ecmp2 = h_main.outbound(&format!(
-            "name: {ecmp2_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ecmp2}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: ecmp2-v0210.halo.test\nskip-cert-verify: true\nudp: true\n"
-        ));
-        assert_tcp_echo(&ob_ecmp2, tcp_echo, b"v0210-ecmp2-a").await;
-        assert_tcp_echo(&ob_ecmp2, tcp_echo, b"v0210-ecmp2-b").await;
-        let dl_fl2 = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < dl_fl2 {
-            if find_halo_pool_snap(ecmp2_name).is_some_and(|s| s["quicFastLane"] == true) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Interactive UDP dial hits pick_fast_lane() -> maybe_promote_fastest_to_fast_lane()
-        assert_udp_echo(&ob_ecmp2, udp_echo, b"v0210-ecmp2-promote-udp").await;
-        let snap_e2 = find_halo_pool_snap(ecmp2_name).unwrap();
-        assert!(
-            snap_e2["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1,
-            "maybe_promote_fastest_to_fast_lane must promote faster general conn: {snap_e2}"
-        );
-        let fl_rtt2 = snap_e2["quicFastLaneRttMs"].as_u64().unwrap_or(999);
-        assert!(
-            fl_rtt2 > 0 && fl_rtt2 < 40,
-            "promoted fast_lane must have RTT < 40ms, got {fl_rtt2}ms: {snap_e2}"
-        );
-    }
 
     // ==================== (c) QUIC quicFastLane Short-Flow Overflow & Bulk-Poisoning Rotation ====================
     {
@@ -11748,4 +11794,1381 @@ listeners:
 
     bg_sd.cancel();
     h_main.shutdown().await;
+}
+
+// ==================== Shared Helpers for v0.21.1 P1 Fault-Injection & Lifecycle Tests ====================
+
+struct ShardResetTrigger {
+    fired: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl ShardResetTrigger {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fired: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn fire(&self) {
+        self.fired.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            let n = self.notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.fired.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            n.await;
+        }
+    }
+}
+
+struct MockHaloQuicPeer {
+    ep: quinn::Endpoint,
+    opened_udp_streams: Arc<std::sync::atomic::AtomicUsize>,
+    active_bi_streams: Arc<std::sync::atomic::AtomicUsize>,
+    authed_conns: Arc<std::sync::atomic::AtomicUsize>,
+    dgram_mode: Arc<std::sync::atomic::AtomicU8>,
+    sd: CancellationToken,
+}
+
+impl MockHaloQuicPeer {
+    fn stop(self) {
+        self.sd.cancel();
+        self.ep.close(0u32.into(), b"done");
+    }
+}
+
+fn start_mock_halo_quic_peer(
+    port: u16,
+    pw: &str,
+    max_bidi_streams: u32,
+    reset_shard_idx: Option<(usize, Arc<ShardResetTrigger>)>,
+) -> MockHaloQuicPeer {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::stream::PrefixedStream;
+    use fletch::transport::h2::{encode_h3_response_headers, read_h3_headers_map};
+    use fletch::transport::halo::{
+        decode_halo_quic_dgram, decode_halo_stream_udp, derive_master_key, encode_halo_quic_dgrams,
+        encode_halo_stream_udp, peek_frame_header, read_initial_frame, HaloOuter, HaloProfile,
+        HaloStream, FAST_STREAM_MAGIC, FRAME_FIN, FRAME_HDR_LEN, FRAME_OPEN_TCP, FRAME_OPEN_UDP,
+        FRAME_UDP_DGRAM,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    struct ActiveBiGuard(Arc<AtomicUsize>);
+    impl ActiveBiGuard {
+        fn enter(ctr: Arc<AtomicUsize>) -> Self {
+            ctr.fetch_add(1, Ordering::AcqRel);
+            Self(ctr)
+        }
+    }
+    impl Drop for ActiveBiGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let tls_cfg = build_rustls_server_config(&ServerTlsOptions {
+        cert: None,
+        key: None,
+        self_signed: true,
+        sni_hint: Some("localhost".into()),
+        alpn: vec!["h3".into()],
+        workdir: std::path::PathBuf::from("."),
+        reload_interval_secs: 0,
+    })
+    .unwrap();
+    let q_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).unwrap();
+    let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(q_tls));
+    let mut tr = quinn::TransportConfig::default();
+    tr.max_concurrent_bidi_streams(max_bidi_streams.into());
+    tr.datagram_receive_buffer_size(Some(1 << 20));
+    tr.datagram_send_buffer_size(1 << 20);
+    srv_cfg.transport_config(Arc::new(tr));
+    let ep = quinn::Endpoint::server(srv_cfg, ([127, 0, 0, 1], port).into()).unwrap();
+
+    let opened_udp_streams = Arc::new(AtomicUsize::new(0));
+    let active_bi_streams = Arc::new(AtomicUsize::new(0));
+    let authed_conns = Arc::new(AtomicUsize::new(0));
+    let dgram_mode = Arc::new(AtomicU8::new(0));
+    let sd = CancellationToken::new();
+    let prof_root = HaloProfile::from_master_key(&derive_master_key(pw));
+
+    let (ep_srv, udp_cnt, bi_cnt, auth_cnt, dg_mode, sd_srv) = (
+        ep.clone(),
+        opened_udp_streams.clone(),
+        active_bi_streams.clone(),
+        authed_conns.clone(),
+        dgram_mode.clone(),
+        sd.clone(),
+    );
+    tokio::spawn(async move {
+        loop {
+            let inc = tokio::select! {
+                biased;
+                _ = sd_srv.cancelled() => break,
+                r = ep_srv.accept() => match r {
+                    Some(i) => i,
+                    None => break,
+                }
+            };
+            let (udp_c, bi_c, auth_c, dg_c, sd_c, prof_c, reset_c) = (
+                udp_cnt.clone(),
+                bi_cnt.clone(),
+                auth_cnt.clone(),
+                dg_mode.clone(),
+                sd_srv.clone(),
+                prof_root.clone(),
+                reset_shard_idx.clone(),
+            );
+            tokio::spawn(async move {
+                let Ok(conn) = inc.await else { return };
+
+                // Datagram echo / fault-injection loop
+                let (conn_dg, dg_m, sd_dg) = (conn.clone(), dg_c, sd_c.clone());
+                tokio::spawn(async move {
+                    let mut assocs: HashMap<u16, TargetAddr> = HashMap::new();
+                    let mut srv_pid = 0u16;
+                    loop {
+                        let raw = tokio::select! {
+                            biased;
+                            _ = sd_dg.cancelled() => break,
+                            r = conn_dg.read_datagram() => match r {
+                                Ok(d) => d,
+                                Err(_) => break,
+                            }
+                        };
+                        let Some((aid, _pid, _fid, _fc, opt_addr, payload)) =
+                            decode_halo_quic_dgram(&raw)
+                        else {
+                            continue;
+                        };
+                        let reply_addr = if let Some(a) = opt_addr {
+                            if aid != 0 {
+                                assocs.insert(aid, a.clone());
+                            }
+                            Some(a)
+                        } else {
+                            assocs.get(&aid).cloned()
+                        };
+                        let mode = dg_m.load(Ordering::Acquire);
+                        if mode == 2 {
+                            continue;
+                        }
+                        srv_pid = if mode == 1 {
+                            srv_pid.wrapping_add(2)
+                        } else {
+                            srv_pid.wrapping_add(1)
+                        };
+                        if let Ok(pkts) = encode_halo_quic_dgrams(
+                            payload,
+                            aid,
+                            srv_pid,
+                            reply_addr.as_ref(),
+                            1200,
+                        ) {
+                            for p in pkts {
+                                let _ = conn_dg.send_datagram(p);
+                            }
+                        }
+                    }
+                });
+
+                // Bidi stream accept loop
+                loop {
+                    let bi = tokio::select! {
+                        biased;
+                        _ = sd_c.cancelled() => break,
+                        r = conn.accept_bi() => match r {
+                            Ok(pair) => pair,
+                            Err(_) => break,
+                        }
+                    };
+                    let (udp_s, bi_s, auth_s, sd_s, prof_s, reset_s) = (
+                        udp_c.clone(),
+                        bi_c.clone(),
+                        auth_c.clone(),
+                        sd_c.clone(),
+                        prof_c.clone(),
+                        reset_c.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let _active_guard = ActiveBiGuard::enter(bi_s);
+                        let (mut send, mut recv) = bi;
+                        let mut pre = BytesMut::with_capacity(512);
+                        let first = tokio::select! {
+                            biased;
+                            _ = sd_s.cancelled() => return,
+                            r = recv.read_buf(&mut pre) => r.unwrap_or(0),
+                        };
+                        if first == 0 {
+                            return;
+                        }
+                        if pre[0] != FAST_STREAM_MAGIC {
+                            let mut pr = PrefixedStream::new(pre.to_vec(), recv);
+                            if read_h3_headers_map(&mut pr, "mock-halo-h3").await.is_err() {
+                                return;
+                            }
+                            let resp = encode_h3_response_headers(
+                                "200",
+                                &[
+                                    ("accept-ranges", "bytes"),
+                                    ("x-content-type-options", "nosniff"),
+                                ],
+                            );
+                            if send.write_all(&resp).await.is_err() {
+                                return;
+                            }
+                            let (rem, recv) = pr.into_parts();
+                            let mut bi_io = tokio::io::join(recv, send);
+                            let mut rx_buf = BytesMut::from(&rem[..]);
+                            let Ok((_fl, ft, sid, body)) =
+                                read_initial_frame(&mut bi_io, &mut rx_buf).await
+                            else {
+                                return;
+                            };
+                            if ft == FRAME_FIN {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    bi_io.shutdown(),
+                                )
+                                .await;
+                                let mut sink = [0u8; 64];
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    bi_io.read(&mut sink),
+                                )
+                                .await;
+                                auth_s.fetch_add(1, Ordering::AcqRel);
+                                return;
+                            }
+                            if ft == FRAME_OPEN_TCP && body.len() >= 2 {
+                                let Ok((_, alen)) = TargetAddr::parse_socks5_slice(&body[1..])
+                                else {
+                                    return;
+                                };
+                                let mut hs = HaloStream::new_server(
+                                    HaloOuter::Boxed(Box::new(bi_io)),
+                                    sid,
+                                    prof_s,
+                                    rx_buf,
+                                    body[1 + alen..].to_vec(),
+                                    false,
+                                );
+                                let mut b = [0u8; 4096];
+                                loop {
+                                    let n = tokio::select! {
+                                        biased;
+                                        _ = sd_s.cancelled() => break,
+                                        r = hs.read(&mut b) => match r {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => n,
+                                        }
+                                    };
+                                    if hs.write_all(&b[..n]).await.is_err()
+                                        || hs.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                let _ = hs.shutdown().await;
+                            }
+                            return;
+                        }
+
+                        let mut pr = PrefixedStream::new(pre[1..].to_vec(), recv);
+                        let Ok(ftype) = pr.read_u8().await else {
+                            return;
+                        };
+                        if ftype == FRAME_OPEN_TCP {
+                            if pr.read_u8().await.is_err()
+                                || TargetAddr::read_socks5(&mut pr).await.is_err()
+                            {
+                                return;
+                            }
+                            let mut b = [0u8; 4096];
+                            loop {
+                                let n = tokio::select! {
+                                    biased;
+                                    _ = sd_s.cancelled() => break,
+                                    r = pr.read(&mut b) => match r {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => n,
+                                    }
+                                };
+                                if send.write_all(&b[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = send.finish();
+                            return;
+                        }
+                        if ftype == FRAME_OPEN_UDP {
+                            let shard_idx = udp_s.fetch_add(1, Ordering::AcqRel);
+                            let reset_hook = match reset_s {
+                                Some((idx, trig)) if idx == shard_idx => Some(trig),
+                                _ => None,
+                            };
+                            let (rem, mut recv) = pr.into_parts();
+                            let mut rx_buf = BytesMut::from(&rem[..]);
+                            let mut assocs: HashMap<u16, TargetAddr> = HashMap::new();
+                            let mut out = BytesMut::with_capacity(2048);
+                            loop {
+                                loop {
+                                    match peek_frame_header(&rx_buf) {
+                                        Ok(Some((flags, ft, sid, total))) => {
+                                            if ft == FRAME_FIN {
+                                                let _ = send.finish();
+                                                return;
+                                            }
+                                            if ft == FRAME_UDP_DGRAM {
+                                                let aid = sid as u16;
+                                                if let Some((opt_addr, payload)) =
+                                                    decode_halo_stream_udp(
+                                                        flags,
+                                                        &rx_buf[FRAME_HDR_LEN..total],
+                                                    )
+                                                {
+                                                    let reply_addr = if let Some(a) = opt_addr {
+                                                        if aid != 0 && aid != 1 {
+                                                            assocs.insert(aid, a.clone());
+                                                        }
+                                                        Some(a)
+                                                    } else {
+                                                        assocs.get(&aid).cloned()
+                                                    };
+                                                    out.clear();
+                                                    if encode_halo_stream_udp(
+                                                        &mut out,
+                                                        aid,
+                                                        reply_addr.as_ref(),
+                                                        payload,
+                                                    )
+                                                    .is_ok()
+                                                        && send.write_all(&out).await.is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            rx_buf.advance(total);
+                                        }
+                                        Ok(None) => break,
+                                        Err(_) => return,
+                                    }
+                                }
+                                if let Some(ref trig) = reset_hook {
+                                    tokio::select! {
+                                        biased;
+                                        _ = sd_s.cancelled() => break,
+                                        _ = trig.wait() => {
+                                            let _ = send.reset(1u32.into());
+                                            let _ = recv.stop(1u32.into());
+                                            return;
+                                        }
+                                        r = recv.read_buf(&mut rx_buf) => match r {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(_) => {}
+                                        }
+                                    }
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = sd_s.cancelled() => break,
+                                        r = recv.read_buf(&mut rx_buf) => match r {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = send.finish();
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    MockHaloQuicPeer {
+        ep,
+        opened_udp_streams,
+        active_bi_streams,
+        authed_conns,
+        dgram_mode,
+        sd,
+    }
+}
+
+async fn warm_halo_quic_general(
+    ob: &Arc<dyn OutboundHandler>,
+    pool_name: &str,
+    tcp_echo: SocketAddr,
+    mock: &MockHaloQuicPeer,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    assert_tcp_echo(ob, tcp_echo, b"warm-gen-1").await;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if mock.authed_conns.load(Ordering::Acquire) >= 1
+            && mock.active_bi_streams.load(Ordering::Acquire) == 0
+            && find_halo_pool_snap(pool_name)
+                .is_some_and(|s| s["peerV21"] == true && s["quicActiveStreams"].as_u64() == Some(0))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+}
+
+async fn warm_halo_quic_fast_lane(
+    ob: &Arc<dyn OutboundHandler>,
+    pool_name: &str,
+    tcp_echo: SocketAddr,
+    mock: &MockHaloQuicPeer,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    assert_tcp_echo(ob, tcp_echo, b"warm-fl-1").await;
+    assert_tcp_echo(ob, tcp_echo, b"warm-fl-2").await;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if find_halo_pool_snap(pool_name)
+            .is_some_and(|s| s["quicFastLane"] == true && s["peerV21"] == true)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        find_halo_pool_snap(pool_name).unwrap()["quicFastLane"],
+        true,
+        "expected quicFastLane=true for {pool_name}"
+    );
+    // Drive one short echo on fast_lane so its auth stream #0 finishes and retires its bidi credit
+    assert_tcp_echo(ob, tcp_echo, b"warm-fl-3").await;
+    let dl_idle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl_idle {
+        if mock.authed_conns.load(Ordering::Acquire) >= 2
+            && mock.active_bi_streams.load(Ordering::Acquire) == 0
+            && find_halo_pool_snap(pool_name)
+                .is_some_and(|s| s["quicActiveStreams"].as_u64() == Some(0))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+}
+
+async fn open_held_tcp_echo(
+    ob: &Arc<dyn OutboundHandler>,
+    tcp_echo: SocketAddr,
+    tag: &[u8],
+) -> fletch::common::stream::BoxedStream {
+    let meta = Metadata::from_target(Network::Tcp, "HoldTcp", None, TargetAddr::Ip(tcp_echo));
+    let mut s = ob.dial_tcp(&meta).await.expect("hold dial_tcp").stream;
+    s.write_all(tag).await.expect("hold write");
+    s.flush().await.expect("hold flush");
+    let mut got = vec![0u8; tag.len()];
+    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut got))
+        .await
+        .expect("hold echo timeout")
+        .expect("hold echo read");
+    assert_eq!(got, tag);
+    s
+}
+
+async fn assert_live_tcp_echo(s: &mut fletch::common::stream::BoxedStream, tag: &[u8]) {
+    s.write_all(tag).await.expect("live write");
+    s.flush().await.expect("live flush");
+    let mut got = vec![0u8; tag.len()];
+    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut got))
+        .await
+        .expect("live echo timeout")
+        .expect("live echo read");
+    assert_eq!(got, tag);
+}
+
+async fn spawn_bucketed_udp_echo_targets(
+    per_bucket: usize,
+    sd: CancellationToken,
+) -> Vec<TargetAddr> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use tokio::net::UdpSocket;
+
+    let mut buckets: [Vec<TargetAddr>; 4] = Default::default();
+    while buckets.iter().any(|b| b.len() < per_bucket) {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let tgt = TargetAddr::Ip(sock.local_addr().unwrap());
+        let mut h = DefaultHasher::new();
+        tgt.hash(&mut h);
+        let idx = (h.finish() as usize) % 4;
+        if buckets[idx].len() < per_bucket {
+            buckets[idx].push(tgt);
+            let sd_s = sd.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let (n, peer) = tokio::select! {
+                        biased;
+                        _ = sd_s.cancelled() => break,
+                        r = sock.recv_from(&mut buf) => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(per_bucket * 4);
+    for k in 0..per_bucket {
+        for bucket in &buckets {
+            out.push(bucket[k].clone());
+        }
+    }
+    out
+}
+
+async fn spawn_tcp_reject_stub(port: u16, sd: CancellationToken) {
+    let ln = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = sd.cancelled() => break,
+                r = ln.accept() => match r {
+                    Ok((s, _)) => drop(s),
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0211_sharded_udp_stream_credit_exhaustion_and_shutdown() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+    let dummy_h = ServerTestHarness::start("mode: direct\n").await;
+    let targets_8 = spawn_bucketed_udp_echo_targets(2, bg_sd.clone()).await;
+    let mut ubuf = [0u8; 2048];
+
+    // ---- Subcase 1: max_concurrent_bidi_streams = 1 ----
+    {
+        let port = free_port();
+        let mock = start_mock_halo_quic_peer(port, &pw, 1, None);
+        let name = "halo-v0211-credit-1";
+        let ob = dummy_h.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-sc1.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_general(&ob, name, tcp_echo, &mock).await;
+
+        let meta = Metadata::from_target(Network::Udp, "Credit1", None, targets_8[0].clone());
+        let t0 = Instant::now();
+        let relay = ob.dial_udp(&meta).await.expect("sc1 dial_udp").conn;
+        relay.send_to(b"C1-FIRST", &targets_8[0]).await.unwrap();
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+            .await
+            .expect("sc1 first echo timeout")
+            .unwrap();
+        let first_rtt = t0.elapsed();
+        assert_eq!(from, targets_8[0]);
+        assert_eq!(&ubuf[..n], b"C1-FIRST");
+        assert!(
+            first_rtt < Duration::from_millis(200),
+            "max_bidi=1 dial_udp + first echo must complete in <200ms (no shard stall), took {first_rtt:?}"
+        );
+
+        for (i, tgt) in targets_8.iter().take(4).enumerate() {
+            let msg = format!("C1-MULTI:{i}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("sc1 multi echo timeout")
+                    .unwrap();
+            assert_eq!(&from, tgt);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        assert_eq!(
+            mock.opened_udp_streams.load(Ordering::Acquire),
+            1,
+            "max_bidi=1 must open exactly 1 UDP shard stream"
+        );
+        drop(relay);
+        drop(ob);
+        mock.stop();
+    }
+
+    // ---- Subcase 2: max_concurrent_bidi_streams = 2 ----
+    {
+        let port = free_port();
+        let mock = start_mock_halo_quic_peer(port, &pw, 2, None);
+        let name = "halo-v0211-credit-2";
+        let ob = dummy_h.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-sc2.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_general(&ob, name, tcp_echo, &mock).await;
+
+        let meta = Metadata::from_target(Network::Udp, "Credit2", None, targets_8[0].clone());
+        let t0 = Instant::now();
+        let relay = ob.dial_udp(&meta).await.expect("sc2 dial_udp").conn;
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "max_bidi=2 dial_udp must not block waiting for shards 3..4, took {:?}",
+            t0.elapsed()
+        );
+        for (i, tgt) in targets_8.iter().enumerate() {
+            let msg = format!("C2-MULTI:{i}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("sc2 multi echo timeout")
+                    .unwrap();
+            assert_eq!(&from, tgt);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        let n_udp = mock.opened_udp_streams.load(Ordering::Acquire);
+        assert!(
+            (1..=2).contains(&n_udp),
+            "max_bidi=2 must open 1..=2 UDP shards, got {n_udp}"
+        );
+        drop(relay);
+        drop(ob);
+        mock.stop();
+    }
+
+    // ---- Subcase 3: max_concurrent_bidi_streams = 4 with 2 held TCP streams ----
+    {
+        let port = free_port();
+        let mock = start_mock_halo_quic_peer(port, &pw, 4, None);
+        let name = "halo-v0211-credit-4-held2";
+        let ob = dummy_h.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-sc3.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_fast_lane(&ob, name, tcp_echo, &mock).await;
+
+        let mut tcp1 = open_held_tcp_echo(&ob, tcp_echo, b"SC3-HOLD-1").await;
+        let mut tcp2 = open_held_tcp_echo(&ob, tcp_echo, b"SC3-HOLD-2").await;
+        assert_eq!(mock.active_bi_streams.load(Ordering::Acquire), 2);
+
+        let meta = Metadata::from_target(Network::Udp, "Credit4", None, targets_8[0].clone());
+        let t0 = Instant::now();
+        let relay = ob.dial_udp(&meta).await.expect("sc3 dial_udp").conn;
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "max_bidi=4 with 2 held TCP streams must open <=2 UDP shards without blocking, took {:?}",
+            t0.elapsed()
+        );
+        for (i, tgt) in targets_8.iter().enumerate() {
+            let msg = format!("C3-UDP:{i}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("sc3 udp echo timeout")
+                    .unwrap();
+            assert_eq!(&from, tgt);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        let n_udp = mock.opened_udp_streams.load(Ordering::Acquire);
+        assert!(
+            (1..=2).contains(&n_udp),
+            "max_bidi=4 with 2 held TCP streams must open 1..=2 UDP shards, got {n_udp}"
+        );
+        assert_live_tcp_echo(&mut tcp1, b"SC3-STILL-1").await;
+        assert_live_tcp_echo(&mut tcp2, b"SC3-STILL-2").await;
+
+        drop(relay);
+        drop(tcp1);
+        drop(tcp2);
+        drop(ob);
+        mock.stop();
+    }
+
+    // ---- Subcase 4: max_concurrent_bidi_streams = 3 with 3 held TCP streams (100% exhaustion) + real H2 on same port ----
+    {
+        let port = free_port();
+        let h_h2 = start_halo_single_listener(port, &pw, "h2").await;
+        let mock = start_mock_halo_quic_peer(port, &pw, 3, None);
+        let name = "halo-v0211-credit-3-exhaust-h2";
+        let ob = h_h2.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-sc4.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_fast_lane(&ob, name, tcp_echo, &mock).await;
+
+        let mut tcp1 = open_held_tcp_echo(&ob, tcp_echo, b"SC4-HOLD-1").await;
+        let mut tcp2 = open_held_tcp_echo(&ob, tcp_echo, b"SC4-HOLD-2").await;
+        let mut tcp3 = open_held_tcp_echo(&ob, tcp_echo, b"SC4-HOLD-3").await;
+        assert_eq!(mock.active_bi_streams.load(Ordering::Acquire), 3);
+
+        let h2_before = halo_h2_dials_count();
+        let target = TargetAddr::Ip(udp_echo);
+        let meta = Metadata::from_target(Network::Udp, "CreditExhaust", None, target.clone());
+        let t0 = Instant::now();
+        let relay = ob
+            .dial_udp(&meta)
+            .await
+            .expect("sc4 H2 fallback dial_udp")
+            .conn;
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "100% credit-exhausted dial_udp must fall back to H2 in <1.5s, took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            halo_h2_dials_count() > h2_before,
+            "100% credit-exhausted dial_udp must dial H2 fallback"
+        );
+        assert_eq!(
+            mock.opened_udp_streams.load(Ordering::Acquire),
+            0,
+            "credit-exhausted QUIC peer must have 0 opened UDP streams"
+        );
+        for i in 0u32..8 {
+            let msg = format!("C4-H2-FB:{i:02}");
+            relay.send_to(msg.as_bytes(), &target).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("sc4 H2 UDP echo timeout")
+                    .unwrap();
+            assert_eq!(from, target);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        assert_live_tcp_echo(&mut tcp1, b"SC4-ALIVE-1").await;
+        assert_live_tcp_echo(&mut tcp2, b"SC4-ALIVE-2").await;
+        assert_live_tcp_echo(&mut tcp3, b"SC4-ALIVE-3").await;
+
+        drop(relay);
+        drop(tcp1);
+        drop(tcp2);
+        drop(tcp3);
+        drop(ob);
+        mock.stop();
+        h_h2.shutdown().await;
+    }
+
+    // ---- Subcase 5: Shutdown/drop during credit-exhausted dial_udp & failover ----
+    {
+        // (5a) Credit-exhausted dial_udp on auto peer with no H2 fallback aborts promptly (<500ms) with Err
+        let port = free_port();
+        spawn_tcp_reject_stub(port, bg_sd.clone()).await;
+        let mock = start_mock_halo_quic_peer(port, &pw, 2, None);
+        let name = "halo-v0211-credit-shutdown-a";
+        let ob = dummy_h.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-sc5a.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_fast_lane(&ob, name, tcp_echo, &mock).await;
+
+        let tcp1 = open_held_tcp_echo(&ob, tcp_echo, b"SC5A-HOLD-1").await;
+        let tcp2 = open_held_tcp_echo(&ob, tcp_echo, b"SC5A-HOLD-2").await;
+        assert_eq!(mock.active_bi_streams.load(Ordering::Acquire), 2);
+
+        let meta = Metadata::from_target(Network::Udp, "CreditSd", None, targets_8[0].clone());
+        let ob_task = ob.clone();
+        let t0 = Instant::now();
+        let dial_task = tokio::spawn(async move { ob_task.dial_udp(&meta).await });
+        drop(ob);
+        let res = tokio::time::timeout(Duration::from_millis(500), dial_task)
+            .await
+            .expect("credit-exhausted dial_udp must abort within <500ms")
+            .expect("dial_udp task panicked");
+        assert!(
+            res.is_err(),
+            "credit-exhausted dial_udp without H2 fallback must return Err"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "credit-exhausted dial_udp abort took {:?}",
+            t0.elapsed()
+        );
+        drop(tcp1);
+        drop(tcp2);
+        mock.stop();
+
+        // (5b) Dropping HaloOutbound cancels shutdown token immediately on active HybridStreamUdpRelay failover
+        let port_b = free_port();
+        let trig_b = ShardResetTrigger::new();
+        let mock_b = start_mock_halo_quic_peer(port_b, &pw, 8, Some((0, trig_b.clone())));
+        let name_b = "halo-v0211-credit-shutdown-b";
+        let ob_b = dummy_h.outbound(&format!(
+            "name: {name_b}\ntype: halo\nserver: 127.0.0.1\nport: {port_b}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-sc5b.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_general(&ob_b, name_b, tcp_echo, &mock_b).await;
+        let meta_b = Metadata::from_target(Network::Udp, "CreditSdB", None, targets_8[0].clone());
+        let relay_b = ob_b.dial_udp(&meta_b).await.expect("sc5b dial_udp").conn;
+        relay_b.send_to(b"SC5B-WARM", &targets_8[0]).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), relay_b.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..n], b"SC5B-WARM");
+
+        // Drop HaloOutbound right away (cancelling shutdown) and reset shard 0 -> failover aborts immediately with Err
+        drop(ob_b);
+        trig_b.fire();
+        let dl_drop = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl_drop && mock_b.active_bi_streams.load(Ordering::Acquire) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let t_sd = Instant::now();
+        let send_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            relay_b.send_to(b"SC5B-AFTER-DROP", &targets_8[0]),
+        )
+        .await
+        .expect("post-drop failover send_to must abort in <500ms");
+        assert!(
+            send_res.is_err(),
+            "post-drop HybridStreamUdpRelay failover must fail immediately via shutdown cancellation"
+        );
+        assert!(
+            t_sd.elapsed() < Duration::from_millis(500),
+            "post-drop failover abort took {:?}",
+            t_sd.elapsed()
+        );
+        drop(relay_b);
+        mock_b.stop();
+    }
+
+    bg_sd.cancel();
+    dummy_h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0211_sharded_udp_single_shard_failure_and_partial_stream_reset() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+    let dummy_h = ServerTestHarness::start("mode: direct\n").await;
+    // 8 real UDP echo targets: 2 per DefaultHasher % 4 bucket, ordered [b0_0, b1_0, b2_0, b3_0, b0_1, b1_1, b2_1, b3_1]
+    let targets = spawn_bucketed_udp_echo_targets(2, bg_sd.clone()).await;
+    assert_eq!(targets.len(), 8);
+    let mut ubuf = [0u8; 2048];
+
+    // ---- Subcase A: HybridStreamUdpRelay (network: auto, udp-relay-mode: stream + real H2 on same port) ----
+    {
+        let port = free_port();
+        let h_h2 = start_halo_single_listener(port, &pw, "h2").await;
+        let trig_a = ShardResetTrigger::new();
+        let mock = start_mock_halo_quic_peer(port, &pw, 16, Some((1, trig_a.clone())));
+        let name = "halo-v0211-shard-reset-hybrid";
+        let ob = h_h2.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\ntraffic-class: interactive\nsni: v0211-reset-a.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_fast_lane(&ob, name, tcp_echo, &mock).await;
+
+        let mut live_tcp = open_held_tcp_echo(&ob, tcp_echo, b"HYB-TCP-PRE").await;
+        let h2_before = halo_h2_dials_count();
+        let udp_meta = Metadata::from_target(Network::Udp, "ResetHybrid", None, targets[0].clone());
+        let relay = ob.dial_udp(&udp_meta).await.expect("hyb dial_udp").conn;
+
+        for (i, tgt) in targets.iter().enumerate() {
+            let msg = format!("HYB-PRE:{i:02}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("hyb pre-reset recv timeout")
+                    .unwrap();
+            assert_eq!(&from, tgt);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        assert_eq!(
+            mock.opened_udp_streams.load(Ordering::Acquire),
+            4,
+            "HybridStreamUdpRelay must open all 4 QUIC UDP shards"
+        );
+        assert_eq!(
+            halo_h2_dials_count(),
+            h2_before,
+            "warm HybridStreamUdpRelay must have 0 H2 dials before shard reset"
+        );
+        assert_eq!(mock.active_bi_streams.load(Ordering::Acquire), 5);
+
+        // Reset ONLY UDP shard #1 while shards #0/#2/#3 and concurrent TCP stream remain alive
+        trig_a.fire();
+        let dl_prop = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl_prop && mock.active_bi_streams.load(Ordering::Acquire) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            mock.active_bi_streams.load(Ordering::Acquire),
+            1,
+            "single-shard #1 reset must propagate and tear down all 4 UDP shards while leaving live TCP stream intact"
+        );
+
+        // Start with bucket-1 target (targets[1]) then verify ALL 8 targets deliver 100% via H2 fallback
+        let check_order = [1usize, 5, 0, 2, 3, 4, 6, 7];
+        for idx in check_order {
+            let tgt = &targets[idx];
+            let msg = format!("HYB-POST:{idx:02}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("hyb post-reset H2 recv timeout")
+                    .unwrap();
+            assert_eq!(&from, tgt);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        assert!(
+            halo_h2_dials_count() > h2_before,
+            "HybridStreamUdpRelay must transition cleanly to H2 fallback after shard #1 reset"
+        );
+        assert_live_tcp_echo(&mut live_tcp, b"HYB-TCP-POST").await;
+
+        drop(relay);
+        drop(live_tcp);
+        drop(ob);
+        mock.stop();
+        h_h2.shutdown().await;
+    }
+
+    // ---- Subcase B: AdaptiveHaloUdpRelay (network: quic, udp-relay-mode: auto, QuicStream fallback rebuild) ----
+    {
+        let port = free_port();
+        let trig_b = ShardResetTrigger::new();
+        let mock = start_mock_halo_quic_peer(port, &pw, 16, Some((1, trig_b.clone())));
+        let name = "halo-v0211-shard-reset-adaptive";
+        let ob = dummy_h.outbound(&format!(
+            "name: {name}\ntype: halo\nserver: 127.0.0.1\nport: {port}\npassword: \"{pw}\"\nnetwork: quic\nudp-relay-mode: auto\nudp-reprobe-ms: 60000\nudp-handoff-drain-ms: 50\ntraffic-class: interactive\nsni: v0211-reset-b.halo.test\nskip-cert-verify: true\nudp: true\n"
+        ));
+        warm_halo_quic_fast_lane(&ob, name, tcp_echo, &mock).await;
+
+        let mut live_tcp = open_held_tcp_echo(&ob, tcp_echo, b"ADAPT-TCP-PRE").await;
+        let h2_before = halo_h2_dials_count();
+        let udp_meta =
+            Metadata::from_target(Network::Udp, "ResetAdaptive", None, targets[0].clone());
+        let relay = ob
+            .dial_udp(&udp_meta)
+            .await
+            .expect("adaptive dial_udp")
+            .conn;
+
+        // Prime primary datagrams, then inject 50% PID loss to force QuicStream fallback
+        relay.send_to(b"PRIME:WARM", &targets[0]).await.unwrap();
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut ubuf))
+            .await
+            .expect("adaptive prime recv timeout")
+            .unwrap();
+        assert_eq!(from, targets[0]);
+        assert_eq!(&ubuf[..n], b"PRIME:WARM");
+
+        mock.dgram_mode.store(1, Ordering::Release);
+        let mut entered_fb = false;
+        for i in 0u32..60 {
+            let pkt = format!("PRIME:LOSS:{i:02}");
+            relay.send_to(pkt.as_bytes(), &targets[0]).await.unwrap();
+            let _ =
+                tokio::time::timeout(Duration::from_millis(15), relay.recv_from(&mut ubuf)).await;
+            if find_halo_pool_snap(name).is_some_and(|s| s["udpSessions"][0]["state"] == "fallback")
+            {
+                entered_fb = true;
+                break;
+            }
+        }
+        assert!(
+            entered_fb,
+            "AdaptiveHaloUdpRelay must enter QuicStream fallback under 50% datagram PID loss: {:?}",
+            find_halo_pool_snap(name)
+        );
+        mock.dgram_mode.store(2, Ordering::Release);
+        // Let 50ms handoff drain expire so no stale primary datagrams remain
+        tokio::time::sleep(Duration::from_millis(70)).await;
+
+        // Verify all 8 targets echo over 4-way ShardedQuicStreamUdpRelay with 0 H2 dials
+        for (i, tgt) in targets.iter().enumerate() {
+            let msg = format!("ADAPT-PRE:{i:02}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut matched = false;
+            while Instant::now() < dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (n, from) = tokio::time::timeout(rem, relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("adaptive pre-reset recv timeout")
+                    .unwrap();
+                if ubuf[..n].starts_with(b"PRIME:") {
+                    continue;
+                }
+                assert_eq!(&from, tgt);
+                assert_eq!(&ubuf[..n], msg.as_bytes());
+                matched = true;
+                break;
+            }
+            assert!(matched, "missing adaptive pre-reset echo for target {i}");
+        }
+        assert_eq!(mock.opened_udp_streams.load(Ordering::Acquire), 4);
+        assert_eq!(halo_h2_dials_count(), h2_before);
+        let snap_pre = find_halo_pool_snap(name).unwrap();
+        let conn_id_pre = snap_pre["udpSessions"][0]["quicConnId"].as_u64().unwrap();
+        let fb_id_pre = snap_pre["udpSessions"][0]["activeFallbackId"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(mock.active_bi_streams.load(Ordering::Acquire), 5);
+
+        // Reset ONLY UDP shard #1 while the QUIC connection and concurrent TCP stream stay alive
+        trig_b.fire();
+        let dl_prop = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl_prop && mock.active_bi_streams.load(Ordering::Acquire) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            mock.active_bi_streams.load(Ordering::Acquire),
+            1,
+            "adaptive single-shard #1 reset must tear down all 4 old shards while keeping live TCP stream alive"
+        );
+
+        // Send all 8 targets starting with bucket-1 targets -> must rebuild fresh 4-shard relay on same live QUIC conn
+        let check_order = [1usize, 5, 0, 2, 3, 4, 6, 7];
+        for idx in check_order {
+            let tgt = &targets[idx];
+            let msg = format!("ADAPT-POST:{idx:02}");
+            relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut ubuf))
+                    .await
+                    .expect("adaptive post-reset rebuilt recv timeout")
+                    .unwrap();
+            assert_eq!(&from, tgt);
+            assert_eq!(&ubuf[..n], msg.as_bytes());
+        }
+        assert_eq!(
+            mock.opened_udp_streams.load(Ordering::Acquire),
+            8,
+            "AdaptiveHaloUdpRelay must rebuild a fresh 4-shard ShardedQuicStreamUdpRelay (4 + 4 = 8 streams)"
+        );
+        assert_eq!(
+            halo_h2_dials_count(),
+            h2_before,
+            "AdaptiveHaloUdpRelay (network: quic) rebuild must have 0 H2 dials"
+        );
+        let snap_post = find_halo_pool_snap(name).unwrap();
+        assert_eq!(snap_post["udpSessions"][0]["primaryDead"], false);
+        assert_eq!(
+            snap_post["udpSessions"][0]["quicConnId"].as_u64(),
+            Some(conn_id_pre),
+            "rebuilt ShardedQuicStreamUdpRelay must reuse the live QUIC connection: {snap_post}"
+        );
+        assert!(
+            snap_post["udpSessions"][0]["activeFallbackId"]
+                .as_u64()
+                .unwrap_or(0)
+                > fb_id_pre,
+            "rebuilt fallback slot must increment activeFallbackId: {snap_post}"
+        );
+        assert_live_tcp_echo(&mut live_tcp, b"ADAPT-TCP-POST").await;
+
+        drop(relay);
+        drop(live_tcp);
+        drop(ob);
+        mock.stop();
+    }
+
+    bg_sd.cancel();
+    dummy_h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_v0211_background_task_cancellation_readonly_telemetry_and_baseline() {
+    use fletch::transport::halo::{HaloTelemetry, CARRIER_H2, CARRIER_QUIC, HALO_ECHO_TARGET};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+    let udp_echo = start_udp_echo_server().await;
+    let tel = HaloTelemetry::global();
+
+    // Let any preceding test's async teardown settle before capturing baseline
+    let dl_settle = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < dl_settle {
+        if tel.carriers[CARRIER_QUIC]
+            .active_conns
+            .load(Ordering::Relaxed)
+            == 0
+            && tel.carriers[CARRIER_H2]
+                .active_conns
+                .load(Ordering::Relaxed)
+                == 0
+            && tel.udp_sessions_active.load(Ordering::Relaxed) == 0
+            && tel.udp_queued_bytes.load(Ordering::Relaxed) == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let base_q = tel.carriers[CARRIER_QUIC]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let base_h2 = tel.carriers[CARRIER_H2]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let base_udp_sess = tel.udp_sessions_active.load(Ordering::Relaxed);
+    let base_udp_qb = tel.udp_queued_bytes.load(Ordering::Relaxed);
+
+    let p_srv = free_port();
+    let h_srv = start_halo_single_listener(p_srv, &pw, "auto").await;
+
+    let hyb_name = "halo-v0211-life-hyb";
+    let adapt_name = "halo-v0211-life-adapt";
+    let h2_name = "halo-v0211-life-h2";
+    let tcp_name = "halo-v0211-life-tcp";
+
+    let ob_hyb = h_srv.outbound(&format!(
+        "name: {hyb_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: stream\nport-hop-interval: 1\nsni: v0211-life-hyb.halo.test\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_adapt = h_srv.outbound(&format!(
+        "name: {adapt_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: auto\nudp-relay-mode: auto\nport-hop-interval: 1\nsni: v0211-life-adapt.halo.test\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_h2 = h_srv.outbound(&format!(
+        "name: {h2_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: h2\nport-hop-interval: 1\nsni: v0211-life-h2.halo.test\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let ob_tcp = h_srv.outbound(&format!(
+        "name: {tcp_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{pw}\"\nnetwork: tcp\nflow: halo-splice\nsni: v0211-life-tcp.halo.test\nskip-cert-verify: true\nudp: true\n"
+    ));
+
+    // Warm QUIC pools + fast_lane, H2 prewarm, and TCP standby replenish
+    assert_tcp_echo(&ob_hyb, tcp_echo, b"life-hyb-1").await;
+    assert_tcp_echo(&ob_hyb, tcp_echo, b"life-hyb-2").await;
+    assert_tcp_echo(&ob_adapt, tcp_echo, b"life-adapt-1").await;
+    assert_tcp_echo(&ob_adapt, tcp_echo, b"life-adapt-2").await;
+    assert_tcp_echo(&ob_h2, tcp_echo, b"life-h2-1").await;
+    assert_tcp_echo(&ob_h2, tcp_echo, b"life-h2-2").await;
+    assert_tcp_echo(&ob_tcp, tcp_echo, b"life-tcp-1").await;
+
+    let dl_warm = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl_warm {
+        let hyb_ok = find_halo_pool_snap(hyb_name).is_some_and(|s| {
+            s["quicFastLane"] == true && s["quicActiveStreams"].as_u64() == Some(0)
+        });
+        let adapt_ok = find_halo_pool_snap(adapt_name).is_some_and(|s| {
+            s["quicFastLane"] == true && s["quicActiveStreams"].as_u64() == Some(0)
+        });
+        let h2_ok = find_halo_pool_snap(h2_name).is_some_and(|s| {
+            s["h2FastLane"] == true
+                && s["h2Conns"].as_u64() == Some(5)
+                && s["h2ActiveStreams"].as_u64() == Some(0)
+        });
+        let tcp_ok =
+            find_halo_pool_snap(tcp_name).is_some_and(|s| s["tcpStandbyConns"].as_u64() == Some(6));
+        if hyb_ok && adapt_ok && h2_ok && tcp_ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(find_halo_pool_snap(hyb_name).unwrap()["quicFastLane"], true);
+    assert_eq!(find_halo_pool_snap(h2_name).unwrap()["h2FastLane"], true);
+    assert!(
+        find_halo_pool_snap(tcp_name).unwrap()["tcpStandbyConns"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 5
+    );
+
+    // Verify opening 1 4-shard HybridStreamUdpRelay increments udp_sessions_active by EXACTLY 1 (NOT 4),
+    // and dropping it decrements udp_sessions_active back by 1.
+    let mut ubuf = [0u8; 2048];
+    let echo_tgt = TargetAddr::Ip(HALO_ECHO_TARGET);
+    let echo_meta = Metadata::from_target(Network::Udp, "LifeHybUdp", None, echo_tgt.clone());
+    let sess_before = tel.udp_sessions_active.load(Ordering::Relaxed);
+    let hyb_relay = ob_hyb.dial_udp(&echo_meta).await.unwrap().conn;
+    for i in 0u32..8 {
+        let msg = format!("LIFE-SHARD:{i}");
+        hyb_relay.send_to(msg.as_bytes(), &echo_tgt).await.unwrap();
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(2), hyb_relay.recv_from(&mut ubuf))
+                .await
+                .expect("life sharded echo timeout")
+                .unwrap();
+        assert_eq!(from, echo_tgt);
+        assert_eq!(&ubuf[..n], msg.as_bytes());
+    }
+    assert_eq!(
+        find_halo_pool_snap(hyb_name).unwrap()["h2Conns"].as_u64(),
+        Some(0),
+        "life HybridStreamUdpRelay must run over 4-shard QUIC, not H2"
+    );
+    assert_eq!(
+        tel.udp_sessions_active.load(Ordering::Relaxed),
+        sess_before + 1,
+        "1 4-shard HybridStreamUdpRelay must increment udp_sessions_active by exactly 1 (not 4)"
+    );
+    drop(hyb_relay);
+    assert_eq!(
+        tel.udp_sessions_active.load(Ordering::Relaxed),
+        sess_before,
+        "dropping 4-shard HybridStreamUdpRelay must decrement udp_sessions_active back by 1"
+    );
+
+    // Exercise AdaptiveHaloUdpRelay alongside 50 concurrent pools_json() reads
+    let udp_tgt = TargetAddr::Ip(udp_echo);
+    let adapt_meta = Metadata::from_target(Network::Udp, "LifeAdaptUdp", None, udp_tgt.clone());
+    let adapt_relay = ob_adapt.dial_udp(&adapt_meta).await.unwrap().conn;
+    assert_eq!(
+        tel.udp_sessions_active.load(Ordering::Relaxed),
+        sess_before + 1
+    );
+
+    let traffic_ob = ob_hyb.clone();
+    let traffic_relay = adapt_relay.clone();
+    let traffic_tgt = udp_tgt.clone();
+    let traffic_task = tokio::spawn(async move {
+        let mut rbuf = [0u8; 2048];
+        for i in 0u32..6 {
+            let msg = format!("LIFE-ADAPT:{i}");
+            traffic_relay
+                .send_to(msg.as_bytes(), &traffic_tgt)
+                .await
+                .unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), traffic_relay.recv_from(&mut rbuf))
+                    .await
+                    .expect("life adapt recv timeout")
+                    .unwrap();
+            assert_eq!(from, traffic_tgt);
+            assert_eq!(&rbuf[..n], msg.as_bytes());
+            if i.is_multiple_of(2) {
+                assert_tcp_echo(&traffic_ob, tcp_echo, b"life-concurrent-tcp").await;
+            }
+        }
+    });
+
+    let mut read_tasks = Vec::with_capacity(50);
+    for _ in 0..50 {
+        read_tasks.push(tokio::spawn(async move {
+            let v = HaloTelemetry::global().pools_json();
+            let arr = v["pools"].as_array().expect("pools_json().pools array");
+            assert_eq!(v["count"].as_u64(), Some(arr.len() as u64));
+            assert!(
+                arr.iter().any(|p| p["name"] == hyb_name),
+                "pools_json missing {hyb_name}"
+            );
+            assert!(
+                arr.iter().any(|p| p["name"] == adapt_name),
+                "pools_json missing {adapt_name}"
+            );
+            assert!(
+                arr.iter().any(|p| p["name"] == h2_name),
+                "pools_json missing {h2_name}"
+            );
+            assert!(
+                arr.iter().any(|p| p["name"] == tcp_name),
+                "pools_json missing {tcp_name}"
+            );
+        }));
+    }
+    traffic_task.await.unwrap();
+    for t in read_tasks {
+        t.await.unwrap();
+    }
+
+    // Verify pools_json() is strictly read-only: 50 concurrent reads must not mutate any pool counts
+    let pool_counts = |name: &str| {
+        let s = find_halo_pool_snap(name).unwrap();
+        (
+            s["quicGeneralConns"].as_u64().unwrap(),
+            s["quicFastLane"].as_bool().unwrap(),
+            s["h2Conns"].as_u64().unwrap(),
+            s["h2FastLane"].as_bool().unwrap(),
+            s["tcpStandbyConns"].as_u64().unwrap(),
+        )
+    };
+    let dl_ro_idle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl_ro_idle {
+        if find_halo_pool_snap(hyb_name).is_some_and(|s| s["quicActiveStreams"].as_u64() == Some(0))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let names = [hyb_name, adapt_name, h2_name, tcp_name];
+    let counts_before: Vec<_> = names.into_iter().map(pool_counts).collect();
+    let mut ro_tasks = Vec::with_capacity(50);
+    for _ in 0..50 {
+        ro_tasks.push(tokio::spawn(async move {
+            let v = HaloTelemetry::global().pools_json();
+            assert!(v["pools"].is_array());
+        }));
+    }
+    for t in ro_tasks {
+        t.await.unwrap();
+    }
+    let counts_after: Vec<_> = names.into_iter().map(pool_counts).collect();
+    assert_eq!(
+        counts_before, counts_after,
+        "50 concurrent pools_json() reads must not mutate pool counts"
+    );
+
+    // Drop all relays and HaloOutbounds (hot-reload teardown) while server stays up -> verify full reclamation <= 2s
+    drop(adapt_relay);
+    drop(ob_hyb);
+    drop(ob_adapt);
+    drop(ob_h2);
+    drop(ob_tcp);
+
+    let dl_reclaim = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur_q = tel.carriers[CARRIER_QUIC]
+            .active_conns
+            .load(Ordering::Relaxed);
+        let cur_h2 = tel.carriers[CARRIER_H2]
+            .active_conns
+            .load(Ordering::Relaxed);
+        let cur_udp = tel.udp_sessions_active.load(Ordering::Relaxed);
+        let cur_qb = tel.udp_queued_bytes.load(Ordering::Relaxed);
+        let all_unregistered = names.iter().all(|n| find_halo_pool_snap(n).is_none());
+        if cur_q == base_q
+            && cur_h2 == base_h2
+            && cur_udp == base_udp_sess
+            && cur_qb == base_udp_qb
+            && all_unregistered
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < dl_reclaim,
+            "Halo teardown did not return to pre-test baseline within 2s: quic={cur_q} (base={base_q}), h2={cur_h2} (base={base_h2}), udp_sessions={cur_udp} (base={base_udp_sess}), udp_queued={cur_qb} (base={base_udp_qb}), all_unregistered={all_unregistered}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    h_srv.shutdown().await;
 }

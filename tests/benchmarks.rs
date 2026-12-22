@@ -4582,3 +4582,1586 @@ listeners:
     );
     bench_sd.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_v0211_halo_mechanism_ab_quantification() {
+    use bytes::Buf;
+    use fletch::common::stream::{tune_quic_udp_socket, PrefixedStream};
+    use fletch::config::ProxyConfig;
+    use fletch::inbound::LiveInboundRebinder;
+    use fletch::proxy::outbound::build_outbound;
+    use fletch::proxy::OutboundHandler;
+    use fletch::transport::h2::{encode_h3_response_headers, read_h3_headers_map};
+    use fletch::transport::halo::{
+        decode_halo_stream_udp, encode_halo_stream_udp, encode_plain_frame, peek_frame_header,
+        read_initial_frame, HaloTelemetry, CARRIER_H2, CARRIER_QUIC, FAST_STREAM_MAGIC, FLAG_FIN,
+        FRAME_DATA, FRAME_FIN, FRAME_HDR_LEN, FRAME_OPEN_TCP, FRAME_OPEN_UDP, FRAME_UDP_DGRAM,
+        HALO_BENCH_TCP_TARGET, HALO_ECHO_TARGET,
+    };
+    use fletch::transport::tls::{build_rustls_server_config, ServerTlsOptions};
+    use serde_json::Value as JsonValue;
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use tokio::net::UdpSocket;
+    use tokio::sync::oneshot;
+
+    type DelayPktTx = mpsc::UnboundedSender<(tokio::time::Instant, Vec<u8>)>;
+    type PreciseDelayPktTx = mpsc::UnboundedSender<(Instant, Vec<u8>)>;
+    type ProbeWaiter = Option<(Instant, oneshot::Sender<u64>)>;
+    type ProbeWaiterTable = Arc<std::sync::Mutex<Vec<ProbeWaiter>>>;
+
+    struct LatencyStats {
+        n: usize,
+        p50_ms: f64,
+        p95_ms: f64,
+        p99_ms: f64,
+    }
+
+    struct UdpImpairCounters {
+        c2s_total: Arc<AtomicU64>,
+        c2s_dropped: Arc<AtomicU64>,
+        s2c_total: Arc<AtomicU64>,
+        s2c_dropped: Arc<AtomicU64>,
+    }
+
+    struct Ab1RunResult {
+        stats: LatencyStats,
+        rcvd: usize,
+        sent: usize,
+        opened_shards: usize,
+        c2s_drop_pct: f64,
+        s2c_drop_pct: f64,
+    }
+
+    struct AbReportRow {
+        section: String,
+        variant: String,
+        n: usize,
+        p50: String,
+        p95: String,
+        p99: String,
+        delivery: String,
+        notes: String,
+    }
+
+    fn summarize_us(mut samples: Vec<u64>) -> LatencyStats {
+        samples.sort_unstable();
+        LatencyStats {
+            n: samples.len(),
+            p50_ms: percentile_us(&samples, 0.50),
+            p95_ms: percentile_us(&samples, 0.95),
+            p99_ms: percentile_us(&samples, 0.99),
+        }
+    }
+
+    fn is_udp_transient(e: &std::io::Error) -> bool {
+        e.kind() == std::io::ErrorKind::ConnectionReset
+            || matches!(e.raw_os_error(), Some(10040 | 10054))
+    }
+
+    fn bind_tuned_std_udp(addr: SocketAddr) -> StdUdpSocket {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        tune_quic_udp_socket(&sock);
+        sock.set_nonblocking(true).unwrap();
+        sock.bind(&addr.into()).unwrap();
+        sock.into()
+    }
+
+    fn free_dual_port(used: &mut Vec<u16>) -> u16 {
+        for _ in 0..256 {
+            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if !used.contains(&port) && StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                used.push(port);
+                return port;
+            }
+        }
+        panic!("failed to allocate dual TCP/UDP port");
+    }
+
+    fn halo_udp_shard_bucket(target: &TargetAddr) -> usize {
+        let mut h = DefaultHasher::new();
+        target.hash(&mut h);
+        (h.finish() as usize) % 4
+    }
+
+    fn find_pool(name: &str) -> Option<JsonValue> {
+        HaloTelemetry::global()
+            .pools_json()
+            .get("pools")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))
+            .cloned()
+    }
+
+    async fn sleep_precise_until(deadline: Instant, sd: &CancellationToken) -> bool {
+        loop {
+            if sd.is_cancelled() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let rem = deadline - now;
+            if rem >= Duration::from_millis(18) {
+                tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => return false,
+                    _ = tokio::time::sleep(rem - Duration::from_millis(15)) => {}
+                }
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    // Custom mock Halo QUIC peer for A/B #1 supporting configurable max_concurrent_bidi_streams,
+    // H3 auth ("200" + accept-ranges + x-content-type-options), TCP warmup echo, and FAST_STREAM_MAGIC + FRAME_OPEN_UDP echo.
+    fn start_mock_halo_quic_peer(
+        max_bidi_streams: u32,
+        sni_hint: &str,
+        sd: CancellationToken,
+    ) -> (u16, Arc<AtomicUsize>) {
+        let tls_cfg = build_rustls_server_config(&ServerTlsOptions {
+            cert: None,
+            key: None,
+            self_signed: true,
+            sni_hint: Some(sni_hint.to_string()),
+            alpn: vec!["h3".into()],
+            workdir: std::path::PathBuf::from("."),
+            reload_interval_secs: 0,
+        })
+        .unwrap();
+        let q_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).unwrap();
+        let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(q_tls));
+        let mut tr = quinn::TransportConfig::default();
+        tr.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        tr.max_concurrent_bidi_streams(max_bidi_streams.into());
+        tr.max_concurrent_uni_streams(32u32.into());
+        tr.stream_receive_window((4u32 << 20).into());
+        tr.receive_window((16u32 << 20).into());
+        tr.send_window(16 << 20);
+        tr.datagram_receive_buffer_size(Some(1 << 20));
+        tr.datagram_send_buffer_size(1 << 20);
+        srv_cfg.transport_config(Arc::new(tr));
+
+        let std_udp = bind_tuned_std_udp(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let port = std_udp.local_addr().unwrap().port();
+        let ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(srv_cfg),
+            std_udp,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let opened_udp_streams = Arc::new(AtomicUsize::new(0));
+        let opened_bg = opened_udp_streams.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let inc = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = ep.accept() => match r {
+                        Some(i) => i,
+                        None => break,
+                    }
+                };
+                let (sd_conn, opened_conn) = (sd.clone(), opened_bg.clone());
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    loop {
+                        let (mut send, mut recv) = tokio::select! {
+                            biased;
+                            _ = sd_conn.cancelled() => break,
+                            r = conn.accept_bi() => match r {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            }
+                        };
+                        let (sd_s, opened_s) = (sd_conn.clone(), opened_conn.clone());
+                        tokio::spawn(async move {
+                            let mut buf = BytesMut::with_capacity(4096);
+                            let n = tokio::select! {
+                                biased;
+                                _ = sd_s.cancelled() => return,
+                                r = recv.read_buf(&mut buf) => match r {
+                                    Ok(v) => v,
+                                    Err(_) => return,
+                                }
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            if buf[0] == FAST_STREAM_MAGIC {
+                                while buf.len() < 2 {
+                                    match recv.read_buf(&mut buf).await {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) => {}
+                                    }
+                                }
+                                let ftype = buf[1];
+                                buf.advance(2);
+                                if ftype == FRAME_OPEN_TCP {
+                                    let mut pr = PrefixedStream::new(buf.to_vec(), recv);
+                                    if pr.read_u8().await.is_err()
+                                        || TargetAddr::read_socks5(&mut pr).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                    let mut echo_buf = [0u8; 4096];
+                                    while let Ok(rn) = pr.read(&mut echo_buf).await {
+                                        if rn == 0 {
+                                            break;
+                                        }
+                                        if send.write_all(&echo_buf[..rn]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    let _ = send.finish();
+                                    return;
+                                }
+                                if ftype == FRAME_OPEN_UDP {
+                                    opened_s.fetch_add(1, Ordering::Relaxed);
+                                    let mut assocs: HashMap<u16, TargetAddr> = HashMap::new();
+                                    let mut out = BytesMut::with_capacity(8192);
+                                    loop {
+                                        loop {
+                                            match peek_frame_header(&buf) {
+                                                Err(_) => return,
+                                                Ok(None) => break,
+                                                Ok(Some((flags, ft, sid, total))) => {
+                                                    if ft == FRAME_FIN {
+                                                        let _ = send.finish();
+                                                        return;
+                                                    }
+                                                    if ft == FRAME_UDP_DGRAM {
+                                                        if let Some((opt_addr, payload)) =
+                                                            decode_halo_stream_udp(
+                                                                flags,
+                                                                &buf[FRAME_HDR_LEN..total],
+                                                            )
+                                                        {
+                                                            let aid = sid as u16;
+                                                            let resolved = if aid == 0 {
+                                                                Some(opt_addr.unwrap_or(
+                                                                    TargetAddr::Ip(
+                                                                        HALO_ECHO_TARGET,
+                                                                    ),
+                                                                ))
+                                                            } else if let Some(a) = opt_addr {
+                                                                assocs.insert(aid, a.clone());
+                                                                Some(a)
+                                                            } else {
+                                                                assocs.get(&aid).cloned()
+                                                            };
+                                                            if let Some(target) = resolved {
+                                                                let _ = encode_halo_stream_udp(
+                                                                    &mut out,
+                                                                    aid,
+                                                                    Some(&target),
+                                                                    payload,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    buf.advance(total);
+                                                }
+                                            }
+                                        }
+                                        if !out.is_empty() {
+                                            if send.write_all(&out).await.is_err() {
+                                                break;
+                                            }
+                                            out.clear();
+                                        }
+                                        if buf.is_empty() {
+                                            buf.clear();
+                                        }
+                                        buf.reserve(16 * 1024);
+                                        tokio::select! {
+                                            biased;
+                                            _ = sd_s.cancelled() => break,
+                                            r = recv.read_buf(&mut buf) => match r {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(_) => {}
+                                            }
+                                        }
+                                    }
+                                    let _ = send.finish();
+                                }
+                                return;
+                            }
+
+                            let mut pr = PrefixedStream::new(buf.to_vec(), recv);
+                            if read_h3_headers_map(&mut pr, "mock-h3").await.is_err() {
+                                return;
+                            }
+                            let resp = encode_h3_response_headers(
+                                "200",
+                                &[
+                                    ("content-type", "application/octet-stream"),
+                                    ("cache-control", "no-store"),
+                                    ("accept-ranges", "bytes"),
+                                    ("x-content-type-options", "nosniff"),
+                                ],
+                            );
+                            if send.write_all(&resp).await.is_err() {
+                                return;
+                            }
+                            let (rem, mut recv) = pr.into_parts();
+                            let mut fbuf = BytesMut::from(&rem[..]);
+                            if let Ok((_, ft, sid, payload)) =
+                                read_initial_frame(&mut recv, &mut fbuf).await
+                            {
+                                if ft == FRAME_OPEN_TCP && payload.len() >= 2 {
+                                    if let Ok((_, alen)) =
+                                        TargetAddr::parse_socks5_slice(&payload[1..])
+                                    {
+                                        let init_plain = &payload[1 + alen..];
+                                        let mut out = BytesMut::with_capacity(
+                                            FRAME_HDR_LEN + init_plain.len(),
+                                        );
+                                        encode_plain_frame(
+                                            &mut out, FLAG_FIN, FRAME_DATA, sid, init_plain,
+                                        );
+                                        let _ = send.write_all(&out).await;
+                                    }
+                                }
+                            }
+                            let _ = send.finish();
+                            let mut drain = [0u8; 64];
+                            while matches!(recv.read(&mut drain).await, Ok(Some(rn)) if rn > 0) {}
+                        });
+                    }
+                    conn.close(0u32.into(), b"done");
+                });
+            }
+            ep.close(0u32.into(), b"done");
+        });
+
+        (port, opened_udp_streams)
+    }
+
+    // Local UDP impairment forwarder for A/B #1: 30ms RTT (15ms one-way) + deterministic 1%
+    // uniform uplink (below QuicHealthMonitor's 4% demotion threshold) & 3% 2-packet burst
+    // downlink loss after the first 10 handshake packets.
+    fn start_udp_impair_forwarder(
+        up_port: u16,
+        one_way_ms: u64,
+        sd: CancellationToken,
+    ) -> (u16, UdpImpairCounters) {
+        let front = Arc::new(
+            UdpSocket::from_std(bind_tuned_std_udp(SocketAddr::from(([127, 0, 0, 1], 0)))).unwrap(),
+        );
+        let port = front.local_addr().unwrap().port();
+        let up_addr = SocketAddr::from(([127, 0, 0, 1], up_port));
+        let counters = UdpImpairCounters {
+            c2s_total: Arc::new(AtomicU64::new(0)),
+            c2s_dropped: Arc::new(AtomicU64::new(0)),
+            s2c_total: Arc::new(AtomicU64::new(0)),
+            s2c_dropped: Arc::new(AtomicU64::new(0)),
+        };
+
+        let (c2s_tot_bg, c2s_drp_bg, s2c_tot_bg, s2c_drp_bg) = (
+            counters.c2s_total.clone(),
+            counters.c2s_dropped.clone(),
+            counters.s2c_total.clone(),
+            counters.s2c_dropped.clone(),
+        );
+        tokio::spawn(async move {
+            let mut peers: HashMap<SocketAddr, (u64, DelayPktTx)> = HashMap::new();
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let (n, peer) = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = front.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(ref e) if is_udp_transient(e) => continue,
+                        Err(_) => break,
+                    }
+                };
+                let entry = peers.entry(peer).or_insert_with(|| {
+                    let up_sock = Arc::new(
+                        UdpSocket::from_std(bind_tuned_std_udp(SocketAddr::from((
+                            [127, 0, 0, 1],
+                            0,
+                        ))))
+                        .unwrap(),
+                    );
+                    let (c2s_tx, mut c2s_rx) =
+                        mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let (s2c_tx, mut s2c_rx) =
+                        mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+
+                    let (up_send, sd_c2s) = (up_sock.clone(), sd.clone());
+                    tokio::spawn(async move {
+                        loop {
+                            let (rel, pkt) = tokio::select! {
+                                biased;
+                                _ = sd_c2s.cancelled() => break,
+                                r = c2s_rx.recv() => match r {
+                                    Some(v) => v,
+                                    None => break,
+                                }
+                            };
+                            let now = tokio::time::Instant::now();
+                            if rel > now {
+                                tokio::select! {
+                                    biased;
+                                    _ = sd_c2s.cancelled() => break,
+                                    _ = tokio::time::sleep_until(rel) => {}
+                                }
+                            }
+                            let _ = up_send.send_to(&pkt, up_addr).await;
+                        }
+                    });
+
+                    let (cli_send, sd_s2c) = (front.clone(), sd.clone());
+                    tokio::spawn(async move {
+                        loop {
+                            let (rel, pkt) = tokio::select! {
+                                biased;
+                                _ = sd_s2c.cancelled() => break,
+                                r = s2c_rx.recv() => match r {
+                                    Some(v) => v,
+                                    None => break,
+                                }
+                            };
+                            let now = tokio::time::Instant::now();
+                            if rel > now {
+                                tokio::select! {
+                                    biased;
+                                    _ = sd_s2c.cancelled() => break,
+                                    _ = tokio::time::sleep_until(rel) => {}
+                                }
+                            }
+                            let _ = cli_send.send_to(&pkt, peer).await;
+                        }
+                    });
+
+                    let (up_rx, sd_rx, stot, sdrp) =
+                        (up_sock, sd.clone(), s2c_tot_bg.clone(), s2c_drp_bg.clone());
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65535];
+                        let mut s2c_seq = 0u64;
+                        loop {
+                            let (rn, _) = tokio::select! {
+                                biased;
+                                _ = sd_rx.cancelled() => break,
+                                r = up_rx.recv_from(&mut rbuf) => match r {
+                                    Ok(v) => v,
+                                    Err(ref e) if is_udp_transient(e) => continue,
+                                    Err(_) => break,
+                                }
+                            };
+                            let cur = s2c_seq;
+                            s2c_seq += 1;
+                            stot.fetch_add(1, Ordering::Relaxed);
+                            if cur >= 10 {
+                                let rem = (cur - 10) % 66;
+                                if rem == 20 || rem == 21 {
+                                    sdrp.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                            let rel =
+                                tokio::time::Instant::now() + Duration::from_millis(one_way_ms);
+                            if s2c_tx.send((rel, rbuf[..rn].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    (0, c2s_tx)
+                });
+                let cur = entry.0;
+                entry.0 += 1;
+                c2s_tot_bg.fetch_add(1, Ordering::Relaxed);
+                if cur >= 10 && (cur - 10) % 100 == 50 {
+                    c2s_drp_bg.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let rel = tokio::time::Instant::now() + Duration::from_millis(one_way_ms);
+                let _ = entry.1.send((rel, buf[..n].to_vec()));
+            }
+        });
+
+        (port, counters)
+    }
+
+    // Per-5-tuple paced 30ms RTT UDP forwarder for A/B #2: models realistic per-flow bottleneck
+    // queueing on congested bulk connections while leaving the dedicated fast_lane 5-tuple idle.
+    fn start_udp_paced_forwarder(
+        up_port: u16,
+        one_way_ms: u64,
+        s2c_rate_bps: u64,
+        s2c_max_queue_bytes: usize,
+        sd: CancellationToken,
+    ) -> u16 {
+        let front = Arc::new(
+            UdpSocket::from_std(bind_tuned_std_udp(SocketAddr::from(([127, 0, 0, 1], 0)))).unwrap(),
+        );
+        let port = front.local_addr().unwrap().port();
+        let up_addr = SocketAddr::from(([127, 0, 0, 1], up_port));
+
+        tokio::spawn(async move {
+            let mut peers: HashMap<SocketAddr, DelayPktTx> = HashMap::new();
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let (n, peer) = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = front.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(ref e) if is_udp_transient(e) => continue,
+                        Err(_) => break,
+                    }
+                };
+                let tx = peers.entry(peer).or_insert_with(|| {
+                    let up_sock = Arc::new(
+                        UdpSocket::from_std(bind_tuned_std_udp(SocketAddr::from((
+                            [127, 0, 0, 1],
+                            0,
+                        ))))
+                        .unwrap(),
+                    );
+                    let (c2s_tx, mut c2s_rx) =
+                        mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let (s2c_tx, mut s2c_rx) =
+                        mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let queued = Arc::new(AtomicUsize::new(0));
+
+                    let (up_send, sd_c2s) = (up_sock.clone(), sd.clone());
+                    tokio::spawn(async move {
+                        loop {
+                            let (rel, pkt) = tokio::select! {
+                                biased;
+                                _ = sd_c2s.cancelled() => break,
+                                r = c2s_rx.recv() => match r {
+                                    Some(v) => v,
+                                    None => break,
+                                }
+                            };
+                            let now = tokio::time::Instant::now();
+                            if rel > now {
+                                tokio::select! {
+                                    biased;
+                                    _ = sd_c2s.cancelled() => break,
+                                    _ = tokio::time::sleep_until(rel) => {}
+                                }
+                            }
+                            let _ = up_send.send_to(&pkt, up_addr).await;
+                        }
+                    });
+
+                    let (cli_send, sd_s2c, q_tx) = (front.clone(), sd.clone(), queued.clone());
+                    tokio::spawn(async move {
+                        let mut next_tx = tokio::time::Instant::now();
+                        loop {
+                            let (rel, pkt) = tokio::select! {
+                                biased;
+                                _ = sd_s2c.cancelled() => break,
+                                r = s2c_rx.recv() => match r {
+                                    Some(v) => v,
+                                    None => break,
+                                }
+                            };
+                            q_tx.fetch_sub(pkt.len(), Ordering::Relaxed);
+                            let start = rel.max(next_tx);
+                            let now = tokio::time::Instant::now();
+                            if start > now {
+                                tokio::select! {
+                                    biased;
+                                    _ = sd_s2c.cancelled() => break,
+                                    _ = tokio::time::sleep_until(start) => {}
+                                }
+                            }
+                            let _ = cli_send.send_to(&pkt, peer).await;
+                            if s2c_rate_bps > 0 {
+                                let ser_ns = (pkt.len() as u128 * 1_000_000_000u128)
+                                    / (s2c_rate_bps as u128);
+                                next_tx = start + Duration::from_nanos(ser_ns as u64);
+                            }
+                        }
+                    });
+
+                    let (up_rx, sd_rx, q_rx) = (up_sock, sd.clone(), queued);
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65535];
+                        loop {
+                            let (rn, _) = tokio::select! {
+                                biased;
+                                _ = sd_rx.cancelled() => break,
+                                r = up_rx.recv_from(&mut rbuf) => match r {
+                                    Ok(v) => v,
+                                    Err(ref e) if is_udp_transient(e) => continue,
+                                    Err(_) => break,
+                                }
+                            };
+                            if s2c_max_queue_bytes > 0
+                                && q_rx.load(Ordering::Relaxed) + rn > s2c_max_queue_bytes
+                            {
+                                continue;
+                            }
+                            q_rx.fetch_add(rn, Ordering::Relaxed);
+                            let rel =
+                                tokio::time::Instant::now() + Duration::from_millis(one_way_ms);
+                            if s2c_tx.send((rel, rbuf[..rn].to_vec())).is_err() {
+                                q_rx.fetch_sub(rn, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    });
+
+                    c2s_tx
+                });
+                let rel = tokio::time::Instant::now() + Duration::from_millis(one_way_ms);
+                let _ = tx.send((rel, buf[..n].to_vec()));
+            }
+        });
+
+        port
+    }
+
+    // Local ECMP UDP proxy for A/B #3: client source port #0 gets 25ms one-way (50ms RTT)
+    // and subsequent source ports get 2ms one-way (4ms RTT), with an explicit gate to hold
+    // fast-path handshakes until pre-swap baseline probes finish.
+    fn start_ecmp_udp_proxy(
+        up_port: u16,
+        slow_one_way_ms: u64,
+        fast_one_way_ms: u64,
+        fast_gate: Arc<AtomicBool>,
+        sd: CancellationToken,
+    ) -> u16 {
+        let front = Arc::new(
+            UdpSocket::from_std(bind_tuned_std_udp(SocketAddr::from(([127, 0, 0, 1], 0)))).unwrap(),
+        );
+        let port = front.local_addr().unwrap().port();
+        let up_addr = SocketAddr::from(([127, 0, 0, 1], up_port));
+
+        tokio::spawn(async move {
+            let mut peers: HashMap<SocketAddr, (usize, u64, PreciseDelayPktTx)> = HashMap::new();
+            let mut next_idx = 0usize;
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let (n, peer) = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = front.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(ref e) if is_udp_transient(e) => continue,
+                        Err(_) => break,
+                    }
+                };
+                let entry = peers.entry(peer).or_insert_with(|| {
+                    let i = next_idx;
+                    next_idx += 1;
+                    let ms = if i == 0 {
+                        slow_one_way_ms
+                    } else {
+                        fast_one_way_ms
+                    };
+                    let up_sock = Arc::new(
+                        UdpSocket::from_std(bind_tuned_std_udp(SocketAddr::from((
+                            [127, 0, 0, 1],
+                            0,
+                        ))))
+                        .unwrap(),
+                    );
+                    let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                    let (s2c_tx, mut s2c_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+
+                    let (up_send, sd_c2s) = (up_sock.clone(), sd.clone());
+                    tokio::spawn(async move {
+                        loop {
+                            let (rel, pkt) = tokio::select! {
+                                biased;
+                                _ = sd_c2s.cancelled() => break,
+                                r = c2s_rx.recv() => match r {
+                                    Some(v) => v,
+                                    None => break,
+                                }
+                            };
+                            if !sleep_precise_until(rel, &sd_c2s).await {
+                                break;
+                            }
+                            let _ = up_send.send_to(&pkt, up_addr).await;
+                        }
+                    });
+
+                    let (cli_send, sd_s2c) = (front.clone(), sd.clone());
+                    tokio::spawn(async move {
+                        loop {
+                            let (rel, pkt) = tokio::select! {
+                                biased;
+                                _ = sd_s2c.cancelled() => break,
+                                r = s2c_rx.recv() => match r {
+                                    Some(v) => v,
+                                    None => break,
+                                }
+                            };
+                            if !sleep_precise_until(rel, &sd_s2c).await {
+                                break;
+                            }
+                            let _ = cli_send.send_to(&pkt, peer).await;
+                        }
+                    });
+
+                    let (up_rx, sd_rx) = (up_sock, sd.clone());
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65535];
+                        loop {
+                            let (rn, _) = tokio::select! {
+                                biased;
+                                _ = sd_rx.cancelled() => break,
+                                r = up_rx.recv_from(&mut rbuf) => match r {
+                                    Ok(v) => v,
+                                    Err(ref e) if is_udp_transient(e) => continue,
+                                    Err(_) => break,
+                                }
+                            };
+                            let rel = Instant::now() + Duration::from_millis(ms);
+                            if s2c_tx.send((rel, rbuf[..rn].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    (i, ms, c2s_tx)
+                });
+                if entry.0 >= 1 && !fast_gate.load(Ordering::Acquire) {
+                    continue;
+                }
+                let rel = Instant::now() + Duration::from_millis(entry.1);
+                let _ = entry.2.send((rel, buf[..n].to_vec()));
+            }
+        });
+
+        port
+    }
+
+    async fn bench_204_ttfb_us(ob: &Arc<dyn OutboundHandler>) -> u64 {
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "AB204",
+            None,
+            TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
+        );
+        let t0 = Instant::now();
+        let mut s = ob
+            .dial_tcp(&meta)
+            .await
+            .expect("AB /generate_204 dial")
+            .stream;
+        s.write_all(
+            b"GET /generate_204 HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("AB /generate_204 write");
+        s.flush().await.expect("AB /generate_204 flush");
+        let mut resp = Vec::with_capacity(128);
+        tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut resp))
+            .await
+            .expect("AB /generate_204 timeout")
+            .expect("AB /generate_204 read");
+        let ttfb_us = t0.elapsed().as_micros() as u64;
+        let end = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("AB /generate_204 header end");
+        assert!(
+            resp[..end].starts_with(b"HTTP/1.1 204"),
+            "expected HTTP 204, got {:?}",
+            String::from_utf8_lossy(&resp[..end])
+        );
+        ttfb_us
+    }
+
+    async fn bench_down_once(ob: &Arc<dyn OutboundHandler>, bytes: usize) {
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "ABDown",
+            None,
+            TargetAddr::Ip(HALO_BENCH_TCP_TARGET),
+        );
+        let mut s = ob.dial_tcp(&meta).await.expect("AB /__down dial").stream;
+        let req = format!(
+            "GET /__down?bytes={bytes} HTTP/1.1\r\nHost: 198.18.0.0:1\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.expect("AB /__down write");
+        s.flush().await.expect("AB /__down flush");
+        let mut hdr = Vec::with_capacity(512);
+        let mut tmp = vec![0u8; 64 * 1024];
+        let mut body_len = 0usize;
+        let mut hdr_done = false;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let n = s.read(&mut tmp).await.expect("AB /__down read");
+                if n == 0 {
+                    break;
+                }
+                if !hdr_done {
+                    hdr.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                        assert!(
+                            hdr[..pos].starts_with(b"HTTP/1.1 200"),
+                            "expected 200 for /__down, got {:?}",
+                            String::from_utf8_lossy(&hdr[..pos])
+                        );
+                        body_len += hdr.len() - (pos + 4);
+                        hdr_done = true;
+                    }
+                } else {
+                    body_len += n;
+                }
+            }
+        })
+        .await
+        .expect("AB /__down timeout");
+        assert!(
+            hdr_done && body_len == bytes,
+            "AB /__down mismatch: {body_len}/{bytes}"
+        );
+    }
+
+    init_crypto_provider();
+    let tel = HaloTelemetry::global();
+    let test_init_quic = tel.carriers[CARRIER_QUIC]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let test_init_h2 = tel.carriers[CARRIER_H2]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let test_init_udp_act = tel.udp_sessions_active.load(Ordering::Relaxed);
+    let test_init_udp_q = tel.udp_queued_bytes.load(Ordering::Relaxed);
+
+    let cdir = tempfile::tempdir().unwrap();
+    let dns = DnsResolver::new(
+        &Default::default(),
+        &Default::default(),
+        Arc::new(GeoDatabase::open(cdir.path())),
+        false,
+    );
+    let build_ob = |yaml: &str| -> Arc<dyn OutboundHandler> {
+        let pc: ProxyConfig = serde_yaml::from_str(yaml).unwrap();
+        build_outbound(&pc, dns.clone(), true).unwrap()
+    };
+
+    let halo_pw = "v0211-halo-ab-quant-secret-key";
+    let mut rows: Vec<AbReportRow> = Vec::new();
+
+    // ==================== Section 1: A/B #1 — 4-Way Sharded vs 1-Stream Stream-UDP ====================
+    let mut noisy_opt: Option<TargetAddr> = None;
+    let mut inter_opts: [Option<TargetAddr>; 3] = [None, None, None];
+    for port in 20_000u16..22_000u16 {
+        let tgt = TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port)));
+        match halo_udp_shard_bucket(&tgt) {
+            0 if noisy_opt.is_none() => noisy_opt = Some(tgt),
+            b @ 1..=3 if inter_opts[b - 1].is_none() => inter_opts[b - 1] = Some(tgt),
+            _ => {}
+        }
+        if noisy_opt.is_some() && inter_opts.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    let noisy_target = noisy_opt.expect("noisy bucket 0 target");
+    let inter_targets: [TargetAddr; 3] = [
+        inter_opts[0].clone().expect("interactive bucket 1 target"),
+        inter_opts[1].clone().expect("interactive bucket 2 target"),
+        inter_opts[2].clone().expect("interactive bucket 3 target"),
+    ];
+    assert_eq!(halo_udp_shard_bucket(&noisy_target), 0);
+    for (i, t) in inter_targets.iter().enumerate() {
+        assert_eq!(halo_udp_shard_bucket(t), i + 1);
+    }
+
+    let run_ab1_case = |max_bidi: u32, tag: &'static str| {
+        let noisy_tgt = noisy_target.clone();
+        let inter_tgts = inter_targets.clone();
+        let dns_c = dns.clone();
+        async move {
+            let case_sd = CancellationToken::new();
+            let sni = format!("ab1-{tag}.halo.test");
+            let (mock_port, opened_shards) =
+                start_mock_halo_quic_peer(max_bidi, &sni, case_sd.clone());
+            let (fwd_port, imp_cnt) = start_udp_impair_forwarder(mock_port, 15, case_sd.clone());
+
+            let ob_yaml = format!(
+                "name: ab1-{tag}\ntype: halo\nserver: 127.0.0.1\nport: {fwd_port}\npassword: \"{halo_pw}\"\nnetwork: auto\nudp-relay-mode: stream\nauto-headstart-ms: 1500\nsni: {sni}\nskip-cert-verify: true\nudp: true\n"
+            );
+            let pc: ProxyConfig = serde_yaml::from_str(&ob_yaml).unwrap();
+            let ob = build_outbound(&pc, dns_c, true).unwrap();
+
+            // Warm QUIC connection via 1 short TCP echo so auth_gate==1 and bidi credit returns
+            let warm_meta = Metadata::from_target(
+                Network::Tcp,
+                "AB1Warm",
+                None,
+                TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 9999))),
+            );
+            {
+                let mut ws = ob.dial_tcp(&warm_meta).await.expect("AB1 warm dial").stream;
+                ws.write_all(b"warm").await.unwrap();
+                ws.flush().await.unwrap();
+                let _ = ws.shutdown().await;
+                let mut got = [0u8; 4];
+                tokio::time::timeout(Duration::from_secs(5), ws.read_exact(&mut got))
+                    .await
+                    .expect("AB1 warm timeout")
+                    .expect("AB1 warm read");
+                assert_eq!(&got, b"warm");
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            let udp_meta = Metadata::from_target(Network::Udp, "AB1Udp", None, noisy_tgt.clone());
+            let relay = ob.dial_udp(&udp_meta).await.expect("AB1 dial_udp").conn;
+
+            const PROBES_PER_TARGET: usize = 30;
+            const TOTAL_PROBES: usize = PROBES_PER_TARGET * 3;
+            let mut waiter_slots: Vec<ProbeWaiter> = Vec::with_capacity(TOTAL_PROBES);
+            waiter_slots.resize_with(TOTAL_PROBES, || None);
+            let waiters: ProbeWaiterTable = Arc::new(std::sync::Mutex::new(waiter_slots));
+
+            let rx_cancel = CancellationToken::new();
+            let rx_task = {
+                let r = relay.clone();
+                let w = waiters.clone();
+                let tgts = inter_tgts.clone();
+                let cc = rx_cancel.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let res = tokio::select! {
+                            biased;
+                            _ = cc.cancelled() => break,
+                            v = r.recv_from(&mut buf) => v,
+                        };
+                        let Ok((n, from)) = res else {
+                            break;
+                        };
+                        if n == 64 && buf[0] == 0xAA {
+                            let tidx = buf[1] as usize;
+                            let seq = u32::from_be_bytes(buf[2..6].try_into().unwrap()) as usize;
+                            if tidx < 3 && seq < PROBES_PER_TARGET {
+                                assert_eq!(
+                                    from, tgts[tidx],
+                                    "AB1({tag}) echo source mismatch for target {tidx}"
+                                );
+                                let slot = tidx * PROBES_PER_TARGET + seq;
+                                let entry = w.lock().unwrap()[slot].take();
+                                if let Some((t0, tx)) = entry {
+                                    let _ = tx.send(t0.elapsed().as_micros() as u64);
+                                }
+                            }
+                        }
+                    }
+                })
+            };
+
+            let noisy_stop = CancellationToken::new();
+            let noisy_task = {
+                let r = relay.clone();
+                let tgt = noisy_tgt.clone();
+                let cc = noisy_stop.clone();
+                tokio::spawn(async move {
+                    let mut pkt = vec![0xFFu8; 4096];
+                    let mut seq = 0u32;
+                    loop {
+                        if cc.is_cancelled() {
+                            break;
+                        }
+                        for _ in 0..2 {
+                            pkt[1..5].copy_from_slice(&seq.to_be_bytes());
+                            seq = seq.wrapping_add(1);
+                            if r.send_to(&pkt, &tgt).await.is_err() {
+                                return;
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cc.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                        }
+                    }
+                })
+            };
+
+            // Let noisy 4 KiB burst establish active stream traffic + drops before probing
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let mut probe_handles = Vec::with_capacity(3);
+            for (tidx, tgt_ref) in inter_tgts.iter().enumerate() {
+                let r = relay.clone();
+                let tgt = tgt_ref.clone();
+                let w = waiters.clone();
+                probe_handles.push(tokio::spawn(async move {
+                    if tidx > 0 {
+                        tokio::time::sleep(Duration::from_millis((tidx as u64) * 3)).await;
+                    }
+                    let mut rtts = Vec::with_capacity(PROBES_PER_TARGET);
+                    let mut pkt = [0xAAu8; 64];
+                    pkt[1] = tidx as u8;
+                    for seq in 0..PROBES_PER_TARGET {
+                        pkt[2..6].copy_from_slice(&(seq as u32).to_be_bytes());
+                        let (tx, rx) = oneshot::channel::<u64>();
+                        let slot = tidx * PROBES_PER_TARGET + seq;
+                        {
+                            w.lock().unwrap()[slot] = Some((Instant::now(), tx));
+                        }
+                        if let Err(e) = r.send_to(&pkt, &tgt).await {
+                            panic!(
+                                "AB1({tag}) interactive send failed: {e:#}; pool={:?}",
+                                find_pool(&format!("ab1-{tag}"))
+                            );
+                        }
+                        if let Ok(Ok(us)) = tokio::time::timeout(Duration::from_secs(5), rx).await {
+                            rtts.push(us);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    rtts
+                }));
+            }
+
+            let mut all_rtts = Vec::with_capacity(TOTAL_PROBES);
+            for h in probe_handles {
+                all_rtts.extend(h.await.unwrap());
+            }
+
+            noisy_stop.cancel();
+            let _ = noisy_task.await;
+            rx_cancel.cancel();
+            let _ = rx_task.await;
+
+            let opened = opened_shards.load(Ordering::Relaxed);
+            let ct = imp_cnt.c2s_total.load(Ordering::Relaxed).max(1) as f64;
+            let cd = imp_cnt.c2s_dropped.load(Ordering::Relaxed) as f64;
+            let st = imp_cnt.s2c_total.load(Ordering::Relaxed).max(1) as f64;
+            let sd_c = imp_cnt.s2c_dropped.load(Ordering::Relaxed) as f64;
+
+            drop(relay);
+            drop(ob);
+            case_sd.cancel();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            let rcvd = all_rtts.len();
+            Ab1RunResult {
+                stats: summarize_us(all_rtts),
+                rcvd,
+                sent: TOTAL_PROBES,
+                opened_shards: opened,
+                c2s_drop_pct: cd * 100.0 / ct,
+                s2c_drop_pct: sd_c * 100.0 / st,
+            }
+        }
+    };
+
+    let ab1_single = run_ab1_case(1, "1stream").await;
+    let ab1_sharded = run_ab1_case(16, "4shard").await;
+
+    assert_eq!(
+        ab1_single.opened_shards, 1,
+        "A/B #1 baseline (max_bidi=1) must open exactly 1 UDP shard stream, got {}",
+        ab1_single.opened_shards
+    );
+    assert_eq!(
+        ab1_sharded.opened_shards, 4,
+        "A/B #1 4-shard (max_bidi=16) must open exactly 4 UDP shard streams, got {}",
+        ab1_sharded.opened_shards
+    );
+    assert_eq!(
+        ab1_single.rcvd, ab1_single.sent,
+        "A/B #1 1-stream must achieve 100% delivery ({}/{})",
+        ab1_single.rcvd, ab1_single.sent
+    );
+    assert_eq!(
+        ab1_sharded.rcvd, ab1_sharded.sent,
+        "A/B #1 4-shard must achieve 100% delivery ({}/{})",
+        ab1_sharded.rcvd, ab1_sharded.sent
+    );
+    assert!(
+        ab1_sharded.stats.p95_ms <= ab1_single.stats.p95_ms,
+        "A/B #1: 4-shard interactive P95 ({:.2}ms) must not regress behind 1-stream ({:.2}ms)",
+        ab1_sharded.stats.p95_ms,
+        ab1_single.stats.p95_ms
+    );
+    let ab1_p95_delta_ms = ab1_single.stats.p95_ms - ab1_sharded.stats.p95_ms;
+    let ab1_p95_speedup = if ab1_sharded.stats.p95_ms > 0.0 {
+        ab1_single.stats.p95_ms / ab1_sharded.stats.p95_ms
+    } else {
+        1.0
+    };
+
+    rows.push(AbReportRow {
+        section: "A/B #1 Sharded UDP".into(),
+        variant: "1-stream (max_bidi=1)".into(),
+        n: ab1_single.stats.n,
+        p50: format!("{:.2}", ab1_single.stats.p50_ms),
+        p95: format!("{:.2}", ab1_single.stats.p95_ms),
+        p99: format!("{:.2}", ab1_single.stats.p99_ms),
+        delivery: format!("{}/{} (100.0%)", ab1_single.rcvd, ab1_single.sent),
+        notes: format!(
+            "shards={}, c2s_loss={:.1}%, s2c_loss={:.1}%",
+            ab1_single.opened_shards, ab1_single.c2s_drop_pct, ab1_single.s2c_drop_pct
+        ),
+    });
+    rows.push(AbReportRow {
+        section: "A/B #1 Sharded UDP".into(),
+        variant: "4-shard (max_bidi=16)".into(),
+        n: ab1_sharded.stats.n,
+        p50: format!("{:.2}", ab1_sharded.stats.p50_ms),
+        p95: format!("{:.2}", ab1_sharded.stats.p95_ms),
+        p99: format!("{:.2}", ab1_sharded.stats.p99_ms),
+        delivery: format!("{}/{} (100.0%)", ab1_sharded.rcvd, ab1_sharded.sent),
+        notes: format!(
+            "shards={}, P95 delta=-{:.2}ms ({:.2}x), c2s_loss={:.1}%, s2c_loss={:.1}%",
+            ab1_sharded.opened_shards,
+            ab1_p95_delta_ms,
+            ab1_p95_speedup,
+            ab1_sharded.c2s_drop_pct,
+            ab1_sharded.s2c_drop_pct
+        ),
+    });
+
+    // ==================== Real Halo Server for Sections 2, 3, 4 ====================
+    let srv_sd = CancellationToken::new();
+    let mut used_ports = Vec::new();
+    let p_halo = free_dual_port(&mut used_ports);
+    let srv_yaml = format!(
+        r#"mixed-port: 0
+log-level: error
+listeners:
+  - name: v0211-ab-halo
+    type: halo
+    listen: 127.0.0.1
+    port: {p_halo}
+    self-signed: true
+    password: "{halo_pw}"
+    congestion-controller: bbr
+    sni: localhost
+    udp: true
+"#
+    );
+    let sdir = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(&srv_yaml).unwrap();
+    let tun = Tunnel::from_config(cfg.clone(), sdir.path()).unwrap();
+    let rb = LiveInboundRebinder::new(&tun, sdir.path().to_path_buf(), srv_sd.clone(), false);
+    tun.set_inbound_rebinder(rb.clone());
+    rb.sync_listeners(&cfg.listeners, cfg.ipv6).await.unwrap();
+
+    // ==================== Section 2: A/B #2 — Fast Lane Short-Flow Isolation vs Bulk Contention ====================
+    let s2_sd = CancellationToken::new();
+    let p_ab2_fwd = start_udp_paced_forwarder(p_halo, 15, 300_000, 192 * 1024, s2_sd.clone());
+
+    let run_ab2_variant = |ob: Arc<dyn OutboundHandler>, pool_name: String, expect_fast: bool| async move {
+        // Warm up connection and prewarm quicFastLane
+        let _ = bench_204_ttfb_us(&ob).await;
+        let _ = bench_204_ttfb_us(&ob).await;
+        if expect_fast {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                if find_pool(&pool_name).is_some_and(|s| s["quicFastLane"] == true) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                find_pool(&pool_name).and_then(|s| s["quicFastLane"].as_bool()),
+                Some(true),
+                "A/B #2: expected quicFastLane == true on {pool_name}"
+            );
+        }
+
+        // Launch 4 concurrent 1.5 MiB /__down bulk downloads staggered across general[0..4]
+        let bulk_done = CancellationToken::new();
+        let mut bulk_tasks = Vec::with_capacity(4);
+        for i in 0..4usize {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let obc = ob.clone();
+            let cc = bulk_done.clone();
+            bulk_tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cc.cancelled() => break,
+                        _ = bench_down_once(&obc, 1536 * 1024) => {}
+                    }
+                }
+            }));
+        }
+
+        let dl_bulk = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dl_bulk {
+            let bcnt = find_pool(&pool_name)
+                .and_then(|s| s["quicBulkStreams"].as_u64())
+                .unwrap_or(0);
+            if bcnt >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut probes = Vec::with_capacity(20);
+        for _ in 0..20 {
+            probes.push(bench_204_ttfb_us(&ob).await);
+        }
+
+        bulk_done.cancel();
+        for t in bulk_tasks {
+            let _ = t.await;
+        }
+        summarize_us(probes)
+    };
+
+    let ob_ab2_fast_name = "ab2-quic-fastlane";
+    let ob_ab2_fast = build_ob(&format!(
+        "name: {ob_ab2_fast_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ab2_fwd}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: ab2-fast.halo.test\nskip-cert-verify: true\n"
+    ));
+    let ab2_fast = run_ab2_variant(ob_ab2_fast, ob_ab2_fast_name.to_string(), true).await;
+
+    let ob_ab2_bulk_name = "ab2-quic-bulk-contended";
+    let ob_ab2_bulk = build_ob(&format!(
+        "name: {ob_ab2_bulk_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ab2_fwd}\npassword: \"{halo_pw}\"\nnetwork: quic\ntraffic-class: bulk\nsni: ab2-bulk.halo.test\nskip-cert-verify: true\n"
+    ));
+    let ab2_bulk = run_ab2_variant(ob_ab2_bulk, ob_ab2_bulk_name.to_string(), false).await;
+    s2_sd.cancel();
+
+    assert!(
+        ab2_fast.p95_ms < ab2_bulk.p95_ms && ab2_fast.p95_ms < 120.0,
+        "A/B #2: fast_lane P95 ({:.2}ms) must be strictly lower than bulk-contended P95 ({:.2}ms) and < 120ms",
+        ab2_fast.p95_ms,
+        ab2_bulk.p95_ms
+    );
+    let ab2_p95_delta_ms = ab2_bulk.p95_ms - ab2_fast.p95_ms;
+    let ab2_p95_speedup = if ab2_fast.p95_ms > 0.0 {
+        ab2_bulk.p95_ms / ab2_fast.p95_ms
+    } else {
+        1.0
+    };
+
+    rows.push(AbReportRow {
+        section: "A/B #2 Fast Lane".into(),
+        variant: "bulk-contended (traffic-class=bulk)".into(),
+        n: ab2_bulk.n,
+        p50: format!("{:.2}", ab2_bulk.p50_ms),
+        p95: format!("{:.2}", ab2_bulk.p95_ms),
+        p99: format!("{:.2}", ab2_bulk.p99_ms),
+        delivery: format!("{}/20 (100.0%)", ab2_bulk.n),
+        notes: "4x 1.5MiB /__down bulk @ 300KB/s, never_fast_lane=true".into(),
+    });
+    rows.push(AbReportRow {
+        section: "A/B #2 Fast Lane".into(),
+        variant: "quicFastLane (normal)".into(),
+        n: ab2_fast.n,
+        p50: format!("{:.2}", ab2_fast.p50_ms),
+        p95: format!("{:.2}", ab2_fast.p95_ms),
+        p99: format!("{:.2}", ab2_fast.p99_ms),
+        delivery: format!("{}/20 (100.0%)", ab2_fast.n),
+        notes: format!(
+            "4x 1.5MiB /__down bulk @ 300KB/s, P95 delta=-{:.2}ms ({:.2}x)",
+            ab2_p95_delta_ms, ab2_p95_speedup
+        ),
+    });
+
+    // ==================== Section 3: A/B #3 — ECMP Slow-Tuple Pinning / Reroll ====================
+    let s3_sd = CancellationToken::new();
+    let fast_gate = Arc::new(AtomicBool::new(false));
+    let p_ab3_ecmp = start_ecmp_udp_proxy(p_halo, 25, 2, fast_gate.clone(), s3_sd.clone());
+    let ecmp_name = "ab3-ecmp-reroll";
+    let ob_ecmp = build_ob(&format!(
+        "name: {ecmp_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_ab3_ecmp}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: ab3-ecmp.halo.test\nskip-cert-verify: true\n"
+    ));
+
+    // Warm slow source port #0 (50ms RTT), then measure 10 warm /generate_204 probes BEFORE swap
+    let _ = bench_204_ttfb_us(&ob_ecmp).await;
+    let mut pre_swap_us = Vec::with_capacity(10);
+    for _ in 0..10 {
+        pre_swap_us.push(bench_204_ttfb_us(&ob_ecmp).await);
+    }
+    let pre_snap = find_pool(ecmp_name).expect("A/B #3 pre-swap pool snapshot");
+    assert_eq!(
+        pre_snap["quicFastLane"], false,
+        "A/B #3: pre-swap probes must run before fast_lane connects: {pre_snap}"
+    );
+    assert_eq!(
+        pre_snap["quicEcmpSwaps"].as_u64(),
+        Some(0),
+        "A/B #3: pre-swap probes must run before ECMP swap: {pre_snap}"
+    );
+    let ab3_pre = summarize_us(pre_swap_us);
+
+    // Release subsequent fast source ports (4ms RTT) and allow fast_lane + ECMP reroll to complete
+    fast_gate.store(true, Ordering::Release);
+    let dl_fl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl_fl {
+        if find_pool(ecmp_name).is_some_and(|s| s["quicFastLane"] == true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let dl_sw = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl_sw {
+        let _ = bench_204_ttfb_us(&ob_ecmp).await;
+        if find_pool(ecmp_name).is_some_and(|s| s["quicEcmpSwaps"].as_u64().unwrap_or(0) >= 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let swap_snap = find_pool(ecmp_name).expect("A/B #3 post-swap pool snapshot");
+    let ecmp_swaps = swap_snap["quicEcmpSwaps"].as_u64().unwrap_or(0);
+    assert!(
+        ecmp_swaps >= 1,
+        "A/B #3: expected quicEcmpSwaps >= 1 after releasing fast ports, got {swap_snap}"
+    );
+
+    let mut post_swap_us = Vec::with_capacity(15);
+    for _ in 0..15 {
+        post_swap_us.push(bench_204_ttfb_us(&ob_ecmp).await);
+    }
+    let ab3_post = summarize_us(post_swap_us);
+    let ab3_p95_drop_ms = ab3_pre.p95_ms - ab3_post.p95_ms;
+    assert!(
+        ab3_p95_drop_ms >= 25.0,
+        "A/B #3: expected post-swap P95 to drop by >= 25ms, got pre={:.2}ms -> post={:.2}ms (drop={:.2}ms, swaps={ecmp_swaps})",
+        ab3_pre.p95_ms,
+        ab3_post.p95_ms,
+        ab3_p95_drop_ms
+    );
+    drop(ob_ecmp);
+    s3_sd.cancel();
+
+    rows.push(AbReportRow {
+        section: "A/B #3 ECMP Reroll".into(),
+        variant: "pre-swap (port #0, 50ms RTT)".into(),
+        n: ab3_pre.n,
+        p50: format!("{:.2}", ab3_pre.p50_ms),
+        p95: format!("{:.2}", ab3_pre.p95_ms),
+        p99: format!("{:.2}", ab3_pre.p99_ms),
+        delivery: format!("{}/10 (100.0%)", ab3_pre.n),
+        notes: "quicEcmpSwaps=0, quicFastLane=false".into(),
+    });
+    rows.push(AbReportRow {
+        section: "A/B #3 ECMP Reroll".into(),
+        variant: "post-swap (fast port, 4ms RTT)".into(),
+        n: ab3_post.n,
+        p50: format!("{:.2}", ab3_post.p50_ms),
+        p95: format!("{:.2}", ab3_post.p95_ms),
+        p99: format!("{:.2}", ab3_post.p99_ms),
+        delivery: format!("{}/15 (100.0%)", ab3_post.n),
+        notes: format!("quicEcmpSwaps={ecmp_swaps}, P95 drop={ab3_p95_drop_ms:.2}ms"),
+    });
+
+    // ==================== Section 4: Session & Pool Reclamation Baseline ====================
+    // Wait for prior sections' dropped outbounds to finish async teardown before recording baseline
+    let dl_settle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl_settle {
+        if tel.carriers[CARRIER_QUIC]
+            .active_conns
+            .load(Ordering::Relaxed)
+            == test_init_quic
+            && tel.carriers[CARRIER_H2]
+                .active_conns
+                .load(Ordering::Relaxed)
+                == test_init_h2
+            && tel.udp_sessions_active.load(Ordering::Relaxed) == test_init_udp_act
+            && tel.udp_queued_bytes.load(Ordering::Relaxed) == test_init_udp_q
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let base_quic = tel.carriers[CARRIER_QUIC]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let base_h2 = tel.carriers[CARRIER_H2]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let base_udp_act = tel.udp_sessions_active.load(Ordering::Relaxed);
+    let base_udp_q = tel.udp_queued_bytes.load(Ordering::Relaxed);
+
+    let s4_name = "ab4-sharded-reclaim";
+    let ob_s4 = build_ob(&format!(
+        "name: {s4_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_halo}\npassword: \"{halo_pw}\"\nnetwork: auto\nudp-relay-mode: stream\nsni: ab4-reclaim.halo.test\nskip-cert-verify: true\nudp: true\n"
+    ));
+    let _ = bench_204_ttfb_us(&ob_s4).await;
+    let _ = bench_204_ttfb_us(&ob_s4).await;
+    let dl_s4_fl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl_s4_fl {
+        if find_pool(s4_name).is_some_and(|s| {
+            s["quicGeneralConns"].as_u64().unwrap_or(0) >= 1 && s["quicFastLane"] == true
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let echo_tgt = TargetAddr::Ip(HALO_ECHO_TARGET);
+    let s4_udp_meta = Metadata::from_target(Network::Udp, "AB4", None, echo_tgt.clone());
+    let mut s4_relays = Vec::with_capacity(32);
+    let mut s4_buf = [0u8; 256];
+    let mut s4_echo_ok = 0usize;
+    for i in 0usize..32 {
+        let relay = ob_s4
+            .dial_udp(&s4_udp_meta)
+            .await
+            .expect("AB4 dial_udp")
+            .conn;
+        for shard_probe in 0u8..4 {
+            let msg = format!("AB4-S{i:02}-H{shard_probe}");
+            relay.send_to(msg.as_bytes(), &echo_tgt).await.unwrap();
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut s4_buf))
+                    .await
+                    .expect("AB4 echo timeout")
+                    .unwrap();
+            assert_eq!(from, echo_tgt);
+            assert_eq!(&s4_buf[..n], msg.as_bytes());
+            s4_echo_ok += 1;
+        }
+        s4_relays.push(relay);
+    }
+
+    let active_udp_delta = tel
+        .udp_sessions_active
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_udp_act);
+    let active_quic_delta = tel.carriers[CARRIER_QUIC]
+        .active_conns
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_quic);
+    let active_h2_delta = tel.carriers[CARRIER_H2]
+        .active_conns
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_h2);
+    let active_q_delta = tel
+        .udp_queued_bytes
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_udp_q);
+
+    assert_eq!(
+        active_udp_delta, 32,
+        "Section 4: 32 sharded HybridStreamUdpRelay sessions must increment udp_sessions_active by 32 (1 per session, not 4x=128), got {active_udp_delta}"
+    );
+    assert!(
+        active_quic_delta >= 1,
+        "Section 4: expected >= 1 active QUIC connection while 32 relays are open, got {active_quic_delta}"
+    );
+    assert_eq!(
+        active_h2_delta, 0,
+        "Section 4: warm QUIC sharded UDP must open 0 H2 connections, got {active_h2_delta}"
+    );
+    assert_eq!(
+        active_q_delta, 0,
+        "Section 4: drained sharded stream-UDP relays must have 0 queued bytes delta, got {active_q_delta}"
+    );
+
+    let t_reclaim = Instant::now();
+    drop(s4_relays);
+    drop(ob_s4);
+    let dl_rec = Instant::now() + Duration::from_secs(2);
+    let mut reclaimed = false;
+    while Instant::now() < dl_rec {
+        if tel.udp_sessions_active.load(Ordering::Relaxed) == base_udp_act
+            && tel.udp_queued_bytes.load(Ordering::Relaxed) == base_udp_q
+            && tel.carriers[CARRIER_QUIC]
+                .active_conns
+                .load(Ordering::Relaxed)
+                == base_quic
+            && tel.carriers[CARRIER_H2]
+                .active_conns
+                .load(Ordering::Relaxed)
+                == base_h2
+        {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let reclaim_ms = t_reclaim.elapsed().as_secs_f64() * 1000.0;
+    let end_udp_delta = tel
+        .udp_sessions_active
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_udp_act);
+    let end_q_delta = tel
+        .udp_queued_bytes
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_udp_q);
+    let end_quic_delta = tel.carriers[CARRIER_QUIC]
+        .active_conns
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_quic);
+    let end_h2_delta = tel.carriers[CARRIER_H2]
+        .active_conns
+        .load(Ordering::Relaxed)
+        .saturating_sub(base_h2);
+    assert!(
+        reclaimed,
+        "Section 4: counters did not return to baseline within 2s (udp_delta={end_udp_delta}, queued_delta={end_q_delta}, quic_delta={end_quic_delta}, h2_delta={end_h2_delta})"
+    );
+
+    let (ws_b, _) = process_memory_bytes();
+    let rss_mb = ws_b as f64 / (1024.0 * 1024.0);
+    rows.push(AbReportRow {
+        section: "Sec #4 Reclamation".into(),
+        variant: "32x HybridStreamUdpRelay (4-shard)".into(),
+        n: s4_echo_ok,
+        p50: "-".into(),
+        p95: "-".into(),
+        p99: "-".into(),
+        delivery: format!("{s4_echo_ok}/128 (100.0%)"),
+        notes: format!(
+            "active(udp=+{active_udp_delta},quic=+{active_quic_delta},h2=+{active_h2_delta},q=+{active_q_delta}) -> 0 delta in {reclaim_ms:.1}ms, RSS={rss_mb:.1} MiB"
+        ),
+    });
+
+    println!("\n=== V0211_HALO_MECHANISM_AB_QUANTIFICATION ===");
+    println!(
+        "| Section | Variant | N | P50 (ms) | P95 (ms) | P99 (ms) | Delivery | Notes / Delta |"
+    );
+    println!("| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- |");
+    for r in &rows {
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            r.section, r.variant, r.n, r.p50, r.p95, r.p99, r.delivery, r.notes
+        );
+    }
+    println!(
+        "v0.21.1 A/B summary: sharded_udp(p95 {:.2}ms vs {:.2}ms, delta=-{:.2}ms, {:.2}x); fast_lane(p95 {:.2}ms vs {:.2}ms, delta=-{:.2}ms, {:.2}x); ecmp_reroll(p95 {:.2}ms -> {:.2}ms, drop={:.2}ms, swaps={}); reclaim(32 sessions -> 0 delta in {:.1}ms)",
+        ab1_sharded.stats.p95_ms,
+        ab1_single.stats.p95_ms,
+        ab1_p95_delta_ms,
+        ab1_p95_speedup,
+        ab2_fast.p95_ms,
+        ab2_bulk.p95_ms,
+        ab2_p95_delta_ms,
+        ab2_p95_speedup,
+        ab3_pre.p95_ms,
+        ab3_post.p95_ms,
+        ab3_p95_drop_ms,
+        ecmp_swaps,
+        reclaim_ms,
+    );
+
+    srv_sd.cancel();
+}

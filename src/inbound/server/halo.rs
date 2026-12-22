@@ -957,36 +957,47 @@ async fn handle_halo_quic_conn(
     let udp_started = Arc::new(AtomicBool::new(false));
     let unauthed_count = Arc::new(AtomicUsize::new(0));
 
-    if let Some(zr) = zr_opt {
-        let (wc, wcan) = (conn.clone(), conn_cancel.clone());
+    // Single watchdog: hold hs_permit until 0-RTT confirmation finishes (if any), exit
+    // immediately once confirmed AND authenticated, and close after HS_TIMEOUT otherwise.
+    {
+        let permit = zr_opt.is_some().then_some(hs_permit);
+        let (wc, wa, wcan) = (conn.clone(), conn_auth.clone(), conn_cancel.clone());
         tokio::spawn(async move {
-            let _permit = hs_permit;
-            tokio::select! {
-                biased;
-                _ = wcan.cancelled() => {}
-                res = tokio::time::timeout(HS_TIMEOUT, zr) => {
-                    if res.is_err() {
+            let deadline = tokio::time::sleep(HS_TIMEOUT);
+            tokio::pin!(deadline);
+            if let Some(zr) = zr_opt {
+                let _permit = permit;
+                tokio::select! {
+                    biased;
+                    _ = wcan.cancelled() => return,
+                    _ = zr => {}
+                    _ = &mut deadline => {
                         wc.close(0x100u32.into(), b"");
                         wcan.cancel();
+                        return;
                     }
                 }
             }
-        });
-    } else {
-        drop(hs_permit);
-    }
-
-    // Close unauthenticated QUIC connections cleanly after HS_TIMEOUT (H3_NO_ERROR).
-    {
-        let (wc, wa, wcan) = (conn.clone(), conn_auth.clone(), conn_cancel.clone());
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = wcan.cancelled() => {}
-                _ = tokio::time::sleep(HS_TIMEOUT) => {
-                    if wa.get().is_none() {
-                        wc.close(0x100u32.into(), b"");
-                        wcan.cancel();
+            loop {
+                if wa.get().is_some() {
+                    return;
+                }
+                let notif = wa.notify.notified();
+                tokio::pin!(notif);
+                notif.as_mut().enable();
+                if wa.get().is_some() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = wcan.cancelled() => return,
+                    _ = &mut notif => {}
+                    _ = &mut deadline => {
+                        if wa.get().is_none() {
+                            wc.close(0x100u32.into(), b"");
+                            wcan.cancel();
+                        }
+                        return;
                     }
                 }
             }
