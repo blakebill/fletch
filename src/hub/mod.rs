@@ -607,7 +607,12 @@ async fn put_proxy_select(State(s): S, Path(n): P, Json(b): Json<SelectBody>) ->
         return json_err(SC::NOT_FOUND, format!("proxy group '{n}' not found"));
     };
     match g.select_member(&b.name) {
-        Ok(()) => NC.into_response(),
+        Ok(()) => {
+            if let Some(target) = s.tunnel.get_proxy(&b.name) {
+                target.mark_group_touched();
+            }
+            NC.into_response()
+        }
         Err(e) => json_err(SC::BAD_REQUEST, e.to_string()),
     }
 }

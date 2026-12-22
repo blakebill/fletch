@@ -237,6 +237,12 @@ impl OutboundHandler for SnapshotPinnedHandler {
     fn sync_dynamic_members(&self) {
         self.inner.sync_dynamic_members();
     }
+    fn mark_group_touched(&self) {
+        self.inner.mark_group_touched();
+    }
+    fn take_group_touched(&self) -> bool {
+        self.inner.take_group_touched()
+    }
     fn bind_routing_snapshot(
         &self,
         dns_view: &Arc<crate::dns::DnsConfigView>,

@@ -48,7 +48,13 @@ const QUIC_COOLDOWN_MS: u64 = 30_000;
 const QUIC_DEMOTE_MAX_MS: u64 = 300_000;
 const AUTO_QUIC_HEADSTART_MS: u64 = 90;
 const POOL_IDLE_TIMEOUT_MS: u64 = 180_000;
+const POOL_REAP_TICK_MS: u64 = 15_000;
 const MAX_CLIENT_UDP_QUEUED_BYTES: usize = 4 << 20;
+
+#[inline]
+fn is_delay_probe(meta: &Metadata) -> bool {
+    meta.inbound_type == "DelayProbe"
+}
 const UDP_FALLBACK_STREAM_AID: u16 = 1;
 const UDP_PID_REORDER_MARGIN: u32 = 4;
 const UDP_PID_EVAL_STEP: u32 = 16;
@@ -254,10 +260,17 @@ impl Drop for H2ConnEntry {
 
 impl H2ConnEntry {
     #[inline]
-    fn is_eligible_at(&self, profile: &HaloProfile, now_ms: u64, now: Instant, eg: u64) -> bool {
+    fn is_eligible_at(
+        &self,
+        profile: &HaloProfile,
+        now_ms: u64,
+        now: Instant,
+        eg: u64,
+        idle_timeout_ms: u64,
+    ) -> bool {
         let act = self.active.load(Relaxed);
-        let idle_ok = act > 0
-            || now_ms.saturating_sub(self.last_used_ms.load(Relaxed)) <= POOL_IDLE_TIMEOUT_MS;
+        let idle_ok =
+            act > 0 || now_ms.saturating_sub(self.last_used_ms.load(Relaxed)) <= idle_timeout_ms;
         !self.dead.load(Acquire)
             && idle_ok
             && self.egress_gen == eg
@@ -270,6 +283,7 @@ impl H2ConnEntry {
 struct HaloH2Pool {
     entries: SyncMutex<Vec<Arc<H2ConnEntry>>>,
     fast_lane: SyncMutex<Option<Arc<H2ConnEntry>>>,
+    idle_timeout_ms: u64,
     dialing: Arc<AtomicUsize>,
     prewarming: Arc<AtomicBool>,
     init_lock: Mutex<()>,
@@ -277,15 +291,59 @@ struct HaloH2Pool {
 }
 
 impl HaloH2Pool {
-    fn new() -> Self {
+    fn new(idle_timeout_ms: u64) -> Self {
         Self {
             entries: SyncMutex::new(Vec::with_capacity(H2_POOL_WIDTH)),
             fast_lane: SyncMutex::new(None),
+            idle_timeout_ms,
             dialing: Arc::new(AtomicUsize::new(0)),
             prewarming: Arc::new(AtomicBool::new(false)),
             init_lock: Mutex::new(()),
             fast_lock: Mutex::new(()),
         }
+    }
+
+    fn has_any(&self) -> bool {
+        !self.entries.lock().is_empty() || self.fast_lane.lock().is_some()
+    }
+
+    fn prune_idle(&self, profile: &HaloProfile) -> usize {
+        let (now_ms, now, eg) = (
+            mono_ms(),
+            Instant::now(),
+            crate::dns::current_egress_generation(),
+        );
+        let mut expired = Vec::new();
+        let rem_entries = {
+            let mut guard = self.entries.lock();
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms) {
+                    i += 1;
+                } else {
+                    expired.push(guard.swap_remove(i));
+                }
+            }
+            guard.len()
+        };
+        let rem_fast = {
+            let mut f = self.fast_lane.lock();
+            if f.as_ref()
+                .is_some_and(|e| !e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms))
+            {
+                if let Some(e) = f.take() {
+                    expired.push(e);
+                }
+                0
+            } else {
+                usize::from(f.is_some())
+            }
+        };
+        for e in &expired {
+            e.dead.store(true, Release);
+        }
+        drop(expired);
+        rem_entries + rem_fast
     }
 
     fn has_live(&self, profile: &HaloProfile) -> bool {
@@ -295,14 +353,14 @@ impl HaloH2Pool {
             crate::dns::current_egress_generation(),
         );
         let mut guard = self.entries.lock();
-        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg));
+        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms));
         if !guard.is_empty() {
             return true;
         }
         drop(guard);
         let mut f = self.fast_lane.lock();
         if f.as_ref()
-            .is_some_and(|e| !e.is_eligible_at(profile, now_ms, now, eg))
+            .is_some_and(|e| !e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms))
         {
             *f = None;
         }
@@ -318,7 +376,7 @@ impl HaloH2Pool {
         let poisoned = {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
-                if e.is_eligible_at(profile, now_ms, now, eg) {
+                if e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms) {
                     if e.bulk_streams.load(Acquire) == 0 {
                         e.last_used_ms.store(now_ms, Relaxed);
                         let slot = ActiveSlotGuard::claim(e.active.clone());
@@ -335,7 +393,7 @@ impl HaloH2Pool {
         };
         if let Some(e) = poisoned {
             let mut guard = self.entries.lock();
-            guard.retain(|x| x.is_eligible_at(profile, now_ms, now, eg));
+            guard.retain(|x| x.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms));
             if guard.len() < H2_POOL_WIDTH {
                 guard.push(e);
             }
@@ -351,7 +409,7 @@ impl HaloH2Pool {
         );
         let mut f = self.fast_lane.lock();
         if let Some(e) = f.as_ref() {
-            if e.is_eligible_at(profile, now_ms, now, eg) {
+            if e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms) {
                 return e.bulk_streams.load(Acquire) == 0;
             }
             *f = None;
@@ -369,7 +427,7 @@ impl HaloH2Pool {
             crate::dns::current_egress_generation(),
         );
         let mut guard = self.entries.lock();
-        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg));
+        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms));
         let len = guard.len();
         if len == 0 {
             return None;
@@ -398,7 +456,7 @@ impl HaloH2Pool {
             crate::dns::current_egress_generation(),
         );
         let mut guard = self.entries.lock();
-        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg));
+        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms));
         guard.len()
     }
 
@@ -415,7 +473,7 @@ impl HaloH2Pool {
             let mut blk = 0usize;
             for e in guard
                 .iter()
-                .filter(|e| e.is_eligible_at(profile, now_ms, now, eg))
+                .filter(|e| e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms))
             {
                 len += 1;
                 act += e.active.load(Relaxed);
@@ -427,7 +485,7 @@ impl HaloH2Pool {
             let f = self.fast_lane.lock();
             if let Some(e) = f
                 .as_ref()
-                .filter(|e| e.is_eligible_at(profile, now_ms, now, eg))
+                .filter(|e| e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms))
             {
                 active += e.active.load(Relaxed);
                 bulk += e.bulk_streams.load(Relaxed);
@@ -450,7 +508,7 @@ impl HaloH2Pool {
             crate::dns::current_egress_generation(),
         );
         let mut guard = self.entries.lock();
-        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg));
+        guard.retain(|e| e.is_eligible_at(profile, now_ms, now, eg, self.idle_timeout_ms));
         if guard.len() >= H2_POOL_WIDTH {
             if let Some((idx, _)) = guard.iter().enumerate().min_by_key(|(_, e)| {
                 (
@@ -543,6 +601,31 @@ impl HaloTcpStandbyPool {
                 e.egress_gen == eg && now_ms.saturating_sub(e.created_ms) <= TCP_STANDBY_TTL_MS
             })
             .count()
+    }
+
+    fn has_any(&self) -> bool {
+        !self.entries.lock().is_empty()
+    }
+
+    fn prune_idle(&self) -> usize {
+        let (now_ms, eg) = (mono_ms(), crate::dns::current_egress_generation());
+        let mut expired = Vec::new();
+        let rem = {
+            let mut g = self.entries.lock();
+            let mut i = 0;
+            while i < g.len() {
+                if g[i].egress_gen == eg
+                    && now_ms.saturating_sub(g[i].created_ms) <= TCP_STANDBY_TTL_MS
+                {
+                    i += 1;
+                } else if let Some(e) = g.remove(i) {
+                    expired.push(e);
+                }
+            }
+            g.len()
+        };
+        drop(expired);
+        rem
     }
 
     fn clear(&self) {
@@ -902,6 +985,7 @@ type QuicPick = (
 struct HaloQuicPool {
     general: SyncMutex<Vec<(Arc<QuicConn<HaloQuicExtra>>, u64)>>,
     fast_lane: SyncMutex<Option<(Arc<QuicConn<HaloQuicExtra>>, u64)>>,
+    idle_timeout_ms: u64,
     dialing: Arc<AtomicUsize>,
     fast_prewarming: Arc<AtomicBool>,
     bg_harvesting: Arc<AtomicBool>,
@@ -914,10 +998,11 @@ struct HaloQuicPool {
 }
 
 impl HaloQuicPool {
-    fn new() -> Self {
+    fn new(idle_timeout_ms: u64) -> Self {
         Self {
             general: SyncMutex::new(Vec::with_capacity(QUIC_POOL_WIDTH)),
             fast_lane: SyncMutex::new(None),
+            idle_timeout_ms,
             dialing: Arc::new(AtomicUsize::new(0)),
             fast_prewarming: Arc::new(AtomicBool::new(false)),
             bg_harvesting: Arc::new(AtomicBool::new(false)),
@@ -931,28 +1016,72 @@ impl HaloQuicPool {
     }
 
     #[inline]
-    fn is_live(entry: &(Arc<QuicConn<HaloQuicExtra>>, u64), gen: u64, now_ms: u64) -> bool {
+    fn is_live_with(
+        &self,
+        entry: &(Arc<QuicConn<HaloQuicExtra>>, u64),
+        gen: u64,
+        now_ms: u64,
+    ) -> bool {
         let ex = &entry.0.extra;
         let idle_ok = ex.active_streams.load(Relaxed) > 0
             || !ex.udp_demux.is_empty()
-            || now_ms.saturating_sub(ex.last_used_ms.load(Relaxed)) <= POOL_IDLE_TIMEOUT_MS;
+            || now_ms.saturating_sub(ex.last_used_ms.load(Relaxed)) <= self.idle_timeout_ms;
         !ex.draining.load(Acquire)
             && entry.1 == gen
             && entry.0.conn.close_reason().is_none()
             && idle_ok
     }
 
+    fn has_any(&self) -> bool {
+        !self.general.lock().is_empty() || self.fast_lane.lock().is_some()
+    }
+
+    fn prune_idle(&self) -> usize {
+        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut expired = Vec::new();
+        let rem_gen = {
+            let mut g = self.general.lock();
+            let mut i = 0;
+            while i < g.len() {
+                if self.is_live_with(&g[i], gen, now_ms) {
+                    i += 1;
+                } else {
+                    expired.push(g.swap_remove(i));
+                }
+            }
+            g.len()
+        };
+        let rem_fast = {
+            let mut f = self.fast_lane.lock();
+            if f.as_ref()
+                .is_some_and(|e| !self.is_live_with(e, gen, now_ms))
+            {
+                if let Some(e) = f.take() {
+                    expired.push(e);
+                }
+                0
+            } else {
+                usize::from(f.is_some())
+            }
+        };
+        for (c, _) in &expired {
+            retire_quic_conn(c, b"idle");
+        }
+        drop(expired);
+        rem_gen + rem_fast
+    }
+
     fn has_live_general(&self) -> bool {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut g = self.general.lock();
-        g.retain(|e| Self::is_live(e, gen, now_ms));
+        g.retain(|e| self.is_live_with(e, gen, now_ms));
         !g.is_empty()
     }
 
     fn all_general_bulk(&self) -> bool {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut g = self.general.lock();
-        g.retain(|e| Self::is_live(e, gen, now_ms));
+        g.retain(|e| self.is_live_with(e, gen, now_ms));
         !g.is_empty()
             && g.iter()
                 .all(|(c, _)| c.extra.bulk_streams.load(Relaxed) > 0)
@@ -963,7 +1092,7 @@ impl HaloQuicPool {
         let mut out = Vec::with_capacity(QUIC_POOL_WIDTH + 1);
         {
             let mut g = self.general.lock();
-            g.retain(|e| Self::is_live(e, gen, now_ms));
+            g.retain(|e| self.is_live_with(e, gen, now_ms));
             for (c, _) in g.iter() {
                 out.push(c.clone());
             }
@@ -971,7 +1100,7 @@ impl HaloQuicPool {
         {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
-                if Self::is_live(e, gen, now_ms) {
+                if self.is_live_with(e, gen, now_ms) {
                     out.push(e.0.clone());
                 } else {
                     *f = None;
@@ -995,7 +1124,7 @@ impl HaloQuicPool {
     fn maybe_promote_fastest_to_fast_lane(&self) {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut g = self.general.lock();
-        g.retain(|e| Self::is_live(e, gen, now_ms));
+        g.retain(|e| self.is_live_with(e, gen, now_ms));
         if g.is_empty() {
             return;
         }
@@ -1003,7 +1132,7 @@ impl HaloQuicPool {
         let Some(fe) = f.as_ref() else {
             return;
         };
-        if !Self::is_live(fe, gen, now_ms) {
+        if !self.is_live_with(fe, gen, now_ms) {
             *f = None;
             return;
         }
@@ -1036,9 +1165,11 @@ impl HaloQuicPool {
     fn find_slow_ecmp_candidate(&self) -> Option<(u64, u64, bool)> {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut g = self.general.lock();
-        g.retain(|e| Self::is_live(e, gen, now_ms));
+        g.retain(|e| self.is_live_with(e, gen, now_ms));
         let mut f = self.fast_lane.lock();
-        if f.as_ref().is_some_and(|e| !Self::is_live(e, gen, now_ms)) {
+        if f.as_ref()
+            .is_some_and(|e| !self.is_live_with(e, gen, now_ms))
+        {
             *f = None;
         }
         let mut best_rtt = u64::MAX;
@@ -1123,7 +1254,7 @@ impl HaloQuicPool {
     fn pick_general(&self) -> Option<QuicPick> {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut g = self.general.lock();
-        g.retain(|e| Self::is_live(e, gen, now_ms));
+        g.retain(|e| self.is_live_with(e, gen, now_ms));
         let len = g.len();
         if len == 0 {
             return None;
@@ -1138,7 +1269,7 @@ impl HaloQuicPool {
         {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
-                if Self::is_live(e, gen, now_ms) {
+                if self.is_live_with(e, gen, now_ms) {
                     let r = refresh_conn_min_rtt(&e.0);
                     if r > 0 && r < best_rtt {
                         best_rtt = r;
@@ -1180,7 +1311,7 @@ impl HaloQuicPool {
     ) {
         let replaced = {
             let mut g = self.general.lock();
-            g.retain(|x| Self::is_live(x, gen, now_ms));
+            g.retain(|x| self.is_live_with(x, gen, now_ms));
             if g.len() < QUIC_POOL_WIDTH {
                 g.push(e);
                 None
@@ -1205,7 +1336,7 @@ impl HaloQuicPool {
         let poisoned = {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
-                if Self::is_live(e, gen, now_ms) {
+                if self.is_live_with(e, gen, now_ms) {
                     if e.0.extra.bulk_streams.load(Acquire) == 0 {
                         return true;
                     }
@@ -1230,7 +1361,7 @@ impl HaloQuicPool {
         let poisoned = {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
-                if Self::is_live(e, gen, now_ms) {
+                if self.is_live_with(e, gen, now_ms) {
                     if e.0.extra.bulk_streams.load(Acquire) == 0 {
                         e.0.extra.last_used_ms.store(now_ms, Relaxed);
                         let slot = ActiveSlotGuard::claim(e.0.extra.active_streams.clone());
@@ -1259,7 +1390,7 @@ impl HaloQuicPool {
             let mut act = 0usize;
             let mut blk = 0usize;
             let mut best = u64::MAX;
-            for (c, _) in g.iter().filter(|e| Self::is_live(e, gen, now_ms)) {
+            for (c, _) in g.iter().filter(|e| self.is_live_with(e, gen, now_ms)) {
                 len += 1;
                 act += c.extra.active_streams.load(Relaxed);
                 blk += c.extra.bulk_streams.load(Relaxed);
@@ -1272,7 +1403,7 @@ impl HaloQuicPool {
         };
         let (has_fast, fast_rtt) = {
             let f = self.fast_lane.lock();
-            if let Some((c, _)) = f.as_ref().filter(|e| Self::is_live(e, gen, now_ms)) {
+            if let Some((c, _)) = f.as_ref().filter(|e| self.is_live_with(e, gen, now_ms)) {
                 active += c.extra.active_streams.load(Relaxed);
                 bulk += c.extra.bulk_streams.load(Relaxed);
                 let r = conn_min_rtt_ro(c);
@@ -1296,7 +1427,7 @@ impl HaloQuicPool {
         let now_ms = mono_ms();
         let evicted = {
             let mut g = self.general.lock();
-            g.retain(|e| Self::is_live(e, gen, now_ms));
+            g.retain(|e| self.is_live_with(e, gen, now_ms));
             let ev = if g.len() >= QUIC_POOL_WIDTH {
                 let idx = g
                     .iter()
@@ -3730,6 +3861,8 @@ struct HaloDial {
     quic_health: Arc<QuicHealthMonitor>,
     h2_pool: HaloH2Pool,
     tcp_standby: HaloTcpStandbyPool,
+    pool_reap_tick_ms: u64,
+    idle_reaper_running: Arc<AtomicBool>,
     shutdown: CancellationToken,
     opened_reqs: AtomicU64,
     next_stream_id: AtomicU32,
@@ -4804,36 +4937,99 @@ impl HaloDial {
         });
     }
 
+    fn ensure_idle_reaper(self: &Arc<Self>) {
+        if self.shutdown.is_cancelled()
+            || self
+                .idle_reaper_running
+                .compare_exchange(false, true, AcqRel, Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let sd = self.shutdown.clone();
+        let running = self.idle_reaper_running.clone();
+        let tick_ms = self.pool_reap_tick_ms;
+        tokio::spawn(async move {
+            let mut guard = Some(OwnedFlagGuard(running.clone()));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(tick_ms)) => {}
+                }
+                let Some(dial) = weak.upgrade() else {
+                    return;
+                };
+                let rem = dial.quic_pool.prune_idle()
+                    + dial.h2_pool.prune_idle(&dial.profile)
+                    + dial.tcp_standby.prune_idle();
+                let busy = dial.quic_pool.dialing.load(Acquire) > 0
+                    || dial.quic_pool.fast_prewarming.load(Acquire)
+                    || dial.h2_pool.dialing.load(Acquire) > 0
+                    || dial.h2_pool.prewarming.load(Acquire)
+                    || dial.tcp_standby.replenishing.load(Acquire);
+                if rem == 0 && !busy {
+                    // Release flag then double-check so a concurrent push cannot miss reaping.
+                    drop(guard.take());
+                    let has_more = !sd.is_cancelled()
+                        && (dial.quic_pool.has_any()
+                            || dial.h2_pool.has_any()
+                            || dial.tcp_standby.has_any());
+                    if has_more
+                        && running
+                            .compare_exchange(false, true, AcqRel, Acquire)
+                            .is_ok()
+                    {
+                        guard = Some(OwnedFlagGuard(running.clone()));
+                        continue;
+                    }
+                    return;
+                }
+            }
+        });
+    }
+
     async fn get_quic_conn(
         self: &Arc<Self>,
         prefer_fast_lane: bool,
         never_fast_lane: bool,
+        allow_prewarm: bool,
     ) -> Result<(Arc<QuicConn<HaloQuicExtra>>, ActiveSlotGuard, bool)> {
         for _ in 0..2 {
             if prefer_fast_lane && !never_fast_lane {
                 if let Some((fast, slot)) = self.quic_pool.pick_fast_lane() {
-                    self.maybe_reroll_slow_ecmp();
+                    if allow_prewarm {
+                        self.maybe_reroll_slow_ecmp();
+                    }
                     return Ok((fast, slot, true));
                 }
                 if let Some((best, slot, len, bulk, active)) = self.quic_pool.pick_general() {
-                    if (bulk > 0 || active >= 1) && len < QUIC_POOL_WIDTH {
+                    if allow_prewarm && (bulk > 0 || active >= 1) && len < QUIC_POOL_WIDTH {
                         if let Some((arc, fresh_slot)) = self.try_scale_general(len).await {
                             drop(slot);
                             self.spawn_prewarm_quic_fast_lane();
                             return Ok((arc, fresh_slot, false));
                         }
                     }
-                    self.spawn_prewarm_quic_fast_lane();
-                    self.maybe_reroll_slow_ecmp();
+                    if allow_prewarm {
+                        self.spawn_prewarm_quic_fast_lane();
+                        self.maybe_reroll_slow_ecmp();
+                    }
                     return Ok((best, slot, true));
                 }
             } else if let Some((best, slot, len, bulk, active)) = self.quic_pool.pick_general() {
                 if bulk == 0 && active == 0 {
-                    self.spawn_prewarm_quic_fast_lane();
-                    self.maybe_reroll_slow_ecmp();
+                    if allow_prewarm {
+                        self.spawn_prewarm_quic_fast_lane();
+                        self.maybe_reroll_slow_ecmp();
+                    }
                     return Ok((best, slot, true));
                 }
-                if (bulk > 0 || (!prefer_fast_lane && active >= 1)) && len < QUIC_POOL_WIDTH {
+                if allow_prewarm
+                    && (bulk > 0 || (!prefer_fast_lane && active >= 1))
+                    && len < QUIC_POOL_WIDTH
+                {
                     if let Some((arc, fresh_slot)) = self.try_scale_general(len).await {
                         drop(slot);
                         self.spawn_prewarm_quic_fast_lane();
@@ -4843,13 +5039,17 @@ impl HaloDial {
                 if !never_fast_lane && (bulk > 0 || (len >= QUIC_POOL_WIDTH && active > 0)) {
                     if let Some((fast, fast_slot)) = self.quic_pool.pick_fast_lane() {
                         drop(slot);
-                        self.spawn_prewarm_quic_fast_lane();
-                        self.maybe_reroll_slow_ecmp();
+                        if allow_prewarm {
+                            self.spawn_prewarm_quic_fast_lane();
+                            self.maybe_reroll_slow_ecmp();
+                        }
                         return Ok((fast, fast_slot, true));
                     }
                 }
-                self.spawn_prewarm_quic_fast_lane();
-                self.maybe_reroll_slow_ecmp();
+                if allow_prewarm {
+                    self.spawn_prewarm_quic_fast_lane();
+                    self.maybe_reroll_slow_ecmp();
+                }
                 return Ok((best, slot, true));
             }
 
@@ -4862,7 +5062,10 @@ impl HaloDial {
             let arc = Arc::new(self.dial_quic().await?);
             let slot = ActiveSlotGuard::claim(arc.extra.active_streams.clone());
             self.quic_pool.push_general(arc.clone(), gen);
-            self.spawn_prewarm_quic_fast_lane();
+            self.ensure_idle_reaper();
+            if allow_prewarm {
+                self.spawn_prewarm_quic_fast_lane();
+            }
             return Ok((arc, slot, false));
         }
 
@@ -4870,7 +5073,10 @@ impl HaloDial {
         let arc = Arc::new(self.dial_quic().await?);
         let slot = ActiveSlotGuard::claim(arc.extra.active_streams.clone());
         self.quic_pool.push_general(arc.clone(), gen);
-        self.spawn_prewarm_quic_fast_lane();
+        self.ensure_idle_reaper();
+        if allow_prewarm {
+            self.spawn_prewarm_quic_fast_lane();
+        }
         Ok((arc, slot, false))
     }
 
@@ -4977,7 +5183,8 @@ impl HaloDial {
         let cls = self.effective_class(meta);
         let (target, hints) = (meta.target_addr(), self.hints_for_meta(meta));
         let (low_lat, imm_bulk) = (cls == TrafficClass::Interactive, cls == TrafficClass::Bulk);
-        let (st, slot, mut pool_hit) = self.get_quic_conn(low_lat, imm_bulk).await?;
+        let allow_prewarm = !is_delay_probe(meta);
+        let (st, slot, mut pool_hit) = self.get_quic_conn(low_lat, imm_bulk, allow_prewarm).await?;
         if pool_hit {
             cm.pool_hits.fetch_add(1, Relaxed);
         }
@@ -5019,7 +5226,7 @@ impl HaloDial {
         let t0 = Instant::now();
         let cm = &HaloTelemetry::global().carriers[CARRIER_QUIC];
         cm.dials.fetch_add(1, Relaxed);
-        let (st, slot, pool_hit) = self.get_quic_conn(true, false).await?;
+        let (st, slot, pool_hit) = self.get_quic_conn(true, false, true).await?;
         if pool_hit {
             cm.pool_hits.fetch_add(1, Relaxed);
         }
@@ -5259,30 +5466,40 @@ impl HaloDial {
         self: &Arc<Self>,
         prefer_fast_lane: bool,
         never_fast_lane: bool,
+        allow_prewarm: bool,
     ) -> Result<(Arc<H2ConnEntry>, ActiveSlotGuard, bool)> {
         if prefer_fast_lane && !never_fast_lane {
             if let Some((fast, slot)) = self.h2_pool.pick_fast_lane(&self.profile) {
-                self.spawn_prewarm_h2_pool();
+                if allow_prewarm {
+                    self.spawn_prewarm_h2_pool();
+                }
                 return Ok((fast, slot, true));
             }
             if let Some((entry, slot, _, min_bulk, min_active)) =
                 self.h2_pool.pick_best(&self.profile)
             {
                 if min_bulk == 0 && min_active == 0 {
-                    self.spawn_prewarm_h2_pool();
+                    if allow_prewarm {
+                        self.spawn_prewarm_h2_pool();
+                    }
                     return Ok((entry, slot, true));
                 }
                 drop(slot);
             }
             let _fg = self.h2_pool.fast_lock.lock().await;
             if let Some((fast, slot)) = self.h2_pool.pick_fast_lane(&self.profile) {
-                self.spawn_prewarm_h2_pool();
+                if allow_prewarm {
+                    self.spawn_prewarm_h2_pool();
+                }
                 return Ok((fast, slot, true));
             }
             let fresh = self.dial_new_h2_entry().await?;
             let slot = ActiveSlotGuard::claim(fresh.active.clone());
             self.h2_pool.set_fast_lane(fresh.clone());
-            self.spawn_prewarm_h2_pool();
+            self.ensure_idle_reaper();
+            if allow_prewarm {
+                self.spawn_prewarm_h2_pool();
+            }
             return Ok((fresh, slot, false));
         }
 
@@ -5290,15 +5507,18 @@ impl HaloDial {
             self.h2_pool.pick_best(&self.profile)
         {
             if min_bulk == 0 && min_active == 0 {
-                self.spawn_prewarm_h2_pool();
+                if allow_prewarm {
+                    self.spawn_prewarm_h2_pool();
+                }
                 return Ok((entry, slot, true));
             }
-            if len < H2_POOL_WIDTH {
+            if allow_prewarm && len < H2_POOL_WIDTH {
                 if let Some(_scale) = self.h2_pool.try_claim_scale_slot(len) {
                     if let Ok(fresh) = self.dial_new_h2_entry().await {
                         drop(slot);
                         let fresh_slot = ActiveSlotGuard::claim(fresh.active.clone());
                         self.h2_pool.push_entry(fresh.clone(), &self.profile);
+                        self.ensure_idle_reaper();
                         self.spawn_prewarm_h2_pool();
                         return Ok((fresh, fresh_slot, false));
                     }
@@ -5307,11 +5527,15 @@ impl HaloDial {
             if !never_fast_lane && (min_bulk > 0 || (len >= H2_POOL_WIDTH && min_active > 0)) {
                 if let Some((fast, fast_slot)) = self.h2_pool.pick_fast_lane(&self.profile) {
                     drop(slot);
-                    self.spawn_prewarm_h2_pool();
+                    if allow_prewarm {
+                        self.spawn_prewarm_h2_pool();
+                    }
                     return Ok((fast, fast_slot, true));
                 }
             }
-            self.spawn_prewarm_h2_pool();
+            if allow_prewarm {
+                self.spawn_prewarm_h2_pool();
+            }
             return Ok((entry, slot, true));
         }
 
@@ -5322,7 +5546,10 @@ impl HaloDial {
         let entry = self.dial_new_h2_entry().await?;
         let slot = ActiveSlotGuard::claim(entry.active.clone());
         self.h2_pool.push_entry(entry.clone(), &self.profile);
-        self.spawn_prewarm_h2_pool();
+        self.ensure_idle_reaper();
+        if allow_prewarm {
+            self.spawn_prewarm_h2_pool();
+        }
         Ok((entry, slot, false))
     }
 
@@ -5333,6 +5560,7 @@ impl HaloDial {
         track_bulk: bool,
         immediate_bulk: bool,
         fast_bytes: bool,
+        allow_prewarm: bool,
     ) -> Result<BoxS> {
         if self.shutdown.is_cancelled() {
             bail!("HALO outbound shutdown");
@@ -5342,8 +5570,9 @@ impl HaloDial {
         cm.dials.fetch_add(1, Relaxed);
         let mut last_err = anyhow!("HALO H2 pool open failed");
         for _ in 0..2 {
-            let (entry, slot, pool_hit) =
-                self.get_h2_entry(prefer_fast_lane, never_fast_lane).await?;
+            let (entry, slot, pool_hit) = self
+                .get_h2_entry(prefer_fast_lane, never_fast_lane, allow_prewarm)
+                .await?;
             if pool_hit {
                 cm.pool_hits.fetch_add(1, Relaxed);
             }
@@ -5391,6 +5620,7 @@ impl HaloDial {
         let (prefer_fast, never_fast) =
             (cls == TrafficClass::Interactive, cls == TrafficClass::Bulk);
         let use_fast = self.peer_v20.load(Acquire) >= 2;
+        let allow_prewarm = !is_delay_probe(meta);
         let raw = self
             .open_h2_raw_stream(
                 prefer_fast,
@@ -5398,6 +5628,7 @@ impl HaloDial {
                 cls != TrafficClass::Interactive,
                 cls == TrafficClass::Bulk,
                 use_fast,
+                allow_prewarm,
             )
             .await?;
         if use_fast {
@@ -5415,7 +5646,7 @@ impl HaloDial {
     async fn dial_h2_udp(self: &Arc<Self>) -> Result<Arc<dyn PacketRelay>> {
         let use_fast = self.peer_v20.load(Acquire) >= 2;
         let raw = self
-            .open_h2_raw_stream(true, false, false, false, false)
+            .open_h2_raw_stream(true, false, false, false, false, true)
             .await?;
         if use_fast {
             return Ok(HaloStreamUdpRelay::into_fast_relay(
@@ -5551,6 +5782,7 @@ impl HaloDial {
 
     async fn acquire_tcp_standby_or_dial(
         self: &Arc<Self>,
+        allow_replenish: bool,
     ) -> Result<(RustlsRecordStream<BoxS>, BytesMut)> {
         let t0 = Instant::now();
         let cm = &HaloTelemetry::global().carriers[CARRIER_TCP];
@@ -5570,7 +5802,10 @@ impl HaloDial {
                 return Err(e);
             }
         };
-        self.spawn_replenish_tcp_standby();
+        if allow_replenish {
+            self.spawn_replenish_tcp_standby();
+            self.ensure_idle_reaper();
+        }
         let token = encode_auth_token(&self.master_key, &ekm, self.is_cdn());
         let req = build_http1_upgrade_request(&self.sni, &self.path, &token);
         record_carrier_ok(cm, None, pool_hit, t0);
@@ -5578,7 +5813,9 @@ impl HaloDial {
     }
 
     async fn dial_tcp_splice(self: &Arc<Self>, meta: &Metadata) -> Result<BoxS> {
-        let (tls, hdr) = self.acquire_tcp_standby_or_dial().await?;
+        let (tls, hdr) = self
+            .acquire_tcp_standby_or_dial(!is_delay_probe(meta))
+            .await?;
         Ok(self.wrap_client_halo(
             HaloOuter::Splice(tls),
             hdr,
@@ -5589,7 +5826,7 @@ impl HaloDial {
     }
 
     async fn dial_tcp_splice_udp(self: &Arc<Self>) -> Result<Arc<dyn PacketRelay>> {
-        let (mut tls, req) = self.acquire_tcp_standby_or_dial().await?;
+        let (mut tls, req) = self.acquire_tcp_standby_or_dial(true).await?;
         tls.set_batch_records(true);
         Ok(HaloStreamUdpRelay::into_relay_with_opts(
             Box::new(tls),
@@ -5720,7 +5957,14 @@ impl HaloOutbound {
         apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
         let quic_client_cfg =
             build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
-        let quic_pool = Arc::new(HaloQuicPool::new());
+        let pool_idle_timeout_ms = extra_u64("pool-idle-timeout-ms")
+            .filter(|&v| v > 0)
+            .unwrap_or(POOL_IDLE_TIMEOUT_MS);
+        let pool_reap_tick_ms = extra_u64("pool-reap-tick-ms")
+            .filter(|&v| v > 0)
+            .map(|v| v.clamp(25, 60_000))
+            .unwrap_or(POOL_REAP_TICK_MS);
+        let quic_pool = Arc::new(HaloQuicPool::new(pool_idle_timeout_ms));
         let quic_health = Arc::new(QuicHealthMonitor::new(
             quic_pool.clone(),
             cooldown_override_ms,
@@ -5752,8 +5996,10 @@ impl HaloOutbound {
             dns,
             quic_pool,
             quic_health,
-            h2_pool: HaloH2Pool::new(),
+            h2_pool: HaloH2Pool::new(pool_idle_timeout_ms),
             tcp_standby: HaloTcpStandbyPool::new(),
+            pool_reap_tick_ms,
+            idle_reaper_running: Arc::new(AtomicBool::new(false)),
             shutdown: CancellationToken::new(),
             opened_reqs: AtomicU64::new(0),
             next_stream_id: AtomicU32::new(1),
@@ -5776,7 +6022,9 @@ impl OutboundHandler for HaloOutbound {
     impl_outbound_core!(relay p.core, "Halo");
 
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        self.p.opened_reqs.fetch_add(1, Relaxed);
+        if !is_delay_probe(meta) {
+            self.p.opened_reqs.fetch_add(1, Relaxed);
+        }
         let stream = match self.p.carrier {
             HaloCarrier::Quic => self.p.dial_quic_tcp(meta).await?,
             HaloCarrier::H2 => self.p.dial_h2_tcp(meta).await?,
@@ -5792,6 +6040,7 @@ impl OutboundHandler for HaloOutbound {
                 }
             }
         };
+        self.p.ensure_idle_reaper();
         Ok(self.p.core.lazy_tcp(stream))
     }
 
@@ -5884,6 +6133,7 @@ impl OutboundHandler for HaloOutbound {
                 }
             },
         };
+        self.p.ensure_idle_reaper();
         Ok(DialedUdp::simple(relay, &self.p.core.name))
     }
 }

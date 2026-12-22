@@ -6,7 +6,7 @@ use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInf
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -152,6 +152,14 @@ impl OutboundHandler for WeakGroupMember {
         if let Some(h) = self.weak.upgrade() {
             h.sync_dynamic_members();
         }
+    }
+    fn mark_group_touched(&self) {
+        if let Some(h) = self.weak.upgrade() {
+            h.mark_group_touched();
+        }
+    }
+    fn take_group_touched(&self) -> bool {
+        self.weak.upgrade().is_some_and(|h| h.take_group_touched())
     }
     fn relay_endpoint(&self, m: &Metadata) -> Option<(String, u16)> {
         self.weak.upgrade().and_then(|h| h.relay_endpoint(m))
@@ -447,6 +455,7 @@ pub(crate) struct GroupBase {
     pub source: Arc<MemberSource>,
     pub fallback: Handler,
     pub history: Arc<DelayHistory>,
+    pub touched: Arc<AtomicBool>,
 }
 impl GroupBase {
     pub fn new(
@@ -465,6 +474,13 @@ impl GroupBase {
             source,
             fallback,
             history: Arc::new(DelayHistory::default()),
+            touched: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    #[inline]
+    pub fn note_traffic(&self, meta: &Metadata) {
+        if meta.inbound_type != "DelayProbe" {
+            self.touched.store(true, Ordering::Relaxed);
         }
     }
     pub fn fork(
@@ -489,6 +505,7 @@ impl GroupBase {
                 .fork(Arc::downgrade(registry), Arc::downgrade(dyn_slot)),
             fallback,
             history: self.history.clone(),
+            touched: self.touched.clone(),
         }
     }
     pub fn support_udp_in(&self, ms: &[Handler]) -> bool {
@@ -816,6 +833,12 @@ impl OutboundHandler for PolicyGroup {
     fn sync_dynamic_members(&self) {
         self.base.source.invalidate();
     }
+    fn mark_group_touched(&self) {
+        self.base.touched.store(true, Ordering::Release);
+    }
+    fn take_group_touched(&self) -> bool {
+        self.base.touched.swap(false, Ordering::AcqRel)
+    }
     fn fork_for_snapshot(
         &self,
         dns_view: &Arc<crate::dns::DnsConfigView>,
@@ -925,9 +948,11 @@ impl OutboundHandler for PolicyGroup {
         }
     }
     fn select_relay_member(&self, m: &Metadata) -> Option<Handler> {
+        self.base.note_traffic(m);
         (!self.is_relay()).then(|| self.pick(Some(m), false))
     }
     async fn dial_tcp_over(&self, s: BoxedStream, m: &Metadata) -> Result<DialedTcp> {
+        self.base.note_traffic(m);
         if self.is_relay() {
             return self.dial_relay(Some(s), m).await;
         }
@@ -936,6 +961,7 @@ impl OutboundHandler for PolicyGroup {
             .await
     }
     async fn dial_tcp(&self, m: &Metadata) -> Result<DialedTcp> {
+        self.base.note_traffic(m);
         if self.is_relay() {
             return self.dial_relay(None, m).await;
         }
@@ -948,6 +974,7 @@ impl OutboundHandler for PolicyGroup {
         .await
     }
     async fn dial_udp(&self, m: &Metadata) -> Result<DialedUdp> {
+        self.base.note_traffic(m);
         if self.is_relay() {
             bail!("UDP unsupported on relay '{}'", self.base.name);
         }

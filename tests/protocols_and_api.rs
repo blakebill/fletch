@@ -12886,3 +12886,138 @@ async fn quality_v0190_scale_10k_reloads_10k_providers_100_egress_and_ab_consist
         bg_sd.cancel();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_health_check_lazy_skip_and_cross_group_singleflight() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_port = ln.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let delay_ms = Arc::new(AtomicU64::new(120));
+    let sd = CancellationToken::new();
+    {
+        let h = hits.clone();
+        let d = delay_ms.clone();
+        let c = sd.clone();
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = c.cancelled() => break,
+                    r = ln.accept() => match r { Ok(v) => v, Err(_) => break }
+                };
+                let (mut s, _) = acc;
+                let hc = h.clone();
+                let dc = d.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    hc.fetch_add(1, Ordering::AcqRel);
+                    let wait = dc.load(Ordering::Relaxed);
+                    if wait > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let probe_url = format!("http://127.0.0.1:{probe_port}/generate_204");
+
+    // 1. Default lazy (omitted -> true): Smart & Fallback with interval=5 must NOT probe while idle.
+    let cfg_lazy = parse_and_validate_yaml(&format!(
+        r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+proxy-groups:
+  - name: SmartLazy
+    type: smart
+    proxies: [DIRECT]
+    url: "{probe_url}"
+    interval: 5
+  - name: FallbackLazy
+    type: fallback
+    proxies: [DIRECT]
+    url: "{probe_url}"
+    interval: 5
+rules:
+  - MATCH,DIRECT
+"#
+    ))
+    .unwrap();
+    let tun = Tunnel::from_config(cfg_lazy, tmp.path()).unwrap();
+    tokio::time::sleep(Duration::from_millis(5600)).await;
+    assert_eq!(
+        hits.load(Ordering::Acquire),
+        0,
+        "idle lazy=default groups must not fire background health probes"
+    );
+
+    // 2. Concurrent probe_proxy_delay calls on same (proxy, url) coalesce via singleflight.
+    let bar = Arc::new(Barrier::new(6));
+    let mut tasks = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let t = tun.clone();
+        let u = probe_url.clone();
+        let b = bar.clone();
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            t.probe_proxy_delay("DIRECT", &u, 4000).await.unwrap()
+        }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap() >= 1);
+    }
+    assert_eq!(
+        hits.load(Ordering::Acquire),
+        1,
+        "6 simultaneous probe_proxy_delay calls for same (node, url) must coalesce into 1 upstream probe"
+    );
+
+    // 3. Two non-lazy groups sharing the same member & URL with interval=5 coalesce into 1 probe per tick.
+    hits.store(0, Ordering::Release);
+    delay_ms.store(80, Ordering::Release);
+    let cfg_eager = parse_and_validate_yaml(&format!(
+        r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+proxy-groups:
+  - name: SmartEager
+    type: smart
+    lazy: false
+    proxies: [DIRECT]
+    url: "{probe_url}"
+    interval: 5
+  - name: FallbackEager
+    type: fallback
+    lazy: false
+    proxies: [DIRECT]
+    url: "{probe_url}"
+    interval: 5
+rules:
+  - MATCH,DIRECT
+"#
+    ))
+    .unwrap();
+    tun.reload_config_with_providers(cfg_eager, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5700)).await;
+    let eager_hits = hits.load(Ordering::Acquire);
+    assert_eq!(
+        eager_hits, 1,
+        "two lazy:false groups sharing same (member, url) must coalesce into 1 background probe per interval, got {eager_hits}"
+    );
+
+    drop(tun);
+    sd.cancel();
+}

@@ -186,6 +186,10 @@ pub trait OutboundHandler: Send + Sync {
         None
     }
     fn sync_dynamic_members(&self) {}
+    fn mark_group_touched(&self) {}
+    fn take_group_touched(&self) -> bool {
+        true
+    }
     fn bind_routing_snapshot(
         &self,
         _dns_view: &Arc<crate::dns::DnsConfigView>,

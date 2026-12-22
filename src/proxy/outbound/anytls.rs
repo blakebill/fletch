@@ -32,13 +32,39 @@ pub(crate) const DEFAULT_PAD: &str = concat!(
     "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n",
     "3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000"
 );
+pub(crate) const INIT_READ_SLAB_CAP: usize = 8 * 1024;
+const MID_READ_SLAB_CAP: usize = 32 * 1024;
 pub(crate) const READ_SLAB_CAP: usize = 128 * 1024;
 pub(crate) const SMALL_CAP: usize = 4096;
 pub(crate) const MAX_Q: usize = 4 * 1024 * 1024;
-const MAX_SESS: usize = 256;
-const MAX_IDLE: usize = 32;
+const DEFAULT_MUX_STREAMS: usize = 4;
+const WRITE_CHAN_CAP: usize = 128;
+const MAX_SESS: usize = 64;
+const MAX_IDLE: usize = 4;
 const HB_IDLE_MS: u64 = 12_000;
 const HB_TO_MS: u64 = 8_000;
+
+#[inline]
+pub(crate) fn reserve_anytls_read_slab(slab: &mut BytesMut, rx_total: usize) {
+    if slab.len() >= 7 {
+        let frame_need = 7 + be16(&slab[5..]) as usize;
+        if slab.capacity() < frame_need {
+            slab.reserve(frame_need - slab.len());
+        }
+        return;
+    }
+    let target = if rx_total >= 64 * 1024 {
+        READ_SLAB_CAP
+    } else if rx_total >= 16 * 1024 {
+        MID_READ_SLAB_CAP
+    } else {
+        INIT_READ_SLAB_CAP
+    };
+    let min_spare = (target / 2).max(4096);
+    if slab.capacity().saturating_sub(slab.len()) < min_spare {
+        slab.reserve(target);
+    }
+}
 pub(crate) struct PaddingScheme {
     pub(crate) stop: u32,
     rules: HashMap<u32, (usize, usize)>,
@@ -384,7 +410,7 @@ impl AnyTlsSession {
         tls.flush().await?;
         let ((mut reader, writer), (write_tx, write_rx), (ctrl_tx, ctrl_rx)) = (
             tokio::io::split(tls),
-            mpsc::channel::<Bytes>(512),
+            mpsc::channel::<Bytes>(WRITE_CHAN_CAP),
             mpsc::unbounded_channel::<Bytes>(),
         );
         let now = mono_ms();
@@ -418,7 +444,8 @@ impl AnyTlsSession {
         );
         let (sr, pr) = (shared.clone(), padding);
         tokio::spawn(async move {
-            let mut slab = BytesMut::with_capacity(READ_SLAB_CAP);
+            let mut slab = BytesMut::with_capacity(INIT_READ_SLAB_CAP);
+            let mut rx_total = 0usize;
             'read: loop {
                 while let Some((cmd, sid, payload)) = pop_anytls_frame(&mut slab) {
                     match cmd {
@@ -458,13 +485,12 @@ impl AnyTlsSession {
                         _ => {}
                     }
                 }
-                if slab.capacity() - slab.len() < 65_544 {
-                    slab.reserve(READ_SLAB_CAP);
-                }
+                reserve_anytls_read_slab(&mut slab, rx_total);
                 let r = tokio::select! { biased; _ = sr.cancel.cancelled() => break 'read, r = reader.read_buf(&mut slab) => r };
                 match r {
                     Ok(0) | Err(_) => break 'read,
-                    Ok(_) => {
+                    Ok(n) => {
+                        rx_total = rx_total.saturating_add(n);
                         sr.rx_ms.store(mono_ms(), Relaxed);
                         sr.rx_seq.fetch_add(1, Release);
                         sr.pong_ms.store(0, Relaxed);
@@ -758,6 +784,7 @@ pub struct AnyTlsOutbound {
     tls_opts: TlsOptions,
     tcp_conc: bool,
     disable_reuse: bool,
+    max_mux: usize,
     pool: Arc<SessionPool>,
     reused_to: Duration,
     fresh_to: Duration,
@@ -789,7 +816,10 @@ impl AnyTlsOutbound {
         let fresh_to = extra_u64("fresh-stream-timeout-ms")
             .map(Duration::from_millis)
             .unwrap_or_else(|| secs(10));
-        Self::build(cfg, dns, conc, idle_ms, reused_to, fresh_to)
+        let max_mux = extra_u64("max-streams-per-session")
+            .map(|v| (v as usize).clamp(1, 64))
+            .unwrap_or(DEFAULT_MUX_STREAMS);
+        Self::build(cfg, dns, conc, idle_ms, reused_to, fresh_to, max_mux)
     }
     fn build(
         cfg: &ProxyConfig,
@@ -798,6 +828,7 @@ impl AnyTlsOutbound {
         idle_ms: u64,
         reused_to: Duration,
         fresh_to: Duration,
+        max_mux: usize,
     ) -> Arc<Self> {
         let pw: [u8; 32] = Sha256::digest(cfg.password.as_deref().unwrap_or("").as_bytes()).into();
         let tls_opts = TlsOptions {
@@ -850,6 +881,7 @@ impl AnyTlsOutbound {
             tls_opts,
             tcp_conc,
             disable_reuse,
+            max_mux,
             pool,
             reused_to,
             fresh_to,
@@ -894,31 +926,47 @@ impl AnyTlsOutbound {
                 {
                     let (p, now, tmo) = (self.pool.sessions.read(), mono_ms(), self.pool.idle_ms);
                     for _ in 0..2 {
-                        let mut best_idle: Option<(u64, usize)> = None;
+                        let mut best_cand: Option<((u8, usize, u64), usize, usize)> = None;
                         for (i, s) in p.iter().enumerate() {
                             let sh = &s.shared;
                             if self.pool.is_stale(sh, now) {
                                 stale = true;
                                 continue;
                             }
-                            if sh.active.load(Acquire) == 0 && sh.pong_ms.load(Relaxed) == 0 {
+                            if sh.pong_ms.load(Relaxed) != 0 {
+                                continue;
+                            }
+                            let cur = sh.active.load(Acquire);
+                            if cur >= self.max_mux {
+                                continue;
+                            }
+                            if cur == 0 {
                                 let since = sh.idle_ms.load(Acquire);
-                                if (since == 0
+                                if since == 0
                                     || now.saturating_sub(since) < tmo
-                                    || now.saturating_sub(sh.rx_ms.load(Relaxed)) < HB_IDLE_MS)
-                                    && best_idle.is_none_or(|(b, _)| since > b)
+                                    || now.saturating_sub(sh.rx_ms.load(Relaxed)) < HB_IDLE_MS
                                 {
-                                    best_idle = Some((since, i));
+                                    // Prefer packing non-full active sessions first so surplus
+                                    // idle sessions remain untouched and age out cleanly.
+                                    let key = (1u8, 0usize, u64::MAX.saturating_sub(since));
+                                    if best_cand.is_none_or(|(bk, _, _)| key < bk) {
+                                        best_cand = Some((key, i, 0));
+                                    }
+                                }
+                            } else {
+                                let key = (0u8, cur, 0u64);
+                                if best_cand.is_none_or(|(bk, _, _)| key < bk) {
+                                    best_cand = Some((key, i, cur));
                                 }
                             }
                         }
-                        let Some((_, idx)) = best_idle else {
+                        let Some((_, idx, expected)) = best_cand else {
                             break;
                         };
                         let s = &p[idx];
                         if s.shared
                             .active
-                            .compare_exchange(0, 1, AcqRel, Relaxed)
+                            .compare_exchange(expected, expected + 1, AcqRel, Relaxed)
                             .is_ok()
                         {
                             if let Some(l) = SessionLease::finish(s.clone()) {

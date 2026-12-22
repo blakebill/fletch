@@ -42,12 +42,50 @@ use {
     arc_swap::ArcSwap,
     async_trait::async_trait,
     dashmap::DashMap,
+    futures_util::{stream, StreamExt},
     parking_lot::{Mutex, MutexGuard, RwLock},
     serde::Serialize,
     tokio::io::{AsyncReadExt, AsyncWriteExt},
     tokio_util::sync::CancellationToken,
 };
 type Waker = tokio::sync::mpsc::UnboundedSender<()>;
+type ProbeOutcome = std::result::Result<u16, String>;
+type ProbeWatchRx = tokio::sync::watch::Receiver<Option<ProbeOutcome>>;
+const BG_PROBE_CONCURRENCY: usize = 12;
+
+#[inline]
+fn mono_probe_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+struct InflightProbeGuard {
+    inflight: Arc<Mutex<HashMap<(String, String), ProbeWatchRx>>>,
+    key: (String, String),
+    tx: Option<tokio::sync::watch::Sender<Option<ProbeOutcome>>>,
+}
+
+impl InflightProbeGuard {
+    fn finish(mut self, res: &Result<u16>) {
+        self.inflight.lock().remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let out = match res {
+                Ok(ms) => Ok(*ms),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Some(out));
+        }
+    }
+}
+
+impl Drop for InflightProbeGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.inflight.lock().remove(&self.key);
+            let _ = tx.send(Some(Err("delay probe cancelled".into())));
+        }
+    }
+}
 #[async_trait]
 pub trait InboundRebinder: Send + Sync {
     async fn rebind(
@@ -388,6 +426,9 @@ pub struct Tunnel {
     hc_cancel: RwLock<CancellationToken>,
     self_weak: RwLock<Weak<Self>>,
     hc_ms: AtomicU64,
+    probe_sem: Arc<tokio::sync::Semaphore>,
+    probe_inflight: Arc<Mutex<HashMap<(String, String), ProbeWatchRx>>>,
+    probe_recent_ms: Mutex<HashMap<(String, String), u64>>,
     reload_lock: tokio::sync::Mutex<()>,
     commit_lock: tokio::sync::Mutex<()>,
 }
@@ -512,6 +553,9 @@ impl Tunnel {
             hc_cancel: RwLock::default(),
             self_weak: RwLock::default(),
             hc_ms: AtomicU64::new(DEFAULT_HALF_CLOSE_IDLE_TIMEOUT.as_millis() as u64),
+            probe_sem: Arc::new(tokio::sync::Semaphore::new(BG_PROBE_CONCURRENCY)),
+            probe_inflight: Arc::new(Mutex::new(HashMap::new())),
+            probe_recent_ms: Mutex::new(HashMap::new()),
             reload_lock: tokio::sync::Mutex::new(()),
             commit_lock: tokio::sync::Mutex::new(()),
         });
@@ -768,6 +812,7 @@ impl Tunnel {
         });
         self.proxies.set(&self.routing_snapshot().proxies);
         self.set_tun_mtu(mtu);
+        self.probe_recent_ms.lock().clear();
         self.restart_health_checks(&groups);
         crate::klog_info!("[config] applied snapshot gen={next_gen}");
         Ok(())
@@ -1323,6 +1368,51 @@ impl Tunnel {
         test_url: &str,
         timeout_ms: u64,
     ) -> Result<u16> {
+        let key = (name.to_string(), test_url.to_string());
+        let role = {
+            let mut map = self.probe_inflight.lock();
+            if let Some(existing) = map.get(&key) {
+                Err(existing.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(key.clone(), rx);
+                Ok(InflightProbeGuard {
+                    inflight: self.probe_inflight.clone(),
+                    key: key.clone(),
+                    tx: Some(tx),
+                })
+            }
+        };
+        let leader_guard = match role {
+            Ok(guard) => guard,
+            Err(mut rx) => loop {
+                if let Some(out) = rx.borrow_and_update().clone() {
+                    return out.map_err(|m| anyhow!("{m}"));
+                }
+                if rx.changed().await.is_err() {
+                    bail!("delay probe closed");
+                }
+            },
+        };
+        let res = self
+            .probe_proxy_delay_inner(name, test_url, timeout_ms)
+            .await;
+        {
+            let mut rec = self.probe_recent_ms.lock();
+            if rec.len() >= 2048 {
+                rec.clear();
+            }
+            rec.insert(key, mono_probe_ms());
+        }
+        leader_guard.finish(&res);
+        res
+    }
+    async fn probe_proxy_delay_inner(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u64,
+    ) -> Result<u16> {
         let snap = self.routing_snapshot();
         let proxy = snap
             .get_proxy(name)
@@ -1492,6 +1582,9 @@ impl Tunnel {
             let Some(secs) = g.interval.filter(|&v| v > 0).map(|v| v.max(5)) else {
                 continue;
             };
+            let lazy = g.lazy.unwrap_or(true);
+            let timeout_ms = g.timeout.unwrap_or(5000);
+            let fresh_ms = (secs.saturating_mul(1000) / 2).clamp(2_000, 10_000);
             let (name, url, wt, ct) = (
                 g.name.clone(),
                 g.url.clone().unwrap_or_else(|| DEFAULT_TEST_URL.into()),
@@ -1505,16 +1598,44 @@ impl Tunnel {
                 loop {
                     tokio::select! { biased; _ = ct.cancelled() => break, _ = iv.tick() => {} }
                     let Some(tun) = wt.upgrade() else { break };
-                    for m in tun
-                        .get_proxy(&name)
-                        .and_then(|grp| grp.members())
-                        .unwrap_or_default()
-                    {
-                        if ct.is_cancelled() {
-                            break;
-                        }
-                        let _ = tun.probe_proxy_delay(&m, &url, 5000).await;
+                    let Some(grp) = tun.get_proxy(&name) else {
+                        continue;
+                    };
+                    if lazy && !grp.take_group_touched() {
+                        continue;
                     }
+                    let members = grp.members().unwrap_or_default();
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let is_recent = |t: &Tunnel, member: &str, u: &str| -> bool {
+                        let now = mono_probe_ms();
+                        let g = t.probe_recent_ms.lock();
+                        g.get(&(member.to_string(), u.to_string()))
+                            .is_some_and(|&ts| now.saturating_sub(ts) < fresh_ms)
+                    };
+                    stream::iter(members)
+                        .for_each_concurrent(Some(8), |m| {
+                            let (t, u, c) = (tun.clone(), url.clone(), ct.clone());
+                            async move {
+                                if c.is_cancelled() || is_recent(&t, &m, &u) {
+                                    return;
+                                }
+                                let _permit = tokio::select! {
+                                    biased;
+                                    _ = c.cancelled() => return,
+                                    p = t.probe_sem.acquire() => match p {
+                                        Ok(p) => p,
+                                        Err(_) => return,
+                                    }
+                                };
+                                if c.is_cancelled() || is_recent(&t, &m, &u) {
+                                    return;
+                                }
+                                let _ = t.probe_proxy_delay(&m, &u, timeout_ms).await;
+                            }
+                        })
+                        .await;
                 }
             });
         }

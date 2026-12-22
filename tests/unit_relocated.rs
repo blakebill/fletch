@@ -580,14 +580,63 @@ async fn concurrent_streams_open_separate_sessions_beyond_eight() {
         dialed.stream.read_exact(&mut resp).await.unwrap();
         assert_eq!(resp, msg);
         streams.push(dialed);
+        if i == 3 {
+            assert_eq!(
+                accepted.load(Ordering::Acquire),
+                1,
+                "first 4 concurrent streams must multiplex onto 1 TLS session"
+            );
+        }
     }
 
     assert_eq!(
         accepted.load(Ordering::Acquire),
-        10,
-        "10 concurrent active streams must allocate 10 dedicated TLS sessions (no 8-session HoL cap)"
+        3,
+        "10 concurrent active streams must pack 4-per-session across 3 TLS sessions"
     );
+
+    // Verify on-demand growing read slab (8 KiB -> 128 KiB) handles a 96 KiB payload cleanly.
+    let big_payload: Vec<u8> = (0..(96 * 1024usize))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    let (mut rd, mut wr) = tokio::io::split(streams.pop().unwrap().stream);
+    let big_tx = big_payload.clone();
+    let wtask = tokio::spawn(async move {
+        wr.write_all(&big_tx).await.unwrap();
+        wr.flush().await.unwrap();
+    });
+    let mut big_rx = vec![0u8; big_payload.len()];
+    rd.read_exact(&mut big_rx).await.unwrap();
+    wtask.await.unwrap();
+    assert_eq!(big_rx, big_payload);
     drop(streams);
+
+    // Explicit max-streams-per-session: 1 still opens 10 dedicated sessions.
+    let (addr1, accepted1) = spawn_mock_anytls_server(false, true).await;
+    let dns = make_test_resolver(&DnsConfig::default(), None);
+    let cfg1: ProxyConfig = serde_yaml::from_str(&format!(
+        "name: test-anytls-nomux\ntype: anytls\nserver: 127.0.0.1\nport: {}\npassword: pw\nsni: localhost\nskip-cert-verify: true\nmax-streams-per-session: 1",
+        addr1.port()
+    ))
+    .unwrap();
+    let ob1 = AnyTlsOutbound::from_config(&cfg1, dns);
+    let mut dedicated = Vec::new();
+    for i in 0..10u8 {
+        let mut d = ob1.dial_tcp(&meta).await.unwrap();
+        let msg = [b'k' + i; 4];
+        d.stream.write_all(&msg).await.unwrap();
+        d.stream.flush().await.unwrap();
+        let mut resp = [0u8; 4];
+        d.stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, msg);
+        dedicated.push(d);
+    }
+    assert_eq!(
+        accepted1.load(Ordering::Acquire),
+        10,
+        "max-streams-per-session: 1 must allocate 10 dedicated TLS sessions"
+    );
+    drop(dedicated);
 }
 
 #[tokio::test]

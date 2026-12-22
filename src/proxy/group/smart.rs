@@ -330,7 +330,14 @@ impl OutboundHandler for SmartGroup {
         self.base.last_delay_of(u, "", || self.current_member())
     }
     fn select_relay_member(&self, m: &Metadata) -> Option<Handler> {
+        self.base.note_traffic(m);
         Some(self.pick_top(m))
+    }
+    fn mark_group_touched(&self) {
+        self.base.touched.store(true, Release);
+    }
+    fn take_group_touched(&self) -> bool {
+        self.base.touched.swap(false, AcqRel)
     }
     fn relay_endpoint(&self, m: &Metadata) -> Option<(String, u16)> {
         let _g = enter_sync_group_depth()?;
@@ -355,9 +362,11 @@ impl OutboundHandler for SmartGroup {
         )
     }
     async fn dial_tcp_over(&self, s: BoxedStream, m: &Metadata) -> Result<DialedTcp> {
+        self.base.note_traffic(m);
         self.base.dial_tcp_over_via(self.pick_top(m), s, m).await
     }
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
+        self.base.note_traffic(meta);
         run_with_group_depth(&self.base.name, async {
             let Some((res, host, order)) = self.prepare(meta, Tcp) else {
                 return self.base.fallback.dial_tcp(meta).await;
@@ -415,6 +424,7 @@ impl OutboundHandler for SmartGroup {
         .await
     }
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
+        self.base.note_traffic(meta);
         if self.base.disable_udp {
             bail!("UDP disabled on smart group '{}'", self.base.name);
         }

@@ -13329,3 +13329,118 @@ listeners:
 
     h_srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_delay_probe_skips_prewarm_and_idle_reaper_reclaims() {
+    use fletch::transport::halo::{HaloTelemetry, CARRIER_H2};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    init_crypto_provider();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+    let p_srv = free_port();
+    let h_srv = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: halo-probe-reap-srv
+    type: halo
+    listen: 127.0.0.1
+    port: {p_srv}
+    password: "{halo_pw}"
+    self-signed: true
+    udp: true
+"#
+    ))
+    .await;
+
+    let tel = HaloTelemetry::global();
+    let base_h2 = tel.carriers[CARRIER_H2]
+        .active_conns
+        .load(Ordering::Relaxed);
+
+    let h2_name = "halo-probe-reap-h2";
+    let ob_h2 = h_srv.outbound(&format!(
+        "name: {h2_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{halo_pw}\"\nnetwork: h2\nsni: probe-reap-h2.halo.test\nskip-cert-verify: true\npool-idle-timeout-ms: 150\npool-reap-tick-ms: 40\n"
+    ));
+    let tcp_name = "halo-probe-reap-tcp";
+    let ob_tcp = h_srv.outbound(&format!(
+        "name: {tcp_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{halo_pw}\"\nnetwork: tcp\nflow: halo-splice\nsni: probe-reap-tcp.halo.test\nskip-cert-verify: true\n"
+    ));
+
+    let probe_meta =
+        Metadata::from_target(Network::Tcp, "DelayProbe", None, TargetAddr::Ip(tcp_echo));
+    for i in 0..5u8 {
+        let mut s = ob_h2.dial_tcp(&probe_meta).await.unwrap().stream;
+        let msg = [b'p', i];
+        s.write_all(&msg).await.unwrap();
+        s.flush().await.unwrap();
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(r, msg);
+        drop(s);
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap_h2 = find_halo_pool_snap(h2_name).unwrap();
+    assert_eq!(
+        snap_h2["h2Conns"].as_u64(),
+        Some(1),
+        "DelayProbe must NOT prewarm 5 H2 connections: {snap_h2}"
+    );
+    assert_eq!(
+        snap_h2["h2FastLane"], false,
+        "DelayProbe must NOT spawn H2 fast_lane prewarm: {snap_h2}"
+    );
+    assert_eq!(
+        tel.carriers[CARRIER_H2]
+            .active_conns
+            .load(Ordering::Relaxed),
+        base_h2 + 1,
+        "only 1 H2 connection should exist after 5 DelayProbes"
+    );
+
+    for i in 0..5u8 {
+        let mut s = ob_tcp.dial_tcp(&probe_meta).await.unwrap().stream;
+        let msg = [b't', i];
+        s.write_all(&msg).await.unwrap();
+        s.flush().await.unwrap();
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(r, msg);
+        drop(s);
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap_tcp = find_halo_pool_snap(tcp_name).unwrap();
+    assert_eq!(
+        snap_tcp["tcpStandbyConns"].as_u64(),
+        Some(0),
+        "DelayProbe must NOT replenish TCP standby connections: {snap_tcp}"
+    );
+
+    // Without calling ob_h2 again (and while ob_h2 is still alive!), the on-demand idle reaper
+    // must automatically close the expired H2 connection after pool-idle-timeout-ms (150ms).
+    let dl_reap = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur_h2 = tel.carriers[CARRIER_H2]
+            .active_conns
+            .load(Ordering::Relaxed);
+        let pool_h2 = find_halo_pool_snap(h2_name)
+            .and_then(|s| s["h2Conns"].as_u64())
+            .unwrap_or(99);
+        if cur_h2 == base_h2 && pool_h2 == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < dl_reap,
+            "on-demand idle reaper did not reclaim idle H2 conn while outbound remained alive: active_conns={cur_h2} (base={base_h2}), pool_h2={pool_h2}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    drop(ob_h2);
+    drop(ob_tcp);
+    h_srv.shutdown().await;
+}

@@ -6,9 +6,10 @@ use crate::{
     common::{Network, TargetAddr},
     config::ListenerConfig,
     proxy::outbound::anytls::{
-        dispatch_psh_frame, encode_frame, pop_anytls_frame, send_fin_on_drop, spawn_anytls_writer,
-        AnyTlsChan, PaddingScheme, CMD_ALERT, CMD_FIN, CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH,
-        CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD, DEFAULT_PAD, READ_SLAB_CAP,
+        dispatch_psh_frame, encode_frame, pop_anytls_frame, reserve_anytls_read_slab,
+        send_fin_on_drop, spawn_anytls_writer, AnyTlsChan, PaddingScheme, CMD_ALERT, CMD_FIN,
+        CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD,
+        DEFAULT_PAD, INIT_READ_SLAB_CAP,
     },
     transport::{copy_buf, io_err, put_or_spill, timed, tls::accept_tls},
     tunnel::Tunnel,
@@ -342,7 +343,8 @@ async fn handle_anytls_conn(
         },
     );
 
-    let mut slab = BytesMut::with_capacity(READ_SLAB_CAP);
+    let mut slab = BytesMut::with_capacity(INIT_READ_SLAB_CAP);
+    let mut rx_total = 0usize;
     let mut settings_seen = 0usize;
     'read: loop {
         while let Some((cmd, sid, payload)) = pop_anytls_frame(&mut slab) {
@@ -438,16 +440,15 @@ async fn handle_anytls_conn(
                 _ => {}
             }
         }
-        if slab.capacity() - slab.len() < 65_544 {
-            slab.reserve(READ_SLAB_CAP);
-        }
+        reserve_anytls_read_slab(&mut slab, rx_total);
         let r = tokio::select! {
             biased;
             _ = sess_cancel.cancelled() => break 'read,
             r = reader.read_buf(&mut slab) => r,
         };
-        if matches!(r, Ok(0) | Err(_)) {
-            break 'read;
+        match r {
+            Ok(0) | Err(_) => break 'read,
+            Ok(n) => rx_total = rx_total.saturating_add(n),
         }
     }
 
