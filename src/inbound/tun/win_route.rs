@@ -321,6 +321,25 @@ mod imp {
         }
         s
     }
+    pub fn detect_physical_egress_for_bench() -> (u32, u32) {
+        if T4.load(Acquire) || T6.load(Acquire) {
+            return (E4.load(Acquire), E6.load(Acquire));
+        }
+        if E4.load(Acquire) == 0 && is_default_captured_by_tun(V4([1u8, 1, 1, 1].into())) {
+            let v4 = discover_physical_gateway_if(AF_INET);
+            if v4 != 0 {
+                E4.store(v4, Release);
+            }
+        }
+        let p6 = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        if E6.load(Acquire) == 0 && is_default_captured_by_tun(V6(p6)) {
+            let v6 = discover_physical_gateway_if(AF_INET6);
+            if v6 != 0 {
+                E6.store(v6, Release);
+            }
+        }
+        (E4.load(Acquire), E6.load(Acquire))
+    }
     pub fn refresh_physical_egress() -> bool {
         static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let (_g, luid) = (LOCK.lock(), ACTIVE_LUID.load(Acquire));
@@ -559,6 +578,60 @@ mod imp {
                 let _ = std::fs::remove_file(jp);
             }
         }
+    }
+    fn is_default_captured_by_tun(probe: IpAddr) -> bool {
+        let (dst, mut br, mut bs): (SOCKADDR_INET, MIB_IPFORWARD_ROW2, SOCKADDR_INET) =
+            (sa(probe), unsafe { zeroed() }, unsafe { zeroed() });
+        if unsafe { GetBestRoute2(null(), 0, null(), &dst, 0, &mut br, &mut bs) } != NO_ERROR
+            || br.InterfaceIndex == 0
+        {
+            return false;
+        }
+        if br.DestinationPrefix.PrefixLength != 0 {
+            return true;
+        }
+        let mut ifr: MIB_IF_ROW2 = unsafe { zeroed() };
+        ifr.InterfaceLuid = br.InterfaceLuid;
+        unsafe { GetIfEntry2(&mut ifr) == NO_ERROR && matches!(ifr.Type, 53 | 131) }
+    }
+    fn discover_physical_gateway_if(family: u16) -> u32 {
+        let mut tbl: *mut MIB_IPFORWARD_TABLE2 = null_mut();
+        if unsafe { GetIpForwardTable2(family, &mut tbl) } != NO_ERROR || tbl.is_null() {
+            return 0;
+        }
+        let (mut best_if, mut best_sc) = (0u32, u64::MAX);
+        unsafe {
+            let base = addr_of!((*tbl).Table).cast::<MIB_IPFORWARD_ROW2>();
+            for r in from_raw_parts(base, (*tbl).NumEntries as usize) {
+                if r.DestinationPrefix.PrefixLength != 0 || r.InterfaceIndex == 0 {
+                    continue;
+                }
+                let mut ifc: MIB_IPINTERFACE_ROW = zeroed();
+                (ifc.Family, ifc.InterfaceLuid) = (family, r.InterfaceLuid);
+                if GetIpInterfaceEntry(&mut ifc) != NO_ERROR || !ifc.Connected {
+                    continue;
+                }
+                let mut ifr: MIB_IF_ROW2 = zeroed();
+                ifr.InterfaceLuid = r.InterfaceLuid;
+                if GetIfEntry2(&mut ifr) != NO_ERROR || matches!(ifr.Type, 24 | 53 | 131) {
+                    continue;
+                }
+                let gw = if family == AF_INET {
+                    r.NextHop.Ipv4.sin_addr.S_un.S_addr != 0
+                } else {
+                    r.NextHop.Ipv6.sin6_addr.u.Byte.iter().any(|&b| b != 0)
+                };
+                if !gw && ifr.Type != 23 {
+                    continue;
+                }
+                let sc = if gw { 0 } else { 100_000 } + ifc.Metric as u64 + r.Metric as u64;
+                if sc < best_sc {
+                    (best_sc, best_if) = (sc, r.InterfaceIndex);
+                }
+            }
+            FreeMibTable(tbl.cast());
+        }
+        best_if
     }
     fn discover_best_if(family: u16, probe: IpAddr, skip: u64) -> u32 {
         let (dst, mut br, mut bs): (SOCKADDR_INET, MIB_IPFORWARD_ROW2, SOCKADDR_INET) =
@@ -821,6 +894,9 @@ mod imp {
         }
     }
     pub fn recover_stale_tun_ownership(_: &Path) {}
+    pub fn detect_physical_egress_for_bench() -> (u32, u32) {
+        (0, 0)
+    }
     pub fn refresh_physical_egress() -> bool {
         false
     }

@@ -32,7 +32,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -693,11 +693,147 @@ async fn http_ttfb_probe(
     Ok(elapsed_us)
 }
 
+#[derive(Default)]
+struct Dl4Win {
+    first_active: Option<Instant>,
+    peak_active_at: Option<Instant>,
+    start: Option<(Instant, u64)>,
+    end: Option<(Instant, u64)>,
+    last_end: Option<Instant>,
+}
+
+#[doc(hidden)]
+pub struct Dl4Meter {
+    expected: usize,
+    active: AtomicUsize,
+    total_bytes: AtomicU64,
+    start_latched: AtomicBool,
+    win: SyncMutex<Dl4Win>,
+}
+
+impl Dl4Meter {
+    pub fn new(expected: usize) -> Self {
+        Self {
+            expected: expected.max(1),
+            active: AtomicUsize::new(0),
+            total_bytes: AtomicU64::new(0),
+            start_latched: AtomicBool::new(false),
+            win: SyncMutex::new(Dl4Win::default()),
+        }
+    }
+
+    pub fn on_first_byte_at(&self, leftover: usize, now: Instant) {
+        if leftover > 0 {
+            self.total_bytes
+                .fetch_add(leftover as u64, Ordering::Relaxed);
+        }
+        let a = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut w = self.win.lock();
+        w.first_active.get_or_insert(now);
+        if a >= self.expected {
+            w.peak_active_at.get_or_insert(now);
+        }
+    }
+
+    pub fn on_chunk_at(&self, n: usize, now: Instant) {
+        let cur = self.total_bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        if !self.start_latched.load(Ordering::Acquire) {
+            let mut w = self.win.lock();
+            if w.start.is_none() {
+                let peak_ready = w.peak_active_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(120)
+                });
+                let fallback_ready = w.first_active.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(250)
+                });
+                if peak_ready || fallback_ready {
+                    w.start = Some((now, cur));
+                    self.start_latched.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    pub fn on_done_at(&self, now: Instant, completed: bool) {
+        let cur = self.total_bytes.load(Ordering::Relaxed);
+        let _ = self.active.fetch_sub(1, Ordering::AcqRel);
+        let mut w = self.win.lock();
+        w.last_end = Some(w.last_end.map_or(now, |prev| prev.max(now)));
+        if completed && w.start.is_some() && w.end.is_none() {
+            w.end = Some((now, cur));
+        }
+    }
+
+    pub fn mbps(&self, per_stream_target: usize, wall_elapsed_s: f64) -> f64 {
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        if total == 0 {
+            return 0.0;
+        }
+        let w = self.win.lock();
+        if let (Some((ts, bs)), Some((te, be))) = (w.start, w.end) {
+            let dur = te.saturating_duration_since(ts);
+            let delta = be.saturating_sub(bs);
+            if dur >= Duration::from_millis(120) && delta >= (per_stream_target as u64 / 2).max(1) {
+                return r2((delta as f64 * 8.0) / (dur.as_secs_f64() * 1_000_000.0));
+            }
+        }
+        if let (Some(t0), Some(t1)) = (w.first_active, w.last_end) {
+            let dur = t1.saturating_duration_since(t0).as_secs_f64();
+            if dur > 0.0 {
+                return r2((total as f64 * 8.0) / (dur.max(0.001) * 1_000_000.0));
+            }
+        }
+        r2((total as f64 * 8.0) / (wall_elapsed_s.max(0.001) * 1_000_000.0))
+    }
+}
+
+struct Dl4ActiveGuard<'a> {
+    meter: &'a Dl4Meter,
+    finished: bool,
+}
+
+impl<'a> Dl4ActiveGuard<'a> {
+    fn enter(meter: &'a Dl4Meter, leftover: usize, now: Instant) -> Self {
+        meter.on_first_byte_at(leftover, now);
+        Self {
+            meter,
+            finished: false,
+        }
+    }
+
+    fn complete(mut self, now: Instant) {
+        self.finished = true;
+        self.meter.on_done_at(now, true);
+    }
+}
+
+impl Drop for Dl4ActiveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.meter.on_done_at(Instant::now(), false);
+        }
+    }
+}
+
+struct DlProbeStats {
+    body_elapsed_s: f64,
+    steady_bytes: usize,
+    steady_elapsed_s: f64,
+}
+
+impl DlProbeStats {
+    #[inline]
+    fn mbps(&self) -> f64 {
+        r2((self.steady_bytes as f64 * 8.0) / (self.steady_elapsed_s.max(0.001) * 1_000_000.0))
+    }
+}
+
 async fn drain_chunked_body(
     s: &mut BoxedStream,
     initial: Vec<u8>,
     max_bytes: usize,
     io_timeout: Duration,
+    mut on_bytes: impl FnMut(usize, usize),
 ) -> Result<usize> {
     let mut buf = initial;
     let mut total = 0usize;
@@ -723,7 +859,11 @@ async fn drain_chunked_body(
         let mut need = sz + 2;
         if !buf.is_empty() {
             let take = buf.len().min(need);
-            total += take.min(sz);
+            let add = take.min(sz).min(max_bytes.saturating_sub(total));
+            if add > 0 {
+                total += add;
+                on_bytes(add, total);
+            }
             buf.drain(..take);
             need -= take;
         }
@@ -735,8 +875,13 @@ async fn drain_chunked_body(
             if n == 0 {
                 return Ok(total);
             }
-            let payload_add = n.min(need.saturating_sub(2));
-            total += payload_add;
+            let payload_add = n
+                .min(need.saturating_sub(2))
+                .min(max_bytes.saturating_sub(total));
+            if payload_add > 0 {
+                total += payload_add;
+                on_bytes(payload_add, total);
+            }
             need -= n;
         }
         if total >= max_bytes {
@@ -745,12 +890,13 @@ async fn drain_chunked_body(
     }
 }
 
-async fn http_download_probe(
+async fn http_download_probe_with_meter(
     ob: &Arc<dyn OutboundHandler>,
     u: &ParsedHttpUrl,
     max_bytes: usize,
     stage_timeout: Duration,
-) -> Result<(usize, f64)> {
+    meter: Option<&Dl4Meter>,
+) -> Result<DlProbeStats> {
     let mut s = dial_http_stream(ob, u, Duration::from_secs(8)).await?;
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: fletch-bench/{FLETCH_VERSION}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
@@ -760,16 +906,52 @@ async fn http_download_probe(
         .await
         .map_err(|_| anyhow!("DL request write timeout"))??;
     let _ = timeout(Duration::from_secs(6), s.flush()).await;
-    let t_body = Instant::now();
     let head = read_http_head(&mut s, Duration::from_secs(10)).await?;
     if !(200..300).contains(&head.status) {
         bail!("DL HTTP status {}", head.status);
     }
-    let bytes = if head.chunked {
-        drain_chunked_body(&mut s, head.leftover, max_bytes, stage_timeout).await?
+    let t_first = Instant::now();
+    let expected = if head.chunked {
+        max_bytes
     } else {
-        let target = head.content_length.unwrap_or(max_bytes).min(max_bytes);
-        let mut got = head.leftover.len();
+        head.content_length.unwrap_or(max_bytes).min(max_bytes)
+    };
+    let ramp_enabled = expected >= 4 * 1024 * 1024;
+    let ramp_min_bytes = (expected / 4).clamp(512 * 1024, 8 * 1024 * 1024);
+    let ramp_force_bytes = (expected / 3).max(ramp_min_bytes);
+    let mut ramp: Option<(Instant, usize)> = None;
+    let mut record_progress = |add: usize, got: usize| {
+        let now = Instant::now();
+        if let Some(m) = meter {
+            if add > 0 {
+                m.on_chunk_at(add, now);
+            }
+        }
+        if ramp_enabled && ramp.is_none() {
+            let passed_time = now.saturating_duration_since(t_first) >= Duration::from_millis(80);
+            if (got >= ramp_min_bytes && passed_time) || got >= ramp_force_bytes {
+                ramp = Some((now, got));
+            }
+        }
+    };
+    let (bytes, active_guard) = if head.chunked {
+        let g = meter.map(|m| Dl4ActiveGuard::enter(m, 0, t_first));
+        let b = drain_chunked_body(
+            &mut s,
+            head.leftover,
+            max_bytes,
+            stage_timeout,
+            record_progress,
+        )
+        .await?;
+        (b, g)
+    } else {
+        let target = expected;
+        let mut got = head.leftover.len().min(target);
+        let g = meter.map(|m| Dl4ActiveGuard::enter(m, got, t_first));
+        if ramp_enabled && got >= ramp_force_bytes {
+            record_progress(0, got);
+        }
         let mut buf = vec![0u8; 64 * 1024];
         while got < target {
             let n = timeout(stage_timeout, s.read(&mut buf))
@@ -778,16 +960,41 @@ async fn http_download_probe(
             if n == 0 {
                 break;
             }
-            got += n;
+            let add = n.min(target.saturating_sub(got));
+            got += add;
+            record_progress(add, got);
         }
-        got
+        (got, g)
     };
-    let elapsed = t_body.elapsed().as_secs_f64().max(0.001);
+    let t_end = Instant::now();
+    if let Some(g) = active_guard {
+        g.complete(t_end);
+    }
+    let body_elapsed_s = t_end
+        .saturating_duration_since(t_first)
+        .as_secs_f64()
+        .max(0.001);
     let _ = s.shutdown().await;
     if bytes == 0 {
         bail!("DL returned 0 bytes");
     }
-    Ok((bytes, elapsed))
+    let (steady_bytes, steady_elapsed_s) = match ramp {
+        Some((rt, rb))
+            if t_end.saturating_duration_since(rt) >= Duration::from_millis(120)
+                && bytes.saturating_sub(rb) >= bytes / 2 =>
+        {
+            (
+                bytes - rb,
+                t_end.saturating_duration_since(rt).as_secs_f64(),
+            )
+        }
+        _ => (bytes, body_elapsed_s),
+    };
+    Ok(DlProbeStats {
+        body_elapsed_s,
+        steady_bytes,
+        steady_elapsed_s,
+    })
 }
 
 async fn http_upload_probe(
@@ -1501,8 +1708,33 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
         16
     });
 
+    let all_non_loopback = !proxies.is_empty()
+        && proxies.iter().all(|p| {
+            !matches!(
+                p.server.trim().trim_matches(['[', ']']),
+                "127.0.0.1" | "::1" | "localhost"
+            )
+        });
+    if all_non_loopback {
+        let (eg4, eg6) = crate::inbound::tun::win_route::detect_physical_egress_for_bench();
+        if eg4 != 0 || eg6 != 0 {
+            eprintln!(
+                "[bench] active TUN detected; bound physical egress NIC (ipv4_if={eg4}, ipv6_if={eg6}) for direct live measurement"
+            );
+        }
+    }
+
+    let physical_ns: Vec<String> = ["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let dns_cfg = DnsConfig {
+        default_nameserver: physical_ns.clone(),
+        nameserver: physical_ns,
+        ..DnsConfig::default()
+    };
     let dns = DnsResolver::new(
-        &DnsConfig::default(),
+        &dns_cfg,
         &HashMap::new(),
         Arc::new(GeoDatabase::open(Path::new("."))),
         false,
@@ -1638,8 +1870,50 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
                 } else {
                     &ping_url
                 };
-                match http_download_probe(&ob, eff_dl, dl_bytes, Duration::from_secs(20)).await {
-                    Ok((b, el)) => row.dl_1x_mbps = r2((b as f64 * 8.0) / (el * 1_000_000.0)),
+                let mut dl4_url = eff_dl.clone();
+                let mut dl4_bytes = dl_bytes;
+                match http_download_probe_with_meter(
+                    &ob,
+                    eff_dl,
+                    dl_bytes,
+                    Duration::from_secs(20),
+                    None,
+                )
+                .await
+                {
+                    Ok(st) => {
+                        row.dl_1x_mbps = st.mbps();
+                        if v21 && is_default_dl && opts.dl_bytes.is_none() && !opts.quick {
+                            let adaptive_bytes = if opts.heavy && st.body_elapsed_s < 0.85 {
+                                100_663_296
+                            } else if !opts.heavy && st.body_elapsed_s < 0.22 {
+                                67_108_864
+                            } else if !opts.heavy && st.body_elapsed_s < 0.85 {
+                                33_554_432
+                            } else {
+                                dl_bytes
+                            };
+                            if adaptive_bytes > dl_bytes {
+                                if let Ok(adapt_url) = parse_http_url(&format!(
+                                    "http://{HALO_BENCH_TCP_TARGET}/__down?bytes={adaptive_bytes}"
+                                )) {
+                                    if let Ok(st2) = http_download_probe_with_meter(
+                                        &ob,
+                                        &adapt_url,
+                                        adaptive_bytes,
+                                        Duration::from_secs(25),
+                                        None,
+                                    )
+                                    .await
+                                    {
+                                        row.dl_1x_mbps = st2.mbps();
+                                        dl4_url = adapt_url;
+                                        dl4_bytes = adaptive_bytes;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(e) => row.errors.push(format!("dl 1x: {e}")),
                 }
                 match http_upload_probe(&ob, eff_ul, ul_bytes, Duration::from_secs(20)).await {
@@ -1649,19 +1923,22 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
 
                 // 4x Download + concurrent TCP & UDP loaded probe
                 let load_stop = Arc::new(AtomicBool::new(false));
-                let dl4_bytes = Arc::new(AtomicU64::new(0));
+                let dl4_meter = Arc::new(Dl4Meter::new(4));
                 let t_dl4 = Instant::now();
                 let mut dl_tasks = Vec::with_capacity(4);
                 for _ in 0..4 {
                     let obc = ob.clone();
-                    let u = eff_dl.clone();
-                    let bc = dl4_bytes.clone();
+                    let u = dl4_url.clone();
+                    let meter = dl4_meter.clone();
                     dl_tasks.push(tokio::spawn(async move {
-                        if let Ok((b, _)) =
-                            http_download_probe(&obc, &u, dl_bytes, Duration::from_secs(25)).await
-                        {
-                            bc.fetch_add(b as u64, Ordering::Relaxed);
-                        }
+                        let _ = http_download_probe_with_meter(
+                            &obc,
+                            &u,
+                            dl4_bytes,
+                            Duration::from_secs(25),
+                            Some(&meter),
+                        )
+                        .await;
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1716,8 +1993,7 @@ async fn run_live_bench(opts: BenchLiveOpts) -> Result<BenchReport> {
                     let _ = t.await;
                 }
                 let dl4_el = t_dl4.elapsed().as_secs_f64().max(0.001);
-                row.dl_4x_mbps =
-                    r2((dl4_bytes.load(Ordering::Relaxed) as f64 * 8.0) / (dl4_el * 1_000_000.0));
+                row.dl_4x_mbps = dl4_meter.mbps(dl4_bytes, dl4_el);
                 load_stop.store(true, Ordering::Relaxed);
                 let mut loaded_tcp = tcp_load_fut.await.unwrap_or_default();
                 loaded_tcp.sort_unstable();

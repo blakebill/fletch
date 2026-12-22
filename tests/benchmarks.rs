@@ -3075,6 +3075,47 @@ async fn bench_cli_smoke_custom_report_and_baseline_diff() {
     assert!(std::fs::read_to_string(&diff_md)
         .unwrap()
         .contains("REGRESS"));
+
+    // 3. Steady-state 4x overlapped window meter & read-only physical egress probe check
+    {
+        use fletch::bench::Dl4Meter;
+        use fletch::dns::resolver::{EGRESS_IPV4_IF_INDEX, EGRESS_IPV6_IF_INDEX};
+        use std::sync::atomic::Ordering;
+
+        let t0 = std::time::Instant::now();
+        let m = Dl4Meter::new(4);
+        // Simulate 200ms dial/setup, all 4 streams start body at t0 + 200ms
+        let t_first = t0 + Duration::from_millis(200);
+        for _ in 0..4 {
+            m.on_first_byte_at(0, t_first);
+        }
+        // Slow-start ramp over 120ms transfers 4 MB, latching steady-state start at t0 + 320ms
+        let t_ramp_done = t_first + Duration::from_millis(120);
+        m.on_chunk_at(4_000_000, t_ramp_done);
+        // Steady-state overlapped transfer over 400ms delivers 40_000_000 B (= 800.0 Mbps)
+        let t_steady_end = t_ramp_done + Duration::from_millis(400);
+        m.on_chunk_at(40_000_000, t_steady_end);
+        // First stream completes at t_steady_end -> latches steady-state window end
+        m.on_done_at(t_steady_end, true);
+        // Remaining straggler dribbles 2 MB over 800ms tail (must NOT penalize 4x steady Mbps)
+        let t_tail = t_steady_end + Duration::from_millis(800);
+        m.on_chunk_at(2_000_000, t_tail);
+        for _ in 0..3 {
+            m.on_done_at(t_tail, true);
+        }
+        let steady_mbps = m.mbps(11_500_000, 1.52);
+        assert!(
+            (steady_mbps - 800.0).abs() < 0.5,
+            "Dl4Meter should compute exact steady-state overlapped 800.0 Mbps (excluding dial/ramp/tail), got {steady_mbps}"
+        );
+
+        // Save/restore egress indices so subsequent loopback tests stay unaffected
+        let prev4 = EGRESS_IPV4_IF_INDEX.load(Ordering::Acquire);
+        let prev6 = EGRESS_IPV6_IF_INDEX.load(Ordering::Acquire);
+        let _ = fletch::inbound::tun::win_route::detect_physical_egress_for_bench();
+        EGRESS_IPV4_IF_INDEX.store(prev4, Ordering::Release);
+        EGRESS_IPV6_IF_INDEX.store(prev6, Ordering::Release);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

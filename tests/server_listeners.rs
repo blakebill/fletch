@@ -13172,3 +13172,160 @@ async fn halo_v0211_background_task_cancellation_readonly_telemetry_and_baseline
 
     h_srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halo_quic_pool_atomic_slot_reservation_scales_four_concurrent() {
+    use fletch::transport::halo::{HaloTelemetry, CARRIER_QUIC};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use tokio::sync::Barrier;
+
+    init_crypto_provider();
+    let halo_pw = generate_keygen_output(KeygenCommand::Halo)
+        .trim()
+        .to_string();
+    let tcp_echo = start_tcp_echo_server().await;
+    let p_srv = free_port();
+    let h_srv = ServerTestHarness::start(&format!(
+        r#"
+log-level: silent
+listeners:
+  - name: halo-slot-srv
+    type: halo
+    listen: 127.0.0.1
+    port: {p_srv}
+    password: "{halo_pw}"
+    self-signed: true
+    udp: true
+"#
+    ))
+    .await;
+
+    let tel = HaloTelemetry::global();
+    let base_q = tel.carriers[CARRIER_QUIC]
+        .active_conns
+        .load(Ordering::Relaxed);
+    let meta = Metadata::from_target(Network::Tcp, "SlotTest", None, TargetAddr::Ip(tcp_echo));
+
+    // Case A: Warm 1-conn QUIC pool -> 4 simultaneous dial_tcp calls deterministically scale to 4 conns.
+    let warm_name = "halo-slot-warm-4x";
+    let ob_warm = h_srv.outbound(&format!(
+        "name: {warm_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: slot-warm.halo.test\nskip-cert-verify: true\n"
+    ));
+    assert_tcp_echo(&ob_warm, tcp_echo, b"slot-warm-init").await;
+    let dl_idle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl_idle {
+        if find_halo_pool_snap(warm_name).is_some_and(|s| {
+            s["quicGeneralConns"].as_u64() == Some(1) && s["quicActiveStreams"].as_u64() == Some(0)
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let snap_w0 = find_halo_pool_snap(warm_name).unwrap();
+    assert_eq!(snap_w0["quicGeneralConns"].as_u64(), Some(1));
+    assert_eq!(snap_w0["quicActiveStreams"].as_u64(), Some(0));
+
+    let barrier_a = Arc::new(Barrier::new(4));
+    let mut tasks_a = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let ob = ob_warm.clone();
+        let m = meta.clone();
+        let b = barrier_a.clone();
+        tasks_a.push(tokio::spawn(async move {
+            b.wait().await;
+            let s = ob.dial_tcp(&m).await.unwrap().stream;
+            let (mut rd, mut wr) = tokio::io::split(s);
+            let msg = format!("slot-warm-stream-{i}");
+            duplex_echo_split(&mut rd, &mut wr, msg.as_bytes()).await;
+            (rd, wr)
+        }));
+    }
+    let mut holders_a = Vec::with_capacity(4);
+    for t in tasks_a {
+        holders_a.push(t.await.unwrap());
+    }
+    let snap_wa = find_halo_pool_snap(warm_name).unwrap();
+    assert_eq!(
+        snap_wa["quicGeneralConns"].as_u64(),
+        Some(4),
+        "4 simultaneous dial_tcp calls on warm 1-conn pool must scale quicGeneralConns to 4: {snap_wa}"
+    );
+    assert_eq!(
+        snap_wa["quicActiveStreams"].as_u64(),
+        Some(4),
+        "4 open streams must report exact quicActiveStreams == 4 (no ActiveSlotGuard double-count): {snap_wa}"
+    );
+    drop(holders_a);
+    let snap_wa_done = find_halo_pool_snap(warm_name).unwrap();
+    assert_eq!(
+        snap_wa_done["quicActiveStreams"].as_u64(),
+        Some(0),
+        "dropping all 4 streams must return quicActiveStreams to 0: {snap_wa_done}"
+    );
+
+    // Case B: Cold 0-conn Auto pool -> 4 simultaneous dial_tcp calls scale in parallel to 4 conns.
+    let cold_name = "halo-slot-cold-4x";
+    let ob_cold = h_srv.outbound(&format!(
+        "name: {cold_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_srv}\npassword: \"{halo_pw}\"\nnetwork: auto\nsni: slot-cold.halo.test\nskip-cert-verify: true\n"
+    ));
+    let barrier_b = Arc::new(Barrier::new(4));
+    let mut tasks_b = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let ob = ob_cold.clone();
+        let m = meta.clone();
+        let b = barrier_b.clone();
+        tasks_b.push(tokio::spawn(async move {
+            b.wait().await;
+            let s = ob.dial_tcp(&m).await.unwrap().stream;
+            let (mut rd, mut wr) = tokio::io::split(s);
+            let msg = format!("slot-cold-stream-{i}");
+            duplex_echo_split(&mut rd, &mut wr, msg.as_bytes()).await;
+            (rd, wr)
+        }));
+    }
+    let mut holders_b = Vec::with_capacity(4);
+    for t in tasks_b {
+        holders_b.push(t.await.unwrap());
+    }
+    let snap_cb = find_halo_pool_snap(cold_name).unwrap();
+    assert_eq!(
+        snap_cb["quicGeneralConns"].as_u64(),
+        Some(4),
+        "4 simultaneous dial_tcp calls on cold 0-conn pool must scale quicGeneralConns to 4: {snap_cb}"
+    );
+    assert_eq!(
+        snap_cb["quicActiveStreams"].as_u64(),
+        Some(4),
+        "4 open cold streams must report exact quicActiveStreams == 4: {snap_cb}"
+    );
+    drop(holders_b);
+    let snap_cb_done = find_halo_pool_snap(cold_name).unwrap();
+    assert_eq!(
+        snap_cb_done["quicActiveStreams"].as_u64(),
+        Some(0),
+        "dropping all 4 cold streams must return quicActiveStreams to 0: {snap_cb_done}"
+    );
+
+    drop(ob_warm);
+    drop(ob_cold);
+    let dl_reclaim = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur_q = tel.carriers[CARRIER_QUIC]
+            .active_conns
+            .load(Ordering::Relaxed);
+        if cur_q == base_q
+            && find_halo_pool_snap(warm_name).is_none()
+            && find_halo_pool_snap(cold_name).is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < dl_reclaim,
+            "QUIC pool active_conns did not reclaim to {base_q}, got {cur_q}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    h_srv.shutdown().await;
+}
