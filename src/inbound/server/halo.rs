@@ -28,8 +28,7 @@ use crate::{
             parse_http1_request_meta, read_initial_frame_buf, sanitize_hdr_val, FastStreamAccount,
             HaloOuter, HaloProfile, HaloServerAuth, HaloStream, HaloTelemetry, StreamUdpFrame,
             AUTH_MODE_0RTT, AUTH_MODE_EKM, EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_SPLICE_CAP,
-            FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_BENCH_TCP_TARGET, HALO_ECHO_TARGET,
-            HINT_LOW_LATENCY,
+            FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_LOW_LATENCY,
         },
         http_status, read_http_raw, relay_tcp_fallback, timed,
         vision::RustlsRecordStream,
@@ -501,9 +500,12 @@ async fn run_halo_udp_stream(
     Ok(())
 }
 
+#[cfg(feature = "bench")]
 static BENCH_DOWN_BLOCK: [u8; 65536] = [0x42; 65536];
+#[cfg(feature = "bench")]
 const MAX_BENCH_BYTES: usize = 256 * 1024 * 1024;
 
+#[cfg(feature = "bench")]
 async fn serve_halo_bench_tcp_stream(mut s: BoxedStream) -> Result<()> {
     let mut buf = BytesMut::with_capacity(2048);
     let hdr_end = timed(
@@ -728,7 +730,8 @@ async fn dispatch_halo_stream(
                     } else {
                         Box::new(PrefixedStream::new(rx_buf.to_vec(), accounted))
                     };
-                    if target == TargetAddr::Ip(HALO_BENCH_TCP_TARGET) {
+                    #[cfg(feature = "bench")]
+                    if target == TargetAddr::Ip(crate::transport::halo::HALO_BENCH_TCP_TARGET) {
                         return serve_halo_bench_tcp_stream(fast_stream).await;
                     }
                     let meta =
@@ -770,7 +773,8 @@ async fn dispatch_halo_stream(
                 init_plain,
                 allow_splice && (flags & FLAG_SPLICE_CAP) != 0,
             );
-            if target == TargetAddr::Ip(HALO_BENCH_TCP_TARGET) {
+            #[cfg(feature = "bench")]
+            if target == TargetAddr::Ip(crate::transport::halo::HALO_BENCH_TCP_TARGET) {
                 return serve_halo_bench_tcp_stream(Box::new(halo_stream)).await;
             }
             let meta = make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
@@ -1104,7 +1108,8 @@ async fn handle_halo_quic_conn(
                         } else {
                             Box::new(PrefixedStream::new(rem, prio))
                         };
-                        if target == TargetAddr::Ip(HALO_BENCH_TCP_TARGET) {
+                        #[cfg(feature = "bench")]
+                        if target == TargetAddr::Ip(crate::transport::halo::HALO_BENCH_TCP_TARGET) {
                             if let Err(e) = serve_halo_bench_tcp_stream(fast_stream).await {
                                 klog_debug!("[HALO] QUIC fast bench TCP {peer}: {e:#}");
                             }

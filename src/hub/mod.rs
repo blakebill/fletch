@@ -74,6 +74,7 @@ pub struct HubState {
     pub secret: String,
     pub provider_hook: Option<Arc<dyn ProviderControllerHook>>,
     pub shutdown: CancellationToken,
+    pub disable_http_reload: bool,
 }
 fn json_err(st: SC, msg: impl Into<String>) -> Response {
     (st, Json(json!({ "message": msg.into() }))).into_response()
@@ -149,6 +150,26 @@ pub async fn start_controller(
     provider_hook: Option<Arc<dyn ProviderControllerHook>>,
     shutdown: CancellationToken,
 ) -> Result<SocketAddr> {
+    start_controller_with_options(
+        listen,
+        secret,
+        external_ui,
+        tunnel,
+        provider_hook,
+        shutdown,
+        false,
+    )
+    .await
+}
+pub async fn start_controller_with_options(
+    listen: &str,
+    secret: String,
+    external_ui: Option<PathBuf>,
+    tunnel: Arc<Tunnel>,
+    provider_hook: Option<Arc<dyn ProviderControllerHook>>,
+    shutdown: CancellationToken,
+    disable_http_reload: bool,
+) -> Result<SocketAddr> {
     let addr: SocketAddr = listen
         .parse()
         .map_err(|e| anyhow::anyhow!("Controller invalid address '{listen}': {e}"))?;
@@ -162,6 +183,7 @@ pub async fn start_controller(
             secret,
             provider_hook,
             shutdown: shutdown.clone(),
+            disable_http_reload,
         },
     );
     macro_rules! h {
@@ -182,6 +204,7 @@ pub async fn start_controller(
             .put(put_proxy_select))
         .route("/proxies/{name}/delay", get(get_proxy_delay)).route("/group/{name}/delay", get(get_group_delay))
         .route("/proxies/{name}/smart", get(get_proxy_smart))
+        .route("/proxies/{name}/smart/pin", delete(delete_proxy_smart_pin))
         .route("/smart/decisions", get(get_smart_decisions))
         .route("/connections", get(h!(s => Json(s.tunnel.connections.snapshot())))
             .delete(h!(s => { s.tunnel.connections.close_all(); NC })))
@@ -315,7 +338,7 @@ async fn auth_middleware(State(s): S, req: Request, next: Next) -> Response {
                 req.uri()
                     .authority()
                     .map(|a| a.as_str())
-                    .is_none_or(allowed_host)
+                    .is_some_and(allowed_host)
             },
             |h| h.to_str().is_ok_and(allowed_host),
         );
@@ -417,6 +440,17 @@ struct PatchBody {
     keep_alive_interval: Option<u64>,
 }
 async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
+    if s.disable_http_reload {
+        let disallowed_tun = b.tun.as_ref().is_some_and(|t| {
+            t.enable.is_some() || t.stack.is_some() || t.device.is_some() || t.auto_route.is_some()
+        });
+        if b.allow_lan.is_some() || b.bind_address.is_some() || disallowed_tun {
+            return json_err(
+                SC::FORBIDDEN,
+                "Privileged PATCH /configs fields are disabled in service mode",
+            );
+        }
+    }
     let _op = s.tunnel.lock_config_op().await;
     let next_mode = b.mode.as_deref().map(TunnelMode::parse);
     let next_log = b.log_level.as_deref().map(LogLevel::parse);
@@ -455,8 +489,8 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
         let tun_svc_chg = prev_tun.enable != c.tun.enable
             || prev_tun.device != c.tun.device
             || prev_tun.auto_route != c.tun.auto_route
-            || crate::inbound::tun::should_use_system_tcp(&prev_tun.stack)
-                != crate::inbound::tun::should_use_system_tcp(&c.tun.stack);
+            || crate::inbound::should_use_system_tcp(&prev_tun.stack)
+                != crate::inbound::should_use_system_tcp(&c.tun.stack);
         let stack_chg = prev_tun.stack != c.tun.stack;
         let next_stack = c.tun.stack.clone();
         (
@@ -527,6 +561,12 @@ struct PutBody {
     payload: Option<String>,
 }
 async fn put_configs(State(s): S, raw: Bytes) -> Response {
+    if s.disable_http_reload {
+        return json_err(
+            SC::FORBIDDEN,
+            "HTTP PUT /configs reload is disabled in service mode",
+        );
+    }
     let b: PutBody = if raw.is_empty() {
         PutBody::default()
     } else {
@@ -765,6 +805,18 @@ async fn get_proxy_smart(State(s): S, Path(n): P, Query(q): Query<SmartQ>) -> Re
     {
         Some(val) => json_no_store(val),
         None => json_err(SC::NOT_FOUND, format!("smart proxy group '{n}' not found")),
+    }
+}
+async fn delete_proxy_smart_pin(State(s): S, Path(n): P) -> Response {
+    let Some(g) = s.tunnel.get_proxy(&n) else {
+        return json_err(SC::NOT_FOUND, format!("proxy group '{n}' not found"));
+    };
+    if g.smart_inspect_json(1).is_none() {
+        return json_err(SC::NOT_FOUND, format!("smart proxy group '{n}' not found"));
+    }
+    match g.select_member("") {
+        Ok(()) => NC.into_response(),
+        Err(e) => json_err(SC::BAD_REQUEST, e.to_string()),
     }
 }
 async fn get_dial_feedback(Query(q): Query<StreamQ>) -> Response {

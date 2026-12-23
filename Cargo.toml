@@ -1,6 +1,6 @@
 [package]
 name = "fletch"
-version = "0.22.0"
+version = "0.22.1"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Fletch: independent, lightweight clean-room Rust proxy kernel with Smart adaptive routing and Windows Wintun TUN"
@@ -17,8 +17,9 @@ test = false
 
 [features]
 default = ["client", "server"]
-client = []
+client = ["dep:smoltcp"]
 server = []
+bench = ["client", "server"]
 
 [dependencies]
 # Async & networking
@@ -83,11 +84,10 @@ dashmap = "6"
 arc-swap = "1"
 lru = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-thiserror = "2"
 anyhow = "1"
 
 # Userspace TCP/IP stack for TUN
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
+smoltcp = { version = "0.12", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -115,8 +115,8 @@ panic = "abort"
 inherits = "dev"
 opt-level = 1
 debug = false
-debug-assertions = false
-overflow-checks = false
+debug-assertions = true
+overflow-checks = true
 incremental = false
 
 [profile.ci-test.package."*"]

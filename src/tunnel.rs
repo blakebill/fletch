@@ -679,6 +679,7 @@ impl Tunnel {
         if let Some(rb) = rb {
             rb.sync_tun_mtu(mtu);
         }
+        #[cfg(feature = "client")]
         if let Some((luid, v6)) = *self.tun_iface.read() {
             crate::inbound::tun::win_route::update_interface_mtu(luid, mtu, v6);
         }

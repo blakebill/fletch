@@ -93,6 +93,7 @@ impl SsServerAuth {
         } else {
             None
         };
+        let replay_cap = if kind.is_2022() { 16_384 } else { 65_536 };
         Ok(Self {
             kind,
             server_key,
@@ -100,7 +101,7 @@ impl SsServerAuth {
             eih_users,
             udp_ecb,
             udp_xchacha,
-            salt_replay: Mutex::new(LruCache::new(NonZeroUsize::new(8192).unwrap())),
+            salt_replay: Mutex::new(LruCache::new(NonZeroUsize::new(replay_cap).unwrap())),
         })
     }
 
@@ -111,11 +112,16 @@ impl SsServerAuth {
             .chain(self.users.iter().map(|(u, k)| (Some(u.as_str()), k)))
     }
 
+    /// Record an authenticated client salt to prevent replay.
+    /// Must only be invoked AFTER AEAD tag verification succeeds so unauthenticated
+    /// peers cannot evict legitimate entries from the replay cache.
     fn record_salt(&self, salt: &[u8]) -> bool {
         let now = unix_secs();
         let mut cache = self.salt_replay.lock();
         if let Some(&ts) = cache.get(salt) {
-            if now.saturating_sub(ts) <= 60 {
+            // SS2022 headers carry a +/-30s authenticated timestamp, so a 60s salt window suffices.
+            // Classic Shadowsocks has no timestamp, so salts must remain blocked until LRU eviction.
+            if !self.kind.is_2022() || now.saturating_sub(ts) <= 60 {
                 return false;
             }
         }
@@ -241,9 +247,6 @@ async fn handle_ss_tcp(
         async {
             let mut csalt = [0u8; 32];
             tcp.read_exact(&mut csalt[..slen]).await?;
-            if !auth.record_salt(&csalt[..slen]) {
-                bail!("replayed Shadowsocks salt");
-            }
             if auth.kind.is_2022() {
                 let (user, key) = if !auth.eih_users.is_empty() {
                     let srv = auth
@@ -282,6 +285,9 @@ async fn handle_ss_tcp(
                 if fixed[0] != 0 || be64(&fixed[1..]).abs_diff(unix_secs()) > 30 {
                     bail!("invalid SS2022 request header");
                 }
+                if !auth.record_salt(&csalt[..slen]) {
+                    bail!("replayed Shadowsocks salt");
+                }
                 let var_len = be16(&fixed[9..]) as usize;
                 let mut var_ct = vec![0u8; var_len + AEAD_TAG_LEN];
                 tcp.read_exact(&mut var_ct).await?;
@@ -313,7 +319,11 @@ async fn handle_ss_tcp(
                     let dec = k.aead(&csalt[..slen])?;
                     let mut try_ct = len_ct;
                     if let Ok(pl) = dec.open_in_place([0u8; 12], &[], &mut try_ct) {
-                        let clen = (be16(pl) & 0x3fff) as usize;
+                        let raw_len = be16(pl);
+                        if (raw_len & 0xc000) != 0 {
+                            bail!("invalid Shadowsocks AEAD chunk length");
+                        }
+                        let clen = raw_len as usize;
                         matched = Some((uname.map(str::to_string), k.clone(), dec, clen));
                         break;
                     }
@@ -326,6 +336,9 @@ async fn handle_ss_tcp(
                 tcp.read_exact(&mut body_ct).await?;
                 let body = dec.open_in_place(dn, &[], &mut body_ct)?;
                 inc_nonce_le(&mut dn);
+                if !auth.record_salt(&csalt[..slen]) {
+                    bail!("replayed Shadowsocks salt");
+                }
                 let (target, consumed) = TargetAddr::parse_socks5_slice(body)?;
                 Ok((target, user, key, csalt, dec, dn, body[consumed..].to_vec()))
             }

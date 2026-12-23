@@ -1,8 +1,9 @@
 #[cfg(windows)]
-use {anyhow::Context, sha2::Sha256};
+use anyhow::Context;
 use {
     anyhow::{bail, Result},
     md5::{Digest as _, Md5},
+    sha2::Sha256,
     std::path::{Path, PathBuf},
     uuid::Uuid,
 };
@@ -26,6 +27,31 @@ pub fn compute_deterministic_wintun_guid(name: &str) -> Uuid {
 fn is_non_empty_file(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
+pub fn verify_wintun_dll_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        bail!("wintun.dll at {} is empty", path.display());
+    }
+    let got = hex::encode(Sha256::digest(&bytes));
+    if !got.eq_ignore_ascii_case(expected_sha256) {
+        bail!(
+            "wintun.dll SHA-256 mismatch at {}: expected {expected_sha256}, got {got}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+fn expected_host_wintun_sha256() -> Result<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    return Ok(WINTUN_AMD64_SHA256);
+    #[cfg(target_arch = "aarch64")]
+    return Ok(WINTUN_ARM64_SHA256);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    bail!(
+        "wintun needs x86_64 or aarch64 ({})",
+        std::env::consts::ARCH
+    );
+}
 #[cfg(windows)]
 fn system_root() -> PathBuf {
     std::env::var_os("SYSTEMROOT")
@@ -45,37 +71,45 @@ fn wintun_arch_spec() -> Result<(&'static str, &'static str)> {
         std::env::consts::ARCH
     );
 }
-pub fn find_existing_wintun_dll(workdir: &Path) -> Option<PathBuf> {
+pub fn find_existing_wintun_dll_with_sha256(
+    workdir: &Path,
+    expected_sha256: &str,
+) -> Option<PathBuf> {
+    let check = |cand: PathBuf| -> Option<PathBuf> {
+        if !is_non_empty_file(&cand) {
+            return None;
+        }
+        match verify_wintun_dll_sha256(&cand, expected_sha256) {
+            Ok(()) => Some(cand),
+            Err(e) => {
+                crate::klog_warn!("[TUN] Ignoring unverified wintun.dll: {e:#}");
+                None
+            }
+        }
+    };
     let wd_dll = crate::common::absolutize_path(workdir).join("wintun.dll");
-    if is_non_empty_file(&wd_dll) {
-        return Some(wd_dll);
+    if let Some(ok) = check(wd_dll) {
+        return Some(ok);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let exe_dll = dir.join("wintun.dll");
-            if is_non_empty_file(&exe_dll) {
-                return Some(exe_dll);
+            if let Some(ok) = check(dir.join("wintun.dll")) {
+                return Some(ok);
             }
         }
     }
     #[cfg(windows)]
     {
         let sys_dll = system_root().join("System32").join("wintun.dll");
-        if is_non_empty_file(&sys_dll) {
-            return Some(sys_dll);
-        }
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                if dir.is_absolute() {
-                    let cand = dir.join("wintun.dll");
-                    if is_non_empty_file(&cand) {
-                        return Some(cand);
-                    }
-                }
-            }
+        if let Some(ok) = check(sys_dll) {
+            return Some(ok);
         }
     }
     None
+}
+pub fn find_existing_wintun_dll(workdir: &Path) -> Option<PathBuf> {
+    let expected = expected_host_wintun_sha256().ok()?;
+    find_existing_wintun_dll_with_sha256(workdir, expected)
 }
 #[cfg(windows)]
 pub async fn install_wintun_dll_from_zip_bytes(
@@ -306,7 +340,10 @@ mod win {
     unsafe impl Sync for WintunSession {}
     impl WintunLibrary {
         pub fn load(dll: &Path) -> Result<Arc<Self>> {
-            let w = wide(crate::common::absolutize_path(dll));
+            let abs = crate::common::absolutize_path(dll);
+            let (_, expected_sha256) = wintun_arch_spec()?;
+            verify_wintun_dll_sha256(&abs, expected_sha256)?;
+            let w = wide(abs);
             let m =
                 unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
             if m.is_null() {

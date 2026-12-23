@@ -475,6 +475,8 @@ struct EngineInner {
     group_name: String,
     last_egress_gen: u64,
     preferred: Option<usize>,
+    recent_hard_fails: Vec<(Instant, usize)>,
+    outage_until: Option<Instant>,
     scratch: Vec<(usize, f64, f64, i32)>,
 }
 pub struct SmartEngine {
@@ -536,7 +538,30 @@ impl SmartEngine {
             })
     }
     pub fn record_for(&self, tgt: &str, net: SmartNetwork, tag: &str, out: Outcome, rtt: f64) {
-        self.inner.lock().update(tgt, net, tag, |m, now, o| {
+        let s = &mut *self.inner.lock();
+        let now = Instant::now();
+        if out == Outcome::Success {
+            s.outage_until = None;
+            s.recent_hard_fails.clear();
+        } else if out == Outcome::Failure {
+            if let Some(&idx) = s.tag_idx.get(tag) {
+                let was_healthy = s.stats[net as usize]
+                    .get(idx)
+                    .is_some_and(|m| m.alive && m.consecutive_fails == 0);
+                s.recent_hard_fails
+                    .retain(|(t, _)| now.saturating_duration_since(*t) <= Duration::from_secs(5));
+                if was_healthy && !s.recent_hard_fails.iter().any(|(_, i)| *i == idx) {
+                    s.recent_hard_fails.push((now, idx));
+                }
+                if s.recent_hard_fails.len() >= 3 {
+                    s.outage_until = Some(now + Duration::from_secs(10));
+                }
+                if s.outage_until.is_some_and(|u| now < u) {
+                    return;
+                }
+            }
+        }
+        s.update(tgt, net, tag, |m, now, o| {
             m.record(out, nonneg(rtt), now, o)
         });
     }
@@ -684,12 +709,19 @@ impl SmartEngine {
                     | "first_byte_fail"
                     | "relay_retry"
                     | "manual_pin"
+                    | "manual_unpin"
                     | "egress_reset"
             )
         );
         let is_fail_or_meta = matches!(
             reason_hint,
-            Some("hard_fail" | "soft_fail_latency" | "first_byte_fail" | "egress_reset")
+            Some(
+                "hard_fail"
+                    | "soft_fail_latency"
+                    | "first_byte_fail"
+                    | "manual_unpin"
+                    | "egress_reset"
+            )
         );
         let key_src = if !bucket.is_empty() { bucket } else { raw_host };
         let key_str = with_key(key_src, net, |k| k.map(str::to_owned));
@@ -868,6 +900,7 @@ impl EngineInner {
         self.preferred = self
             .preferred
             .and_then(|o| map.get(o).copied().flatten().map(usize::from));
+        self.recent_hard_fails.clear();
         self.targets.retain(|_, (_, l)| {
             l.retain_mut(|(i, _)| rm(i));
             l.sort_unstable_by_key(|x| x.0);
@@ -971,6 +1004,8 @@ impl EngineInner {
         let cur_gen = crate::dns::resolver::current_egress_generation();
         if self.last_egress_gen != 0 && cur_gen != self.last_egress_gen {
             self.last_egress_gen = cur_gen;
+            self.outage_until = None;
+            self.recent_hard_fails.clear();
             for v in &mut self.stats {
                 for m in v.iter_mut() {
                     m.penalty *= 0.25;
@@ -1028,7 +1063,8 @@ impl EngineInner {
             if members.is_empty() {
                 return;
             }
-            let (mut total, mut ti, mut min_b) = (0i32, 0usize, f64::INFINITY);
+            let (mut total, mut ti, mut min_b, mut has_healthy_sampled) =
+                (0i32, 0usize, f64::INFINITY, false);
             let mut tlist = key.and_then(|k| targets.get_mut(k)).map(|t| {
                 t.0 = now;
                 t.1.as_mut_slice()
@@ -1036,6 +1072,9 @@ impl EngineInner {
             for (idx, m) in members.iter_mut().enumerate() {
                 m.decay(now, opts);
                 let (mut sc, mut att) = (m.cost(now, opts), m.attempts + m.first_byte_attempts);
+                if m.alive && m.consecutive_fails == 0 && m.penalty < 0.5 && m.samples > 0 {
+                    has_healthy_sampled = true;
+                }
                 if let Some(ts) = tlist.as_deref_mut() {
                     while ti < ts.len() && (ts[ti].0 as usize) < idx {
                         ti += 1;
@@ -1058,13 +1097,22 @@ impl EngineInner {
                 min_b = min_b.min(sc);
                 scratch.push((idx, sc, sc, att));
             }
-            let (lt, mb) = ((total as f64 + 2.0).ln(), opts.exploration_ms * 2.0);
-            let b0 = (opts.exploration_ms * lt.sqrt()).min(mb);
+            let max_bonus = if has_healthy_sampled {
+                opts.exploration_ms * 0.5
+            } else {
+                opts.exploration_ms
+            };
+            let lt = (total as f64 + 2.0).ln();
+            let b0 = (opts.exploration_ms * 0.5 * lt.sqrt()).min(max_bonus);
             for r in scratch.iter_mut() {
+                let m = &members[r.0];
+                if !m.alive || m.consecutive_fails > 0 || m.penalty >= 0.5 {
+                    continue;
+                }
                 r.1 -= if r.3 == 0 {
                     b0
                 } else {
-                    (opts.exploration_ms * (lt / (r.3 as f64 + 1.0)).sqrt()).min(mb)
+                    (opts.exploration_ms * 0.5 * (lt / (r.3 as f64 + 1.0)).sqrt()).min(max_bonus)
                 };
             }
             scratch.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));

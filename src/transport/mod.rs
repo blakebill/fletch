@@ -371,6 +371,7 @@ impl<E, S> TlsRecordStream<E, S> {
     }
     pub fn switch_tx_to_raw(&mut self) {
         self.b.tx_raw = true;
+        self.b.wb.clear();
     }
     pub fn set_batch_records(&mut self, enable: bool) {
         self.b.batch_records = enable;
@@ -430,12 +431,15 @@ impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsRec
 impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsRecordStream<E, S> {
     fn poll_write(self: Pn<&mut Self>, cx: &mut Ctx<'_>, buf: &[u8]) -> P<usize> {
         let t = self.get_mut();
+        if t.b.tx_raw {
+            if buf.is_empty() {
+                return Ready(Ok(0));
+            }
+            return Pn::new(&mut t.s).poll_write(cx, buf);
+        }
         ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
         if buf.is_empty() {
             return Ready(Ok(0));
-        }
-        if t.b.tx_raw {
-            return Pn::new(&mut t.s).poll_write(cx, buf);
         }
         let n = t.e.write_app(buf, &mut t.b.wb)?;
         let _ = poll_drain_tx(&mut t.s, &mut t.b.wb, cx)?;
@@ -447,12 +451,15 @@ impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsRe
         bufs: &[io::IoSlice<'_>],
     ) -> P<usize> {
         let t = self.get_mut();
+        if t.b.tx_raw {
+            if bufs.iter().all(|b| b.is_empty()) {
+                return Ready(Ok(0));
+            }
+            return Pn::new(&mut t.s).poll_write_vectored(cx, bufs);
+        }
         ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
         if bufs.iter().all(|b| b.is_empty()) {
             return Ready(Ok(0));
-        }
-        if t.b.tx_raw {
-            return Pn::new(&mut t.s).poll_write_vectored(cx, bufs);
         }
         let n = t.e.write_app_vectored(bufs, &mut t.b.wb)?;
         let _ = poll_drain_tx(&mut t.s, &mut t.b.wb, cx)?;
@@ -463,7 +470,9 @@ impl<E: TlsRecordEngine, S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsRe
     }
     fn poll_flush(self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
         let t = self.get_mut();
-        ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
+        if !t.b.tx_raw {
+            ready!(poll_drain_tx(&mut t.s, &mut t.b.wb, cx))?;
+        }
         Pn::new(&mut t.s).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pn<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {

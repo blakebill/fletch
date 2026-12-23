@@ -68,7 +68,7 @@ async fn wintun_deterministic_guid_lookup_and_verified_zip_install_contract() {
     let cfg = parse_and_validate_yaml("log-level: silent\n").unwrap();
     let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
 
-    // 0-byte placeholder in workdir must be ignored; non-empty workdir/wintun.dll takes priority.
+    // 0-byte or unverified/tampered wintun.dll in workdir must be rejected.
     let workdir_dll = fletch::common::absolutize_path(tmp.path()).join("wintun.dll");
     std::fs::write(&workdir_dll, b"").unwrap();
     assert_ne!(
@@ -76,11 +76,31 @@ async fn wintun_deterministic_guid_lookup_and_verified_zip_install_contract() {
         Some(workdir_dll.as_path()),
         "0-byte wintun.dll in workdir must be ignored"
     );
-    std::fs::write(&workdir_dll, b"MZ-dummy-wintun").unwrap();
-    assert_eq!(
+    let dummy_bytes = b"MZ-dummy-wintun";
+    let dummy_sha = hex::encode(Sha256::digest(dummy_bytes));
+    std::fs::write(&workdir_dll, dummy_bytes).unwrap();
+    assert_ne!(
         find_existing_wintun_dll(tmp.path()).as_deref(),
+        Some(workdir_dll.as_path()),
+        "unverified/tampered wintun.dll must never be accepted"
+    );
+    assert_eq!(
+        fletch::inbound::tun::wintun_ffi::find_existing_wintun_dll_with_sha256(
+            tmp.path(),
+            &dummy_sha
+        )
+        .as_deref(),
         Some(workdir_dll.as_path())
     );
+    assert!(
+        fletch::inbound::tun::wintun_ffi::verify_wintun_dll_sha256(&workdir_dll, &dummy_sha)
+            .is_ok()
+    );
+    assert!(fletch::inbound::tun::wintun_ffi::verify_wintun_dll_sha256(
+        &workdir_dll,
+        WINTUN_AMD64_SHA256
+    )
+    .is_err());
 
     #[cfg(windows)]
     {
@@ -167,11 +187,15 @@ async fn wintun_deterministic_guid_lookup_and_verified_zip_install_contract() {
             .collect();
         assert_eq!(remaining, vec!["wintun.dll".to_string()]);
 
-        // Offline fast path: ensure_wintun_dll must return the existing workdir/wintun.dll immediately.
-        let resolved = ensure_wintun_dll(zip_tmp.path(), &tunnel.dns)
-            .await
-            .unwrap();
-        assert_eq!(resolved, dst);
+        // Hash-pinned lookup accepts matching SHA-256 and rejects non-official hash.
+        assert_eq!(
+            fletch::inbound::tun::wintun_ffi::find_existing_wintun_dll_with_sha256(
+                zip_tmp.path(),
+                &dll_sha
+            ),
+            Some(dst)
+        );
+        assert_eq!(find_existing_wintun_dll(zip_tmp.path()), None);
     }
     #[cfg(not(windows))]
     {

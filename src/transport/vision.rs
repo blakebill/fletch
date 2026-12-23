@@ -122,7 +122,9 @@ impl TlsRecordEngine for RustlsEngine {
     }
     fn on_record(&mut self, rl: usize, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
         let st = self.feed(&mut b.raw, rl)?;
-        self.flush_tx(&mut b.wb)?;
+        if !b.tx_raw {
+            self.flush_tx(&mut b.wb)?;
+        }
         if st.plaintext_bytes_to_read() > 0 && self.drain_pending(b, dst)? {
             return Ok(true);
         }
@@ -522,6 +524,7 @@ impl VisionStream {
     fn drain_tx(&mut self, cx: &mut Ctx<'_>) -> P<()> {
         ready!(poll_drain_tx(&mut self.o, &mut self.ts, cx))?;
         if self.trp {
+            ready!(Pn::new(&mut self.o).poll_flush(cx))?;
             self.o.switch_tx_to_raw();
             self.tmd = Mode::RawDirect;
             self.trp = false;

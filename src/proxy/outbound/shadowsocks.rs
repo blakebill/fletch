@@ -229,11 +229,10 @@ impl SsState {
                 inc_nonce_le(nonce);
                 let raw = be16(pl);
                 ri.advance(need);
-                core.pend_len = Some(if kind.is_2022() {
-                    raw as usize
-                } else {
-                    (raw & 0x3fff) as usize
-                });
+                if !kind.is_2022() && (raw & 0xc000) != 0 {
+                    return Err(inv_err("invalid Shadowsocks AEAD chunk length"));
+                }
+                core.pend_len = Some(raw as usize);
             }
         }
         Ok(())

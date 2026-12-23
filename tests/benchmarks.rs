@@ -1,3 +1,4 @@
+#![cfg(feature = "bench")]
 mod common;
 
 use aes_gcm::aead::{Aead, AeadInPlace};

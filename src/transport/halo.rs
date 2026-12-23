@@ -1441,6 +1441,7 @@ impl AsyncWrite for HaloOuter {
     }
 }
 
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) struct FastStreamAccount<S>(pub(crate) S);
 
 impl<S: AsyncRead + Unpin> AsyncRead for FastStreamAccount<S> {
@@ -2248,6 +2249,7 @@ impl HaloStream {
                     }
                     self.rx_buf.advance(total);
                     self.rx_mode = StreamMode::Passthrough;
+                    self.tls_scan.not_tls13 = true;
                     HaloTelemetry::global()
                         .passthrough_switches
                         .fetch_add(1, Relaxed);

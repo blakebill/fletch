@@ -18,6 +18,7 @@ pub(crate) const CMD_CONNECT: u8 = 0x01;
 pub(crate) const CMD_PACKET: u8 = 0x02;
 pub(crate) const CMD_DISSOCIATE: u8 = 0x03;
 pub(crate) const CMD_HEARTBEAT: u8 = 0x04;
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) struct TuicUdpPacket<'a> {
     pub assoc_id: u16,
     pub pid: u16,

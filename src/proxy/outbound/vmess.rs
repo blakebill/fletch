@@ -384,6 +384,7 @@ pub struct VmessState {
 }
 impl VmessState {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn new_server(
         sec: VmessSecurity,
         rkey: &[u8; 16],

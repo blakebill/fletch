@@ -9,7 +9,7 @@ use fletch::{
         fgd::{unpack_fgd_zst, FgdFile},
         verify_asn_mmdb, RawBuildOptions,
     },
-    hub::start_controller,
+    hub::start_controller_with_options,
     inbound::LiveInboundRebinder,
     init_crypto_provider,
     log_store::{LogHub, LogLevel},
@@ -131,11 +131,22 @@ async fn main() {
         return;
     }
     if let Some(cmd) = args.bench_cmd {
-        if let Err(e) = fletch::bench::run_bench_cmd(cmd).await {
-            eprintln!("bench failed: {e:#}");
-            std::process::exit(1);
+        #[cfg(feature = "bench")]
+        {
+            if let Err(e) = fletch::bench::run_bench_cmd(cmd).await {
+                eprintln!("bench failed: {e:#}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        #[cfg(not(feature = "bench"))]
+        {
+            let _ = cmd;
+            eprintln!(
+                "error: `fletch bench` is disabled in this build (rebuild with `--features bench`)"
+            );
+            std::process::exit(2);
+        }
     }
 
     let res_cfg = args.config_file.as_deref().map(absolutize_path);
@@ -226,13 +237,14 @@ async fn main() {
             }
             dir
         });
-        let r = start_controller(
+        let r = start_controller_with_options(
             ctl,
             init_cfg.secret.clone(),
             ui_dir,
             tunnel.clone(),
             Some(provider_mgr.clone()),
             shutdown.clone(),
+            args.disable_http_reload,
         )
         .await;
         if let Err(e) = r {
@@ -268,25 +280,88 @@ async fn main() {
     fletch::flog_event!(LogLevel::Info, "core", "stopped", "Fletch stopped cleanly");
 }
 
-fn spawn_stdin_shutdown(enabled: bool) -> Option<tokio::sync::oneshot::Receiver<()>> {
+enum StdinCmd {
+    Shutdown,
+    Reload,
+}
+
+fn spawn_stdin_control(enabled: bool) -> Option<tokio::sync::mpsc::UnboundedReceiver<StdinCmd>> {
     if !enabled {
         return None;
     }
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StdinCmd>();
     let _ = std::thread::Builder::new()
         .name("fletch-stdin-ctl".into())
         .spawn(move || {
             for l in std::io::BufRead::lines(std::io::stdin().lock()).map_while(Result::ok) {
+                let cmd = l.trim();
                 if ["QUIT", "STOP", "EXIT"]
                     .iter()
-                    .any(|c| l.trim().eq_ignore_ascii_case(c))
+                    .any(|c| cmd.eq_ignore_ascii_case(c))
                 {
-                    break;
+                    let _ = tx.send(StdinCmd::Shutdown);
+                    return;
+                }
+                if cmd.eq_ignore_ascii_case("RELOAD") {
+                    let _ = tx.send(StdinCmd::Reload);
                 }
             }
-            let _ = tx.send(());
+            let _ = tx.send(StdinCmd::Shutdown);
         });
     Some(rx)
+}
+
+async fn reload_from_saved_config(
+    source: &str,
+    tunnel: &std::sync::Arc<Tunnel>,
+    provider_mgr: &std::sync::Arc<ProviderManager>,
+) {
+    use fletch::hub::ProviderControllerHook;
+
+    let Some(path) = tunnel.config_path() else {
+        return;
+    };
+    let _op = tunnel.lock_config_op().await;
+    match load_config_from_file(&path) {
+        Ok(new_cfg) => {
+            let prepared = provider_mgr.prepare_reload_providers(&new_cfg);
+            let (staged_lookups, staged_state) = match prepared {
+                Some((lookups, state)) => (Some(lookups), Some(state)),
+                None => (None, None),
+            };
+            match tunnel
+                .reload_config_with_providers(new_cfg.clone(), staged_lookups)
+                .await
+            {
+                Ok(()) => {
+                    if let Some(state) = staged_state {
+                        provider_mgr.commit_prepared_reload(state).await;
+                    } else {
+                        provider_mgr.reload_providers(&new_cfg).await;
+                    }
+                    fletch::flog_event!(
+                        LogLevel::Info,
+                        "config",
+                        "reload_ok",
+                        "Reloaded config via {source} (gen={})",
+                        tunnel.config_generation()
+                    );
+                }
+                Err(e) => fletch::flog_event!(
+                    LogLevel::Warning,
+                    "config",
+                    "reload_failed",
+                    "{source} config reload failed: {e:#}"
+                ),
+            }
+        }
+        Err(e) => fletch::flog_event!(
+            LogLevel::Warning,
+            "config",
+            "reload_parse_failed",
+            "{source} config validation failed: {e:#}"
+        ),
+    }
 }
 
 #[cfg(unix)]
@@ -295,10 +370,9 @@ async fn wait_for_shutdown(
     tunnel: &std::sync::Arc<Tunnel>,
     provider_mgr: &std::sync::Arc<ProviderManager>,
 ) {
-    use fletch::hub::ProviderControllerHook;
     use tokio::signal::unix::{signal, SignalKind};
 
-    let mut stdin_rx = spawn_stdin_shutdown(graceful_stdin);
+    let mut stdin_rx = spawn_stdin_control(graceful_stdin);
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sighup = signal(SignalKind::hangup()).ok();
     loop {
@@ -310,49 +384,21 @@ async fn wait_for_shutdown(
                     None => std::future::pending::<()>().await,
                 }
             } => break,
-            _ = async {
+            cmd = async {
                 match stdin_rx.as_mut() {
-                    Some(rx) => { let _ = rx.await; }
-                    None => std::future::pending::<()>().await,
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<StdinCmd>>().await,
                 }
-            } => break,
+            } => match cmd {
+                Some(StdinCmd::Reload) => reload_from_saved_config("stdin", tunnel, provider_mgr).await,
+                Some(StdinCmd::Shutdown) | None => break,
+            },
             _ = async {
                 match sighup.as_mut() {
                     Some(s) => { s.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
-            } => {
-                let Some(path) = tunnel.config_path() else {
-                    continue;
-                };
-                let _op = tunnel.lock_config_op().await;
-                match load_config_from_file(&path) {
-                    Ok(new_cfg) => match tunnel.reload_config(new_cfg.clone()).await {
-                        Ok(()) => {
-                            provider_mgr.reload_providers(&new_cfg).await;
-                            fletch::flog_event!(
-                                LogLevel::Info,
-                                "config",
-                                "sighup_reload_ok",
-                                "Reloaded config via SIGHUP (gen={})",
-                                tunnel.config_generation()
-                            );
-                        }
-                        Err(e) => fletch::flog_event!(
-                            LogLevel::Warning,
-                            "config",
-                            "sighup_reload_failed",
-                            "SIGHUP config reload failed: {e:#}"
-                        ),
-                    },
-                    Err(e) => fletch::flog_event!(
-                        LogLevel::Warning,
-                        "config",
-                        "sighup_parse_failed",
-                        "SIGHUP config validation failed: {e:#}"
-                    ),
-                }
-            }
+            } => reload_from_saved_config("SIGHUP", tunnel, provider_mgr).await,
         }
     }
 }
@@ -360,12 +406,22 @@ async fn wait_for_shutdown(
 #[cfg(not(unix))]
 async fn wait_for_shutdown(
     graceful_stdin: bool,
-    _tunnel: &std::sync::Arc<Tunnel>,
-    _provider_mgr: &std::sync::Arc<ProviderManager>,
+    tunnel: &std::sync::Arc<Tunnel>,
+    provider_mgr: &std::sync::Arc<ProviderManager>,
 ) {
-    if let Some(rx) = spawn_stdin_shutdown(graceful_stdin) {
-        tokio::select! { _ = tokio::signal::ctrl_c() => {} _ = rx => {} }
-    } else {
-        let _ = tokio::signal::ctrl_c().await;
+    let mut stdin_rx = spawn_stdin_control(graceful_stdin);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            cmd = async {
+                match stdin_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<StdinCmd>>().await,
+                }
+            } => match cmd {
+                Some(StdinCmd::Reload) => reload_from_saved_config("stdin", tunnel, provider_mgr).await,
+                Some(StdinCmd::Shutdown) | None => break,
+            },
+        }
     }
 }

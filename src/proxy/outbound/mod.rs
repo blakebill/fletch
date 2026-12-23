@@ -1575,6 +1575,7 @@ pub(crate) fn halo_quic_transport(max_uni: u32, sal_obfs: bool) -> TransportConf
         48 << 20,
     )
 }
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) fn halo_quic_server_transport(max_uni: u32, sal_obfs: bool) -> TransportConfig {
     quic_transport(
         max_uni,

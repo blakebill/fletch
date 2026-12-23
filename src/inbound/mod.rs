@@ -1,6 +1,10 @@
 pub mod mixed;
+#[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "client")]
 pub mod tun;
+#[cfg(feature = "server")]
+use server::start_configured_listeners;
 use {
     crate::{
         common::{Metadata, TargetAddr},
@@ -14,7 +18,6 @@ use {
     anyhow::{anyhow, Result},
     mixed::{resolve_inbound_bind_ips, start_mixed_listener},
     parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock},
-    server::start_configured_listeners,
     std::{
         collections::{hash_map::Entry, HashMap, HashSet},
         future::Future,
@@ -343,6 +346,7 @@ impl FakeRev {
         }
     }
 
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) fn resolve_tun_src(
         &self,
         src: TargetAddr,
@@ -897,6 +901,7 @@ pub(crate) struct PreRoutedUdp {
 }
 
 pub(crate) enum FastDispatchOutcome {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     SentFast(Result<()>),
     EnqueuedWarm,
     Rejected(String),
@@ -1406,7 +1411,19 @@ impl Drop for UdpRelayPool {
 }
 type Slot<T> = (CancellationToken, Option<T>);
 type MixedSlot = (bool, String, bool, Vec<u16>);
+#[cfg(feature = "client")]
 type TunSlot = (TunConfig, bool, CancellationToken, tun::TunHandle);
+pub fn should_use_system_tcp(stack: &str) -> bool {
+    #[cfg(feature = "client")]
+    {
+        tun::should_use_system_tcp(stack)
+    }
+    #[cfg(not(feature = "client"))]
+    {
+        let _ = stack;
+        false
+    }
+}
 async fn pause(ms: u64) {
     sleep(Duration::from_millis(ms)).await;
 }
@@ -1442,9 +1459,7 @@ pub async fn bind_mixed_listeners(
 pub fn tun_same_cfg(a: &TunConfig, a6: bool, b: &TunConfig, b6: bool) -> bool {
     let (mut x, mut y) = (a.clone(), b.clone());
     (x.mtu, y.mtu, x.stack, y.stack) = (0, 0, String::new(), String::new());
-    a6 == b6
-        && tun::should_use_system_tcp(&a.stack) == tun::should_use_system_tcp(&b.stack)
-        && x == y
+    a6 == b6 && should_use_system_tcp(&a.stack) == should_use_system_tcp(&b.stack) && x == y
 }
 macro_rules! swap_slot {
     ($st:expr, $r:expr, $w:expr, $rel:expr, $rb:expr, |$v:ident, $tok:ident, $ph:ident| $go:expr) => {{
@@ -1491,15 +1506,18 @@ macro_rules! swap_slot {
 
 pub struct LiveInboundRebinder {
     tunnel: Weak<Tunnel>,
+    #[allow(dead_code)]
     workdir: PathBuf,
     root: CancellationToken,
     manage_tun: bool,
+    #[cfg(feature = "client")]
     orphan_checked: AtomicBool,
     pending_tun_mtu: AtomicU32,
     op_lock: Mutex<()>,
     mixed: Mutex<Slot<MixedSlot>>,
     listeners: Mutex<Slot<(bool, Vec<ListenerConfig>)>>,
     dns: Mutex<Slot<String>>,
+    #[cfg(feature = "client")]
     tun: Mutex<Option<TunSlot>>,
 }
 impl LiveInboundRebinder {
@@ -1519,12 +1537,14 @@ impl LiveInboundRebinder {
             workdir: wd,
             root,
             manage_tun,
+            #[cfg(feature = "client")]
             orphan_checked: AtomicBool::new(false),
             pending_tun_mtu: AtomicU32::new(0),
             op_lock: Mutex::new(()),
             mixed: m,
             listeners: l,
             dns: d,
+            #[cfg(feature = "client")]
             tun: Mutex::new(None),
         })
     }
@@ -1557,33 +1577,48 @@ impl LiveInboundRebinder {
         )
     }
     async fn sync_listeners_locked(&self, ls: &[ListenerConfig], v6: bool) -> Result<()> {
-        let Some(t) = self.tunnel.upgrade() else {
-            return Ok(());
-        };
-        let want = (!ls.is_empty()).then(|| (v6, ls.to_vec()));
-        let mut st = self.listeners.lock().await;
-        if st.1 == want {
-            return Ok(());
-        }
-        let ov =
-            st.1.as_ref()
-                .is_some_and(|(_, prev)| ls.iter().any(|n| prev.iter().any(|p| p.port == n.port)));
-        let wd = self.workdir.clone();
-        swap_slot!(
-            st,
-            self.root,
-            want,
-            ov.then_some(35),
-            20,
-            |cfg_pair, tok, _p| {
-                start_configured_listeners(&t, &wd, &cfg_pair.1, cfg_pair.0, &tok)
+        #[cfg(not(feature = "server"))]
+        {
+            let _ = v6;
+            if ls.is_empty() {
+                return Ok(());
             }
-        )
+            return Err(anyhow!(
+                "Server listeners are disabled in this client-only build (rebuild with `--features server`)"
+            ));
+        }
+        #[cfg(feature = "server")]
+        {
+            let Some(t) = self.tunnel.upgrade() else {
+                return Ok(());
+            };
+            let want = (!ls.is_empty()).then(|| (v6, ls.to_vec()));
+            let mut st = self.listeners.lock().await;
+            if st.1 == want {
+                return Ok(());
+            }
+            let ov = st
+                .1
+                .as_ref()
+                .is_some_and(|(_, prev)| ls.iter().any(|n| prev.iter().any(|p| p.port == n.port)));
+            let wd = self.workdir.clone();
+            swap_slot!(
+                st,
+                self.root,
+                want,
+                ov.then_some(35),
+                20,
+                |cfg_pair, tok, _p| {
+                    start_configured_listeners(&t, &wd, &cfg_pair.1, cfg_pair.0, &tok)
+                }
+            )
+        }
     }
     pub async fn sync_listeners(&self, ls: &[ListenerConfig], v6: bool) -> Result<()> {
         let _op = self.op_lock.lock().await;
         self.sync_listeners_locked(ls, v6).await
     }
+    #[cfg(feature = "client")]
     async fn open_tun(&self, t: &Arc<Tunnel>, c: TunConfig, v6: bool) -> Result<TunSlot> {
         let tok = self.root.child_token();
         let h = tun::start_tun(c.clone(), v6, &self.workdir, t.clone(), tok.clone())
@@ -1634,60 +1669,73 @@ impl LiveInboundRebinder {
         self.sync_dns_locked(enable, listen).await
     }
     async fn sync_tun_locked(&self, c: &TunConfig, v6: bool) -> Result<()> {
-        let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
-            return Ok(());
-        };
-        if self
-            .orphan_checked
-            .compare_exchange(false, true, AcqRel, Acquire)
-            .is_ok()
+        #[cfg(not(feature = "client"))]
         {
-            tun::win_route::recover_stale_tun_ownership(&self.workdir);
-        }
-        let mut st = self.tun.lock().await;
-        let pend = self.pending_tun_mtu.swap(0, AcqRel);
-        if pend != 0 {
-            if let Some(s) = st.as_mut() {
-                s.0.mtu = pend;
-            }
-        }
-        if let Some(s) = st.as_mut() {
-            if c.enable && tun_same_cfg(&s.0, s.1, c, v6) {
-                s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
+            let _ = v6;
+            if !c.enable || !self.manage_tun {
                 return Ok(());
             }
-        } else if !c.enable {
-            return Ok(());
+            return Err(anyhow!(
+                "TUN inbound is disabled in this server-only build (rebuild with `--features client`)"
+            ));
         }
-        let prev_mtu = t.get_tun_mtu();
-        let prev = match st.take() {
-            Some((oc, o6, tok, h)) => {
-                tok.cancel();
-                h.close().await;
-                Some((oc, o6))
+        #[cfg(feature = "client")]
+        {
+            let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
+                return Ok(());
+            };
+            if self
+                .orphan_checked
+                .compare_exchange(false, true, AcqRel, Acquire)
+                .is_ok()
+            {
+                tun::win_route::recover_stale_tun_ownership(&self.workdir);
             }
-            None => None,
-        };
-        if !c.enable {
-            return Ok(());
-        }
-        match self.open_tun(&t, c.clone(), v6).await {
-            Ok(s) => {
-                *st = Some(s);
-                Ok(())
-            }
-            Err(e) => {
-                let restored = if let Some((o, o6)) = prev {
-                    self.open_tun(&t, o, o6).await.ok()
-                } else {
-                    None
-                };
-                if restored.is_none() {
-                    t.tun_mtu.store(prev_mtu, Release);
-                    t.config.write().tun.mtu = prev_mtu;
+            let mut st = self.tun.lock().await;
+            let pend = self.pending_tun_mtu.swap(0, AcqRel);
+            if pend != 0 {
+                if let Some(s) = st.as_mut() {
+                    s.0.mtu = pend;
                 }
-                *st = restored;
-                Err(e)
+            }
+            if let Some(s) = st.as_mut() {
+                if c.enable && tun_same_cfg(&s.0, s.1, c, v6) {
+                    s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
+                    return Ok(());
+                }
+            } else if !c.enable {
+                return Ok(());
+            }
+            let prev_mtu = t.get_tun_mtu();
+            let prev = match st.take() {
+                Some((oc, o6, tok, h)) => {
+                    tok.cancel();
+                    h.close().await;
+                    Some((oc, o6))
+                }
+                None => None,
+            };
+            if !c.enable {
+                return Ok(());
+            }
+            match self.open_tun(&t, c.clone(), v6).await {
+                Ok(s) => {
+                    *st = Some(s);
+                    Ok(())
+                }
+                Err(e) => {
+                    let restored = if let Some((o, o6)) = prev {
+                        self.open_tun(&t, o, o6).await.ok()
+                    } else {
+                        None
+                    };
+                    if restored.is_none() {
+                        t.tun_mtu.store(prev_mtu, Release);
+                        t.config.write().tun.mtu = prev_mtu;
+                    }
+                    *st = restored;
+                    Err(e)
+                }
             }
         }
     }
@@ -1712,6 +1760,7 @@ impl LiveInboundRebinder {
             s.0.cancel();
             s.1 = None;
         }
+        #[cfg(feature = "client")]
         if let Some((_, _, tok, h)) = self.tun.lock().await.take() {
             tok.cancel();
             h.close().await;
@@ -1725,6 +1774,7 @@ impl InboundRebinder for LiveInboundRebinder {
     }
     fn sync_tun_mtu(&self, mtu: u32) {
         self.pending_tun_mtu.store(mtu, Release);
+        #[cfg(feature = "client")]
         if let Ok(mut g) = self.tun.try_lock() {
             if let Some(s) = g.as_mut() {
                 s.0.mtu = mtu;

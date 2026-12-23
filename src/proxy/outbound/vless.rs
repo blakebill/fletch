@@ -31,6 +31,7 @@ pub(crate) fn parse_vless_flow(raw: Option<&str>) -> Option<u8> {
         None
     }
 }
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) struct XudpFrame {
     pub sid: u16,
     pub status: u8,

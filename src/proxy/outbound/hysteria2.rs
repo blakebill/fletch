@@ -293,6 +293,7 @@ fn fmt_target_host_port<'a>(
         heap.as_bytes()
     }
 }
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) struct Hy2UdpPacket<'a> {
     pub sid: u32,
     pub pid: u16,

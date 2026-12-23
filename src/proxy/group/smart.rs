@@ -616,18 +616,33 @@ impl OutboundHandler for SmartGroup {
         self.pick_top(m).relay_endpoint(m)
     }
     fn select_member(&self, name: &str) -> Result<()> {
-        if !self.ensure_synced(false).tag_index.contains_key(name) {
-            bail!("proxy '{}' not exist in '{}'", name, self.base.name);
-        }
-        *self.sel.write() = name.into();
+        let trimmed = name.trim();
         let eng = self.engine.load();
-        eng.set_preferred(name);
+        if trimmed.is_empty() {
+            self.sel.write().clear();
+            eng.set_preferred("");
+            eng.note_selection_decision(
+                &self.base.name,
+                "*",
+                "*",
+                Tcp,
+                "",
+                Some("manual_unpin"),
+                None,
+            );
+            return Ok(());
+        }
+        if !self.ensure_synced(false).tag_index.contains_key(trimmed) {
+            bail!("proxy '{}' not exist in '{}'", trimmed, self.base.name);
+        }
+        *self.sel.write() = trimmed.into();
+        eng.set_preferred(trimmed);
         eng.note_selection_decision(
             &self.base.name,
             "*",
             "*",
             Tcp,
-            name,
+            trimmed,
             Some("manual_pin"),
             None,
         );

@@ -168,11 +168,12 @@ jobs:
           cargo fmt --check -- --config newline_style=Unix
           cargo clippy --profile ci-test --locked --target ${{ matrix.gnu_target }} --all-targets -- -D clippy::correctness -D clippy::suspicious
 
-      - name: Check client and server feature gates
+      - name: Check client, server, and bench feature gates
         if: matrix.run_lints
         run: |
           cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features client
           cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features server
+          cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --features bench
 
       - name: Build binary, tests, and verify Debian package (${{ matrix.deb_arch }})
         env:

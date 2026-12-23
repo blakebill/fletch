@@ -128,6 +128,7 @@ pub struct CliArgs {
     pub secret: Option<String>,
     pub log_format: LogFormat,
     pub graceful_stdin: bool,
+    pub disable_http_reload: bool,
     pub geodata_cmd: Option<GeodataCommand>,
     pub keygen_cmd: Option<KeygenCommand>,
     pub bench_cmd: Option<BenchCommand>,
@@ -195,6 +196,7 @@ impl CliArgs {
                     args.log_format = LogFormat::parse(&s[13..])?
                 }
                 "--graceful-stdin" => args.graceful_stdin = true,
+                "--disable-http-config-reload" => args.disable_http_reload = true,
                 "-m" => {}
                 s if s.starts_with('-') => return Err(format!("unknown flag: {s}")),
                 pos if args.config_file.is_none() => args.config_file = Some(PathBuf::from(pos)),
@@ -209,16 +211,17 @@ impl CliArgs {
             "       fletch geodata <compile|build-raw|inspect|unpack|verify-asn> [OPTIONS]\n",
             "       fletch keygen <halo|reality|uuid|ss2022-128|ss2022-256>\n",
             "       fletch bench <live|local|diff> [OPTIONS]\n\nOptions:\n",
-            "  -h, --help                 Show this help message\n",
-            "  -v, -V, --version          Show version banner\n",
-            "  -t, --test, --check        Validate configuration and exit\n",
-            "  -c, -f, --config <FILE>    Path to YAML configuration file\n",
-            "  -d, --workdir <DIR>        Working directory (geodata, cache, wintun.dll)\n",
-            "  --controller <ADDR>        Override external-controller listen address\n",
-            "  --ui <DIR>                 Override external-ui directory\n",
-            "  --secret <TOKEN>           Override external-controller secret\n",
-            "  --log-format <text|json>   Log output format\n",
-            "  --graceful-stdin           Watch stdin for QUIT/STOP/EXIT shutdown commands\n"
+            "  -h, --help                     Show this help message\n",
+            "  -v, -V, --version              Show version banner\n",
+            "  -t, --test, --check            Validate configuration and exit\n",
+            "  -c, -f, --config <FILE>        Path to YAML configuration file\n",
+            "  -d, --workdir <DIR>            Working directory (geodata, cache, wintun.dll)\n",
+            "  --controller <ADDR>            Override external-controller listen address\n",
+            "  --ui <DIR>                     Override external-ui directory\n",
+            "  --secret <TOKEN>               Override external-controller secret\n",
+            "  --log-format <text|json>       Log output format\n",
+            "  --graceful-stdin               Watch stdin for QUIT/STOP/EXIT/RELOAD commands\n",
+            "  --disable-http-config-reload   Disable HTTP PUT /configs reload (service mode)\n"
         )
     }
     pub fn version_banner() -> String {
