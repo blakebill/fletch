@@ -277,7 +277,14 @@ impl FakeRev {
             .dst_ip
             .into_iter()
             .chain(cached_ips.iter().copied())
-            .any(|rip| self.ip.get(&canon_ip(rip)).is_some_and(|&v| v != Some(fip)));
+            .any(|rip| {
+                let c = canon_ip(rip);
+                self.real_ips.contains(&c)
+                    || self
+                        .ip_port
+                        .get(&(c, m.dst_port))
+                        .is_some_and(|&v| v != Some(fip))
+            });
         let can_share = !ip_conflict
             && match self.shared_port_owner.entry(m.dst_port) {
                 Entry::Vacant(v) => {
