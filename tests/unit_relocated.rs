@@ -839,3 +839,339 @@ async fn tun_stack_udp_reject_sends_icmp_and_reject_drop_stays_silent() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), stack_task).await;
 }
+
+#[test]
+fn fake_rev_slot_affinity_real_fake_coexistence_lru_and_v4_mapped() {
+    use fletch::inbound::{canon_ip, FakeRev, UdpReturnMode, UdpSlotKey, MAX_FAKE_REV};
+    use std::net::Ipv6Addr;
+
+    let make_meta = |host: &str, ip: Option<IpAddr>, port: u16, is_fake: bool| {
+        let mut m = Metadata::from_target(
+            Network::Udp,
+            "tun",
+            Some("198.18.0.1:45000".parse().unwrap()),
+            if !host.is_empty() {
+                TargetAddr::Domain(host.to_string(), port)
+            } else {
+                TargetAddr::Ip(SocketAddr::new(
+                    ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    port,
+                ))
+            },
+        );
+        m.dst_host = host.to_string();
+        m.dst_ip = ip;
+        m.is_fake_ip = is_fake;
+        m
+    };
+
+    let fip_a = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10));
+    let fip_b = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 11));
+    let fip_c = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 12));
+    let fip_d = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 13));
+    let real_cdn = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
+    let real_cdn_v6m = IpAddr::V6(Ipv4Addr::new(1, 2, 3, 4).to_ipv6_mapped());
+    let fb = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+
+    // 1. Same real IP, different ports (cold DNS -> warm DNS):
+    //    Both stay on Shared("Proxy"), needs_post_dns_seed flips true -> false,
+    //    and reverse translation stays exact per port and domain.
+    {
+        let mut rev = FakeRev::default();
+        let m_a = make_meta("A.EXAMPLE", None, 443, true);
+        let m_b = make_meta("b.example", None, 8443, true);
+
+        let p_a0 = rev.plan_udp_slot("Proxy", &m_a, Some(fip_a), &[]);
+        assert_eq!(p_a0.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        assert_eq!(p_a0.ret_mode, UdpReturnMode::Shared(Arc::from("Proxy")));
+        assert!(p_a0.needs_post_dns_seed);
+
+        // Cold-to-warm DNS population
+        rev.record_cached_ips("Proxy", fip_a, 443, &[real_cdn]);
+        let p_a1 = rev
+            .try_plan_udp_slot_fast("Proxy", &m_a, Some(fip_a))
+            .expect("warm fast hit for a.example");
+        assert_eq!(p_a1.slot_key, p_a0.slot_key);
+        assert!(!p_a1.needs_post_dns_seed);
+
+        // Second domain on different port resolving to the exact same real IP
+        let p_b0 = rev.plan_udp_slot("Proxy", &m_b, Some(fip_b), &[]);
+        assert_eq!(p_b0.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        rev.record_cached_ips("Proxy", fip_b, 8443, &[real_cdn]);
+        let p_b1 = rev.plan_udp_slot("Proxy", &m_b, Some(fip_b), &[real_cdn]);
+        assert_eq!(p_b1.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        assert!(!p_b1.needs_post_dns_seed);
+
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 443)),
+                &p_a0.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_a, 443))
+        );
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 8443)),
+                &p_b0.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_b, 8443))
+        );
+        assert_eq!(
+            rev.rewrite_reply(TargetAddr::Domain("A.EXAMPLE".into(), 443), &p_a0.ret_mode),
+            TargetAddr::Ip(SocketAddr::new(fip_a, 443))
+        );
+    }
+
+    // 2. Same real IP, same port (:443), different Fake-IPs:
+    //    First owns Shared("Proxy"); second is isolated on PinnedFake("Proxy", fip_c).
+    {
+        let mut rev = FakeRev::default();
+        let m_a = make_meta("a.example", None, 443, true);
+        let m_c = make_meta("c.example", None, 443, true);
+
+        let p_a = rev.plan_udp_slot("Proxy", &m_a, Some(fip_a), &[real_cdn]);
+        let p_c = rev.plan_udp_slot("Proxy", &m_c, Some(fip_c), &[real_cdn]);
+        let p_c_fast = rev
+            .try_plan_udp_slot_fast("Proxy", &m_c, Some(fip_c))
+            .expect("pinned fast hit");
+        assert_eq!(p_a.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        assert_eq!(
+            p_c.slot_key,
+            UdpSlotKey::PinnedFake(Arc::from("Proxy"), fip_c)
+        );
+        assert_eq!(p_c_fast.slot_key, p_c.slot_key);
+        assert_eq!(p_c.ret_mode, UdpReturnMode::PinnedFake(fip_c));
+        assert!(!p_c.needs_post_dns_seed);
+
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 443)),
+                &p_a.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_a, 443))
+        );
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 443)),
+                &p_c.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_c, 443))
+        );
+    }
+
+    // 3. Real-IP and Fake-IP coexistence (both orders & outbound isolation).
+    {
+        let mut rev = FakeRev::default();
+        // (a) Real 1.2.3.4:8443 first, then Fake-IP a.example:443 (cold -> warm DNS [1.2.3.4])
+        let m_real_8443 = make_meta("", Some(real_cdn), 8443, false);
+        let p_real_8443 = rev.plan_udp_slot("Proxy", &m_real_8443, None, &[]);
+        assert_eq!(p_real_8443.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+
+        let m_a_443 = make_meta("a.example", None, 443, true);
+        let p_a0 = rev.plan_udp_slot("Proxy", &m_a_443, Some(fip_a), &[]);
+        assert_eq!(p_a0.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        // Reply rewritten correctly even BEFORE record_cached_ips runs
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 443)),
+                &p_a0.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_a, 443))
+        );
+        rev.record_cached_ips("Proxy", fip_a, 443, &[real_cdn]);
+        let p_a1 = rev.plan_udp_slot("Proxy", &m_a_443, Some(fip_a), &[real_cdn]);
+        assert_eq!(p_a1.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 8443)),
+                &p_real_8443.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(real_cdn, 8443))
+        );
+
+        // (b) Fake-IP fip_a:443 owns Shared("Proxy") port 443; subsequent Real 1.2.3.4:443
+        //     gets RealBypass("Proxy") / PassThrough so reply is never rewritten to fip_a.
+        let m_real_443 = make_meta("", Some(real_cdn), 443, false);
+        let p_real_443 = rev.plan_udp_slot("Proxy", &m_real_443, None, &[]);
+        assert_eq!(
+            p_real_443.slot_key,
+            UdpSlotKey::RealBypass(Arc::from("Proxy"))
+        );
+        assert_eq!(p_real_443.ret_mode, UdpReturnMode::PassThrough);
+        let p_real_443_fast = rev
+            .try_plan_udp_slot_fast("Proxy", &m_real_443, None)
+            .expect("real bypass fast hit");
+        assert_eq!(p_real_443_fast.slot_key, p_real_443.slot_key);
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 443)),
+                &p_real_443.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(real_cdn, 443))
+        );
+
+        // (c) Real 1.2.3.4:53 first:
+        //     - upfront known same (1.2.3.4, 53) collision -> PinnedFake from pkt 1
+        //     - cold-DNS / Full-Cone NAT1 on :5353 -> claims Shared on pkt 1 and stays sticky
+        let m_real_53 = make_meta("", Some(real_cdn), 53, false);
+        let p_real_53 = rev.plan_udp_slot("Proxy", &m_real_53, None, &[]);
+        assert_eq!(p_real_53.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        let m_fake_53 = make_meta("dns.example", None, 53, true);
+        let p_fake_53 = rev.plan_udp_slot("Proxy", &m_fake_53, Some(fip_d), &[real_cdn]);
+        assert_eq!(
+            p_fake_53.slot_key,
+            UdpSlotKey::PinnedFake(Arc::from("Proxy"), fip_d)
+        );
+        let fip_e = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 14));
+        let m_real_5353 = make_meta("", Some(real_cdn), 5353, false);
+        assert_eq!(
+            rev.plan_udp_slot("Proxy", &m_real_5353, None, &[]).slot_key,
+            UdpSlotKey::Shared(Arc::from("Proxy"))
+        );
+        let m_fake_5353 = make_meta("fc-nat1.example", None, 5353, true);
+        let p_fake_5353_cold = rev.plan_udp_slot("Proxy", &m_fake_5353, Some(fip_e), &[]);
+        assert_eq!(
+            p_fake_5353_cold.slot_key,
+            UdpSlotKey::Shared(Arc::from("Proxy"))
+        );
+        rev.record_cached_ips("Proxy", fip_e, 5353, &[real_cdn]);
+        let p_fake_5353_warm = rev.plan_udp_slot("Proxy", &m_fake_5353, Some(fip_e), &[real_cdn]);
+        assert_eq!(
+            p_fake_5353_warm.slot_key,
+            UdpSlotKey::Shared(Arc::from("Proxy"))
+        );
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn, 5353)),
+                &p_fake_5353_cold.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_e, 5353))
+        );
+
+        // (d) Outbound isolation: DIRECT on :443 also gets Shared("DIRECT")
+        let p_direct_443 = rev.plan_udp_slot("DIRECT", &m_fake_53, Some(fip_d), &[]);
+        assert_eq!(
+            p_direct_443.slot_key,
+            UdpSlotKey::Shared(Arc::from("DIRECT"))
+        );
+        assert_eq!(
+            rev.plan_udp_slot(
+                "DIRECT",
+                &make_meta("d.example", None, 443, true),
+                Some(fip_d),
+                &[]
+            )
+            .slot_key,
+            UdpSlotKey::Shared(Arc::from("DIRECT"))
+        );
+    }
+
+    // 4. Capacity bound (MAX_FAKE_REV = 512) non-destructive quarter-batch LRU:
+    //    Active Fake-IP flow stays pinned to Shared("Proxy") and keeps reverse mappings.
+    {
+        let mut rev = FakeRev::default();
+        let active_fip = IpAddr::V4(Ipv4Addr::new(198, 18, 1, 1));
+        let active_real = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+        let m_active = make_meta("active.example", None, 443, true);
+        let p_active = rev.plan_udp_slot("Proxy", &m_active, Some(active_fip), &[active_real]);
+        assert_eq!(p_active.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+
+        for i in 0..1500u32 {
+            let fip = IpAddr::V4(Ipv4Addr::new(
+                198,
+                18,
+                (2 + (i >> 8)) as u8,
+                (i & 0xFF) as u8,
+            ));
+            let rip = IpAddr::V4(Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xFF) as u8, 1));
+            let mf = make_meta(&format!("flood-{i}.example"), None, 443, true);
+            let _ = rev.plan_udp_slot("Proxy", &mf, Some(fip), &[rip]);
+
+            let mr = make_meta(&format!("real-{i}.example"), Some(rip), 6881, false);
+            let _ = rev.plan_udp_slot("Proxy", &mr, None, &[]);
+
+            if i < 1000 {
+                let mp = make_meta(&format!("port-{i}.example"), None, (10000 + i) as u16, true);
+                let _ = rev.plan_udp_slot("Proxy", &mp, Some(fip), &[rip]);
+            }
+
+            if i % 64 == 0 {
+                let hit = rev
+                    .try_plan_udp_slot_fast("Proxy", &m_active, Some(active_fip))
+                    .expect("active flow must remain intact during LRU flood");
+                assert_eq!(hit.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+            }
+        }
+
+        assert!(rev.shared_port_count("Proxy") <= MAX_FAKE_REV);
+        assert!(rev.shared_host_count("Proxy") <= MAX_FAKE_REV);
+        assert!(rev.shared_ip_count("Proxy") <= MAX_FAKE_REV);
+        assert!(rev.real_host_fb_count() <= MAX_FAKE_REV);
+
+        assert_eq!(
+            rev.plan_udp_slot("Proxy", &m_active, Some(active_fip), &[active_real])
+                .slot_key,
+            UdpSlotKey::Shared(Arc::from("Proxy"))
+        );
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(active_real, 443)),
+                &p_active.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(active_fip, 443))
+        );
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Domain("active.example".into(), 443),
+                &p_active.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(active_fip, 443))
+        );
+    }
+
+    // 5. IPv4 vs IPv4-mapped IPv6 canonicalization on TX planning and RX replies.
+    {
+        let mut rev = FakeRev::default();
+        let fip_v4 = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 77));
+        let fip_v6m = IpAddr::V6(Ipv4Addr::new(198, 18, 0, 77).to_ipv6_mapped());
+        assert_eq!(canon_ip(fip_v6m), fip_v4);
+        assert_eq!(
+            canon_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+
+        let m = make_meta("v4m.example", None, 443, true);
+        let p1 = rev.plan_udp_slot("Proxy", &m, Some(fip_v4), &[real_cdn]);
+        let p2 = rev
+            .try_plan_udp_slot_fast("Proxy", &m, Some(fip_v6m))
+            .expect("v4-mapped Fake-IP must match IPv4 owner");
+        assert_eq!(p1.slot_key, UdpSlotKey::Shared(Arc::from("Proxy")));
+        assert_eq!(p2.slot_key, p1.slot_key);
+        assert_eq!(
+            rev.rewrite_reply(
+                TargetAddr::Ip(SocketAddr::new(real_cdn_v6m, 443)),
+                &p1.ret_mode
+            ),
+            TargetAddr::Ip(SocketAddr::new(fip_v4, 443))
+        );
+        assert_eq!(
+            rev.resolve_tun_src(
+                TargetAddr::Ip(SocketAddr::new(real_cdn_v6m, 443)),
+                &p1.ret_mode,
+                false,
+                fb
+            ),
+            Some(SocketAddr::new(fip_v4, 443))
+        );
+
+        let fip_other_v6m = IpAddr::V6(Ipv4Addr::new(198, 18, 0, 78).to_ipv6_mapped());
+        let p3 = rev.plan_udp_slot("Proxy", &m, Some(fip_other_v6m), &[real_cdn_v6m]);
+        assert_eq!(
+            p3.slot_key,
+            UdpSlotKey::PinnedFake(
+                Arc::from("Proxy"),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 78))
+            )
+        );
+    }
+}

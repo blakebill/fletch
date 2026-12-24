@@ -1567,18 +1567,17 @@ async fn tun_dial_and_send_udp(
     else {
         return;
     };
-    let (sk_rx, fk_rx, active_rx, mtu_rx, fb_rx, pinned) = (
+    let (sk_rx, fk_rx, active_rx, mtu_rx, fb_rx, ret_mode) = (
         sk.clone(),
         fk.clone(),
         active_ms.clone(),
         ph.tun().tun_mtu.clone(),
         fb_ip.clone(),
-        pre.pinned,
+        pre.ret_mode.clone(),
     );
     let dialed = match ph
         .get_or_dial(
             pre.slot_key.clone(),
-            pinned.is_some(),
             pre.ob.clone(),
             pre.rt.clone(),
             pre.rp.clone(),
@@ -1586,16 +1585,18 @@ async fn tun_dial_and_send_udp(
             &pre.meta,
             Some(sw),
             move |rsrc, payload| {
-                let (sk, fk, active_ms, mtu, fb_ip) = (
+                let (sk, fk, active_ms, mtu, fb_ip, ret_mode) = (
                     sk_rx.clone(),
                     fk_rx.clone(),
                     active_rx.clone(),
                     mtu_rx.clone(),
                     fb_rx.clone(),
+                    ret_mode.clone(),
                 );
                 async move {
                     let fb = *fb_ip.read();
-                    let Some(from_sa) = fk.read().resolve_tun_src(rsrc, pinned, src.is_ipv6(), fb)
+                    let Some(from_sa) =
+                        FakeRev::resolve_tun_src_with_lock(&fk, rsrc, &ret_mode, src.is_ipv6(), fb)
                     else {
                         return true;
                     };

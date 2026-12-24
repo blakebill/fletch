@@ -15,11 +15,13 @@ use fletch::dns::DnsResolver;
 use fletch::geodata::fgd::{assemble_fgd_v2_bytes, encode_geoip_payload, FgdGeoIpInput};
 use fletch::geodata::GeoDatabase;
 use fletch::inbound::tun::stack::{build_udp_ip_packet, parse_ip_packet, run_tun_stack};
+#[cfg(not(windows))]
+use fletch::inbound::tun::wintun_ffi::ensure_wintun_dll;
 #[cfg(windows)]
 use fletch::inbound::tun::wintun_ffi::install_wintun_dll_from_zip_bytes;
 use fletch::inbound::tun::wintun_ffi::{
-    compute_deterministic_wintun_guid, ensure_wintun_dll, find_existing_wintun_dll,
-    WINTUN_AMD64_SHA256, WINTUN_ARM64_SHA256, WINTUN_ZIP_SHA256,
+    compute_deterministic_wintun_guid, find_existing_wintun_dll, WINTUN_AMD64_SHA256,
+    WINTUN_ARM64_SHA256, WINTUN_ZIP_SHA256,
 };
 use fletch::init_crypto_provider;
 use fletch::tunnel::Tunnel;
@@ -66,6 +68,7 @@ async fn wintun_deterministic_guid_lookup_and_verified_zip_install_contract() {
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg = parse_and_validate_yaml("log-level: silent\n").unwrap();
+    #[cfg_attr(windows, allow(unused_variables))]
     let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
 
     // 0-byte or unverified/tampered wintun.dll in workdir must be rejected.
@@ -8905,4 +8908,243 @@ async fn quality_v0190_scale_100k_udp_and_tcp_session_churn_and_drain() {
         delta_mb < 256.0,
         "RSS private usage delta too large after 100k churn + drain: {delta_mb:.1} MiB"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_fake_rev_cold_to_warm_slot_affinity_fifo_and_real_coexistence() {
+    let sd = CancellationToken::new();
+
+    fn parse_udp_reply(pkt: &[u8]) -> (SocketAddr, Vec<u8>) {
+        let p = parse_ip_packet(pkt).expect("valid IP packet");
+        assert_eq!(p.proto, 17);
+        let sp = u16::from_be_bytes([p.payload[0], p.payload[1]]);
+        (SocketAddr::new(p.src_ip, sp), p.payload[8..].to_vec())
+    }
+
+    async fn spawn_seq_echo(sd: CancellationToken) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = sock.recv_from(&mut buf) => match r {
+                        Ok((n, peer)) => {
+                            let _ = sock.send_to(&buf[..n], peer).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    async fn spawn_local_a_dns(sd: CancellationToken) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, peer) = tokio::select! {
+                    biased;
+                    _ = sd.cancelled() => break,
+                    r = sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let Ok(req) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_op_code(OpCode::Query);
+                resp.set_recursion_desired(true);
+                resp.set_recursion_available(true);
+                if let Some(q) = req.queries().first().cloned() {
+                    resp.add_query(q.clone());
+                    if q.query_type() == RecordType::A {
+                        resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                }
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = sock.send_to(&wire, peer).await;
+                }
+            }
+        });
+        addr
+    }
+
+    let echo_a = spawn_seq_echo(sd.clone()).await;
+    let echo_b = spawn_seq_echo(sd.clone()).await;
+    let echo_c = spawn_seq_echo(sd.clone()).await;
+    assert_ne!(echo_a.port(), echo_b.port());
+    assert_ne!(echo_a.port(), echo_c.port());
+    let dns_addr = spawn_local_a_dns(sd.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(&format!(
+        r#"
+mode: direct
+log-level: silent
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - {dns_addr}
+  direct-nameserver:
+    - {dns_addr}
+tun:
+  enable: true
+  mtu: 1500
+"#
+    ))
+    .unwrap();
+    let tunnel = Tunnel::from_config(cfg.clone(), tmp.path()).unwrap();
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let stack_task = tokio::spawn(run_tun_stack(
+        cfg.tun.clone(),
+        tunnel.clone(),
+        in_rx,
+        out_tx,
+        sd.clone(),
+    ));
+
+    let cli: SocketAddr = "198.18.0.1:45500".parse().unwrap();
+    let fip_a = SocketAddr::new(
+        IpAddr::V4(tunnel.dns.fakeip.allocate_v4("a.cdn.test")),
+        echo_a.port(),
+    );
+    let fip_b = SocketAddr::new(
+        IpAddr::V4(tunnel.dns.fakeip.allocate_v4("b.cdn.test")),
+        echo_b.port(),
+    );
+    assert_ne!(fip_a.ip(), fip_b.ip());
+
+    // 1. Cold DNS packet #0 for fip_a:port_a, fip_b:port_b (same real IP 127.0.0.1,
+    //    different ports), and real-IP 127.0.0.1:port_c. All share 1 relay slot.
+    for (dst, msg) in [
+        (fip_a, &b"A-0"[..]),
+        (fip_b, &b"B-0"[..]),
+        (echo_c, &b"RC-0"[..]),
+    ] {
+        in_tx
+            .send(build_udp_ip_packet(cli, dst, msg).unwrap())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("cold packet echo timeout")
+            .unwrap();
+        assert_eq!(parse_udp_reply(&reply), (dst, msg.to_vec()));
+    }
+    assert_eq!(
+        tunnel.udp_pool_stats().peak_relays,
+        1,
+        "fip_a:port_a, fip_b:port_b, and real:port_c must share a single relay slot"
+    );
+
+    // 2. Warm DNS packets 1..12 for fip_a and fip_b must keep peak_relays == 1 and strict FIFO.
+    for i in 1..12usize {
+        in_tx
+            .send(build_udp_ip_packet(cli, fip_a, format!("A-{i}").as_bytes()).unwrap())
+            .await
+            .unwrap();
+        in_tx
+            .send(build_udp_ip_packet(cli, fip_b, format!("B-{i}").as_bytes()).unwrap())
+            .await
+            .unwrap();
+    }
+    let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+    for _ in 0..22 {
+        let reply = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("warm packet echo timeout")
+            .unwrap();
+        let (from, body) = parse_udp_reply(&reply);
+        let txt = String::from_utf8(body).unwrap();
+        if let Some(n) = txt.strip_prefix("A-") {
+            assert_eq!(from, fip_a, "wrong Fake-IP source for {txt}");
+            got_a.push(n.parse::<usize>().unwrap());
+        } else if let Some(n) = txt.strip_prefix("B-") {
+            assert_eq!(from, fip_b, "wrong Fake-IP source for {txt}");
+            got_b.push(n.parse::<usize>().unwrap());
+        } else {
+            panic!("unexpected reply payload: {txt} from {from}");
+        }
+    }
+    assert_eq!(got_a, (1..12).collect::<Vec<_>>());
+    assert_eq!(got_b, (1..12).collect::<Vec<_>>());
+    assert_eq!(
+        tunnel.udp_pool_stats().peak_relays,
+        1,
+        "cold-to-warm DNS must never switch Fake-IP UDP flows onto a second relay slot"
+    );
+
+    // 3. Real-IP colliding with Fake-IP on SAME IP AND SAME PORT (127.0.0.1:port_a)
+    //    must route via RealBypass so neither flow rewrites the other's reply source IP.
+    for i in 12..16usize {
+        in_tx
+            .send(build_udp_ip_packet(cli, echo_a, format!("RA-{i}").as_bytes()).unwrap())
+            .await
+            .unwrap();
+        in_tx
+            .send(build_udp_ip_packet(cli, fip_a, format!("A-{i}").as_bytes()).unwrap())
+            .await
+            .unwrap();
+    }
+    let (mut got_ra, mut got_a2) = (Vec::new(), Vec::new());
+    for _ in 0..8 {
+        let reply = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("same-port real/fake coexistence timeout")
+            .unwrap();
+        let (from, body) = parse_udp_reply(&reply);
+        let txt = String::from_utf8(body).unwrap();
+        if let Some(n) = txt.strip_prefix("RA-") {
+            assert_eq!(
+                from, echo_a,
+                "real-IP reply on shared port must preserve real source {echo_a}, got {from}"
+            );
+            got_ra.push(n.parse::<usize>().unwrap());
+        } else if let Some(n) = txt.strip_prefix("A-") {
+            assert_eq!(
+                from, fip_a,
+                "Fake-IP reply on shared port must preserve Fake-IP source {fip_a}, got {from}"
+            );
+            got_a2.push(n.parse::<usize>().unwrap());
+        } else {
+            panic!("unexpected coexistence payload: {txt} from {from}");
+        }
+    }
+    assert_eq!(got_ra, (12..16).collect::<Vec<_>>());
+    assert_eq!(got_a2, (12..16).collect::<Vec<_>>());
+    assert_eq!(
+        tunnel.udp_pool_stats().peak_relays,
+        2,
+        "same-port real-IP collision must allocate exactly one RealBypass slot alongside Shared"
+    );
+
+    sd.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stack_task).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s = tunnel.udp_pool_stats();
+        if s.active_relays == 0 && s.inflight_dials == 0 && s.slow_targets == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "UDP pool did not drain: {s:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

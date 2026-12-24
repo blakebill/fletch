@@ -678,7 +678,6 @@ async fn server_dial_and_send_udp<T: Copy + Send + 'static>(
     let Ok(Some((name, relay, act))) = ph
         .get_or_dial(
             pre.slot_key.clone(),
-            false,
             pre.ob.clone(),
             pre.rt.clone(),
             pre.rp.clone(),

@@ -499,11 +499,10 @@ async fn socks5_dial_and_send_udp(
     else {
         return;
     };
-    let (us, fk_rx, pinned) = (udp.clone(), fk.clone(), pre.pinned);
+    let (us, fk_rx, ret_mode) = (udp.clone(), fk.clone(), pre.ret_mode.clone());
     let Ok(Some((ob_name, relay, act))) = ph
         .get_or_dial(
             pre.slot_key.clone(),
-            pinned.is_some(),
             pre.ob.clone(),
             pre.rt.clone(),
             pre.rp.clone(),
@@ -511,13 +510,11 @@ async fn socks5_dial_and_send_udp(
             &pre.meta,
             Some(sweep),
             move |st, pkt| {
-                let (us, fk_rx) = (us.clone(), fk_rx.clone());
+                let (us, fk_rx, ret_mode) = (us.clone(), fk_rx.clone(), ret_mode.clone());
                 async move {
                     let mut p = BytesMut::with_capacity(32 + pkt.len());
                     p.put_slice(&[0, 0, 0]);
-                    if fk_rx
-                        .read()
-                        .rewrite_with_pin(st, pinned)
+                    if FakeRev::rewrite_reply_with_lock(&fk_rx, st, &ret_mode)
                         .write_socks5(&mut p)
                         .is_err()
                     {

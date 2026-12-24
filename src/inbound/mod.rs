@@ -13,13 +13,14 @@ use {
         log_store::LogLevel::Warning,
         proxy::{OutboundHandler, PacketRelay, TrySendUdp},
         routing::RoutingSnapshot,
+        rules::HostLower,
         tunnel::{ActiveConnection, InboundRebinder, Tunnel},
     },
     anyhow::{anyhow, Result},
     mixed::{resolve_inbound_bind_ips, start_mixed_listener},
     parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock},
     std::{
-        collections::{hash_map::Entry, HashMap, HashSet},
+        collections::{HashMap, HashSet},
         future::Future,
         net::{IpAddr, SocketAddr},
         path::PathBuf,
@@ -41,7 +42,10 @@ use {
 const MIN_UDP_QUEUE_CHARGE_BYTES: usize = 256;
 /// Maximum concurrent UDP relays retained per `UdpRelayPool`.
 const MAX_UDP_RELAYS: usize = 64;
-const MAX_FAKE_REV: usize = 512;
+#[doc(hidden)]
+pub const MAX_FAKE_REV: usize = 512;
+const MAX_FAKE_REV_OUTBOUNDS: usize = 32;
+const MAX_POOL_OB_INTERN: usize = 64;
 /// Maximum distinct targets with active slow UDP worker queues per `UdpRelayPool`.
 const MAX_SLOW_UDP_TARGETS: usize = 64;
 /// Maximum queued + active slow jobs per target queue (`mpsc` channel capacity).
@@ -208,175 +212,692 @@ pub(crate) fn inbound_mono_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+#[doc(hidden)]
 #[inline]
-pub(crate) fn canon_ip(ip: IpAddr) -> IpAddr {
+pub fn canon_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum UdpSlotKey {
+    Shared(Arc<str>),
+    PinnedFake(Arc<str>, IpAddr),
+    RealBypass(Arc<str>),
+}
+
+impl UdpSlotKey {
+    #[inline]
+    pub fn is_pinned_fake(&self) -> bool {
+        matches!(self, Self::PinnedFake(_, _))
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UdpReturnMode {
+    Shared(Arc<str>),
+    PinnedFake(IpAddr),
+    PassThrough,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PlannedUdpSlot {
+    pub slot_key: UdpSlotKey,
+    pub ret_mode: UdpReturnMode,
+    pub needs_post_dns_seed: bool,
+}
+
+struct SharedFakePortEntry {
+    fip: IpAddr,
+    ips_seeded: AtomicBool,
+    last_seq: AtomicU64,
+}
+
+struct RealEndpointEntry {
+    last_seq: AtomicU64,
+}
+
+struct SharedHostEntry {
+    fip: IpAddr,
+    last_seq: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedIpState {
+    UniqueFake(IpAddr),
+    AmbiguousOrReal,
+}
+
+struct SharedIpEntry {
+    state: SharedIpState,
+    last_seq: AtomicU64,
+}
+
+struct RealHostFbEntry {
+    ip: IpAddr,
+    last_seq: AtomicU64,
+}
+
+struct OutboundFakeRev {
+    ob: Arc<str>,
+    last_seq: AtomicU64,
+    shared_ports: HashMap<u16, SharedFakePortEntry>,
+    shared_ip_ports: HashMap<(IpAddr, u16), SharedHostEntry>,
+    real_endpoints: HashMap<(IpAddr, u16), RealEndpointEntry>,
+    shared_hosts: HashMap<Box<str>, SharedHostEntry>,
+    shared_ips: HashMap<IpAddr, SharedIpEntry>,
+}
+
+impl OutboundFakeRev {
+    fn new(ob: Arc<str>, seq: u64) -> Self {
+        Self {
+            ob,
+            last_seq: AtomicU64::new(seq),
+            shared_ports: HashMap::new(),
+            shared_ip_ports: HashMap::new(),
+            real_endpoints: HashMap::new(),
+            shared_hosts: HashMap::new(),
+            shared_ips: HashMap::new(),
+        }
+    }
+
+    fn collect_active_fips(&self) -> HashSet<IpAddr> {
+        self.shared_ports.values().map(|e| e.fip).collect()
+    }
+
+    fn record_shared_ip_port(&mut self, rip: IpAddr, dst_port: u16, fip: IpAddr, seq: u64) {
+        let cip = canon_ip(rip);
+        if let Some(e) = self.shared_ip_ports.get_mut(&(cip, dst_port)) {
+            e.fip = fip;
+            e.last_seq.store(seq, Relaxed);
+            return;
+        }
+        if self.shared_ip_ports.len() >= MAX_FAKE_REV {
+            let active = self.collect_active_fips();
+            evict_oldest_quarter_by(&mut self.shared_ip_ports, MAX_FAKE_REV, |_, v| {
+                (u8::from(active.contains(&v.fip)), v.last_seq.load(Relaxed))
+            });
+        }
+        self.shared_ip_ports.insert(
+            (cip, dst_port),
+            SharedHostEntry {
+                fip,
+                last_seq: AtomicU64::new(seq),
+            },
+        );
+    }
+
+    fn record_real_endpoint(&mut self, rip: IpAddr, dst_port: u16, seq: u64) {
+        let cip = canon_ip(rip);
+        if let Some(e) = self.real_endpoints.get(&(cip, dst_port)) {
+            e.last_seq.store(seq, Relaxed);
+            return;
+        }
+        if self.real_endpoints.len() >= MAX_FAKE_REV {
+            evict_oldest_quarter_by(&mut self.real_endpoints, MAX_FAKE_REV, |_, v| {
+                v.last_seq.load(Relaxed)
+            });
+        }
+        self.real_endpoints.insert(
+            (cip, dst_port),
+            RealEndpointEntry {
+                last_seq: AtomicU64::new(seq),
+            },
+        );
+    }
+
+    fn record_shared_ip(&mut self, rip: IpAddr, fip: IpAddr, seq: u64) {
+        let cip = canon_ip(rip);
+        if let Some(e) = self.shared_ips.get_mut(&cip) {
+            e.last_seq.store(seq, Relaxed);
+            if e.state != SharedIpState::UniqueFake(fip) {
+                e.state = SharedIpState::AmbiguousOrReal;
+            }
+            return;
+        }
+        if self.shared_ips.len() >= MAX_FAKE_REV {
+            let active = self.collect_active_fips();
+            evict_oldest_quarter_by(&mut self.shared_ips, MAX_FAKE_REV, |_, v| {
+                let tier: u8 = match v.state {
+                    SharedIpState::AmbiguousOrReal => 0,
+                    SharedIpState::UniqueFake(ip) if active.contains(&ip) => 2,
+                    SharedIpState::UniqueFake(_) => 1,
+                };
+                (tier, v.last_seq.load(Relaxed))
+            });
+        }
+        self.shared_ips.insert(
+            cip,
+            SharedIpEntry {
+                state: SharedIpState::UniqueFake(fip),
+                last_seq: AtomicU64::new(seq),
+            },
+        );
+    }
+
+    fn mark_real_ip(&mut self, rip: IpAddr, seq: u64) {
+        let cip = canon_ip(rip);
+        if let Some(e) = self.shared_ips.get_mut(&cip) {
+            e.state = SharedIpState::AmbiguousOrReal;
+            e.last_seq.store(seq, Relaxed);
+            return;
+        }
+        if self.shared_ips.len() >= MAX_FAKE_REV {
+            let active = self.collect_active_fips();
+            evict_oldest_quarter_by(&mut self.shared_ips, MAX_FAKE_REV, |_, v| {
+                let tier: u8 = match v.state {
+                    SharedIpState::AmbiguousOrReal => 0,
+                    SharedIpState::UniqueFake(ip) if active.contains(&ip) => 2,
+                    SharedIpState::UniqueFake(_) => 1,
+                };
+                (tier, v.last_seq.load(Relaxed))
+            });
+        }
+        self.shared_ips.insert(
+            cip,
+            SharedIpEntry {
+                state: SharedIpState::AmbiguousOrReal,
+                last_seq: AtomicU64::new(seq),
+            },
+        );
+    }
+}
+
+fn evict_oldest_quarter_by<K, V, P>(map: &mut HashMap<K, V>, cap: usize, prio: impl Fn(&K, &V) -> P)
+where
+    K: Clone + Eq + std::hash::Hash,
+    P: Ord,
+{
+    if map.is_empty() {
+        return;
+    }
+    let remove_n = (cap / 4).max(1).min(map.len());
+    let mut items: Vec<(P, K)> = map.iter().map(|(k, v)| (prio(k, v), k.clone())).collect();
+    if remove_n < items.len() {
+        items.select_nth_unstable_by(remove_n - 1, |a, b| a.0.cmp(&b.0));
+    }
+    for (_, k) in items.into_iter().take(remove_n) {
+        map.remove(&k);
+    }
+}
+
+/// Per-client-socket / per-SOCKS5-UDP-association reverse mapping and slot planner.
+///
+/// Invariants:
+/// 1. **Scope**: Each `FakeRev` belongs to a single local UDP source port (TUN) or SOCKS5
+///    `UDP ASSOCIATE` session, never shared globally across clients.
+/// 2. **Per-outbound isolation & sticky slot affinity**: State is partitioned by outbound name
+///    (`per_ob`) so independent outbounds never interfere. Once a Fake-IP claims `shared_ports[dst_port]`
+///    on `Shared(ob)`, cold-to-warm DNS cache population never switches that flow to another slot,
+///    preserving single-reader FIFO reply ordering.
+/// 3. **Full-Cone NAT1 reuse & Real/Fake coexistence on `Shared(ob)`**:
+///    - `shared_ports` tracks Fake-IP port ownership only: a Real-IP flow does not block an
+///      unrelated or cold-DNS Fake-IP flow from reusing the Endpoint-Independent Full-Cone NAT1
+///      `Shared(ob)` socket, while a known upfront same-`(ip, port)` collision with `real_endpoints`
+///      routes the Fake-IP flow to `PinnedFake(ob, fip)` (`UdpReturnMode::PinnedFake`, lock-free).
+///    - Colliding Fake-IPs on an already Fake-owned `(ob, dst_port)` use `PinnedFake(ob, fip)`.
+///    - Colliding Real-IPs on an already Fake-owned `(ob, dst_port)` use `RealBypass(ob)`
+///      (`UdpReturnMode::PassThrough`, never rewritten to a Fake-IP).
+///    - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) addresses are canonicalized via `canon_ip` everywhere.
+/// 4. **Non-destructive LRU eviction**: When any map hits its bound (`MAX_FAKE_REV` or
+///    `MAX_FAKE_REV_OUTBOUNDS`), only the oldest quarter is evicted while protecting active
+///    `shared_ports` Fake-IP host/IP associations so in-flight flows stay intact.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct FakeRev {
-    host: HashMap<String, IpAddr>,
-    host_fb: HashMap<String, IpAddr>,
-    ip_port: HashMap<(IpAddr, u16), Option<IpAddr>>,
-    ip: HashMap<IpAddr, Option<IpAddr>>,
-    real_ips: HashSet<IpAddr>,
-    port: HashMap<u16, Option<IpAddr>>,
-    shared_port_owner: HashMap<u16, IpAddr>,
+pub struct FakeRev {
+    seq: AtomicU64,
+    per_ob: HashMap<Box<str>, OutboundFakeRev>,
+    real_host_fb: HashMap<Box<str>, RealHostFbEntry>,
 }
 
 impl FakeRev {
-    fn trim_if_full(&mut self) {
-        if self.host.len() >= MAX_FAKE_REV
-            || self.ip_port.len() >= MAX_FAKE_REV
-            || self.real_ips.len() >= MAX_FAKE_REV
-        {
-            self.host.clear();
-            self.host_fb.clear();
-            self.ip_port.clear();
-            self.ip.clear();
-            self.real_ips.clear();
-            self.port.clear();
-            self.shared_port_owner.clear();
+    #[inline]
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Relaxed) + 1
+    }
+
+    #[inline]
+    pub fn try_plan_udp_slot_fast(
+        &self,
+        ob_name: &str,
+        m: &Metadata,
+        f_orig: Option<IpAddr>,
+    ) -> Option<PlannedUdpSlot> {
+        let ob_rev = self.per_ob.get(ob_name)?;
+        match f_orig.map(canon_ip) {
+            Some(fip) => {
+                if let Some(pe) = ob_rev.shared_ports.get(&m.dst_port) {
+                    if pe.fip == fip {
+                        let host_entry = if !m.dst_host.is_empty() {
+                            let hl = HostLower::from_exact(&m.dst_host);
+                            Some(ob_rev.shared_hosts.get(hl.as_str())?)
+                        } else {
+                            None
+                        };
+                        let ip_port_entry = if let Some(rip) = m.dst_ip {
+                            Some(ob_rev.shared_ip_ports.get(&(canon_ip(rip), m.dst_port))?)
+                        } else {
+                            None
+                        };
+                        let seq = self.next_seq();
+                        ob_rev.last_seq.store(seq, Relaxed);
+                        pe.last_seq.store(seq, Relaxed);
+                        if let Some(he) = host_entry {
+                            he.last_seq.store(seq, Relaxed);
+                        }
+                        if let Some(ipe) = ip_port_entry {
+                            ipe.last_seq.store(seq, Relaxed);
+                        }
+                        let needs_post_dns_seed =
+                            !m.dst_host.is_empty() && !pe.ips_seeded.load(Acquire);
+                        Some(PlannedUdpSlot {
+                            slot_key: UdpSlotKey::Shared(ob_rev.ob.clone()),
+                            ret_mode: UdpReturnMode::Shared(ob_rev.ob.clone()),
+                            needs_post_dns_seed,
+                        })
+                    } else {
+                        let seq = self.next_seq();
+                        ob_rev.last_seq.store(seq, Relaxed);
+                        Some(PlannedUdpSlot {
+                            slot_key: UdpSlotKey::PinnedFake(ob_rev.ob.clone(), fip),
+                            ret_mode: UdpReturnMode::PinnedFake(fip),
+                            needs_post_dns_seed: false,
+                        })
+                    }
+                } else if let Some(rip) = m.dst_ip {
+                    if ob_rev
+                        .real_endpoints
+                        .contains_key(&(canon_ip(rip), m.dst_port))
+                    {
+                        let seq = self.next_seq();
+                        ob_rev.last_seq.store(seq, Relaxed);
+                        Some(PlannedUdpSlot {
+                            slot_key: UdpSlotKey::PinnedFake(ob_rev.ob.clone(), fip),
+                            ret_mode: UdpReturnMode::PinnedFake(fip),
+                            needs_post_dns_seed: false,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            None => {
+                let fb_entry = if m.dst_ip.is_some() && !m.dst_host.is_empty() {
+                    let hl = HostLower::from_exact(&m.dst_host);
+                    Some(self.real_host_fb.get(hl.as_str())?)
+                } else {
+                    None
+                };
+                if ob_rev.shared_ports.contains_key(&m.dst_port) {
+                    let seq = self.next_seq();
+                    ob_rev.last_seq.store(seq, Relaxed);
+                    if let Some(fb) = fb_entry {
+                        fb.last_seq.store(seq, Relaxed);
+                    }
+                    Some(PlannedUdpSlot {
+                        slot_key: UdpSlotKey::RealBypass(ob_rev.ob.clone()),
+                        ret_mode: UdpReturnMode::PassThrough,
+                        needs_post_dns_seed: false,
+                    })
+                } else if let Some(rip) = m.dst_ip {
+                    let cip = canon_ip(rip);
+                    let re = ob_rev.real_endpoints.get(&(cip, m.dst_port))?;
+                    let ie = ob_rev.shared_ips.get(&cip)?;
+                    if ie.state != SharedIpState::AmbiguousOrReal {
+                        return None;
+                    }
+                    let seq = self.next_seq();
+                    ob_rev.last_seq.store(seq, Relaxed);
+                    re.last_seq.store(seq, Relaxed);
+                    ie.last_seq.store(seq, Relaxed);
+                    if let Some(fb) = fb_entry {
+                        fb.last_seq.store(seq, Relaxed);
+                    }
+                    Some(PlannedUdpSlot {
+                        slot_key: UdpSlotKey::Shared(ob_rev.ob.clone()),
+                        ret_mode: UdpReturnMode::Shared(ob_rev.ob.clone()),
+                        needs_post_dns_seed: false,
+                    })
+                } else {
+                    let seq = self.next_seq();
+                    ob_rev.last_seq.store(seq, Relaxed);
+                    if let Some(fb) = fb_entry {
+                        fb.last_seq.store(seq, Relaxed);
+                    }
+                    Some(PlannedUdpSlot {
+                        slot_key: UdpSlotKey::Shared(ob_rev.ob.clone()),
+                        ret_mode: UdpReturnMode::Shared(ob_rev.ob.clone()),
+                        needs_post_dns_seed: false,
+                    })
+                }
+            }
         }
     }
 
-    fn insert_ambig<K: Eq + std::hash::Hash>(
-        map: &mut HashMap<K, Option<IpAddr>>,
-        k: K,
-        fip: IpAddr,
-    ) {
-        match map.entry(k) {
-            Entry::Vacant(v) => {
-                v.insert(Some(fip));
-            }
-            Entry::Occupied(mut o) if *o.get() != Some(fip) => {
-                o.insert(None);
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn plan_udp_slot(
+    pub fn plan_udp_slot(
         &mut self,
         ob_name: &str,
         m: &Metadata,
         f_orig: Option<IpAddr>,
         cached_ips: &[IpAddr],
-    ) -> (String, Option<IpAddr>) {
-        self.trim_if_full();
-        let Some(fip) = f_orig else {
-            if let Some(rip) = m.dst_ip {
-                self.record_real_target(rip, &m.dst_host);
+    ) -> PlannedUdpSlot {
+        let seq = self.next_seq();
+        if !self.per_ob.contains_key(ob_name) {
+            if self.per_ob.len() >= MAX_FAKE_REV_OUTBOUNDS {
+                evict_oldest_quarter_by(&mut self.per_ob, MAX_FAKE_REV_OUTBOUNDS, |_, v| {
+                    v.last_seq.load(Relaxed)
+                });
             }
-            return (ob_name.to_string(), None);
-        };
-        let ip_conflict = m
-            .dst_ip
-            .into_iter()
-            .chain(cached_ips.iter().copied())
-            .any(|rip| {
-                let c = canon_ip(rip);
-                self.real_ips.contains(&c)
-                    || self
-                        .ip_port
-                        .get(&(c, m.dst_port))
-                        .is_some_and(|&v| v != Some(fip))
-            });
-        let can_share = !ip_conflict
-            && match self.shared_port_owner.entry(m.dst_port) {
-                Entry::Vacant(v) => {
-                    v.insert(fip);
+            let ob: Arc<str> = Arc::from(ob_name);
+            self.per_ob
+                .insert(ob_name.into(), OutboundFakeRev::new(ob, seq));
+        }
+
+        if let Some(raw_fip) = f_orig {
+            let fip = canon_ip(raw_fip);
+            let ob_rev = self.per_ob.get_mut(ob_name).expect("outbound inserted");
+            ob_rev.last_seq.store(seq, Relaxed);
+            let can_share = if let Some(pe) = ob_rev.shared_ports.get(&m.dst_port) {
+                pe.fip == fip
+            } else {
+                let conflict = m
+                    .dst_ip
+                    .into_iter()
+                    .chain(cached_ips.iter().copied())
+                    .any(|rip| {
+                        ob_rev
+                            .real_endpoints
+                            .contains_key(&(canon_ip(rip), m.dst_port))
+                    });
+                if conflict {
+                    false
+                } else {
+                    if ob_rev.shared_ports.len() >= MAX_FAKE_REV {
+                        evict_oldest_quarter_by(&mut ob_rev.shared_ports, MAX_FAKE_REV, |_, v| {
+                            v.last_seq.load(Relaxed)
+                        });
+                    }
+                    ob_rev.shared_ports.insert(
+                        m.dst_port,
+                        SharedFakePortEntry {
+                            fip,
+                            ips_seeded: AtomicBool::new(false),
+                            last_seq: AtomicU64::new(seq),
+                        },
+                    );
                     true
                 }
-                Entry::Occupied(o) => *o.get() == fip,
             };
-        if can_share {
-            if !m.dst_host.is_empty() {
-                self.host.insert(m.dst_host.to_ascii_lowercase(), fip);
-            }
-            for rip in m.dst_ip.into_iter().chain(cached_ips.iter().copied()) {
-                let c = canon_ip(rip);
-                Self::insert_ambig(&mut self.ip_port, (c, m.dst_port), fip);
-                Self::insert_ambig(&mut self.ip, c, fip);
-            }
-            Self::insert_ambig(&mut self.port, m.dst_port, fip);
-            (ob_name.to_string(), None)
-        } else {
-            (format!("{ob_name}@{fip}"), Some(fip))
-        }
-    }
-
-    pub(crate) fn record_cached_ips(&mut self, fip: IpAddr, dst_port: u16, ips: &[IpAddr]) {
-        for &r in ips {
-            let c = canon_ip(r);
-            Self::insert_ambig(&mut self.ip_port, (c, dst_port), fip);
-            Self::insert_ambig(&mut self.ip, c, fip);
-        }
-    }
-
-    pub(crate) fn record_real_target(&mut self, ip: IpAddr, sniffed_host: &str) {
-        let cip = canon_ip(ip);
-        self.real_ips.insert(cip);
-        if !sniffed_host.is_empty() {
-            self.host_fb
-                .entry(sniffed_host.to_ascii_lowercase())
-                .or_insert(cip);
-        }
-    }
-
-    pub(crate) fn rewrite_with_pin(&self, src: TargetAddr, pinned: Option<IpAddr>) -> TargetAddr {
-        if let Some(fip) = pinned {
-            return TargetAddr::Ip(SocketAddr::new(fip, src.port()));
-        }
-        match src {
-            TargetAddr::Domain(h, p) => match self.host.get(&h.to_ascii_lowercase()) {
-                Some(&f) => TargetAddr::Ip((f, p).into()),
-                None => TargetAddr::Domain(h, p),
-            },
-            TargetAddr::Ip(sa) => {
-                let cip = canon_ip(sa.ip());
-                if let Some(&Some(f)) = self.ip_port.get(&(cip, sa.port())) {
-                    TargetAddr::Ip((f, sa.port()).into())
-                } else if self.real_ips.contains(&cip) {
-                    TargetAddr::Ip((cip, sa.port()).into())
-                } else if let Some(&Some(f)) = self.port.get(&sa.port()) {
-                    TargetAddr::Ip((f, sa.port()).into())
-                } else if let Some(&Some(f)) = self.ip.get(&cip) {
-                    TargetAddr::Ip((f, sa.port()).into())
-                } else {
-                    TargetAddr::Ip((cip, sa.port()).into())
+            if can_share {
+                if let Some(pe) = ob_rev.shared_ports.get(&m.dst_port) {
+                    pe.last_seq.store(seq, Relaxed);
+                }
+                if !m.dst_host.is_empty() {
+                    let hl = HostLower::from_exact(&m.dst_host);
+                    let hs = hl.as_str();
+                    if let Some(he) = ob_rev.shared_hosts.get_mut(hs) {
+                        he.fip = fip;
+                        he.last_seq.store(seq, Relaxed);
+                    } else {
+                        if ob_rev.shared_hosts.len() >= MAX_FAKE_REV {
+                            let active = ob_rev.collect_active_fips();
+                            evict_oldest_quarter_by(
+                                &mut ob_rev.shared_hosts,
+                                MAX_FAKE_REV,
+                                |_, v| {
+                                    (u8::from(active.contains(&v.fip)), v.last_seq.load(Relaxed))
+                                },
+                            );
+                        }
+                        ob_rev.shared_hosts.insert(
+                            hs.into(),
+                            SharedHostEntry {
+                                fip,
+                                last_seq: AtomicU64::new(seq),
+                            },
+                        );
+                    }
+                }
+                let mut seeded_any = false;
+                for rip in m.dst_ip.into_iter().chain(cached_ips.iter().copied()) {
+                    ob_rev.record_shared_ip_port(rip, m.dst_port, fip, seq);
+                    ob_rev.record_shared_ip(rip, fip, seq);
+                    seeded_any = true;
+                }
+                let pe = &ob_rev.shared_ports[&m.dst_port];
+                if seeded_any {
+                    pe.ips_seeded.store(true, Release);
+                }
+                let needs_post_dns_seed = !m.dst_host.is_empty() && !pe.ips_seeded.load(Acquire);
+                PlannedUdpSlot {
+                    slot_key: UdpSlotKey::Shared(ob_rev.ob.clone()),
+                    ret_mode: UdpReturnMode::Shared(ob_rev.ob.clone()),
+                    needs_post_dns_seed,
+                }
+            } else {
+                PlannedUdpSlot {
+                    slot_key: UdpSlotKey::PinnedFake(ob_rev.ob.clone(), fip),
+                    ret_mode: UdpReturnMode::PinnedFake(fip),
+                    needs_post_dns_seed: false,
                 }
             }
+        } else {
+            if let Some(rip) = m.dst_ip {
+                if !m.dst_host.is_empty() {
+                    let cip = canon_ip(rip);
+                    let hl = HostLower::from_exact(&m.dst_host);
+                    let hs = hl.as_str();
+                    if let Some(fb) = self.real_host_fb.get(hs) {
+                        fb.last_seq.store(seq, Relaxed);
+                    } else {
+                        if self.real_host_fb.len() >= MAX_FAKE_REV {
+                            evict_oldest_quarter_by(
+                                &mut self.real_host_fb,
+                                MAX_FAKE_REV,
+                                |_, v| v.last_seq.load(Relaxed),
+                            );
+                        }
+                        self.real_host_fb.insert(
+                            hs.into(),
+                            RealHostFbEntry {
+                                ip: cip,
+                                last_seq: AtomicU64::new(seq),
+                            },
+                        );
+                    }
+                }
+            }
+            let ob_rev = self.per_ob.get_mut(ob_name).expect("outbound inserted");
+            ob_rev.last_seq.store(seq, Relaxed);
+            if ob_rev.shared_ports.contains_key(&m.dst_port) {
+                PlannedUdpSlot {
+                    slot_key: UdpSlotKey::RealBypass(ob_rev.ob.clone()),
+                    ret_mode: UdpReturnMode::PassThrough,
+                    needs_post_dns_seed: false,
+                }
+            } else {
+                if let Some(rip) = m.dst_ip {
+                    ob_rev.record_real_endpoint(rip, m.dst_port, seq);
+                    ob_rev.mark_real_ip(rip, seq);
+                }
+                PlannedUdpSlot {
+                    slot_key: UdpSlotKey::Shared(ob_rev.ob.clone()),
+                    ret_mode: UdpReturnMode::Shared(ob_rev.ob.clone()),
+                    needs_post_dns_seed: false,
+                }
+            }
+        }
+    }
+
+    pub fn record_cached_ips(&mut self, ob_name: &str, fip: IpAddr, dst_port: u16, ips: &[IpAddr]) {
+        if ips.is_empty() {
+            return;
+        }
+        let fip = canon_ip(fip);
+        let seq = self.next_seq();
+        let Some(ob_rev) = self.per_ob.get_mut(ob_name) else {
+            return;
+        };
+        if !ob_rev
+            .shared_ports
+            .get(&dst_port)
+            .is_some_and(|pe| pe.fip == fip)
+        {
+            return;
+        }
+        ob_rev.last_seq.store(seq, Relaxed);
+        for &rip in ips {
+            ob_rev.record_shared_ip_port(rip, dst_port, fip, seq);
+            ob_rev.record_shared_ip(rip, fip, seq);
+        }
+        if let Some(pe) = ob_rev.shared_ports.get(&dst_port) {
+            pe.last_seq.store(seq, Relaxed);
+            pe.ips_seeded.store(true, Release);
+        }
+    }
+
+    pub fn rewrite_reply(&self, src: TargetAddr, mode: &UdpReturnMode) -> TargetAddr {
+        match mode {
+            UdpReturnMode::PinnedFake(fip) => TargetAddr::Ip(SocketAddr::new(*fip, src.port())),
+            UdpReturnMode::PassThrough => match src {
+                TargetAddr::Domain(h, p) => TargetAddr::Domain(h, p),
+                TargetAddr::Ip(sa) => TargetAddr::Ip(SocketAddr::new(canon_ip(sa.ip()), sa.port())),
+            },
+            UdpReturnMode::Shared(ob_name) => {
+                let ob_rev = self.per_ob.get(ob_name.as_ref());
+                match src {
+                    TargetAddr::Domain(h, p) => {
+                        let hl = HostLower::from_exact(&h);
+                        if let Some(he) = ob_rev.and_then(|o| o.shared_hosts.get(hl.as_str())) {
+                            TargetAddr::Ip(SocketAddr::new(he.fip, p))
+                        } else {
+                            TargetAddr::Domain(h, p)
+                        }
+                    }
+                    TargetAddr::Ip(sa) => {
+                        let cip = canon_ip(sa.ip());
+                        let port = sa.port();
+                        if let Some(o) = ob_rev {
+                            if let Some(ipe) = o.shared_ip_ports.get(&(cip, port)) {
+                                return TargetAddr::Ip(SocketAddr::new(ipe.fip, port));
+                            } else if o.real_endpoints.contains_key(&(cip, port)) {
+                                return TargetAddr::Ip(SocketAddr::new(cip, port));
+                            } else if let Some(pe) = o.shared_ports.get(&port) {
+                                return TargetAddr::Ip(SocketAddr::new(pe.fip, port));
+                            } else if let Some(SharedIpState::UniqueFake(fip)) =
+                                o.shared_ips.get(&cip).map(|e| e.state)
+                            {
+                                return TargetAddr::Ip(SocketAddr::new(fip, port));
+                            }
+                        }
+                        TargetAddr::Ip(SocketAddr::new(cip, port))
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rewrite_reply_with_lock(
+        fk: &SyncRwLock<Self>,
+        src: TargetAddr,
+        mode: &UdpReturnMode,
+    ) -> TargetAddr {
+        match mode {
+            UdpReturnMode::PinnedFake(fip) => TargetAddr::Ip(SocketAddr::new(*fip, src.port())),
+            UdpReturnMode::PassThrough => match src {
+                TargetAddr::Domain(h, p) => TargetAddr::Domain(h, p),
+                TargetAddr::Ip(sa) => TargetAddr::Ip(SocketAddr::new(canon_ip(sa.ip()), sa.port())),
+            },
+            UdpReturnMode::Shared(_) => fk.read().rewrite_reply(src, mode),
         }
     }
 
     #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    pub(crate) fn resolve_tun_src(
+    pub fn resolve_tun_src(
         &self,
         src: TargetAddr,
-        pinned: Option<IpAddr>,
+        mode: &UdpReturnMode,
         want_v6: bool,
         fallback_ip: IpAddr,
     ) -> Option<SocketAddr> {
-        match self.rewrite_with_pin(src, pinned) {
+        match self.rewrite_reply(src, mode) {
             TargetAddr::Ip(sa) => {
                 let ip = canon_ip(sa.ip());
                 (ip.is_ipv6() == want_v6).then(|| SocketAddr::new(ip, sa.port()))
             }
             TargetAddr::Domain(h, p) => {
+                let hl = HostLower::from_exact(&h);
                 let ip = self
-                    .host_fb
-                    .get(&h.to_ascii_lowercase())
-                    .copied()
-                    .or_else(|| self.port.get(&p).and_then(|&x| x))
+                    .real_host_fb
+                    .get(hl.as_str())
+                    .map(|fb| fb.ip)
+                    .or_else(|| match mode {
+                        UdpReturnMode::Shared(ob_name) => self
+                            .per_ob
+                            .get(ob_name.as_ref())
+                            .and_then(|o| o.shared_ports.get(&p))
+                            .map(|pe| pe.fip),
+                        UdpReturnMode::PinnedFake(fip) => Some(*fip),
+                        UdpReturnMode::PassThrough => None,
+                    })
                     .unwrap_or(fallback_ip);
                 let cip = canon_ip(ip);
                 (cip.is_ipv6() == want_v6).then(|| SocketAddr::new(cip, p))
             }
         }
+    }
+
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn resolve_tun_src_with_lock(
+        fk: &SyncRwLock<Self>,
+        src: TargetAddr,
+        mode: &UdpReturnMode,
+        want_v6: bool,
+        fallback_ip: IpAddr,
+    ) -> Option<SocketAddr> {
+        match mode {
+            UdpReturnMode::PinnedFake(fip) => {
+                let ip = canon_ip(*fip);
+                (ip.is_ipv6() == want_v6).then(|| SocketAddr::new(ip, src.port()))
+            }
+            UdpReturnMode::PassThrough => match src {
+                TargetAddr::Ip(sa) => {
+                    let ip = canon_ip(sa.ip());
+                    (ip.is_ipv6() == want_v6).then(|| SocketAddr::new(ip, sa.port()))
+                }
+                TargetAddr::Domain(_, _) => {
+                    fk.read().resolve_tun_src(src, mode, want_v6, fallback_ip)
+                }
+            },
+            UdpReturnMode::Shared(_) => fk.read().resolve_tun_src(src, mode, want_v6, fallback_ip),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn shared_port_count(&self, ob_name: &str) -> usize {
+        self.per_ob.get(ob_name).map_or(0, |o| o.shared_ports.len())
+    }
+
+    #[doc(hidden)]
+    pub fn shared_host_count(&self, ob_name: &str) -> usize {
+        self.per_ob.get(ob_name).map_or(0, |o| o.shared_hosts.len())
+    }
+
+    #[doc(hidden)]
+    pub fn shared_ip_count(&self, ob_name: &str) -> usize {
+        self.per_ob.get(ob_name).map_or(0, |o| o.shared_ips.len())
+    }
+
+    #[doc(hidden)]
+    pub fn real_host_fb_count(&self) -> usize {
+        self.real_host_fb.len()
     }
 }
 
@@ -392,7 +913,7 @@ struct UdpRelayEntry {
 }
 
 type BoxSlowJob = Pin<Box<dyn Future<Output = ()> + Send>>;
-type DialLockKey = (String, u64, Option<String>);
+type DialLockKey = (UdpSlotKey, u64, Option<String>);
 
 struct InflightDialGuard<'a> {
     stats: &'a UdpPoolStats,
@@ -495,15 +1016,63 @@ struct UdpRelayPoolInner {
     tun: Arc<Tunnel>,
     cancel: CancellationToken,
     stats: Arc<UdpPoolStats>,
-    relays: SyncMutex<HashMap<String, UdpRelayEntry>>,
+    relays: SyncMutex<HashMap<UdpSlotKey, UdpRelayEntry>>,
     dial_locks: SyncMutex<HashMap<DialLockKey, Arc<Mutex<()>>>>,
+    ob_intern: SyncRwLock<HashMap<Box<str>, Arc<str>>>,
     slow_count: AtomicUsize,
     slow_bytes: Arc<AtomicUsize>,
     slow_queues: SyncMutex<HashMap<TargetAddr, SlowTargetQueue>>,
 }
 
 impl UdpRelayPoolInner {
-    fn pick_evict_victim(relays: &HashMap<String, UdpRelayEntry>) -> Option<String> {
+    fn intern_ob(&self, ob_name: &str) -> Arc<str> {
+        let cached = self.ob_intern.read().get(ob_name).cloned();
+        if let Some(s) = cached {
+            return s;
+        }
+        let mut map = self.ob_intern.write();
+        if let Some(s) = map.get(ob_name) {
+            return s.clone();
+        }
+        if map.len() >= MAX_POOL_OB_INTERN {
+            map.clear();
+        }
+        let arc: Arc<str> = Arc::from(ob_name);
+        map.insert(ob_name.into(), arc.clone());
+        arc
+    }
+
+    fn plan_slot(
+        &self,
+        dns_view: &DnsConfigView,
+        fake: Option<&Arc<SyncRwLock<FakeRev>>>,
+        ob_name: &str,
+        meta: &Metadata,
+        f_orig: Option<IpAddr>,
+    ) -> PlannedUdpSlot {
+        let Some(fk) = fake else {
+            let ob = self.intern_ob(ob_name);
+            return PlannedUdpSlot {
+                slot_key: UdpSlotKey::Shared(ob),
+                ret_mode: UdpReturnMode::PassThrough,
+                needs_post_dns_seed: false,
+            };
+        };
+        let fast = fk.read().try_plan_udp_slot_fast(ob_name, meta, f_orig);
+        if let Some(p) = fast {
+            return p;
+        }
+        let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
+            self.tun
+                .dns
+                .lookup_cached_ips_any_with_view(dns_view, &meta.dst_host)
+        } else {
+            Vec::new()
+        };
+        fk.write().plan_udp_slot(ob_name, meta, f_orig, &pre_ips)
+    }
+
+    fn pick_evict_victim(relays: &HashMap<UdpSlotKey, UdpRelayEntry>) -> Option<UdpSlotKey> {
         relays
             .iter()
             .filter(|(_, e)| e.pinned_fake)
@@ -528,7 +1097,7 @@ impl UdpRelayPoolInner {
         {
             let mut relays = self.relays.lock();
             let before = relays.len();
-            let dead_keys: Vec<String> = relays
+            let dead_keys: Vec<UdpSlotKey> = relays
                 .iter()
                 .filter(|(_, e)| {
                     e.dead.load(Acquire)
@@ -551,7 +1120,7 @@ impl UdpRelayPoolInner {
 
     fn try_get_warm(
         &self,
-        slot_key: &str,
+        slot_key: &UdpSlotKey,
         route_gen: u64,
         ob: &Arc<dyn OutboundHandler>,
     ) -> Option<(Arc<dyn PacketRelay>, Arc<ActiveConnection>)> {
@@ -595,8 +1164,7 @@ impl UdpRelayPoolInner {
     #[allow(clippy::too_many_arguments)]
     async fn get_or_dial<F, Fut>(
         &self,
-        slot_key: String,
-        pinned_fake: bool,
+        slot_key: UdpSlotKey,
         ob: Arc<dyn OutboundHandler>,
         rt: String,
         rp: String,
@@ -604,11 +1172,12 @@ impl UdpRelayPoolInner {
         meta: &Metadata,
         on_dead: Option<Arc<Notify>>,
         on_rx: F,
-    ) -> Result<Option<(String, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
+    ) -> Result<Option<(UdpSlotKey, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
     where
         F: Fn(TargetAddr, Vec<u8>) -> Fut + Send + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
+        let pinned_fake = slot_key.is_pinned_fake();
         if self.cancel.is_cancelled() {
             self.stats.inc_drop_cancelled();
             return Ok(None);
@@ -797,7 +1366,7 @@ impl UdpRelayPoolInner {
 
     fn finish_send(
         &self,
-        name: &str,
+        name: &UdpSlotKey,
         act: &Arc<ActiveConnection>,
         res: Result<usize>,
     ) -> Result<()> {
@@ -832,7 +1401,7 @@ impl UdpRelayPoolInner {
 
     fn try_send_payload_fast(
         &self,
-        name: &str,
+        name: &UdpSlotKey,
         relay: &Arc<dyn PacketRelay>,
         act: &Arc<ActiveConnection>,
         target: &TargetAddr,
@@ -846,7 +1415,7 @@ impl UdpRelayPoolInner {
 
     async fn send_payload(
         &self,
-        name: &str,
+        name: &UdpSlotKey,
         relay: &Arc<dyn PacketRelay>,
         act: &Arc<ActiveConnection>,
         target: &TargetAddr,
@@ -882,6 +1451,7 @@ impl UdpRelayPoolInner {
             self.close_entry(e);
         }
         self.dial_locks.lock().clear();
+        self.ob_intern.write().clear();
     }
 }
 
@@ -889,8 +1459,8 @@ impl UdpRelayPoolInner {
 pub(crate) fn fake_orig_ip(meta: &Metadata, raw: &TargetAddr) -> Option<IpAddr> {
     meta.is_fake_ip
         .then(|| match raw {
-            TargetAddr::Ip(sa) => Some(sa.ip()),
-            TargetAddr::Domain(h, _) => h.parse().ok(),
+            TargetAddr::Ip(sa) => Some(canon_ip(sa.ip())),
+            TargetAddr::Domain(h, _) => h.parse().ok().map(canon_ip),
         })
         .flatten()
 }
@@ -903,8 +1473,9 @@ pub(crate) struct PreRoutedUdp {
     pub(crate) ob: Arc<dyn OutboundHandler>,
     pub(crate) rt: String,
     pub(crate) rp: String,
-    pub(crate) slot_key: String,
-    pub(crate) pinned: Option<IpAddr>,
+    pub(crate) slot_key: UdpSlotKey,
+    pub(crate) ret_mode: UdpReturnMode,
+    pub(crate) needs_post_dns_seed: bool,
 }
 
 pub(crate) enum FastDispatchOutcome {
@@ -916,19 +1487,24 @@ pub(crate) enum FastDispatchOutcome {
     NeedDial(Option<Box<PreRoutedUdp>>),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_fake_post_send_inner(
     tun: &Tunnel,
     dns_view: &DnsConfigView,
     fake: &Arc<SyncRwLock<FakeRev>>,
+    needs_post_dns_seed: bool,
+    ob_name: &str,
     f_orig: Option<IpAddr>,
-    pinned: Option<IpAddr>,
     dst_host: &str,
     dst_port: u16,
 ) {
-    if let Some(fip) = f_orig.filter(|_| pinned.is_none() && !dst_host.is_empty()) {
+    if !needs_post_dns_seed {
+        return;
+    }
+    if let Some(fip) = f_orig.filter(|_| !dst_host.is_empty()) {
         let ips = tun.dns.lookup_cached_ips_any_with_view(dns_view, dst_host);
         if !ips.is_empty() {
-            fake.write().record_cached_ips(fip, dst_port, &ips);
+            fake.write().record_cached_ips(ob_name, fip, dst_port, &ips);
         }
     }
 }
@@ -978,18 +1554,9 @@ impl UdpRelayPoolHandle {
             return None;
         }
         let f_orig = fake.and_then(|_| fake_orig_ip(&meta, raw_target));
-        let (slot_key, pinned) = if let Some(fk) = fake {
-            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                self.tun()
-                    .dns
-                    .lookup_cached_ips_any_with_view(&snap.dns_cfg, &meta.dst_host)
-            } else {
-                Vec::new()
-            };
-            fk.write().plan_udp_slot(ob_name, &meta, f_orig, &pre_ips)
-        } else {
-            (ob_name.to_string(), None)
-        };
+        let planned = self
+            .0
+            .plan_slot(&snap.dns_cfg, fake, ob_name, &meta, f_orig);
         Some(PreRoutedUdp {
             snap,
             route_gen,
@@ -998,8 +1565,9 @@ impl UdpRelayPoolHandle {
             ob,
             rt,
             rp,
-            slot_key,
-            pinned,
+            slot_key: planned.slot_key,
+            ret_mode: planned.ret_mode,
+            needs_post_dns_seed: planned.needs_post_dns_seed,
         })
     }
 
@@ -1012,8 +1580,9 @@ impl UdpRelayPoolHandle {
             &self.0.tun,
             &pre.snap.dns_cfg,
             fake,
+            pre.needs_post_dns_seed,
+            pre.ob.name(),
             pre.f_orig,
-            pre.pinned,
             &pre.meta.dst_host,
             pre.meta.dst_port,
         );
@@ -1022,8 +1591,7 @@ impl UdpRelayPoolHandle {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_or_dial<F, Fut>(
         &self,
-        slot_key: String,
-        pinned_fake: bool,
+        slot_key: UdpSlotKey,
         ob: Arc<dyn OutboundHandler>,
         rt: String,
         rp: String,
@@ -1031,29 +1599,19 @@ impl UdpRelayPoolHandle {
         meta: &Metadata,
         on_dead: Option<Arc<Notify>>,
         on_rx: F,
-    ) -> Result<Option<(String, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
+    ) -> Result<Option<(UdpSlotKey, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
     where
         F: Fn(TargetAddr, Vec<u8>) -> Fut + Send + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
         self.0
-            .get_or_dial(
-                slot_key,
-                pinned_fake,
-                ob,
-                rt,
-                rp,
-                route_gen,
-                meta,
-                on_dead,
-                on_rx,
-            )
+            .get_or_dial(slot_key, ob, rt, rp, route_gen, meta, on_dead, on_rx)
             .await
     }
 
     pub(crate) async fn send_payload(
         &self,
-        name: &str,
+        name: &UdpSlotKey,
         relay: &Arc<dyn PacketRelay>,
         act: &Arc<ActiveConnection>,
         target: &TargetAddr,
@@ -1078,6 +1636,7 @@ impl UdpRelayPool {
             stats,
             relays: SyncMutex::new(HashMap::new()),
             dial_locks: SyncMutex::new(HashMap::new()),
+            ob_intern: SyncRwLock::new(HashMap::new()),
             slow_count: AtomicUsize::new(0),
             slow_bytes: Arc::new(AtomicUsize::new(0)),
             slow_queues: SyncMutex::new(HashMap::new()),
@@ -1095,7 +1654,7 @@ impl UdpRelayPool {
 
     pub(crate) fn try_get_warm(
         &self,
-        slot_key: &str,
+        slot_key: &UdpSlotKey,
         route_gen: u64,
         ob: &Arc<dyn OutboundHandler>,
     ) -> Option<(Arc<dyn PacketRelay>, Arc<ActiveConnection>)> {
@@ -1118,7 +1677,7 @@ impl UdpRelayPool {
 
     pub(crate) fn try_send_payload_fast(
         &self,
-        name: &str,
+        name: &UdpSlotKey,
         relay: &Arc<dyn PacketRelay>,
         act: &Arc<ActiveConnection>,
         target: &TargetAddr,
@@ -1169,33 +1728,29 @@ impl UdpRelayPool {
             return FastDispatchOutcome::Rejected(ob_name.to_string());
         }
         let f_orig = fake.and_then(|_| fake_orig_ip(&meta, raw_key));
-        let (slot_key, pinned) = if let Some(fk) = fake {
-            let pre_ips = if f_orig.is_some() && !meta.dst_host.is_empty() {
-                self.tun
-                    .dns
-                    .lookup_cached_ips_any_with_view(&snap.dns_cfg, &meta.dst_host)
-            } else {
-                Vec::new()
-            };
-            fk.write().plan_udp_slot(ob_name, &meta, f_orig, &pre_ips)
-        } else {
-            (ob_name.to_string(), None)
-        };
+        let planned = self
+            .inner
+            .plan_slot(&snap.dns_cfg, fake, ob_name, &meta, f_orig);
         let eff_target = meta.target_addr();
         if self.is_outbound_target_fast_with_view(&ob, &snap.dns_cfg, &eff_target) {
-            if let Some((relay, act)) = self.try_get_warm(&slot_key, route_gen, &ob) {
-                if let Some(res) =
-                    self.try_send_payload_fast(&slot_key, &relay, &act, &eff_target, payload)
-                {
+            if let Some((relay, act)) = self.try_get_warm(&planned.slot_key, route_gen, &ob) {
+                if let Some(res) = self.try_send_payload_fast(
+                    &planned.slot_key,
+                    &relay,
+                    &act,
+                    &eff_target,
+                    payload,
+                ) {
                     on_activity();
-                    if res.is_ok() {
+                    if res.is_ok() && planned.needs_post_dns_seed {
                         if let Some(fk) = fake {
                             record_fake_post_send_inner(
                                 &self.tun,
                                 &snap.dns_cfg,
                                 fk,
+                                true,
+                                ob_name,
                                 f_orig,
-                                pinned,
                                 &meta.dst_host,
                                 meta.dst_port,
                             );
@@ -1207,7 +1762,14 @@ impl UdpRelayPool {
                 let fk = fake.cloned();
                 let dns_cfg = snap.dns_cfg.clone();
                 let payload_vec = payload.to_vec();
-                let dst_host = meta.dst_host.clone();
+                let slot_key = planned.slot_key;
+                let needs_post_dns_seed = planned.needs_post_dns_seed;
+                let ob_for_seed = ob.clone();
+                let dst_host = if needs_post_dns_seed {
+                    meta.dst_host.clone()
+                } else {
+                    String::new()
+                };
                 let dst_port = meta.dst_port;
                 self.run_or_enqueue_slow(raw_key.clone(), payload_vec.len(), async move {
                     on_activity();
@@ -1215,14 +1777,16 @@ impl UdpRelayPool {
                         .send_payload(&slot_key, &relay, &act, &eff_target, &payload_vec)
                         .await
                         .is_ok()
+                        && needs_post_dns_seed
                     {
                         if let Some(fk) = fk {
                             record_fake_post_send_inner(
                                 ph.tun(),
                                 &dns_cfg,
                                 &fk,
+                                true,
+                                ob_for_seed.name(),
                                 f_orig,
-                                pinned,
                                 &dst_host,
                                 dst_port,
                             );
@@ -1240,8 +1804,9 @@ impl UdpRelayPool {
             ob,
             rt,
             rp,
-            slot_key,
-            pinned,
+            slot_key: planned.slot_key,
+            ret_mode: planned.ret_mode,
+            needs_post_dns_seed: planned.needs_post_dns_seed,
         })))
     }
 
@@ -1590,9 +2155,9 @@ impl LiveInboundRebinder {
             if ls.is_empty() {
                 return Ok(());
             }
-            return Err(anyhow!(
+            Err(anyhow!(
                 "Server listeners are disabled in this client-only build (rebuild with `--features server`)"
-            ));
+            ))
         }
         #[cfg(feature = "server")]
         {
@@ -1682,9 +2247,9 @@ impl LiveInboundRebinder {
             if !c.enable || !self.manage_tun {
                 return Ok(());
             }
-            return Err(anyhow!(
+            Err(anyhow!(
                 "TUN inbound is disabled in this server-only build (rebuild with `--features client`)"
-            ));
+            ))
         }
         #[cfg(feature = "client")]
         {
