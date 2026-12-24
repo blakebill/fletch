@@ -620,25 +620,30 @@ impl HaloQuicPool {
                         .saturating_add(12)
                         .max(best_rtt.saturating_mul(5) / 4)
                 };
-                if let Some((c, _)) = f.as_ref() {
+                let fast_slow = f.as_ref().and_then(|(c, _)| {
                     if c.extra.bulk_streams.load(Acquire) == 0 {
                         let r = c.extra.min_rtt_ms.load(Relaxed);
                         if r >= min_slow {
                             return Some((c.extra.conn_id, r, true));
                         }
                     }
-                }
-                let mut slowest: Option<(u64, u64)> = None;
-                for (c, _) in g.iter() {
-                    if c.extra.bulk_streams.load(Acquire) != 0 {
-                        continue;
+                    None
+                });
+                if fast_slow.is_some() {
+                    fast_slow
+                } else {
+                    let mut slowest: Option<(u64, u64)> = None;
+                    for (c, _) in g.iter() {
+                        if c.extra.bulk_streams.load(Acquire) != 0 {
+                            continue;
+                        }
+                        let r = c.extra.min_rtt_ms.load(Relaxed);
+                        if r >= min_slow && slowest.is_none_or(|(_, sr)| r > sr) {
+                            slowest = Some((c.extra.conn_id, r));
+                        }
                     }
-                    let r = c.extra.min_rtt_ms.load(Relaxed);
-                    if r >= min_slow && slowest.is_none_or(|(_, sr)| r > sr) {
-                        slowest = Some((c.extra.conn_id, r));
-                    }
+                    slowest.map(|(id, r)| (id, r, false))
                 }
-                slowest.map(|(id, r)| (id, r, false))
             }
         };
         drop(dead);
