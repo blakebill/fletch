@@ -5,9 +5,6 @@ pub(super) struct QuicStatsCursor {
     pub(super) loss_base_sent: u64,
     pub(super) loss_base_lost: u64,
     pub(super) black_holes: u64,
-    pub(super) rx_base_ms: u64,
-    pub(super) rx_base_dgrams: u64,
-    pub(super) rx_base_acks: u64,
     pub(super) tx_base_ms: u64,
     pub(super) tx_base_bytes: u64,
     pub(super) loss_base_rx_dgrams: u64,
@@ -20,9 +17,6 @@ impl QuicStatsCursor {
             loss_base_sent: 0,
             loss_base_lost: 0,
             black_holes: 0,
-            rx_base_ms: now_ms,
-            rx_base_dgrams: 0,
-            rx_base_acks: 0,
             tx_base_ms: now_ms,
             tx_base_bytes: 0,
             loss_base_rx_dgrams: 0,
@@ -982,7 +976,6 @@ pub(super) struct QuicHealthMonitor {
     pub(super) min_rtt_ms: AtomicU64,
     pub(super) last_tx_loss_bps: AtomicU32,
     pub(super) last_udp_loss_bps: AtomicU32,
-    pub(super) last_ack_ratio_pct: AtomicU32,
     pub(super) cooldown_override_ms: Option<u64>,
     pub(super) fixed_policy: bool,
     pub(super) pool: Arc<HaloQuicPool>,
@@ -1011,7 +1004,6 @@ impl QuicHealthMonitor {
             min_rtt_ms: AtomicU64::new(0),
             last_tx_loss_bps: AtomicU32::new(0),
             last_udp_loss_bps: AtomicU32::new(0),
-            last_ack_ratio_pct: AtomicU32::new(0),
             cooldown_override_ms,
             fixed_policy,
             pool,
@@ -1037,7 +1029,6 @@ impl QuicHealthMonitor {
             self.min_rtt_ms.store(0, Relaxed);
             self.last_tx_loss_bps.store(0, Relaxed);
             self.last_udp_loss_bps.store(0, Relaxed);
-            self.last_ack_ratio_pct.store(0, Relaxed);
             *self.demote_reason.lock() = "none";
         }
     }
@@ -1250,7 +1241,7 @@ impl QuicHealthMonitor {
         self.sync_egress();
         let now_ms = mono_ms();
         let s = st.conn.stats();
-        let (d_bh, tx_loss_opt, ack_pct_opt) = {
+        let (d_bh, tx_loss_opt) = {
             let mut cur = st.extra.stats_cursor.lock();
             if now_ms.saturating_sub(cur.sampled_ms) < QUIC_STATS_SAMPLE_MS {
                 return;
@@ -1277,23 +1268,7 @@ impl QuicHealthMonitor {
                 None
             };
 
-            let d_rx = s.udp_rx.datagrams.saturating_sub(cur.rx_base_dgrams);
-            let rx_dt = now_ms.saturating_sub(cur.rx_base_ms);
-            let ack_pct_opt = if d_rx >= 32 && rx_dt <= 1_000 {
-                let d_acks = s.frame_tx.acks.saturating_sub(cur.rx_base_acks);
-                cur.rx_base_ms = now_ms;
-                cur.rx_base_dgrams = s.udp_rx.datagrams;
-                cur.rx_base_acks = s.frame_tx.acks;
-                Some(((d_acks.saturating_mul(100)) / d_rx).min(200) as u32)
-            } else if rx_dt > 1_000 {
-                cur.rx_base_ms = now_ms;
-                cur.rx_base_dgrams = s.udp_rx.datagrams;
-                cur.rx_base_acks = s.frame_tx.acks;
-                None
-            } else {
-                None
-            };
-            (d_bh, tx_loss_opt, ack_pct_opt)
+            (d_bh, tx_loss_opt)
         };
 
         let min_ms = s.path.min_rtt.as_millis() as u64;
@@ -1308,9 +1283,6 @@ impl QuicHealthMonitor {
                     Relaxed,
                 );
             }
-        }
-        if let Some(ap) = ack_pct_opt {
-            self.last_ack_ratio_pct.store(ap, Relaxed);
         }
         if d_bh > 0 {
             self.demote("quic-blackhole");

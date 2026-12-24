@@ -12,8 +12,9 @@ use crate::{
     dns::DnsResolver,
     klog_debug,
     proxy::outbound::{
-        apply_quic_congestion, halo_quic_server_transport, open_h3_ctrl_uni,
-        parse_salamander_pw_opt, FragAssembler, PriorityQuicBiStream, QuicBiStream,
+        apply_quic_congestion, halo::priority_stream::PriorityQuicBiStream,
+        halo_quic_server_transport, open_h3_ctrl_uni, parse_salamander_pw_opt, FragAssembler,
+        QuicBiStream,
     },
     transport::{
         clean_path, dial_direct_tcp,

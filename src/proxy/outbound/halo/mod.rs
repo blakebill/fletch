@@ -1,8 +1,8 @@
+pub(crate) mod priority_stream;
 use super::{
     apply_quic_congestion, build_quic_client_config, dial_quic_connection_0rtt,
-    halo_quic_transport, hysteria2::SalamanderUdpSocket, mono_ms, new_quic_client_udp,
-    open_h3_ctrl_uni, parse_salamander_pw, prelude::*, FragAssembler, PriorityQuicBiStream,
-    QuicConn, QuicStreamHealthSink, PRIORITY_LOW_LAT,
+    halo_quic_transport, mono_ms, new_quic_client_udp, open_h3_ctrl_uni, parse_salamander_pw,
+    prelude::*, FragAssembler, QuicConn, SalamanderUdpSocket,
 };
 use crate::transport::{
     clean_path, format_uri_host,
@@ -25,6 +25,7 @@ use dashmap::DashMap;
 use futures_util::{future::join_all, FutureExt};
 use http::{HeaderValue, Method, Request, Uri};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
+use priority_stream::{PriorityQuicBiStream, QuicStreamHealthSink, PRIORITY_LOW_LAT};
 use rand::Rng;
 use serde_json::{json, Value as JsonValue};
 use std::{
@@ -242,13 +243,17 @@ mod dial;
 mod h2_pool;
 mod quic_pool;
 mod tcp_pool;
-mod udp_relay;
+mod udp_adaptive;
+mod udp_quic;
+mod udp_stream;
 
 use dial::*;
 use h2_pool::*;
 use quic_pool::*;
 use tcp_pool::*;
-use udp_relay::*;
+use udp_adaptive::*;
+use udp_quic::*;
+use udp_stream::*;
 
 pub struct HaloOutbound {
     p: Arc<HaloDial>,

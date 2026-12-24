@@ -1,31 +1,25 @@
-pub use super::QuicBiStream;
 use super::{
     base_quic_transport, build_quic_client_config, dial_quic_connection, open_h3_ctrl_uni,
     parse_salamander_pw, prelude::*,
 };
 use super::{quic_chunks, FragAssembler, OwnedQuicBiStream, QuicConn, QuicEndpointPool};
+pub use super::{QuicBiStream, SalamanderUdpSocket};
 use crate::transport::h2::{decode_h3_headers, encode_h3_headers_frame, read_h3_headers_raw};
 pub use crate::transport::h2::{read_quic_varint_async, read_quic_varint_slice, write_quic_varint};
 use std::{
     any::Any,
-    io::{self, IoSliceMut},
     sync::atomic::{AtomicU16, AtomicU32, Ordering},
     time::Instant,
 };
 use {
-    blake2::{Blake2b, Digest},
     dashmap::DashMap,
     rand::Rng,
     tokio::sync::{mpsc, Mutex},
 };
 use {
-    quinn::{
-        udp::{RecvMeta, Transmit},
-        AsyncUdpSocket, SendStream, UdpPoller,
-    },
+    quinn::SendStream,
     quinn_proto::{congestion::*, RttEstimator},
 };
-type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
 type Hy2Extra = (
     Option<SendStream>,
     Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
@@ -77,166 +71,6 @@ impl ControllerFactory for BrutalConfig {
             window: (bps / 5).max(32 * m as u64),
             ack_rate: 1.0,
         })
-    }
-}
-#[inline]
-fn sal_key(pw: &[u8], salt: &[u8]) -> [u8; 32] {
-    let mut h = Blake2b256::new();
-    h.update(pw);
-    h.update(salt);
-    h.finalize().into()
-}
-#[inline]
-fn xor_key32(data: &mut [u8], key: &[u8; 32]) {
-    let ks = [0, 8, 16, 24].map(|o| u64::from_ne_bytes(arr(&key[o..])));
-    let (chunks, rem) = data.as_chunks_mut::<32>();
-    for c in chunks {
-        for (i, &k) in ks.iter().enumerate() {
-            let o = i * 8;
-            let v = u64::from_ne_bytes(arr(&c[o..])) ^ k;
-            c[o..o + 8].copy_from_slice(&v.to_ne_bytes());
-        }
-    }
-    for (b, &kb) in rem.iter_mut().zip(key) {
-        *b ^= kb;
-    }
-}
-#[inline]
-fn obf_into(pw: &[u8], payload: &[u8], dst: &mut [u8]) {
-    rand_bytes(&mut dst[..8]);
-    let k = sal_key(pw, &dst[..8]);
-    dst[8..].copy_from_slice(payload);
-    xor_key32(&mut dst[8..], &k);
-}
-#[derive(Debug)]
-pub struct SalamanderUdpSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
-    password: Vec<u8>,
-}
-impl SalamanderUdpSocket {
-    pub fn new(inner: Arc<dyn AsyncUdpSocket>, password: Vec<u8>) -> Self {
-        Self { inner, password }
-    }
-}
-impl AsyncUdpSocket for SalamanderUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
-    }
-    fn try_send(&self, t: &Transmit) -> io::Result<()> {
-        if let Some(seg_sz) = t.segment_size.filter(|&s| s > 0 && t.contents.len() > s) {
-            let num_segs = t.contents.len().div_ceil(seg_sz);
-            let tot = t.contents.len() + num_segs * 8;
-            let (mut stack, mut heap);
-            let obf: &mut [u8] = if tot <= 4096 {
-                stack = [0u8; 4096];
-                &mut stack[..tot]
-            } else {
-                heap = vec![0u8; tot];
-                &mut heap
-            };
-            let mut off = 0usize;
-            for seg in t.contents.chunks(seg_sz) {
-                let out_len = seg.len() + 8;
-                obf_into(&self.password, seg, &mut obf[off..off + out_len]);
-                off += out_len;
-            }
-            return self.inner.try_send(&Transmit {
-                destination: t.destination,
-                ecn: t.ecn,
-                contents: obf,
-                segment_size: Some(seg_sz + 8),
-                src_ip: t.src_ip,
-            });
-        }
-        let (tot, mut stack, mut heap) = (8 + t.contents.len(), [0u8; 2048], Vec::new());
-        let obf: &[u8] = if tot <= 2048 {
-            obf_into(&self.password, t.contents, &mut stack[..tot]);
-            &stack[..tot]
-        } else {
-            heap.resize(tot, 0);
-            obf_into(&self.password, t.contents, &mut heap);
-            &heap
-        };
-        self.inner.try_send(&Transmit {
-            destination: t.destination,
-            ecn: t.ecn,
-            contents: obf,
-            segment_size: None,
-            src_ip: t.src_ip,
-        })
-    }
-    fn poll_recv(
-        &self,
-        cx: &mut Ctx<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> P<usize> {
-        loop {
-            let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
-            let mut widx = 0usize;
-            for i in 0..count {
-                let len = meta[i].len;
-                if len <= 8 {
-                    continue;
-                }
-                let stride = if meta[i].stride > 0 && meta[i].stride < len {
-                    meta[i].stride
-                } else {
-                    len
-                };
-                let (mut off, mut ss, mut ok, segs) = (0usize, 0usize, true, len.div_ceil(stride));
-                let sl = &mut bufs[i][..len];
-                for seg in 0..segs {
-                    let (s, e) = (seg * stride, ((seg + 1) * stride).min(len));
-                    if e - s <= 8 {
-                        ok = false;
-                        break;
-                    }
-                    let (key, plen) = (sal_key(&self.password, &sl[s..s + 8]), e - s - 8);
-                    if seg == 0 {
-                        ss = plen;
-                    } else if (seg + 1 < segs && plen != ss) || plen > ss {
-                        ok = false;
-                        break;
-                    }
-                    sl.copy_within(s + 8..e, off);
-                    xor_key32(&mut sl[off..off + plen], &key);
-                    off += plen;
-                }
-                if !ok || off == 0 {
-                    continue;
-                }
-                let fl = if widx != i {
-                    let (l, r) = bufs.split_at_mut(i);
-                    copy_out(&r[0][..off], &mut l[widx])
-                } else {
-                    off
-                };
-                let mut m = meta[i];
-                m.len = fl;
-                m.stride = ss.min(fl).max(1);
-                meta[widx] = m;
-                widx += 1;
-            }
-            if widx > 0 {
-                return Ready(Ok(widx));
-            }
-            if count == 0 {
-                return Pending;
-            }
-        }
-    }
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
-    }
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-    fn may_fragment(&self) -> bool {
-        true
     }
 }
 pub(crate) fn make_hy2_padding() -> String {

@@ -19,7 +19,7 @@ use crate::{
     log_store::LogLevel::{Info, Warning},
     proxy::outbound::{
         anytls::{read_uot_addr, write_uot_addr},
-        hysteria2::SalamanderUdpSocket,
+        SalamanderUdpSocket,
     },
     transport::{
         h2::{accept_h2_connection, accept_http_obfs, accept_http_upgrade},
