@@ -1175,3 +1175,86 @@ fn fake_rev_slot_affinity_real_fake_coexistence_lru_and_v4_mapped() {
         );
     }
 }
+
+#[tokio::test]
+async fn anytls_min_idle_session_reuses_warm_session_past_idle_timeout() {
+    let (addr, accepted) = spawn_mock_anytls_server(false, false).await;
+    let dns = make_test_resolver(&DnsConfig::default(), None);
+    let cfg: ProxyConfig = serde_yaml::from_str(&format!(
+        "name: test-anytls-minidle\ntype: anytls\nserver: 127.0.0.1\nport: {}\npassword: pw\nsni: localhost\nskip-cert-verify: true\nmin-idle-session: 1\nidle-session-timeout-ms: 80",
+        addr.port()
+    ))
+    .unwrap();
+    let ob = AnyTlsOutbound::from_config(&cfg, dns);
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Domain("i.ytimg.com".to_string(), 443),
+    );
+
+    {
+        let mut d1 = ob.dial_tcp(&meta).await.unwrap();
+        d1.stream.write_all(b"one").await.unwrap();
+        let mut r = [0u8; 3];
+        d1.stream.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"one");
+    }
+    assert_eq!(accepted.load(Ordering::Acquire), 1);
+
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    {
+        let mut d2 = ob.dial_tcp(&meta).await.unwrap();
+        d2.stream.write_all(b"two").await.unwrap();
+        let mut r = [0u8; 3];
+        d2.stream.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"two");
+    }
+    assert_eq!(
+        accepted.load(Ordering::Acquire),
+        1,
+        "min-idle-session: 1 must keep and reuse warm session past idle timeout"
+    );
+}
+
+#[tokio::test]
+async fn logical_rule_in_port_supports_multiple_ports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(fletch::geodata::GeoDatabase::open(tmp.path()));
+    let dns = make_test_resolver(&DnsConfig::default(), None);
+    let rules = vec![
+        "AND,((IN-PORT,7890,7891),(DOMAIN,a.test)),PROXY".to_string(),
+        "MATCH,DIRECT".to_string(),
+    ];
+    let eng = fletch::rules::RuleEngine::compile(&rules, geo);
+
+    for (port, want) in [(7890u16, "PROXY"), (7891, "PROXY"), (7892, "DIRECT")] {
+        let mut m = Metadata::from_target(
+            Network::Tcp,
+            "mixed",
+            None,
+            TargetAddr::Domain("a.test".to_string(), 443),
+        );
+        m.inbound_port = port;
+        let (target, _, _) = eng.match_rule(&mut m, &dns, None).await;
+        assert_eq!(target, want, "port {port}");
+    }
+}
+
+#[test]
+fn dial_feedback_store_preserves_relay_error_class() {
+    let store = fletch::feedback::DialFeedbackStore::new(16);
+    store.add_legacy_signal(
+        "Auto",
+        "NodeA",
+        "tcp",
+        "tcp",
+        false,
+        Duration::from_millis(42),
+        "relay",
+    );
+    let snap = store.snapshot_since(0, true);
+    assert_eq!(snap.events.len(), 1);
+    assert_eq!(snap.events[0].error_class, "relay");
+}

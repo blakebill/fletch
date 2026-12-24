@@ -1200,3 +1200,31 @@ pub async fn start_configured_listeners(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn once_auth_gate_concurrent_set_and_wait_never_loses_wakeup() {
+        for i in 0..200u32 {
+            let gate = Arc::new(OnceAuthGate::<String>::new());
+            let g_set = gate.clone();
+            let g_w1 = gate.clone();
+            let g_w2 = gate.clone();
+            let s = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                g_set.set(format!("u{i}"));
+            });
+            let w1 = tokio::spawn(async move { g_w1.wait_timeout(Duration::from_secs(2)).await });
+            let w2 =
+                tokio::spawn(
+                    async move { g_w2.wait_while(|| false, Duration::from_secs(2)).await },
+                );
+            s.await.unwrap();
+            let want = format!("u{i}");
+            assert_eq!(w1.await.unwrap().unwrap().as_deref(), Some(want.as_str()));
+            assert_eq!(w2.await.unwrap().as_deref(), Some(want.as_str()));
+        }
+    }
+}
