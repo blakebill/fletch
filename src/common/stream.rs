@@ -50,6 +50,19 @@ pub fn tune_tcp_stream(s: &TcpStream) {
     let _ = sr.set_tcp_nodelay(true);
 }
 #[inline]
+fn tune_udp_bufs(sock: &socket2::Socket, sizes: &[usize]) {
+    for &sz in sizes {
+        if sock.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for &sz in sizes {
+        if sock.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
+#[inline]
 pub fn tune_quic_udp_socket(sock: &socket2::Socket) {
     const SIZES: [usize; 7] = [
         4 << 20,
@@ -60,29 +73,12 @@ pub fn tune_quic_udp_socket(sock: &socket2::Socket) {
         512 << 10,
         256 << 10,
     ];
-    for sz in SIZES {
-        if sock.set_recv_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
-    for sz in SIZES {
-        if sock.set_send_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
+    tune_udp_bufs(sock, &SIZES);
 }
 #[inline]
 pub fn tune_udp_socket(sock: &socket2::Socket) {
-    for sz in [1 << 20, 512 << 10, 256 << 10] {
-        if sock.set_recv_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
-    for sz in [1 << 20, 512 << 10, 256 << 10] {
-        if sock.set_send_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
+    const SIZES: [usize; 3] = [1 << 20, 512 << 10, 256 << 10];
+    tune_udp_bufs(sock, &SIZES);
 }
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::any::Any {}
@@ -358,22 +354,62 @@ impl AsyncWrite for FirstByteObserveStream {
     delegate_io!(fs);
 }
 
+#[allow(clippy::large_enum_variant)]
+enum TrackedInner {
+    Raw(BoxedStream),
+    Observed(FirstByteObserveStream),
+}
+impl AsyncRead for TrackedInner {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        match self.get_mut() {
+            Self::Raw(s) => Pin::new(s).poll_read(cx, b),
+            Self::Observed(s) => Pin::new(s).poll_read(cx, b),
+        }
+    }
+}
+impl AsyncWrite for TrackedInner {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<IoResult<usize>> {
+        match self.get_mut() {
+            Self::Raw(s) => Pin::new(s).poll_write(cx, b),
+            Self::Observed(s) => Pin::new(s).poll_write(cx, b),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        match self.get_mut() {
+            Self::Raw(s) => Pin::new(s).poll_flush(cx),
+            Self::Observed(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+        match self.get_mut() {
+            Self::Raw(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Observed(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 pub struct TrackedStream {
-    inner: FirstByteObserveStream,
+    inner: TrackedInner,
     conn: Arc<ConnCounters>,
     global: Arc<TrafficCounters>,
 }
 impl TrackedStream {
     pub fn new(inner: BoxedStream, conn: Arc<ConnCounters>, global: Arc<TrafficCounters>) -> Self {
-        let obs = if (&*inner as &dyn std::any::Any).is::<FirstByteObserveStream>() {
-            *(inner as Box<dyn std::any::Any + Send + Sync>)
-                .downcast::<FirstByteObserveStream>()
-                .unwrap()
+        let wrapped = if (&*inner as &dyn std::any::Any).is::<FirstByteObserveStream>() {
+            TrackedInner::Observed(
+                *(inner as Box<dyn std::any::Any + Send + Sync>)
+                    .downcast::<FirstByteObserveStream>()
+                    .unwrap(),
+            )
         } else {
-            FirstByteObserveStream::from_hooks(inner, StreamObserveHooks::default())
+            TrackedInner::Raw(inner)
         };
         Self {
-            inner: obs,
+            inner: wrapped,
             conn,
             global,
         }

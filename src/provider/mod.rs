@@ -4,7 +4,7 @@ pub mod rule_provider;
 use self::proxy_provider::{ProxyProviderEntry, ProxyProviderRegistry};
 use self::rule_provider::{RuleProviderEntry, RuleProviderRegistry};
 use crate::common::{
-    absolutize_path, normalize_path_lexical, stream::BoxedStream, write_bytes_atomic,
+    absolutize_path, normalize_path_lexical, sha256_bytes, stream::BoxedStream, write_bytes_atomic,
 };
 use crate::config::{ProxyProviderConfig, RawConfig, RuleProviderConfig};
 use crate::transport::{
@@ -27,7 +27,6 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
-use sha2::{Digest as _, Sha256};
 use std::{
     any::Any,
     sync::{
@@ -317,7 +316,7 @@ pub(crate) fn sanitize_provider_filename(name: &str) -> String {
         s.insert(0, '_');
     }
     if s != name {
-        format!("{s}_{}", hex::encode(&Sha256::digest(name.as_bytes())[..4]))
+        format!("{s}_{}", hex::encode(&sha256_bytes(name.as_bytes())[..4]))
     } else {
         s
     }

@@ -1,4 +1,5 @@
 pub mod h2;
+pub mod h3;
 pub mod halo;
 pub mod reality;
 pub mod tls;
@@ -23,7 +24,7 @@ use std::{
         ready, Context as Ctx,
         Poll::{self, Ready},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -37,9 +38,7 @@ use {
     rand::RngCore,
 };
 type P<T> = Poll<IoRes<T>>;
-pub(crate) fn parse_ip_literal(h: &str) -> Option<IpAddr> {
-    h.trim().trim_matches(|c| c == '[' || c == ']').parse().ok()
-}
+pub(crate) use crate::common::{parse_ip_literal, timed, unix_secs};
 pub async fn dial_proxy_tcp(
     d: &DnsResolver,
     h: &str,
@@ -121,13 +120,6 @@ pub(crate) fn rand_bytes(b: &mut [u8]) {
     rand::thread_rng().fill_bytes(b);
 }
 #[inline]
-pub(crate) fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-#[inline]
 pub(crate) fn io_err(k: K, m: impl ToString) -> io::Error {
     io::Error::new(k, m.to_string())
 }
@@ -150,16 +142,6 @@ pub(crate) fn be16(b: &[u8]) -> u16 {
 #[inline]
 pub(crate) fn arr<const N: usize>(b: &[u8]) -> [u8; N] {
     b[..N].try_into().unwrap()
-}
-pub(crate) async fn timed<T, E: Into<anyhow::Error>>(
-    to: Duration,
-    f: impl Future<Output = Result<T, E>>,
-    msg: &str,
-) -> Result<T> {
-    tokio::time::timeout(to, f)
-        .await
-        .map_err(|_| anyhow!("{msg}"))?
-        .map_err(Into::into)
 }
 #[inline]
 pub(crate) fn copy_buf(s: &mut BytesMut, d: &mut ReadBuf<'_>) -> bool {

@@ -1,35 +1,13 @@
+use crate::common::FastMap;
 use {
     parking_lot::Mutex,
     std::{
-        collections::{HashMap, VecDeque},
-        hash::{BuildHasherDefault, Hasher},
+        collections::VecDeque,
         net::IpAddr,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant},
     },
 };
 const MAX_DECISIONS: usize = 128;
-#[derive(Default)]
-struct FastHasher(u64);
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, mut b: &[u8]) {
-        const K: u64 = 0x517cc1b727220a95;
-        let mut h = self.0;
-        while b.len() >= 8 {
-            h = (h.rotate_left(5) ^ u64::from_ne_bytes(b[..8].try_into().unwrap())).wrapping_mul(K);
-            b = &b[8..];
-        }
-        for &x in b {
-            h = (h.rotate_left(5) ^ x as u64).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-}
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 #[inline]
 fn nonneg(v: f64) -> f64 {
     if v.is_finite() {
@@ -951,9 +929,7 @@ impl EngineInner {
     fn push_decision(&mut self, mut ev: SmartDecisionEvent) {
         self.decision_seq = self.decision_seq.saturating_add(1);
         ev.sequence = self.decision_seq;
-        ev.timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        ev.timestamp = crate::common::unix_ms();
         if self.decisions.len() >= MAX_DECISIONS {
             self.decisions.pop_front();
         }

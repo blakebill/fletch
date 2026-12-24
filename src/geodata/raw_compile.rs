@@ -49,14 +49,12 @@ fn lc_ne(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_ascii_lowercase())
 }
 fn cdom(s: &str, l: bool) -> Option<String> {
-    lc_ne(
-        (if l {
-            s.trim().trim_start_matches('.')
-        } else {
-            s.trim()
-        })
-        .trim_end_matches('.'),
-    )
+    let t = crate::common::clean_domain(if l {
+        s.trim().trim_start_matches('.')
+    } else {
+        s.trim()
+    });
+    (!t.is_empty()).then_some(t)
 }
 fn sq(s: &str) -> &str {
     s.trim().trim_matches('"').trim()
@@ -88,10 +86,7 @@ fn for_lines(p: &Path, cap: usize, skip_h: bool, mut f: impl FnMut(&str)) -> Res
 fn try_clash(line: &str) -> Option<Option<(Kind, String)>> {
     let (ks, vs) = line.split_once(',')?;
     let (k, rest) = (ks.trim().to_ascii_uppercase(), vs.trim());
-    let body = rest
-        .rsplit_once(',')
-        .filter(|(_, l)| l.trim().eq_ignore_ascii_case("no-resolve"))
-        .map_or(rest, |(b, _)| b.trim());
+    let (body, _) = crate::common::peel_no_resolve(rest);
     let f = body.split(',').next().unwrap_or("").trim();
     Some(match k.as_str() {
         "DOMAIN-SUFFIX" => cdom(f, true).map(|v| (Kind::Suf, v)),

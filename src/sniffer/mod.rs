@@ -1,13 +1,16 @@
 use {
-    crate::config::SnifferConfig,
-    aes::{
-        cipher::{BlockEncrypt, KeyInit},
-        Aes128,
+    crate::{
+        common::{wildcard_domain_match, HostLower},
+        config::SnifferConfig,
     },
-    aes_gcm::{aead::AeadInPlace, Aes128Gcm, Nonce},
-    hkdf::Hkdf,
     ipnet::IpNet,
-    sha2::Sha256,
+    ring::{
+        aead::{
+            quic::{HeaderProtectionKey, AES_128 as QUIC_AES_128},
+            Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM,
+        },
+        hkdf::{KeyType, Prk, Salt, HKDF_SHA256},
+    },
     std::net::IpAddr,
 };
 
@@ -97,12 +100,13 @@ impl Sniffer {
         self.skip_dst_cidrs.iter().any(|c| c.contains(&ip))
     }
     pub fn should_skip_domain(&self, domain: &str) -> bool {
-        let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        !d.is_empty()
+        let d = HostLower::from_raw(domain);
+        let s = d.as_str();
+        !s.is_empty()
             && self
                 .skip_domains
                 .iter()
-                .any(|p| crate::dns::fakeip::wildcard_domain_match(p, &d))
+                .any(|p| wildcard_domain_match(p, s))
     }
     pub fn should_sniff_tcp_port(&self, p: u16) -> bool {
         self.enabled && (rule_hit(&self.tls, p) || rule_hit(&self.http, p))
@@ -284,13 +288,26 @@ pub fn sniff_tls_handshake_sni(handshake: &[u8]) -> Option<String> {
     None
 }
 
-fn hkdf_label(prk: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Option<()> {
-    let mut info = [0u8; 32];
-    info[..2].copy_from_slice(&(out.len() as u16).to_be_bytes());
-    info[2] = (6 + label.len()) as u8;
-    info[3..9].copy_from_slice(b"tls13 ");
-    info[9..9 + label.len()].copy_from_slice(label);
-    prk.expand(&info[..10 + label.len()], out).ok()
+struct HkdfLen(usize);
+impl KeyType for HkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+fn hkdf_label(prk: &Prk, label: &[u8], out: &mut [u8]) -> Option<()> {
+    let hdr = [
+        (out.len() >> 8) as u8,
+        out.len() as u8,
+        (6 + label.len()) as u8,
+    ];
+    prk.expand(
+        &[hdr.as_slice(), b"tls13 ", label, &[0u8]],
+        HkdfLen(out.len()),
+    )
+    .ok()?
+    .fill(out)
+    .ok()
 }
 
 fn decrypt_quic(
@@ -303,13 +320,10 @@ fn decrypt_quic(
     if pn_off.checked_add(20)? > pkt.len() {
         return None;
     }
+    let init_prk = Salt::new(HKDF_SHA256, salt).extract(dcid);
     let mut sec = [0u8; 32];
-    hkdf_label(
-        &Hkdf::<Sha256>::new(Some(salt), dcid),
-        b"client in",
-        &mut sec,
-    )?;
-    let shk = Hkdf::<Sha256>::from_prk(&sec).ok()?;
+    hkdf_label(&init_prk, b"client in", &mut sec)?;
+    let shk = Prk::new_less_safe(HKDF_SHA256, &sec);
     let (mut key, mut iv, mut hp) = ([0u8; 16], [0u8; 12], [0u8; 16]);
     let lbls: [&[u8]; 3] = if v2 {
         [b"quicv2 key", b"quicv2 iv", b"quicv2 hp"]
@@ -322,8 +336,8 @@ fn decrypt_quic(
     {
         hkdf_label(&shk, l, dst)?;
     }
-    let mut mask = *aes::Block::from_slice(&pkt[pn_off + 4..pn_off + 20]);
-    Aes128::new_from_slice(&hp).ok()?.encrypt_block(&mut mask);
+    let hpk = HeaderProtectionKey::new(&QUIC_AES_128, &hp).ok()?;
+    let mask = hpk.new_mask(&pkt[pn_off + 4..pn_off + 20]).ok()?;
     let first = pkt[0] ^ (mask[0] & 0x0f);
     let pn_len = ((first & 0x03) as usize) + 1;
     if pn_off + pn_len + 16 > pkt.len() {
@@ -339,10 +353,12 @@ fn decrypt_quic(
         *d ^= b;
     }
     let mut ct = pkt[pn_off + pn_len..].to_vec();
-    Aes128Gcm::new_from_slice(&key)
-        .ok()?
-        .decrypt_in_place(Nonce::from_slice(&iv), &aad, &mut ct)
+    let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &key).ok()?);
+    let pt = aead
+        .open_in_place(Nonce::assume_unique_for_key(iv), Aad::from(&aad), &mut ct)
         .ok()?;
+    let pt_len = pt.len();
+    ct.truncate(pt_len);
     Some(ct)
 }
 

@@ -23,7 +23,7 @@ use std::{
             AtomicBool, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
-        Arc, OnceLock,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -117,7 +117,6 @@ impl SmartGroup {
         (derive_smart_bucket(m, self.geo.as_deref()), m.host_key())
     }
     fn ensure_synced(&self, force: bool) -> Arc<ResolvedMembers> {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
         let res = self.base.source.resolve_cached();
         let eng = self.engine.load();
         let chg = self.ep.load(Acquire) != res.epoch || self.pg.load(Acquire) != res.provider_gen;
@@ -127,10 +126,19 @@ impl SmartGroup {
             self.pg.store(res.provider_gen, Release);
         }
         if !self.test_url.is_empty() {
-            let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+            let now = crate::common::mono_ms();
             let last = self.prior_ms.load(Relaxed);
-            if force || chg || last == 0 || now.saturating_sub(last) >= 500 {
-                self.prior_ms.store(now, Relaxed);
+            if (force || chg || last == 0 || now.saturating_sub(last) >= 500)
+                && (force
+                    || chg
+                    || self
+                        .prior_ms
+                        .compare_exchange(last, now, AcqRel, Relaxed)
+                        .is_ok())
+            {
+                if force || chg {
+                    self.prior_ms.store(now, Relaxed);
+                }
                 for p in res.members.iter() {
                     if let Some(d) = p.last_delay(&self.test_url) {
                         eng.set_url_test_prior(p.name(), d);

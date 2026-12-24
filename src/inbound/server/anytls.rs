@@ -17,8 +17,7 @@ use crate::{
 use anyhow::{anyhow, bail, Result};
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use md5::Md5;
-use sha2::{Digest, Sha256};
+use md5::{Digest, Md5};
 use std::{
     collections::HashMap,
     io::{ErrorKind as K, Result as IoRes},
@@ -56,7 +55,7 @@ impl AnyTlsAuth {
     fn from_listener(cfg: &ListenerConfig) -> Result<Self> {
         let mut users = HashMap::new();
         for (name, pw, _) in collect_listener_passwords(cfg, "AnyTLS")? {
-            let hash: [u8; 32] = Sha256::digest(pw.as_bytes()).into();
+            let hash = crate::common::sha256_bytes(pw.as_bytes());
             users.insert(hash, name);
         }
         let padding_spec = cfg

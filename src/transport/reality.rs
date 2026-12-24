@@ -988,7 +988,7 @@ pub struct RealityServerOptions {
 
 pub struct RealityServerState {
     opts: RealityServerOptions,
-    replay: Mutex<LruCache<[u8; 32], u64>>,
+    replay: Mutex<LruCache<[u8; 32], ()>>,
 }
 
 impl RealityServerState {
@@ -1011,12 +1011,12 @@ impl RealityServerState {
         }
     }
 
-    fn check_and_record_replay(&self, sid: [u8; 32], now: u64) -> bool {
+    fn check_and_record_replay(&self, sid: [u8; 32], _now: u64) -> bool {
         let mut cache = self.replay.lock();
         if cache.contains(&sid) {
             return false;
         }
-        cache.put(sid, now);
+        cache.put(sid, ());
         true
     }
 }

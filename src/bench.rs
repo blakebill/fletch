@@ -287,15 +287,7 @@ fn process_rss_mb() -> f64 {
     }
 }
 
-#[inline]
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
+use crate::common::xorshift64;
 
 #[inline]
 fn mix_seed(base: u64, epoch: u64) -> u64 {

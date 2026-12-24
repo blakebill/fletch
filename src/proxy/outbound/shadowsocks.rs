@@ -14,10 +14,11 @@ use {
     base64::Engine,
 };
 use {
-    hkdf::Hkdf,
     md5::{Digest, Md5},
-    ring::aead::{Algorithm, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305},
-    sha1::Sha1,
+    ring::{
+        aead::{Algorithm, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305},
+        hkdf::{KeyType, Salt, HKDF_SHA1_FOR_LEGACY_USE_ONLY},
+    },
 };
 use {
     std::sync::atomic::{AtomicU64, Ordering},
@@ -133,8 +134,16 @@ impl SsAeadKey {
         if self.kind.is_2022() {
             out = b3_subkey("shadowsocks 2022 session subkey", &self.master, salt);
         } else {
-            Hkdf::<Sha1>::new(Some(salt), &self.master)
-                .expand(b"ss-subkey", &mut out[..kl])
+            struct SsKeyLen(usize);
+            impl KeyType for SsKeyLen {
+                fn len(&self) -> usize {
+                    self.0
+                }
+            }
+            Salt::new(HKDF_SHA1_FOR_LEGACY_USE_ONLY, salt)
+                .extract(&self.master)
+                .expand(&[b"ss-subkey"], SsKeyLen(kl))
+                .and_then(|okm| okm.fill(&mut out[..kl]))
                 .map_err(|_| anyhow!("HKDF"))?;
         }
         RingAead::new(self.kind.alg(), &out[..kl])

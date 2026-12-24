@@ -42,7 +42,7 @@ use std::{
 use std::{
     path::PathBuf,
     str::FromStr,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -1073,9 +1073,7 @@ impl DnsResolver {
         h.fake_hits += (src == "fake-ip") as u64;
         h.errors += (src == "error") as u64;
         let unix_ms = if (id & 63) == 1 {
-            let m = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64);
+            let m = crate::common::unix_ms();
             self.cached_unix_ms.store(m, Relaxed);
             m
         } else {
@@ -2295,10 +2293,7 @@ async fn timed<T, E: Into<anyhow::Error>>(
     lbl: &str,
     f: impl Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
-    timeout(Duration::from_millis(ms), f)
-        .await
-        .map_err(|_| anyhow!("{lbl} timeout"))?
-        .map_err(Into::into)
+    crate::common::timed(Duration::from_millis(ms), f, &format!("{lbl} timeout")).await
 }
 #[inline]
 fn is_trunc(b: &[u8]) -> bool {

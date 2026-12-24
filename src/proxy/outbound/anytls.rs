@@ -9,10 +9,9 @@ use std::{
 use {
     arc_swap::ArcSwap,
     dashmap::DashMap,
-    md5::Md5,
+    md5::{Digest, Md5},
     parking_lot::RwLock,
     rand::Rng,
-    sha2::{Digest, Sha256},
 };
 use {
     tokio::sync::{mpsc, Notify},
@@ -830,7 +829,7 @@ impl AnyTlsOutbound {
         fresh_to: Duration,
         max_mux: usize,
     ) -> Arc<Self> {
-        let pw: [u8; 32] = Sha256::digest(cfg.password.as_deref().unwrap_or("").as_bytes()).into();
+        let pw = crate::common::sha256_bytes(cfg.password.as_deref().unwrap_or("").as_bytes());
         let tls_opts = TlsOptions {
             sni: cfg.effective_sni(),
             alpn: cfg.alpn.clone().unwrap_or_default(),

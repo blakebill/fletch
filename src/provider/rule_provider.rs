@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Jv};
 use std::{
     collections::HashMap,
-    net::IpAddr,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,14 +26,10 @@ use std::{
 const IP_NR: &str = "__provider_ip_nores__";
 const IP_R: &str = "__provider_ip_res__";
 fn parse_cidr(s: &str) -> Option<IpNet> {
-    s.parse()
-        .ok()
-        .or_else(|| s.parse::<IpAddr>().ok().map(IpNet::from))
+    crate::common::parse_ip_or_cidr(s)
 }
 fn clean_dom(s: &str, l: bool) -> String {
-    (if l { s.trim_start_matches('.') } else { s })
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    crate::common::clean_domain(if l { s.trim_start_matches('.') } else { s })
 }
 fn one_fgd(gs: bool, p: Vec<u8>, c: usize) -> Vec<u8> {
     let s = vec![("set".into(), p, c as u64)];

@@ -1,9 +1,13 @@
 use super::{clean_path, copy_buf, format_uri_host, oth_err, put_or_spill, timed};
-use crate::common::stream::{BoxedStream as BoxS, PrefixedStream};
+use crate::common::{
+    decode_base64_flex,
+    stream::{BoxedStream as BoxS, PrefixedStream},
+};
+use parking_lot::Mutex;
 use std::{
     io::Result as IoRes,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{
         ready, Context as Ctx,
         Poll::{self, Pending, Ready},
@@ -18,7 +22,6 @@ use tokio_tungstenite::tungstenite::{
 };
 use {
     anyhow::Result,
-    base64::{engine::general_purpose as b64, Engine},
     bytes::{Bytes, BytesMut},
     futures_util::{Sink, Stream},
     std::time::Duration,
@@ -82,16 +85,7 @@ pub async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn decode_ws_early_data(val: &str, max_ed: usize) -> Option<Vec<u8>> {
-    let s = val.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let decoded = b64::URL_SAFE_NO_PAD
-        .decode(s)
-        .or_else(|_| b64::URL_SAFE.decode(s))
-        .or_else(|_| b64::STANDARD_NO_PAD.decode(s))
-        .or_else(|_| b64::STANDARD.decode(s))
-        .ok()?;
+    let decoded = decode_base64_flex(val).ok()?;
     let limit = if max_ed > 0 { max_ed } else { 4096 };
     (!decoded.is_empty() && decoded.len() <= limit).then_some(decoded)
 }
@@ -120,29 +114,18 @@ pub async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
         }
         if let Some(proto_val) = req.headers().get("sec-websocket-protocol") {
             if let Ok(s) = proto_val.to_str() {
-                if ed_hdr_name == "sec-websocket-protocol" {
-                    if let Some(ed) = decode_ws_early_data(s, max_ed) {
-                        if let Ok(mut g) = early_cb.lock() {
-                            *g = ed;
-                        }
-                    }
-                }
                 if let Ok(hv) = HeaderValue::from_str(s) {
                     resp.headers_mut().insert("sec-websocket-protocol", hv);
                 }
             }
         }
-        if ed_hdr_name != "sec-websocket-protocol" {
-            if let Some(v) = req
-                .headers()
-                .get(&ed_hdr_name)
-                .and_then(|h| h.to_str().ok())
-            {
-                if let Some(ed) = decode_ws_early_data(v, max_ed) {
-                    if let Ok(mut g) = early_cb.lock() {
-                        *g = ed;
-                    }
-                }
+        if let Some(v) = req
+            .headers()
+            .get(&ed_hdr_name)
+            .and_then(|h| h.to_str().ok())
+        {
+            if let Some(ed) = decode_ws_early_data(v, max_ed) {
+                *early_cb.lock() = ed;
             }
         }
         Ok(resp)
@@ -159,10 +142,7 @@ pub async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
         eof: false,
         pong: false,
     };
-    let early = early_out
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
+    let early = std::mem::take(&mut *early_out.lock());
     if early.is_empty() {
         Ok(Box::new(ws))
     } else {

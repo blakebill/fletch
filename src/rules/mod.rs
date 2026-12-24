@@ -1,4 +1,5 @@
-use crate::common::{Metadata, Network};
+pub(crate) use crate::common::HostLower;
+use crate::common::{parse_ip_or_cidr, peel_no_resolve as peel_nr, Metadata, Network};
 use crate::dns::fakeip::wildcard_domain_match;
 use crate::geodata::{fgd::normalize_ip, CachedGeoIpBinding, CachedGeoSiteBinding, GeoDatabase};
 use crate::sniffer::PortRange;
@@ -6,47 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
 use regex::Regex;
 use serde::Serialize;
-use std::{cell::Cell, collections::HashMap, mem::MaybeUninit, net::IpAddr, sync::Arc};
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum HostLower<'a> {
-    Borrowed(&'a str),
-    Stack {
-        buf: [MaybeUninit<u8>; 256],
-        len: usize,
-    },
-    Heap(String),
-}
-impl<'a> HostLower<'a> {
-    #[inline]
-    pub fn from_exact(raw: &'a str) -> Self {
-        let b = raw.as_bytes();
-        if !b.iter().any(u8::is_ascii_uppercase) {
-            return Self::Borrowed(raw);
-        }
-        if b.len() > 256 {
-            return Self::Heap(raw.to_ascii_lowercase());
-        }
-        let mut buf = [MaybeUninit::<u8>::uninit(); 256];
-        for (d, &s) in buf.iter_mut().zip(b) {
-            d.write(s.to_ascii_lowercase());
-        }
-        Self::Stack { buf, len: b.len() }
-    }
-    #[inline]
-    pub fn from_raw(raw: &'a str) -> Self {
-        Self::from_exact(raw.trim().trim_end_matches('.'))
-    }
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Heap(s) => s.as_str(),
-            Self::Stack { buf, len } => unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast(), *len))
-            },
-        }
-    }
-}
+use std::{cell::Cell, collections::HashMap, net::IpAddr, sync::Arc};
 #[inline]
 fn matches_suffix(h: &str, s: &str) -> bool {
     let (hl, sl) = (h.len(), s.len());
@@ -312,11 +273,6 @@ fn eval_matcher(
         Not(x) => eval_matcher(x, host, md, geo, rs, allow_ip, nr).map(|b| !b),
     }
 }
-fn peel_nr(s: &str) -> (&str, bool) {
-    s.rsplit_once(',')
-        .filter(|(_, l)| l.trim().eq_ignore_ascii_case("no-resolve"))
-        .map_or((s.trim(), false), |(b, _)| (b.trim(), true))
-}
 fn split_tgt(after: &str, raw: &str) -> Result<(String, bool)> {
     let mut tail = after.split(',').map(str::trim);
     let tgt = tail
@@ -329,9 +285,7 @@ fn split_tgt(after: &str, raw: &str) -> Result<(String, bool)> {
     ))
 }
 fn parse_net(p: &str) -> Result<IpNet> {
-    p.parse()
-        .or_else(|_| p.parse::<IpAddr>().map(IpNet::from))
-        .map_err(|_| anyhow!("bad IP: {p}"))
+    parse_ip_or_cidr(p).ok_or_else(|| anyhow!("bad IP: {p}"))
 }
 pub fn parse_rule_line(raw: &str) -> Result<CompiledRule> {
     let (rt, rest) = raw

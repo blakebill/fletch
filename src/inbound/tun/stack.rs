@@ -33,7 +33,7 @@ use {
         pin::Pin,
         sync::{
             atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*},
-            Arc, OnceLock,
+            Arc,
         },
         task::{Context, Poll, Waker},
         time::{Duration, Instant},
@@ -83,11 +83,7 @@ pub(crate) fn ip4(b: &[u8], i: usize) -> Ipv4Addr {
 pub(crate) fn ip6(b: &[u8], i: usize) -> Ipv6Addr {
     Ipv6Addr::from(<[u8; 16]>::try_from(&b[i..i + 16]).unwrap())
 }
-#[inline]
-pub(crate) fn stack_mono_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
+pub(crate) use crate::common::mono_ms as stack_mono_ms;
 
 #[derive(Debug, Clone)]
 pub struct DnsHijackMatcher {

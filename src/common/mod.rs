@@ -4,10 +4,17 @@ pub mod stream;
 pub use metadata::{Metadata, Network, TargetAddr};
 use std::{
     collections::HashMap,
+    future::Future,
     hash::{BuildHasher, Hasher},
     io::{self, Read},
+    mem::MaybeUninit,
+    net::IpAddr,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use stream::{
     relay_bidirectional, relay_bidirectional_managed, AbortOnDropTcpStream, AsyncStream,
@@ -129,6 +136,250 @@ pub(crate) fn decode_base64_flex(raw: &str) -> anyhow::Result<Vec<u8>> {
         .into_iter()
         .find_map(|e| e.decode(clean.as_bytes()).ok())
         .ok_or_else(|| anyhow::anyhow!("invalid base64 encoding"))
+}
+
+/// Shared 1-based monotonic millisecond clock (0 can safely serve as an "unset" sentinel).
+#[inline]
+pub(crate) fn mono_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+#[inline]
+pub(crate) fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[inline]
+pub(crate) fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[inline]
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+#[inline]
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes")
+}
+
+#[inline]
+pub(crate) fn xorshift64(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    x
+}
+
+#[inline]
+pub(crate) fn strip_brackets(s: &str) -> &str {
+    s.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+#[inline]
+pub(crate) fn parse_ip_literal(s: &str) -> Option<IpAddr> {
+    strip_brackets(s).parse().ok()
+}
+
+#[inline]
+pub(crate) fn parse_ip_or_cidr(s: &str) -> Option<ipnet::IpNet> {
+    let t = s.trim();
+    t.parse()
+        .ok()
+        .or_else(|| t.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+}
+
+#[inline]
+pub(crate) fn peel_no_resolve(raw: &str) -> (&str, bool) {
+    let t = raw.trim();
+    if let Some((head, tail)) = t.rsplit_once(',') {
+        if tail.trim().eq_ignore_ascii_case("no-resolve") {
+            return (head.trim(), true);
+        }
+    }
+    (t, false)
+}
+
+#[inline]
+pub(crate) fn clean_domain(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+#[inline]
+pub(crate) const fn socks5_reply_bytes(code: u8) -> [u8; 10] {
+    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+
+pub(crate) async fn timed<T, E: Into<anyhow::Error>>(
+    to: Duration,
+    f: impl Future<Output = anyhow::Result<T, E>>,
+    msg: &str,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(to, f)
+        .await
+        .map_err(|_| anyhow::anyhow!("{msg}"))?
+        .map_err(Into::into)
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum HostLower<'a> {
+    Borrowed(&'a str),
+    Stack {
+        buf: [MaybeUninit<u8>; 256],
+        len: usize,
+    },
+    Heap(String),
+}
+impl<'a> HostLower<'a> {
+    #[inline]
+    pub fn from_exact(raw: &'a str) -> Self {
+        let b = raw.as_bytes();
+        if !b.iter().any(u8::is_ascii_uppercase) {
+            return Self::Borrowed(raw);
+        }
+        if b.len() > 256 {
+            return Self::Heap(raw.to_ascii_lowercase());
+        }
+        let mut buf = [MaybeUninit::<u8>::uninit(); 256];
+        for (d, &s) in buf.iter_mut().zip(b) {
+            d.write(s.to_ascii_lowercase());
+        }
+        Self::Stack { buf, len: b.len() }
+    }
+    #[inline]
+    pub fn from_raw(raw: &'a str) -> Self {
+        Self::from_exact(raw.trim().trim_end_matches('.'))
+    }
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Heap(s) => s.as_str(),
+            Self::Stack { buf, len } => unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast(), *len))
+            },
+        }
+    }
+}
+
+pub fn wildcard_domain_match(pat: &str, dom: &str) -> bool {
+    let p = HostLower::from_raw(pat);
+    let d = HostLower::from_raw(dom);
+    wc_bytes(p.as_str().as_bytes(), d.as_str().as_bytes())
+}
+
+#[inline]
+pub(crate) fn wc_bytes(p: &[u8], d: &[u8]) -> bool {
+    if p.is_empty() || d.is_empty() {
+        return false;
+    }
+    if let Some((sub, r)) = p
+        .strip_prefix(b"+.")
+        .map(|r| (false, r))
+        .or_else(|| p.strip_prefix(b".").map(|r| (true, r)))
+    {
+        if r.is_empty() {
+            return false;
+        }
+        if !r.iter().any(|&c| c == b'*' || c == b'?') {
+            let (dl, rl) = (d.len(), r.len());
+            return if dl < rl {
+                false
+            } else if dl == rl {
+                !sub && d == r
+            } else {
+                d[dl - rl - 1] == b'.' && &d[dl - rl..] == r
+            };
+        }
+        return (!sub && labels_wc(false, r, d)) || labels_wc(true, r, d);
+    }
+    if p.iter().any(|&c| c == b'*' || c == b'?') {
+        labels_wc(false, p, d)
+    } else {
+        p == d
+    }
+}
+
+fn labels_wc_slices(pre: bool, p: &[u8], dl: &[&[u8]], dp: &mut [bool]) -> bool {
+    let n = dl.len();
+    dp[0] = true;
+    for pl in pre
+        .then_some(&b"**"[..])
+        .into_iter()
+        .chain(p.split(|&c| c == b'.'))
+    {
+        if pl == b"**" {
+            let mut s = false;
+            for x in &mut dp[..=n] {
+                s |= std::mem::replace(x, s);
+            }
+        } else {
+            for j in (1..=n).rev() {
+                dp[j] = dp[j - 1] && label_glob(pl, dl[j - 1]);
+            }
+            dp[0] = false;
+        }
+    }
+    dp[n]
+}
+
+fn labels_wc(pre: bool, p: &[u8], d: &[u8]) -> bool {
+    let mut stack = [&[][..]; 128];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for seg in d.split(|&c| c == b'.') {
+        if n < stack.len() {
+            stack[n] = seg;
+            n += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        let mut dp = [false; 129];
+        return labels_wc_slices(pre, p, &stack[..n], &mut dp[..=n]);
+    }
+    let dl: Vec<_> = d.split(|&c| c == b'.').collect();
+    let mut dp = vec![false; dl.len() + 1];
+    labels_wc_slices(pre, p, &dl, &mut dp)
+}
+
+fn label_glob(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti, mut sp, mut st) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            sp = Some(pi);
+            pi += 1;
+            st = ti;
+        } else if let Some(s) = sp {
+            pi = s + 1;
+            st += 1;
+            ti = st;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);

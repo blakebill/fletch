@@ -53,11 +53,7 @@ type ProbeOutcome = std::result::Result<u16, String>;
 type ProbeWatchRx = tokio::sync::watch::Receiver<Option<ProbeOutcome>>;
 const BG_PROBE_CONCURRENCY: usize = 12;
 
-#[inline]
-fn mono_probe_ms() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
+use crate::common::mono_ms as mono_probe_ms;
 
 struct InflightProbeGuard {
     inflight: Arc<Mutex<HashMap<(String, String), ProbeWatchRx>>>,
@@ -110,9 +106,7 @@ pub enum ProxyHandshake {
     Socks4,
     Socks5,
 }
-fn s5_rep(code: u8) -> [u8; 10] {
-    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
-}
+use crate::common::socks5_reply_bytes as s5_rep;
 async fn write_proxy_ack(s: &mut BoxedStream, hs: ProxyHandshake) -> Result<()> {
     match hs {
         ProxyHandshake::HttpConnect => {

@@ -1618,10 +1618,7 @@ pub(crate) fn build_quic_client_config(
     cfg.transport_config(Arc::new(tr));
     Ok(cfg)
 }
-pub(crate) fn mono_ms() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
+pub(crate) use crate::common::mono_ms;
 pub(crate) fn new_quic_client_udp(remote: SocketAddr) -> Result<std::net::UdpSocket> {
     let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
     crate::common::stream::tune_quic_udp_socket(&socket2::SockRef::from(&udp));

@@ -33,7 +33,7 @@ struct VmessUser {
 
 struct VmessAuth {
     users: Vec<VmessUser>,
-    replay: Mutex<LruCache<[u8; 16], u64>>,
+    replay: Mutex<LruCache<[u8; 16], ()>>,
     udp: bool,
 }
 
@@ -72,7 +72,7 @@ impl VmessAuth {
             if cache.contains(aid) {
                 return None;
             }
-            cache.put(*aid, now as u64);
+            cache.put(*aid, ());
             return Some((u.name.clone(), u.cmd_key));
         }
         None

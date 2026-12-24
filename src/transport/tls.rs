@@ -15,10 +15,16 @@ use tokio_rustls::{
     client::TlsStream, server::TlsStream as ServerTlsStream, TlsAcceptor, TlsConnector,
 };
 use {
-    super::{timed, unix_secs},
+    super::{
+        inv_err, read_hs_record, timed, unix_secs, RecordBufs, TlsRecordEngine, TlsRecordStream,
+        RECORD_SLAB_CAP,
+    },
     anyhow::{anyhow, bail, Context, Result},
-    dashmap::DashMap,
+    bytes::{Buf, BufMut, BytesMut},
     parking_lot::RwLock,
+    rustls::{ClientConnection, Connection, ServerConnection},
+    std::io::{Cursor, ErrorKind as K, IoSlice, Read, Result as IoRes, Write},
+    tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
 };
 use {
     rustls::RootCertStore,
@@ -30,7 +36,6 @@ use {
         },
         time::{Duration, SystemTime},
     },
-    tokio::io::{AsyncRead, AsyncWrite},
 };
 #[derive(Debug, Clone)]
 pub struct TlsOptions {
@@ -65,21 +70,35 @@ impl ServerCertVerifier for NoVerify {
             .supported_schemes()
     }
 }
-type ClientCfgCache = DashMap<(bool, Vec<Vec<u8>>), Arc<ClientConfig>>;
+type ClientCfgEntry = ((bool, bool, Vec<Vec<u8>>), Arc<ClientConfig>);
+static CLIENT_CFG_CACHE: OnceLock<RwLock<Vec<ClientCfgEntry>>> = OnceLock::new();
 static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
 
-fn build_client_config_cached(
-    opts: &TlsOptions,
-    cache_slot: &OnceLock<ClientCfgCache>,
-    enable_early_data: bool,
-) -> Arc<ClientConfig> {
+#[inline]
+fn alpn_matches(cached: &[Vec<u8>], opts: &[String]) -> bool {
+    cached.len() == opts.len()
+        && cached
+            .iter()
+            .zip(opts.iter())
+            .all(|(c, o)| c.as_slice() == o.as_bytes())
+}
+
+fn build_client_config_cached(opts: &TlsOptions, enable_early_data: bool) -> Arc<ClientConfig> {
     crate::init_crypto_provider();
-    let cache = cache_slot.get_or_init(DashMap::new);
-    let alpn: Vec<Vec<u8>> = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
-    let key = (opts.skip_cert_verify, alpn.clone());
-    if let Some(e) = cache.get(&key) {
-        return e.clone();
+    let cache = CLIENT_CFG_CACHE.get_or_init(|| RwLock::new(Vec::with_capacity(8)));
+    let hit = cache
+        .read()
+        .iter()
+        .find(|((skip, early, alpn), _)| {
+            *skip == opts.skip_cert_verify
+                && *early == enable_early_data
+                && alpn_matches(alpn, &opts.alpn)
+        })
+        .map(|(_, cfg)| cfg.clone());
+    if let Some(cfg) = hit {
+        return cfg;
     }
+    let alpn: Vec<Vec<u8>> = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     let mut cfg = if opts.skip_cert_verify {
         ClientConfig::builder()
             .dangerous()
@@ -100,24 +119,182 @@ fn build_client_config_cached(
         cfg.enable_early_data = true;
     }
     if !alpn.is_empty() {
-        cfg.alpn_protocols = alpn;
+        cfg.alpn_protocols = alpn.clone();
     }
     let arc = Arc::new(cfg);
-    if cache.len() < 64 {
-        cache.entry(key).or_insert(arc).clone()
-    } else {
-        arc
+    let mut w = cache.write();
+    if let Some((_, existing)) = w.iter().find(|((skip, early, a), _)| {
+        *skip == opts.skip_cert_verify && *early == enable_early_data && a == &alpn
+    }) {
+        return existing.clone();
     }
+    if w.len() < 64 {
+        w.push((
+            (opts.skip_cert_verify, enable_early_data, alpn),
+            arc.clone(),
+        ));
+    }
+    arc
 }
 
 pub fn build_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
-    static CACHE: OnceLock<ClientCfgCache> = OnceLock::new();
-    build_client_config_cached(opts, &CACHE, false)
+    build_client_config_cached(opts, false)
 }
 
 pub fn build_quic_rustls_client_config(opts: &TlsOptions) -> Arc<ClientConfig> {
-    static QUIC_CACHE: OnceLock<ClientCfgCache> = OnceLock::new();
-    build_client_config_cached(opts, &QUIC_CACHE, true)
+    build_client_config_cached(opts, true)
+}
+
+pub struct RustlsEngine(Connection);
+pub type RustlsRecordStream<S> = TlsRecordStream<RustlsEngine, S>;
+impl RustlsEngine {
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.0.alpn_protocol()
+    }
+    pub fn export_keying_material(&self, out: &mut [u8], label: &[u8], ctx: &[u8]) -> IoRes<()> {
+        self.0
+            .export_keying_material(out, label, Some(ctx))
+            .map_err(inv_err)?;
+        Ok(())
+    }
+    fn flush_tx(&mut self, out: &mut BytesMut) -> IoRes<()> {
+        while self.0.wants_write() {
+            self.0.write_tls(&mut (&mut *out).writer())?;
+        }
+        Ok(())
+    }
+    fn feed(&mut self, raw: &mut BytesMut, rl: usize) -> IoRes<rustls::IoState> {
+        let (tot, mut cur) = (5 + rl, Cursor::new(&raw[..5 + rl]));
+        while (cur.position() as usize) < tot && self.0.read_tls(&mut cur)? > 0 {}
+        raw.advance(tot);
+        self.0.process_new_packets().map_err(inv_err)
+    }
+}
+impl TlsRecordEngine for RustlsEngine {
+    fn drain_pending(&mut self, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
+        let mut got = false;
+        while dst.remaining() > 0 {
+            let unfilled = dst.initialize_unfilled();
+            match self.0.reader().read(unfilled) {
+                Ok(0) => {
+                    b.eof = true;
+                    return Ok(got);
+                }
+                Ok(n) => {
+                    dst.advance(n);
+                    got = true;
+                }
+                Err(e) if e.kind() == K::WouldBlock => return Ok(got),
+                Err(e) => return Err(e),
+            }
+        }
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.0.reader().read(&mut tmp) {
+                Ok(0) => {
+                    b.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    got = true;
+                    b.plain.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) if e.kind() == K::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(got)
+    }
+    fn on_record(&mut self, rl: usize, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
+        let st = self.feed(&mut b.raw, rl)?;
+        if !b.tx_raw {
+            self.flush_tx(&mut b.wb)?;
+        }
+        if st.plaintext_bytes_to_read() > 0 && self.drain_pending(b, dst)? {
+            return Ok(true);
+        }
+        if st.peer_has_closed() {
+            b.eof = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn write_app(&mut self, b: &[u8], o: &mut BytesMut) -> IoRes<usize> {
+        let n = self.0.writer().write(b)?;
+        self.flush_tx(o)?;
+        Ok(n)
+    }
+    fn write_app_vectored(&mut self, bufs: &[IoSlice<'_>], o: &mut BytesMut) -> IoRes<usize> {
+        let n = self.0.writer().write_vectored(bufs)?;
+        self.flush_tx(o)?;
+        Ok(n)
+    }
+    fn close_notify(&mut self, o: &mut BytesMut) -> IoRes<()> {
+        self.0.send_close_notify();
+        self.flush_tx(o)
+    }
+}
+impl<S: AsyncRead + AsyncWrite + Unpin> RustlsRecordStream<S> {
+    async fn run_handshake(
+        mut inner: S,
+        conn: Connection,
+        to: Duration,
+        label: &str,
+    ) -> Result<Self> {
+        let (mut eng, mut raw, mut wb) = (
+            RustlsEngine(conn),
+            BytesMut::with_capacity(RECORD_SLAB_CAP),
+            BytesMut::new(),
+        );
+        timed(
+            to,
+            async {
+                loop {
+                    eng.flush_tx(&mut wb)?;
+                    if !wb.is_empty() {
+                        inner.write_all(&wb).await?;
+                        inner.flush().await?;
+                        wb.clear();
+                    }
+                    if !eng.0.is_handshaking() {
+                        break;
+                    }
+                    if eng.0.wants_read() {
+                        let rl = read_hs_record(&mut inner, &mut raw).await?;
+                        eng.feed(&mut raw, rl)?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            },
+            label,
+        )
+        .await?;
+        Ok(TlsRecordStream::new(inner, eng, raw))
+    }
+    pub async fn connect(inner: S, opts: &TlsOptions, to: Duration) -> Result<Self> {
+        let sni = normalize_tls_sni(&opts.sni);
+        let name =
+            ServerName::try_from(sni.clone()).map_err(|_| anyhow!("invalid TLS SNI: {sni}"))?;
+        let conn = ClientConnection::new(build_rustls_client_config(opts), name)
+            .map_err(|e| anyhow!("rustls: {e}"))?;
+        Self::run_handshake(
+            inner,
+            Connection::Client(conn),
+            to,
+            &format!("TLS timeout {sni}"),
+        )
+        .await
+    }
+    pub async fn accept(inner: S, cfg: Arc<ServerConfig>, to: Duration) -> Result<Self> {
+        let conn = ServerConnection::new(cfg).map_err(|e| anyhow!("rustls server: {e}"))?;
+        Self::run_handshake(
+            inner,
+            Connection::Server(conn),
+            to,
+            "server TLS record handshake timeout",
+        )
+        .await
+    }
 }
 pub fn normalize_tls_sni(raw: &str) -> String {
     let s = raw.trim();
@@ -245,61 +422,47 @@ impl HotReloadCertResolver {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let key_raw = opts.key.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        match (cert_raw, key_raw) {
+        let (files, ck, cm, km) = match (cert_raw, key_raw) {
+            (Some(c), Some(k)) if is_inline_pem(c) || is_inline_pem(k) => {
+                let load_part = |raw: &str, lbl: &str| -> Result<Vec<u8>> {
+                    if is_inline_pem(raw) {
+                        Ok(raw.as_bytes().to_vec())
+                    } else {
+                        let p = resolve_cert_path(raw, &opts.workdir);
+                        std::fs::read(&p).with_context(|| format!("read {lbl} {}", p.display()))
+                    }
+                };
+                let (cb, kb) = (load_part(c, "cert")?, load_part(k, "key")?);
+                (None, load_certified_key_from_pem(&cb, &kb)?, None, None)
+            }
             (Some(c), Some(k)) => {
-                if is_inline_pem(c) || is_inline_pem(k) {
-                    let cb = if is_inline_pem(c) {
-                        c.as_bytes().to_vec()
-                    } else {
-                        let p = resolve_cert_path(c, &opts.workdir);
-                        std::fs::read(&p).with_context(|| format!("read cert {}", p.display()))?
-                    };
-                    let kb = if is_inline_pem(k) {
-                        k.as_bytes().to_vec()
-                    } else {
-                        let p = resolve_cert_path(k, &opts.workdir);
-                        std::fs::read(&p).with_context(|| format!("read key {}", p.display()))?
-                    };
-                    let ck = load_certified_key_from_pem(&cb, &kb)?;
-                    Ok(Self {
-                        files: None,
-                        interval_secs: opts.reload_interval_secs,
-                        last_check: AtomicU64::new(unix_secs()),
-                        reloading: Arc::new(AtomicBool::new(false)),
-                        state: Arc::new(RwLock::new((ck, None, None))),
-                    })
-                } else {
-                    let cp = resolve_cert_path(c, &opts.workdir);
-                    let kp = resolve_cert_path(k, &opts.workdir);
-                    let cb = std::fs::read(&cp)
-                        .with_context(|| format!("read certificate {}", cp.display()))?;
-                    let kb = std::fs::read(&kp)
-                        .with_context(|| format!("read private-key {}", kp.display()))?;
-                    let ck = load_certified_key_from_pem(&cb, &kb)?;
-                    let (cm, km) = (file_mtime(&cp), file_mtime(&kp));
-                    Ok(Self {
-                        files: Some((cp, kp)),
-                        interval_secs: opts.reload_interval_secs,
-                        last_check: AtomicU64::new(unix_secs()),
-                        reloading: Arc::new(AtomicBool::new(false)),
-                        state: Arc::new(RwLock::new((ck, cm, km))),
-                    })
-                }
+                let cp = resolve_cert_path(c, &opts.workdir);
+                let kp = resolve_cert_path(k, &opts.workdir);
+                let cb = std::fs::read(&cp)
+                    .with_context(|| format!("read certificate {}", cp.display()))?;
+                let kb = std::fs::read(&kp)
+                    .with_context(|| format!("read private-key {}", kp.display()))?;
+                let ck = load_certified_key_from_pem(&cb, &kb)?;
+                let (cm, km) = (file_mtime(&cp), file_mtime(&kp));
+                (Some((cp, kp)), ck, cm, km)
             }
-            (None, None) if opts.self_signed => {
-                let ck = generate_self_signed_certified_key(opts.sni_hint.as_deref())?;
-                Ok(Self {
-                    files: None,
-                    interval_secs: opts.reload_interval_secs,
-                    last_check: AtomicU64::new(unix_secs()),
-                    reloading: Arc::new(AtomicBool::new(false)),
-                    state: Arc::new(RwLock::new((ck, None, None))),
-                })
-            }
+            (None, None) if opts.self_signed => (
+                None,
+                generate_self_signed_certified_key(opts.sni_hint.as_deref())?,
+                None,
+                None,
+            ),
             _ => {
                 bail!("server TLS requires both certificate and private-key (or self-signed: true)")
             }
-        }
+        };
+        Ok(Self {
+            files,
+            interval_secs: opts.reload_interval_secs,
+            last_check: AtomicU64::new(unix_secs()),
+            reloading: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(RwLock::new((ck, cm, km))),
+        })
     }
 
     fn maybe_reload(&self) {

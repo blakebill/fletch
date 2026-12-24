@@ -3,7 +3,6 @@ use anyhow::Context;
 use {
     anyhow::{bail, Result},
     md5::{Digest as _, Md5},
-    sha2::Sha256,
     std::path::{Path, PathBuf},
     uuid::Uuid,
 };
@@ -32,7 +31,7 @@ pub fn verify_wintun_dll_sha256(path: &Path, expected_sha256: &str) -> Result<()
     if bytes.is_empty() {
         bail!("wintun.dll at {} is empty", path.display());
     }
-    let got = hex::encode(Sha256::digest(&bytes));
+    let got = hex::encode(crate::common::sha256_bytes(&bytes));
     if !got.eq_ignore_ascii_case(expected_sha256) {
         bail!(
             "wintun.dll SHA-256 mismatch at {}: expected {expected_sha256}, got {got}",
@@ -132,7 +131,7 @@ pub async fn install_wintun_dll_from_zip_bytes(
         }
     }
 
-    let got_zip = hex::encode(Sha256::digest(zip_bytes));
+    let got_zip = hex::encode(crate::common::sha256_bytes(zip_bytes));
     if !got_zip.eq_ignore_ascii_case(expected_zip_sha256) {
         bail!("wintun zip SHA-256 mismatch: expected {expected_zip_sha256}, got {got_zip}");
     }
@@ -174,14 +173,14 @@ pub async fn install_wintun_dll_from_zip_bytes(
         .join(arch)
         .join("wintun.dll");
     let dll = std::fs::read(&extracted).with_context(|| format!("read {}", extracted.display()))?;
-    let got_dll = hex::encode(Sha256::digest(&dll));
+    let got_dll = hex::encode(crate::common::sha256_bytes(&dll));
     if !got_dll.eq_ignore_ascii_case(expected_dll_sha256) {
         bail!("wintun.dll SHA-256 mismatch: expected {expected_dll_sha256}, got {got_dll}");
     }
     let dst = abs.join("wintun.dll");
     if let Err(e) = crate::common::write_bytes_atomic(&dst, &dll) {
         let already_ok = std::fs::read(&dst).is_ok_and(|b| {
-            hex::encode(Sha256::digest(&b)).eq_ignore_ascii_case(expected_dll_sha256)
+            hex::encode(crate::common::sha256_bytes(&b)).eq_ignore_ascii_case(expected_dll_sha256)
         });
         if !already_ok {
             return Err(e).with_context(|| format!("install {}", dst.display()));

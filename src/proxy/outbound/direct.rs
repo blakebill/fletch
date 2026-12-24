@@ -28,26 +28,7 @@ fn is_unroutable(
         || (bc && matches!(ip, IpAddr::V4(v) if v.is_broadcast()))
 }
 fn is_private_or_local(ip: IpAddr) -> bool {
-    match normalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            let s0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s0 & 0xfe00) == 0xfc00
-                || (s0 & 0xffc0) == 0xfe80
-        }
-    }
+    ip.is_multicast() || crate::geodata::is_private_ip(ip)
 }
 fn is_self_loop(p: &PortSet, ip: IpAddr, port: u16) -> bool {
     p.as_ref()

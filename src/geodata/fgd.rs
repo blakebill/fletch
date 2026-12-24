@@ -15,7 +15,7 @@ use std::{
     path::Path,
     str,
     sync::{Arc, OnceLock},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 pub const FGD_MAGIC_V2: [u8; 4] = *b"FGD\x02";
 pub const FGD_FLAG_HAS_ASN: u32 = 1 << 0;
@@ -72,13 +72,7 @@ const HOT_GI: &[&str] = &[
     "google",
     "telegram",
 ];
-#[inline]
-pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
-    }
-}
+pub(crate) use crate::common::normalize_ip;
 pub(crate) fn drain_arc<T>(arc: Arc<T>) {
     for _ in 0..500 {
         if Arc::strong_count(&arc) == 1 {
@@ -1679,10 +1673,7 @@ pub fn assemble_fgd_v2_bytes_with_asn(
     } else {
         (0, 0, end as u64, 0)
     };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let ts = crate::common::unix_secs();
     let mut file = Vec::with_capacity(fsize as usize);
     file.resize(HDR_LEN, 0);
     file.extend_from_slice(&gs_dir);

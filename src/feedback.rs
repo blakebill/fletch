@@ -1,8 +1,4 @@
-use std::{
-    collections::VecDeque,
-    sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::VecDeque, sync::OnceLock, time::Duration};
 use {parking_lot::RwLock, rand::RngCore, serde::Serialize};
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,10 +131,7 @@ impl DialFeedbackStore {
                 (((d.as_micros() + 500) / 1000) as i64).max(1)
             }
         };
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
+        let ts = crate::common::unix_ms();
         let mut st = self.inner.write();
         st.2 += 1;
         let ev = DialFeedbackEvent {

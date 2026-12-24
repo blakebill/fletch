@@ -1,42 +1,22 @@
-use super::{be16, eof_err, inv_err, poll_drain_tx, read_hs_record, reality::RealityTlsStream};
-use super::{
-    timed,
-    tls::{build_rustls_client_config, normalize_tls_sni, TlsOptions},
-};
-use super::{ReadFlushTimer, RecordBufs, TlsRecordEngine, TlsRecordStream, RECORD_SLAB_CAP};
+pub use super::tls::{RustlsEngine, RustlsRecordStream};
+use super::ReadFlushTimer;
+use super::{be16, eof_err, inv_err, poll_drain_tx, reality::RealityTlsStream};
+pub(crate) use crate::common::xorshift64;
 use std::task::{
     ready, Context as Ctx,
     Poll::{self, Pending, Ready},
 };
-use std::{
-    io::{Cursor, ErrorKind as K, IoSlice, Read, Result as IoRes, Write},
-    pin::Pin as Pn,
-    time::Duration,
-};
+use std::{io::Result as IoRes, pin::Pin as Pn};
 use {
     crate::common::stream::BoxedStream,
-    anyhow::{anyhow, Result},
-    bytes::{Buf, BufMut, BytesMut},
-};
-use {
-    rustls::{pki_types::ServerName, ClientConnection, Connection, ServerConfig, ServerConnection},
-    std::sync::Arc,
-    tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    bytes::{BufMut, BytesMut},
+    tokio::io::{AsyncRead, AsyncWrite, ReadBuf},
 };
 type P<T> = Poll<IoRes<T>>;
 pub const VISION_ADDONS: &[u8] = b"\x0a\x10xtls-rprx-vision";
 const CMD_CONT: u8 = 0;
 const CMD_END: u8 = 1;
 const CMD_DIRECT: u8 = 2;
-#[inline]
-pub(crate) fn xorshift64(s: &mut u64) -> u64 {
-    let mut x = *s;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *s = x;
-    x
-}
 #[inline]
 pub(crate) fn is_tls_client_hello(b: &[u8]) -> bool {
     b.len() >= 6 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01
@@ -59,157 +39,6 @@ pub(crate) fn detect_tls13_server_hello(b: &[u8]) -> Option<bool> {
         return Some(true);
     }
     (b.len() >= re).then_some(false)
-}
-pub struct RustlsEngine(Connection);
-pub type RustlsRecordStream<S> = TlsRecordStream<RustlsEngine, S>;
-impl RustlsEngine {
-    pub fn alpn_protocol(&self) -> Option<&[u8]> {
-        self.0.alpn_protocol()
-    }
-    pub fn export_keying_material(&self, out: &mut [u8], label: &[u8], ctx: &[u8]) -> IoRes<()> {
-        self.0
-            .export_keying_material(out, label, Some(ctx))
-            .map_err(inv_err)?;
-        Ok(())
-    }
-    fn flush_tx(&mut self, out: &mut BytesMut) -> IoRes<()> {
-        while self.0.wants_write() {
-            self.0.write_tls(&mut (&mut *out).writer())?;
-        }
-        Ok(())
-    }
-    fn feed(&mut self, raw: &mut BytesMut, rl: usize) -> IoRes<rustls::IoState> {
-        let (tot, mut cur) = (5 + rl, Cursor::new(&raw[..5 + rl]));
-        while (cur.position() as usize) < tot && self.0.read_tls(&mut cur)? > 0 {}
-        raw.advance(tot);
-        self.0.process_new_packets().map_err(inv_err)
-    }
-}
-impl TlsRecordEngine for RustlsEngine {
-    fn drain_pending(&mut self, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
-        let mut got = false;
-        while dst.remaining() > 0 {
-            let unfilled = dst.initialize_unfilled();
-            match self.0.reader().read(unfilled) {
-                Ok(0) => {
-                    b.eof = true;
-                    return Ok(got);
-                }
-                Ok(n) => {
-                    dst.advance(n);
-                    got = true;
-                }
-                Err(e) if e.kind() == K::WouldBlock => return Ok(got),
-                Err(e) => return Err(e),
-            }
-        }
-        let mut tmp = [0u8; 4096];
-        loop {
-            match self.0.reader().read(&mut tmp) {
-                Ok(0) => {
-                    b.eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    got = true;
-                    b.plain.extend_from_slice(&tmp[..n]);
-                }
-                Err(e) if e.kind() == K::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(got)
-    }
-    fn on_record(&mut self, rl: usize, b: &mut RecordBufs, dst: &mut ReadBuf<'_>) -> IoRes<bool> {
-        let st = self.feed(&mut b.raw, rl)?;
-        if !b.tx_raw {
-            self.flush_tx(&mut b.wb)?;
-        }
-        if st.plaintext_bytes_to_read() > 0 && self.drain_pending(b, dst)? {
-            return Ok(true);
-        }
-        if st.peer_has_closed() {
-            b.eof = true;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-    fn write_app(&mut self, b: &[u8], o: &mut BytesMut) -> IoRes<usize> {
-        let n = self.0.writer().write(b)?;
-        self.flush_tx(o)?;
-        Ok(n)
-    }
-    fn write_app_vectored(&mut self, bufs: &[IoSlice<'_>], o: &mut BytesMut) -> IoRes<usize> {
-        let n = self.0.writer().write_vectored(bufs)?;
-        self.flush_tx(o)?;
-        Ok(n)
-    }
-    fn close_notify(&mut self, o: &mut BytesMut) -> IoRes<()> {
-        self.0.send_close_notify();
-        self.flush_tx(o)
-    }
-}
-impl<S: AsyncRead + AsyncWrite + Unpin> RustlsRecordStream<S> {
-    async fn run_handshake(
-        mut inner: S,
-        conn: Connection,
-        to: Duration,
-        label: &str,
-    ) -> Result<Self> {
-        let (mut eng, mut raw, mut wb) = (
-            RustlsEngine(conn),
-            BytesMut::with_capacity(RECORD_SLAB_CAP),
-            BytesMut::new(),
-        );
-        timed(
-            to,
-            async {
-                loop {
-                    eng.flush_tx(&mut wb)?;
-                    if !wb.is_empty() {
-                        inner.write_all(&wb).await?;
-                        inner.flush().await?;
-                        wb.clear();
-                    }
-                    if !eng.0.is_handshaking() {
-                        break;
-                    }
-                    if eng.0.wants_read() {
-                        let rl = read_hs_record(&mut inner, &mut raw).await?;
-                        eng.feed(&mut raw, rl)?;
-                    }
-                }
-                Ok::<(), anyhow::Error>(())
-            },
-            label,
-        )
-        .await?;
-        Ok(TlsRecordStream::new(inner, eng, raw))
-    }
-    pub async fn connect(inner: S, opts: &TlsOptions, to: Duration) -> Result<Self> {
-        let sni = normalize_tls_sni(&opts.sni);
-        let name =
-            ServerName::try_from(sni.clone()).map_err(|_| anyhow!("invalid TLS SNI: {sni}"))?;
-        let conn = ClientConnection::new(build_rustls_client_config(opts), name)
-            .map_err(|e| anyhow!("rustls: {e}"))?;
-        Self::run_handshake(
-            inner,
-            Connection::Client(conn),
-            to,
-            &format!("TLS timeout {sni}"),
-        )
-        .await
-    }
-    pub async fn accept(inner: S, cfg: Arc<ServerConfig>, to: Duration) -> Result<Self> {
-        let conn = ServerConnection::new(cfg).map_err(|e| anyhow!("rustls server: {e}"))?;
-        Self::run_handshake(
-            inner,
-            Connection::Server(conn),
-            to,
-            "server TLS record handshake timeout",
-        )
-        .await
-    }
 }
 #[allow(clippy::large_enum_variant)]
 pub enum VisionOuterStream {
@@ -292,7 +121,6 @@ impl AsyncWrite for VisionOuterStream {
 struct TrafficState {
     is_server: bool,
     txp: u8,
-    rxp: u8,
     is_tls: bool,
     xtls: bool,
     tx_p: [u8; 6],
@@ -364,7 +192,6 @@ impl TrafficState {
         if d.is_empty() {
             return;
         }
-        self.rxp = self.rxp.saturating_sub(1);
         if self.is_server {
             self.feed_ch(d);
         } else {
@@ -479,7 +306,6 @@ impl VisionStream {
             tr: TrafficState {
                 is_server,
                 txp: 8,
-                rxp: 8,
                 sh_rem: 8,
                 ..Default::default()
             },

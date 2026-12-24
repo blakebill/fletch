@@ -27,9 +27,9 @@ use {
         pin::Pin,
         sync::{
             atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
-            Arc, OnceLock, Weak,
+            Arc, Weak,
         },
-        time::{Duration, Instant},
+        time::Duration,
     },
     tokio::{
         sync::{mpsc, Mutex, Notify},
@@ -206,20 +206,9 @@ impl UdpPoolStats {
     }
 }
 
-#[inline]
-pub(crate) fn inbound_mono_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
-}
-
+pub(crate) use crate::common::mono_ms as inbound_mono_ms;
 #[doc(hidden)]
-#[inline]
-pub fn canon_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
-}
+pub use crate::common::normalize_ip as canon_ip;
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

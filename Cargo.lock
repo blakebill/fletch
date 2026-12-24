@@ -518,7 +518,6 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "chrono",
- "cipher",
  "crc32fast",
  "dashmap",
  "futures-util",
@@ -537,7 +536,6 @@ dependencies = [
  "md-5",
  "parking_lot",
  "percent-encoding",
- "pin-project-lite",
  "quinn",
  "quinn-proto",
  "rand 0.8.8",
@@ -545,7 +543,6 @@ dependencies = [
  "regex",
  "ring",
  "rustls",
- "rustls-pki-types",
  "ruzstd",
  "serde",
  "serde_json",
@@ -899,18 +896,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
  "bytes",
- "futures-channel",
- "futures-util",
  "http",
  "http-body",
- "httparse",
  "hyper",
- "libc",
  "pin-project-lite",
- "socket2",
  "tokio",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -1960,7 +1951,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -2197,7 +2187,6 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
- "serde_core",
  "wasm-bindgen",
 ]
 

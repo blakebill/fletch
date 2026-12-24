@@ -34,7 +34,6 @@ use {
     http_body_util::{BodyExt, Limited},
     serde::{Deserialize, Serialize},
     serde_json::json,
-    sha2::{Digest, Sha256},
 };
 use {
     tokio::net::TcpListener,
@@ -267,10 +266,11 @@ pub async fn start_controller_with_options(
     Ok(local)
 }
 fn secret_eq(a: &str, b: &str) -> bool {
+    let ha = crate::common::sha256_bytes(a.as_bytes());
+    let hb = crate::common::sha256_bytes(b.as_bytes());
     std::hint::black_box(
-        Sha256::digest(a)
-            .iter()
-            .zip(Sha256::digest(b).iter())
+        ha.iter()
+            .zip(hb.iter())
             .fold(0u8, |acc, (&x, &y)| acc | (x ^ y)),
     ) == 0
 }

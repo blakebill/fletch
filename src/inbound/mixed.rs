@@ -21,7 +21,6 @@ use {
     socket2::{Domain as S2Dom, Protocol, Socket, Type},
     std::{
         future::Future,
-        io,
         net::{
             IpAddr::{self, V4, V6},
             Ipv4Addr, Ipv6Addr, SocketAddr,
@@ -44,10 +43,7 @@ const MAX_MIXED_TCP_CONNS: usize = 4096;
 fn eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
-#[inline]
-fn transient_udp(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::ConnectionReset || matches!(e.raw_os_error(), Some(10040 | 10054))
-}
+use crate::common::is_transient_udp_err as transient_udp;
 #[derive(Clone)]
 pub struct MixedListenerOptions {
     pub inbound_name: String,
@@ -102,10 +98,7 @@ impl MixedListenerOptions {
         m
     }
 }
-#[inline]
-fn s5_rep(c: u8) -> [u8; 10] {
-    [5, c, 0, 1, 0, 0, 0, 0, 0, 0]
-}
+use crate::common::socks5_reply_bytes as s5_rep;
 #[inline]
 fn e_if(f: bool, e: anyhow::Error) -> Result<()> {
     if f {
