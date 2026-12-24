@@ -59,9 +59,6 @@ pub struct DelayHistory {
     inner: RwLock<Vec<(String, Vec<DelayHistoryEntry>)>>,
 }
 impl DelayHistory {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn record(&self, url: &str, delay: u16) {
         let mut st = self.inner.write();
         let mut e = st

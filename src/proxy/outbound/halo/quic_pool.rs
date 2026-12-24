@@ -437,42 +437,75 @@ impl HaloQuicPool {
         rem_gen + rem_fast
     }
 
+    fn drain_dead_locked(
+        &self,
+        g: &mut Vec<(Arc<QuicConn<HaloQuicExtra>>, u64)>,
+        gen: u64,
+        now_ms: u64,
+        dead: &mut Vec<(Arc<QuicConn<HaloQuicExtra>>, u64)>,
+    ) {
+        let mut i = 0;
+        while i < g.len() {
+            if self.is_live_with(&g[i], gen, now_ms) {
+                i += 1;
+            } else {
+                dead.push(g.swap_remove(i));
+            }
+        }
+    }
+
     pub(super) fn has_live_general(&self) -> bool {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
-        let mut g = self.general.lock();
-        g.retain(|e| self.is_live_with(e, gen, now_ms));
-        !g.is_empty()
+        let mut dead = Vec::new();
+        let live = {
+            let mut g = self.general.lock();
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
+            !g.is_empty()
+        };
+        drop(dead);
+        live
     }
 
     pub(super) fn all_general_bulk(&self) -> bool {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
-        let mut g = self.general.lock();
-        g.retain(|e| self.is_live_with(e, gen, now_ms));
-        !g.is_empty()
-            && g.iter()
-                .all(|(c, _)| c.extra.bulk_streams.load(Relaxed) > 0)
+        let mut dead = Vec::new();
+        let res = {
+            let mut g = self.general.lock();
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
+            !g.is_empty()
+                && g.iter()
+                    .all(|(c, _)| c.extra.bulk_streams.load(Relaxed) > 0)
+        };
+        drop(dead);
+        res
     }
 
     pub(super) fn snapshot_live_conns(&self) -> Vec<Arc<QuicConn<HaloQuicExtra>>> {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
         let mut out = Vec::with_capacity(QUIC_POOL_WIDTH + 1);
+        let mut dead = Vec::new();
         {
             let mut g = self.general.lock();
-            g.retain(|e| self.is_live_with(e, gen, now_ms));
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
             for (c, _) in g.iter() {
                 out.push(c.clone());
             }
         }
-        {
+        let dead_fast = {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
                 if self.is_live_with(e, gen, now_ms) {
                     out.push(e.0.clone());
+                    None
                 } else {
-                    *f = None;
+                    f.take()
                 }
+            } else {
+                None
             }
-        }
+        };
+        drop(dead);
+        drop(dead_fast);
         out
     }
 
@@ -489,97 +522,128 @@ impl HaloQuicPool {
 
     pub(super) fn maybe_promote_fastest_to_fast_lane(&self) {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
-        let mut g = self.general.lock();
-        g.retain(|e| self.is_live_with(e, gen, now_ms));
-        if g.is_empty() {
-            return;
-        }
-        let mut f = self.fast_lane.lock();
-        let Some(fe) = f.as_ref() else {
-            return;
+        let mut dead = Vec::new();
+        let mut dead_fast = None;
+        let promoted = {
+            let mut g = self.general.lock();
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
+            if g.is_empty() {
+                false
+            } else {
+                let mut f = self.fast_lane.lock();
+                let fe_ok = match f.as_ref() {
+                    Some(fe) if self.is_live_with(fe, gen, now_ms) => true,
+                    Some(_) => {
+                        dead_fast = f.take();
+                        false
+                    }
+                    None => false,
+                };
+                if !fe_ok
+                    || f.as_ref()
+                        .is_none_or(|fe| fe.0.extra.bulk_streams.load(Acquire) != 0)
+                {
+                    false
+                } else {
+                    let fast_rtt = refresh_conn_min_rtt(&f.as_ref().unwrap().0);
+                    if fast_rtt == 0 {
+                        false
+                    } else {
+                        let mut best_idx: Option<(usize, u64)> = None;
+                        for (idx, (c, _)) in g.iter().enumerate() {
+                            if c.extra.bulk_streams.load(Acquire) != 0 {
+                                continue;
+                            }
+                            let r = refresh_conn_min_rtt(c);
+                            if r > 0
+                                && fast_rtt >= r.saturating_add(10)
+                                && best_idx.is_none_or(|(_, br)| r < br)
+                            {
+                                best_idx = Some((idx, r));
+                            }
+                        }
+                        if let Some((idx, _)) = best_idx {
+                            if let Some(old_fast) = f.take() {
+                                let faster = std::mem::replace(&mut g[idx], old_fast);
+                                *f = Some(faster);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
         };
-        if !self.is_live_with(fe, gen, now_ms) {
-            *f = None;
-            return;
-        }
-        if fe.0.extra.bulk_streams.load(Acquire) != 0 {
-            return;
-        }
-        let fast_rtt = refresh_conn_min_rtt(&fe.0);
-        if fast_rtt == 0 {
-            return;
-        }
-        let mut best_idx: Option<(usize, u64)> = None;
-        for (idx, (c, _)) in g.iter().enumerate() {
-            if c.extra.bulk_streams.load(Acquire) != 0 {
-                continue;
-            }
-            let r = refresh_conn_min_rtt(c);
-            if r > 0 && fast_rtt >= r.saturating_add(10) && best_idx.is_none_or(|(_, br)| r < br) {
-                best_idx = Some((idx, r));
-            }
-        }
-        if let Some((idx, _)) = best_idx {
-            if let Some(old_fast) = f.take() {
-                let faster = std::mem::replace(&mut g[idx], old_fast);
-                *f = Some(faster);
-                self.ecmp_swaps.fetch_add(1, Relaxed);
-            }
+        drop(dead);
+        drop(dead_fast);
+        if promoted {
+            self.ecmp_swaps.fetch_add(1, Relaxed);
         }
     }
 
     pub(super) fn find_slow_ecmp_candidate(&self) -> Option<(u64, u64, bool)> {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
-        let mut g = self.general.lock();
-        g.retain(|e| self.is_live_with(e, gen, now_ms));
-        let mut f = self.fast_lane.lock();
-        if f.as_ref()
-            .is_some_and(|e| !self.is_live_with(e, gen, now_ms))
-        {
-            *f = None;
-        }
-        let mut best_rtt = u64::MAX;
-        if let Some((c, _)) = f.as_ref() {
-            let r = refresh_conn_min_rtt(c);
-            if r > 0 && r < best_rtt {
-                best_rtt = r;
+        let mut dead = Vec::new();
+        let mut dead_fast = None;
+        let res = {
+            let mut g = self.general.lock();
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
+            let mut f = self.fast_lane.lock();
+            if f.as_ref()
+                .is_some_and(|e| !self.is_live_with(e, gen, now_ms))
+            {
+                dead_fast = f.take();
             }
-        }
-        for (c, _) in g.iter() {
-            let r = refresh_conn_min_rtt(c);
-            if r > 0 && r < best_rtt {
-                best_rtt = r;
-            }
-        }
-        if best_rtt == u64::MAX {
-            return None;
-        }
-        let min_slow = if best_rtt < 5 {
-            30
-        } else {
-            best_rtt
-                .saturating_add(12)
-                .max(best_rtt.saturating_mul(5) / 4)
-        };
-        if let Some((c, _)) = f.as_ref() {
-            if c.extra.bulk_streams.load(Acquire) == 0 {
-                let r = c.extra.min_rtt_ms.load(Relaxed);
-                if r >= min_slow {
-                    return Some((c.extra.conn_id, r, true));
+            let mut best_rtt = u64::MAX;
+            if let Some((c, _)) = f.as_ref() {
+                let r = refresh_conn_min_rtt(c);
+                if r > 0 && r < best_rtt {
+                    best_rtt = r;
                 }
             }
-        }
-        let mut slowest: Option<(u64, u64)> = None;
-        for (c, _) in g.iter() {
-            if c.extra.bulk_streams.load(Acquire) != 0 {
-                continue;
+            for (c, _) in g.iter() {
+                let r = refresh_conn_min_rtt(c);
+                if r > 0 && r < best_rtt {
+                    best_rtt = r;
+                }
             }
-            let r = c.extra.min_rtt_ms.load(Relaxed);
-            if r >= min_slow && slowest.is_none_or(|(_, sr)| r > sr) {
-                slowest = Some((c.extra.conn_id, r));
+            if best_rtt == u64::MAX {
+                None
+            } else {
+                let min_slow = if best_rtt < 5 {
+                    30
+                } else {
+                    best_rtt
+                        .saturating_add(12)
+                        .max(best_rtt.saturating_mul(5) / 4)
+                };
+                if let Some((c, _)) = f.as_ref() {
+                    if c.extra.bulk_streams.load(Acquire) == 0 {
+                        let r = c.extra.min_rtt_ms.load(Relaxed);
+                        if r >= min_slow {
+                            return Some((c.extra.conn_id, r, true));
+                        }
+                    }
+                }
+                let mut slowest: Option<(u64, u64)> = None;
+                for (c, _) in g.iter() {
+                    if c.extra.bulk_streams.load(Acquire) != 0 {
+                        continue;
+                    }
+                    let r = c.extra.min_rtt_ms.load(Relaxed);
+                    if r >= min_slow && slowest.is_none_or(|(_, sr)| r > sr) {
+                        slowest = Some((c.extra.conn_id, r));
+                    }
+                }
+                slowest.map(|(id, r)| (id, r, false))
             }
-        }
-        slowest.map(|(id, r)| (id, r, false))
+        };
+        drop(dead);
+        drop(dead_fast);
+        res
     }
 
     pub(super) fn replace_slow_conn(
@@ -619,54 +683,63 @@ impl HaloQuicPool {
 
     pub(super) fn pick_general(&self) -> Option<QuicPick> {
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
-        let mut g = self.general.lock();
-        g.retain(|e| self.is_live_with(e, gen, now_ms));
-        let len = g.len();
-        if len == 0 {
-            return None;
-        }
-        let mut best_rtt = u64::MAX;
-        for (c, _) in g.iter() {
-            let r = refresh_conn_min_rtt(c);
-            if r > 0 && r < best_rtt {
-                best_rtt = r;
-            }
-        }
-        {
-            let mut f = self.fast_lane.lock();
-            if let Some(e) = f.as_ref() {
-                if self.is_live_with(e, gen, now_ms) {
-                    let r = refresh_conn_min_rtt(&e.0);
+        let mut dead = Vec::new();
+        let mut dead_fast = None;
+        let pick = {
+            let mut g = self.general.lock();
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
+            let len = g.len();
+            if len == 0 {
+                None
+            } else {
+                let mut best_rtt = u64::MAX;
+                for (c, _) in g.iter() {
+                    let r = refresh_conn_min_rtt(c);
                     if r > 0 && r < best_rtt {
                         best_rtt = r;
                     }
-                } else {
-                    *f = None;
                 }
+                {
+                    let mut f = self.fast_lane.lock();
+                    if let Some(e) = f.as_ref() {
+                        if self.is_live_with(e, gen, now_ms) {
+                            let r = refresh_conn_min_rtt(&e.0);
+                            if r > 0 && r < best_rtt {
+                                best_rtt = r;
+                            }
+                        } else {
+                            dead_fast = f.take();
+                        }
+                    }
+                }
+                let best_rtt = if best_rtt == u64::MAX { 0 } else { best_rtt };
+                g.iter()
+                    .min_by_key(|(c, _)| {
+                        let bulk = c.extra.bulk_streams.load(Relaxed);
+                        let active = c.extra.active_streams.load(Relaxed);
+                        let rtt = c.extra.min_rtt_ms.load(Relaxed);
+                        let rtt_pen = if best_rtt > 0 && rtt > best_rtt.saturating_add(10) {
+                            ((rtt - best_rtt) / 10) as usize * 2
+                        } else {
+                            0
+                        };
+                        let eff_active = active.saturating_add(rtt_pen);
+                        let rtt_bucket = if rtt == 0 { u64::MAX / 2 } else { rtt / 4 };
+                        (bulk, eff_active, rtt_bucket)
+                    })
+                    .map(|(c, _)| {
+                        let best = c.clone();
+                        best.extra.last_used_ms.store(now_ms, Relaxed);
+                        let bulk = best.extra.bulk_streams.load(Relaxed);
+                        let active = best.extra.active_streams.load(Relaxed);
+                        let slot = ActiveSlotGuard::claim(best.extra.active_streams.clone());
+                        (best, slot, len, bulk, active)
+                    })
             }
-        }
-        let best_rtt = if best_rtt == u64::MAX { 0 } else { best_rtt };
-        let best = g
-            .iter()
-            .min_by_key(|(c, _)| {
-                let bulk = c.extra.bulk_streams.load(Relaxed);
-                let active = c.extra.active_streams.load(Relaxed);
-                let rtt = c.extra.min_rtt_ms.load(Relaxed);
-                let rtt_pen = if best_rtt > 0 && rtt > best_rtt.saturating_add(10) {
-                    ((rtt - best_rtt) / 10) as usize * 2
-                } else {
-                    0
-                };
-                let eff_active = active.saturating_add(rtt_pen);
-                let rtt_bucket = if rtt == 0 { u64::MAX / 2 } else { rtt / 4 };
-                (bulk, eff_active, rtt_bucket)
-            })
-            .map(|(c, _)| c.clone())?;
-        best.extra.last_used_ms.store(now_ms, Relaxed);
-        let bulk = best.extra.bulk_streams.load(Relaxed);
-        let active = best.extra.active_streams.load(Relaxed);
-        let slot = ActiveSlotGuard::claim(best.extra.active_streams.clone());
-        Some((best, slot, len, bulk, active))
+        };
+        drop(dead);
+        drop(dead_fast);
+        pick
     }
 
     pub(super) fn rotate_poisoned_fast_lane(
@@ -675,9 +748,10 @@ impl HaloQuicPool {
         gen: u64,
         now_ms: u64,
     ) {
+        let mut dead = Vec::new();
         let replaced = {
             let mut g = self.general.lock();
-            g.retain(|x| self.is_live_with(x, gen, now_ms));
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
             if g.len() < QUIC_POOL_WIDTH {
                 g.push(e);
                 None
@@ -691,6 +765,7 @@ impl HaloQuicPool {
                 Some(e)
             }
         };
+        drop(dead);
         if let Some((c, _)) = replaced {
             retire_quic_conn(&c, b"evict");
         }
@@ -699,6 +774,7 @@ impl HaloQuicPool {
     pub(super) fn has_clean_fast_lane(&self) -> bool {
         self.maybe_promote_fastest_to_fast_lane();
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut dead_fast = None;
         let poisoned = {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
@@ -708,13 +784,14 @@ impl HaloQuicPool {
                     }
                     f.take()
                 } else {
-                    *f = None;
+                    dead_fast = f.take();
                     None
                 }
             } else {
                 None
             }
         };
+        drop(dead_fast);
         if let Some(e) = poisoned {
             self.rotate_poisoned_fast_lane(e, gen, now_ms);
         }
@@ -724,6 +801,7 @@ impl HaloQuicPool {
     pub(super) fn pick_fast_lane(&self) -> Option<(Arc<QuicConn<HaloQuicExtra>>, ActiveSlotGuard)> {
         self.maybe_promote_fastest_to_fast_lane();
         let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let mut dead_fast = None;
         let poisoned = {
             let mut f = self.fast_lane.lock();
             if let Some(e) = f.as_ref() {
@@ -735,13 +813,14 @@ impl HaloQuicPool {
                     }
                     f.take()
                 } else {
-                    *f = None;
+                    dead_fast = f.take();
                     None
                 }
             } else {
                 None
             }
         };
+        drop(dead_fast);
         if let Some(e) = poisoned {
             self.rotate_poisoned_fast_lane(e, gen, now_ms);
         }
@@ -791,9 +870,10 @@ impl HaloQuicPool {
 
     pub(super) fn push_general(&self, st: Arc<QuicConn<HaloQuicExtra>>, gen: u64) {
         let now_ms = mono_ms();
+        let mut dead = Vec::new();
         let evicted = {
             let mut g = self.general.lock();
-            g.retain(|e| self.is_live_with(e, gen, now_ms));
+            self.drain_dead_locked(&mut g, gen, now_ms, &mut dead);
             let ev = if g.len() >= QUIC_POOL_WIDTH {
                 let idx = g
                     .iter()
@@ -813,6 +893,7 @@ impl HaloQuicPool {
             g.push((st, gen));
             ev
         };
+        drop(dead);
         if let Some((c, _)) = evicted {
             retire_quic_conn(&c, b"evict");
         }
@@ -826,26 +907,56 @@ impl HaloQuicPool {
     }
 
     pub(super) fn invalidate(&self, st: &Arc<QuicConn<HaloQuicExtra>>) {
-        self.general.lock().retain(|(c, _)| !Arc::ptr_eq(c, st));
+        let mut dead = Vec::new();
         {
-            let mut f = self.fast_lane.lock();
-            if f.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, st)) {
-                *f = None;
+            let mut g = self.general.lock();
+            let mut i = 0;
+            while i < g.len() {
+                if Arc::ptr_eq(&g[i].0, st) {
+                    dead.push(g.swap_remove(i));
+                } else {
+                    i += 1;
+                }
             }
         }
+        let dead_fast = {
+            let mut f = self.fast_lane.lock();
+            if f.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, st)) {
+                f.take()
+            } else {
+                None
+            }
+        };
+        drop(dead);
+        drop(dead_fast);
         st.conn.close(0u32.into(), b"evict");
     }
 
     pub(super) fn evict_by_stable_id(&self, stable_id: usize) {
-        self.general
-            .lock()
-            .retain(|(c, _)| c.conn.stable_id() != stable_id);
-        let mut f = self.fast_lane.lock();
-        if f.as_ref()
-            .is_some_and(|(c, _)| c.conn.stable_id() == stable_id)
+        let mut dead = Vec::new();
         {
-            *f = None;
+            let mut g = self.general.lock();
+            let mut i = 0;
+            while i < g.len() {
+                if g[i].0.conn.stable_id() == stable_id {
+                    dead.push(g.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
         }
+        let dead_fast = {
+            let mut f = self.fast_lane.lock();
+            if f.as_ref()
+                .is_some_and(|(c, _)| c.conn.stable_id() == stable_id)
+            {
+                f.take()
+            } else {
+                None
+            }
+        };
+        drop(dead);
+        drop(dead_fast);
     }
 }
 

@@ -46,14 +46,6 @@ impl DirectOutbound {
     pub fn new(n: &str, dns: Arc<DnsResolver>, c: bool) -> Arc<Self> {
         Self::with_context(n, dns, c, None, None, None)
     }
-    pub fn with_local_ports(
-        n: &str,
-        dns: Arc<DnsResolver>,
-        c: bool,
-        p: Arc<RwLock<HashSet<u16>>>,
-    ) -> Arc<Self> {
-        Self::with_context(n, dns, c, Some(p), None, None)
-    }
     pub(crate) fn with_context(
         n: &str,
         dns: Arc<DnsResolver>,

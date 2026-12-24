@@ -589,16 +589,6 @@ pub type ProxyRegistryPair = (
     Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
 );
 
-pub fn build_proxy_registry(
-    cfg: &RawConfig,
-    dns: Arc<DnsResolver>,
-    local_ports: Arc<RwLock<HashSet<u16>>>,
-    dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
-) -> ProxyRegistryPair {
-    let dns_cfg = dns.current_config_view();
-    build_proxy_registry_with_dns_view(cfg, dns, dns_cfg, local_ports, dynamic_providers, None)
-}
-
 pub(crate) fn build_proxy_registry_with_dns_view(
     cfg: &RawConfig,
     dns: Arc<DnsResolver>,

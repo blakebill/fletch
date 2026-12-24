@@ -351,13 +351,13 @@ async fn handle_anytls_conn(
                 CMD_SYN => {
                     if sess.streams.contains_key(&sid) || sess.streams.len() >= MAX_ANYTLS_STREAMS {
                         if sess.is_v2.load(Acquire) {
-                            let _ = sess.write_tx.try_send(encode_frame(
+                            let _ = sess.ctrl_tx.send(encode_frame(
                                 CMD_SYNACK,
                                 sid,
                                 b"stream limit or duplicate sid",
                             ));
                         } else {
-                            let _ = sess.write_tx.try_send(encode_frame(CMD_FIN, sid, &[]));
+                            let _ = sess.ctrl_tx.send(encode_frame(CMD_FIN, sid, &[]));
                         }
                         continue;
                     }
@@ -411,7 +411,7 @@ async fn handle_anytls_conn(
                                 let (k, v) = (k.trim(), v.trim());
                                 if k == "v" && v.parse::<u32>().unwrap_or(1) >= 2 {
                                     sess.is_v2.store(true, Release);
-                                    let _ = sess.write_tx.try_send(encode_frame(
+                                    let _ = sess.ctrl_tx.send(encode_frame(
                                         CMD_SERVER_SETTINGS,
                                         0,
                                         b"v=2",
@@ -422,7 +422,7 @@ async fn handle_anytls_conn(
                             }
                         }
                         if client_md5.as_deref() != Some(auth.padding_md5.as_str()) {
-                            let _ = sess.write_tx.try_send(encode_frame(
+                            let _ = sess.ctrl_tx.send(encode_frame(
                                 CMD_UPDATE_PAD,
                                 0,
                                 auth.padding_spec.as_bytes(),
@@ -431,9 +431,7 @@ async fn handle_anytls_conn(
                     }
                 }
                 CMD_HEART_REQ => {
-                    let _ = sess
-                        .write_tx
-                        .try_send(encode_frame(CMD_HEART_RESP, sid, &[]));
+                    let _ = sess.ctrl_tx.send(encode_frame(CMD_HEART_RESP, sid, &[]));
                 }
                 CMD_ALERT => break 'read,
                 _ => {}

@@ -1,7 +1,7 @@
 use super::{
     bind_server_tcp, build_listener_tls, collect_listener_passwords, make_server_meta,
-    parse_listener_fallback, spawn_quic_server, spawn_tcp_accept_loop, ServerUdpDispatcher,
-    HS_TIMEOUT,
+    parse_listener_fallback, spawn_quic_server, spawn_tcp_accept_loop, OnceAuthGate,
+    ServerUdpDispatcher, HS_TIMEOUT,
 };
 use crate::{
     common::{
@@ -43,14 +43,14 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::*},
-        Arc, OnceLock,
+        Arc,
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -309,8 +309,11 @@ impl HaloUdpSessions {
                 return;
             };
             if self.sessions.len() >= 512 {
-                tel.udp_queue_drops.fetch_add(1, Relaxed);
-                return;
+                self.sweep_idle();
+                if self.sessions.len() >= 512 {
+                    tel.udp_queue_drops.fetch_add(1, Relaxed);
+                    return;
+                }
             }
             let cached_init = if self.never_compact_aid == Some(aid) {
                 None
@@ -359,6 +362,7 @@ impl HaloUdpSessions {
             .sessions
             .iter_mut()
             .filter_map(|(&aid, (disp, reasm, _))| {
+                disp.sweep_dead();
                 frag_exp += reasm.drain_expired();
                 disp.is_idle_expired().then_some(aid)
             })
@@ -870,67 +874,15 @@ fn spawn_halo_quic_udp(
     });
 }
 
-struct HaloQuicConnAuth {
-    authed: OnceLock<(String, HaloProfile)>,
-    rejected: AtomicBool,
-    notify: Notify,
-}
-
-impl HaloQuicConnAuth {
-    fn new() -> Self {
-        Self {
-            authed: OnceLock::new(),
-            rejected: AtomicBool::new(false),
-            notify: Notify::new(),
-        }
-    }
-
-    fn get(&self) -> Option<&(String, HaloProfile)> {
-        self.authed.get()
-    }
-
-    fn set_ok(&self, val: (String, HaloProfile)) {
-        let _ = self.authed.set(val);
-        self.notify.notify_waiters();
-    }
-
-    fn mark_rejected(&self) {
-        self.rejected.store(true, Release);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait_authed(
-        &self,
-        unauth_cnt: &AtomicUsize,
-        to: Duration,
-    ) -> Option<(String, HaloProfile)> {
-        if let Some(v) = self.authed.get() {
-            return Some(v.clone());
-        }
-        if self.rejected.load(Acquire) || unauth_cnt.load(Acquire) > 0 {
-            return None;
-        }
-        let fut = self.notify.notified();
-        tokio::pin!(fut);
-        fut.as_mut().enable();
-        if let Some(v) = self.authed.get() {
-            return Some(v.clone());
-        }
-        if self.rejected.load(Acquire) || unauth_cnt.load(Acquire) > 0 {
-            return None;
-        }
-        let _ = tokio::time::timeout(to, fut).await;
-        self.authed.get().cloned()
-    }
-}
+type HaloQuicConnAuth = OnceAuthGate<(String, HaloProfile)>;
 
 fn note_unauth_reject(
-    authed: &OnceLock<(String, HaloProfile)>,
+    auth: &HaloQuicConnAuth,
     count: &AtomicUsize,
     conn: &quinn::Connection,
     cancel: &CancellationToken,
 ) {
-    if authed.get().is_none() && count.fetch_add(1, AcqRel) + 1 >= MAX_UNAUTHED_DECOY_DIRECT {
+    if auth.get().is_none() && count.fetch_add(1, AcqRel) + 1 >= MAX_UNAUTHED_DECOY_DIRECT {
         conn.close(0x100u32.into(), b"");
         cancel.cancel();
     }
@@ -986,7 +938,7 @@ async fn handle_halo_quic_conn(
                 if wa.get().is_some() {
                     return;
                 }
-                let notif = wa.notify.notified();
+                let notif = wa.notified();
                 tokio::pin!(notif);
                 notif.as_mut().enable();
                 if wa.get().is_some() {
@@ -1047,10 +999,13 @@ async fn handle_halo_quic_conn(
 
             if pre[0] == FAST_STREAM_MAGIC {
                 let Some((user, _)) = c_auth
-                    .wait_authed(&c_unauth, HS_TIMEOUT.min(Duration::from_secs(2)))
+                    .wait_while(
+                        || c_unauth.load(Acquire) > 0,
+                        HS_TIMEOUT.min(Duration::from_secs(2)),
+                    )
                     .await
                 else {
-                    note_unauth_reject(&c_auth.authed, &c_unauth, &c_conn, &c_cancel);
+                    note_unauth_reject(&c_auth, &c_unauth, &c_conn, &c_cancel);
                     return;
                 };
                 let sync_parsed = (pre.len() >= 2).then(|| match pre[1] {
@@ -1189,7 +1144,7 @@ async fn handle_halo_quic_conn(
                 }
                 let _ = send.write_all(&decoy_bytes).await;
                 let _ = send.finish();
-                note_unauth_reject(&c_auth.authed, &c_unauth, &c_conn, &c_cancel);
+                note_unauth_reject(&c_auth, &c_unauth, &c_conn, &c_cancel);
                 return;
             };
             if mode == AUTH_MODE_0RTT {
@@ -1198,7 +1153,7 @@ async fn handle_halo_quic_conn(
                     .fetch_add(1, Relaxed);
             }
 
-            c_auth.set_ok((user.clone(), profile.clone()));
+            c_auth.set((user.clone(), profile.clone()));
             if c_ctx.udp && c_udp.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
                 spawn_halo_quic_udp(
                     c_conn.clone(),
@@ -1476,6 +1431,7 @@ pub async fn start_halo_listener(
             workdir,
             tr,
             "HALO",
+            true,
             cancel.clone(),
             move |inc| {
                 handle_halo_quic_conn(

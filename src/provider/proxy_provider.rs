@@ -1,5 +1,5 @@
+pub use super::resolve_provider_path_checked;
 use super::{rebuild_registry, ProviderMeta};
-pub use super::{resolve_provider_path, resolve_provider_path_checked};
 use crate::common::decode_base64_flex;
 use crate::config::{
     GrpcOpts, H2Opts, HttpOpts, ProxyConfig, ProxyProviderConfig, StringOrVec, WsOpts,
@@ -165,7 +165,7 @@ impl ProxyProviderEntry {
     }
 }
 pub struct ProxyProviderRegistry {
-    providers: RwLock<HashMap<String, Arc<ProxyProviderEntry>>>,
+    providers: HashMap<String, Arc<ProxyProviderEntry>>,
     generation: Arc<AtomicU64>,
 }
 impl ProxyProviderRegistry {
@@ -199,7 +199,7 @@ impl ProxyProviderRegistry {
         );
         (
             Arc::new(Self {
-                providers: RwLock::new(map),
+                providers: map,
                 generation,
             }),
             fresh,
@@ -207,33 +207,31 @@ impl ProxyProviderRegistry {
         )
     }
     pub fn entries(&self) -> Vec<Arc<ProxyProviderEntry>> {
-        self.providers.read().values().cloned().collect()
+        self.providers.values().cloned().collect()
     }
     pub fn get(&self, n: &str) -> Option<Arc<ProxyProviderEntry>> {
-        self.providers.read().get(n).cloned()
+        self.providers.get(n).cloned()
     }
     pub fn to_json(&self) -> Jv {
-        json!({ "providers": self.providers.read().iter()
+        json!({ "providers": self.providers.iter()
     .map(|(n, e)| (n.clone(), e.to_json())).collect::<serde_json::Map<_, _>>() })
     }
 }
 impl DynamicProviderLookup for ProxyProviderRegistry {
     fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
         self.providers
-            .read()
             .get(name)
             .map(|e| e.proxies.read().clone())
             .unwrap_or_default()
     }
     fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
         self.providers
-            .read()
             .values()
             .flat_map(|e| e.proxies.read().clone())
             .collect()
     }
     fn find_proxy(&self, name: &str) -> Option<Arc<dyn OutboundHandler>> {
-        for e in self.providers.read().values() {
+        for e in self.providers.values() {
             if let Some(h) = e.by_name.read().get(name) {
                 return Some(h.clone());
             }

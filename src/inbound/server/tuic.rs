@@ -1,5 +1,6 @@
 use super::{
-    collect_listener_uuids, make_server_meta, spawn_quic_server, ServerUdpDispatcher, HS_TIMEOUT,
+    collect_listener_uuids, make_server_meta, spawn_quic_server, OnceAuthGate, ServerUdpDispatcher,
+    HS_TIMEOUT,
 };
 use crate::{
     common::{Network, TargetAddr},
@@ -19,14 +20,8 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    path::Path,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
-use tokio::sync::{mpsc, Notify};
+use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 struct TuicAuth {
@@ -47,40 +42,13 @@ impl TuicAuth {
     }
 }
 
-struct TuicConnAuth {
-    user: OnceLock<String>,
-    notify: Notify,
-}
+type TuicConnAuth = OnceAuthGate<String>;
 
-impl TuicConnAuth {
-    fn new() -> Self {
-        Self {
-            user: OnceLock::new(),
-            notify: Notify::new(),
-        }
-    }
-
-    fn set(&self, u: String) {
-        let _ = self.user.set(u);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self, to: Duration) -> Result<String> {
-        if let Some(u) = self.user.get() {
-            return Ok(u.clone());
-        }
-        let notified = self.notify.notified();
-        if let Some(u) = self.user.get() {
-            return Ok(u.clone());
-        }
-        tokio::time::timeout(to, notified)
-            .await
-            .map_err(|_| anyhow!("TUIC auth wait timeout"))?;
-        self.user
-            .get()
-            .cloned()
-            .ok_or_else(|| anyhow!("TUIC not authenticated"))
-    }
+async fn wait_tuic_auth(auth: &TuicConnAuth, to: Duration) -> Result<String> {
+    auth.wait_timeout(to)
+        .await
+        .map_err(|_| anyhow!("TUIC auth wait timeout"))?
+        .ok_or_else(|| anyhow!("TUIC not authenticated"))
 }
 
 enum TuicUdpEvent {
@@ -116,7 +84,7 @@ async fn handle_tuic_connection(
         tokio::spawn(async move {
             tokio::select! {
                 _ = cc.cancelled() => {}
-                res = ca.wait(Duration::from_secs(8)) => {
+                res = wait_tuic_auth(&ca, Duration::from_secs(8)) => {
                     if res.is_err() {
                         c.close(0x101u32.into(), b"auth timeout");
                         cc.cancel();
@@ -139,7 +107,7 @@ async fn handle_tuic_connection(
             let user = tokio::select! {
                 biased;
                 _ = dcan.cancelled() => return,
-                r = dca.wait(Duration::from_secs(8)) => match r {
+                r = wait_tuic_auth(&dca, Duration::from_secs(8)) => match r {
                     Ok(u) => u,
                     Err(_) => return,
                 }
@@ -185,7 +153,13 @@ async fn handle_tuic_connection(
                             };
                             let assoc_id = p.assoc_id;
                             if !sessions.contains_key(&assoc_id) && sessions.len() >= 256 {
-                                continue;
+                                sessions.retain(|_, s| {
+                                    s.disp.sweep_dead();
+                                    !s.disp.is_idle_expired()
+                                });
+                                if sessions.len() >= 256 {
+                                    continue;
+                                }
                             }
                             let s = sessions.entry(assoc_id).or_insert_with(|| TuicUdpSession {
                                 disp: ServerUdpDispatcher::with_tx(
@@ -288,7 +262,7 @@ async fn handle_tuic_connection(
                         }
                         CMD_PACKET => {
                             if let Some(tx) = tx {
-                                if ca.wait(Duration::from_secs(8)).await.is_err() {
+                                if wait_tuic_auth(&ca, Duration::from_secs(8)).await.is_err() {
                                     return;
                                 }
                                 if let Ok(Ok(rest)) = tokio::time::timeout(
@@ -372,7 +346,7 @@ async fn handle_tuic_connection(
                     "TUIC CONNECT header timeout",
                 )
                 .await?;
-                let user = ca.wait(Duration::from_secs(8)).await?;
+                let user = wait_tuic_auth(&ca, Duration::from_secs(8)).await?;
                 let meta = make_server_meta(Network::Tcp, "Tuic", &cf, peer, Some(user), target);
                 tn.handle_tcp_stream(Box::new(QuicBiStream { send, recv }), meta)
                     .await
@@ -400,7 +374,7 @@ pub async fn start_tuic_listener(
     let mut tr = base_quic_transport(512);
     apply_quic_congestion(&mut tr, cfg.congestion_controller.as_deref());
     let (cf, sd) = (cfg.clone(), cancel.clone());
-    spawn_quic_server(bind, &cfg, workdir, tr, "TUIC", cancel, move |inc| {
+    spawn_quic_server(bind, &cfg, workdir, tr, "TUIC", false, cancel, move |inc| {
         handle_tuic_connection(inc, auth.clone(), cf.clone(), tun.clone(), sd.clone())
     })
 }

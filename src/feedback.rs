@@ -118,7 +118,7 @@ impl DialFeedbackStore {
             ""
         } else if matches!(
             err_cls,
-            "auth" | "canceled" | "network" | "soft-fail" | "target" | "timeout"
+            "auth" | "canceled" | "network" | "relay" | "soft-fail" | "target" | "timeout"
         ) {
             err_cls
         } else {

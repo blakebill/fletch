@@ -188,7 +188,13 @@ async fn handle_hy2_connection(
                         };
                         let sid = p.sid;
                         if !sessions.contains_key(&sid) && sessions.len() >= 256 {
-                            continue;
+                            sessions.retain(|_, (disp, _)| {
+                                disp.sweep_dead();
+                                !disp.is_idle_expired()
+                            });
+                            if sessions.len() >= 256 {
+                                continue;
+                            }
                         }
                         let (disp, reasm) = sessions.entry(sid).or_insert_with(|| {
                             (
@@ -254,7 +260,7 @@ pub async fn start_hysteria2_listener(
         parse_bandwidth_bps(cfg.down.as_deref()),
     );
     let (cf, sd) = (cfg.clone(), cancel.clone());
-    spawn_quic_server(bind, &cfg, workdir, tr, "Hy2", cancel, move |inc| {
+    spawn_quic_server(bind, &cfg, workdir, tr, "Hy2", false, cancel, move |inc| {
         handle_hy2_connection(inc, auth.clone(), cf.clone(), tun.clone(), sd.clone())
     })
 }

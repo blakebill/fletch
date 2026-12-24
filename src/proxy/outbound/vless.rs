@@ -15,7 +15,6 @@ use {
     },
     uuid::Uuid,
 };
-pub type VlessStream = LazyHeaderStream<BoxS>;
 pub(crate) const FLOW_NONE: u8 = 0;
 pub(crate) const FLOW_VISION: u8 = 1;
 pub(crate) const FLOW_VISION_443: u8 = 2;

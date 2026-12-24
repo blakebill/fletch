@@ -3,7 +3,6 @@ use {
     crate::transport::StreamTransportOptions,
     sha2::{Digest, Sha224},
 };
-pub type TrojanStream = LazyHeaderStream<BoxS>;
 pub struct TrojanOutbound {
     core: OutboundCore,
     pw_hash: [u8; 56],

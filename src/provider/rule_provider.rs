@@ -459,14 +459,15 @@ impl RuleProviderEntry {
             }
         }
         let _c = self.commit_lock.lock();
-        let mem_f = fgd
+        let fgd_arc: Option<Arc<[u8]>> = fgd.map(Arc::from);
+        let mem_f = fgd_arc
             .as_ref()
-            .map(|v| FgdFile::from_bytes(v.clone()))
+            .map(|a| FgdFile::from_arc(a.clone()))
             .transpose()?;
         let mem_c = self.build_compiled(mem_f, &wcs, &fb, count)?;
         let n = mem_c.count();
         drain_arc(self.data.swap(Arc::new(mem_c)));
-        let ok = fgd.as_deref().is_some_and(|bytes| {
+        let ok = fgd_arc.as_deref().is_some_and(|bytes| {
             let p = self.fgd_cache_path();
             write_bytes_atomic(&p, bytes)
                 .ok()

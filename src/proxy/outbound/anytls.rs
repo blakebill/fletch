@@ -731,11 +731,9 @@ struct SessionPool {
     idle_ms: u64,
 }
 impl SessionPool {
-    fn is_stale(&self, sh: &SessionShared, now: u64) -> bool {
-        let (p, i) = (sh.pong_ms.load(Relaxed), sh.idle_ms.load(Acquire));
-        sh.is_closed()
-            || (p != 0 && now.saturating_sub(p) > HB_TO_MS)
-            || (sh.active.load(Acquire) == 0 && i != 0 && now.saturating_sub(i) >= self.idle_ms)
+    fn is_dead(sh: &SessionShared, now: u64) -> bool {
+        let p = sh.pong_ms.load(Relaxed);
+        sh.is_closed() || (p != 0 && now.saturating_sub(p) > HB_TO_MS)
     }
     fn prune(&self, pool: &mut Vec<Arc<AnyTlsSession>>, now: u64) {
         pool.retain(|s| {
@@ -923,12 +921,18 @@ impl AnyTlsOutbound {
                     Option<(usize, Arc<AnyTlsSession>)>,
                 ) = (false, 0, None);
                 {
-                    let (p, now, tmo) = (self.pool.sessions.read(), mono_ms(), self.pool.idle_ms);
+                    let (p, now, tmo, min_idle) = (
+                        self.pool.sessions.read(),
+                        mono_ms(),
+                        self.pool.idle_ms,
+                        self.pool.min_idle,
+                    );
                     for _ in 0..2 {
+                        let mut idle_total = 0usize;
                         let mut best_cand: Option<((u8, usize, u64), usize, usize)> = None;
                         for (i, s) in p.iter().enumerate() {
                             let sh = &s.shared;
-                            if self.pool.is_stale(sh, now) {
+                            if SessionPool::is_dead(sh, now) {
                                 stale = true;
                                 continue;
                             }
@@ -940,17 +944,22 @@ impl AnyTlsOutbound {
                                 continue;
                             }
                             if cur == 0 {
+                                idle_total += 1;
                                 let since = sh.idle_ms.load(Acquire);
-                                if since == 0
-                                    || now.saturating_sub(since) < tmo
-                                    || now.saturating_sub(sh.rx_ms.load(Relaxed)) < HB_IDLE_MS
-                                {
-                                    // Prefer packing non-full active sessions first so surplus
-                                    // idle sessions remain untouched and age out cleanly.
-                                    let key = (1u8, 0usize, u64::MAX.saturating_sub(since));
-                                    if best_cand.is_none_or(|(bk, _, _)| key < bk) {
-                                        best_cand = Some((key, i, 0));
+                                let aged = since != 0 && now.saturating_sub(since) >= tmo;
+                                if aged {
+                                    if min_idle == 0 || idle_total > min_idle {
+                                        stale = true;
                                     }
+                                    if min_idle == 0 {
+                                        continue;
+                                    }
+                                }
+                                // Prefer packing non-full active sessions first so surplus
+                                // idle sessions remain untouched and age out cleanly.
+                                let key = (1u8, 0usize, u64::MAX.saturating_sub(since));
+                                if best_cand.is_none_or(|(bk, _, _)| key < bk) {
+                                    best_cand = Some((key, i, 0));
                                 }
                             } else {
                                 let key = (0u8, cur, 0u64);

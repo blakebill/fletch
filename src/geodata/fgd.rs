@@ -388,6 +388,9 @@ impl MmapBuf {
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self::Owned(Arc::from(bytes))
     }
+    pub fn from_arc(bytes: Arc<[u8]>) -> Self {
+        Self::Owned(bytes)
+    }
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -1884,8 +1887,8 @@ impl FgdFile {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::from_backing(MmapBuf::from_vec(bytes))
     }
-    pub fn from_vec(bytes: Vec<u8>) -> Result<Self> {
-        Self::from_bytes(bytes)
+    pub fn from_arc(bytes: Arc<[u8]>) -> Result<Self> {
+        Self::from_backing(MmapBuf::from_arc(bytes))
     }
     pub(crate) fn with_generation(mut self, generation: u32) -> Self {
         self.generation = generation;

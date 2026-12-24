@@ -284,7 +284,8 @@ impl GeoDatabase {
             f.verify_checksum()?;
         }
         if has_asn {
-            if let Some(Some(a)) = self.asn_mmdb.write().take() {
+            let old_asn = self.asn_mmdb.write().take();
+            if let Some(Some(a)) = old_asn {
                 drain_arc(a);
             }
             if let Err(e) = crate::common::atomic_replace_file(&asn_s, &w.join("ASN.mmdb")) {

@@ -535,12 +535,83 @@ where
     Ok(())
 }
 
+pub(crate) struct OnceAuthGate<T> {
+    val: std::sync::OnceLock<T>,
+    rejected: std::sync::atomic::AtomicBool,
+    notify: Notify,
+}
+
+impl<T: Clone> OnceAuthGate<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            val: std::sync::OnceLock::new(),
+            rejected: std::sync::atomic::AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.val.get()
+    }
+
+    pub(crate) fn set(&self, v: T) {
+        let _ = self.val.set(v);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn mark_rejected(&self) {
+        self.rejected
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub(crate) async fn wait_timeout(&self, to: Duration) -> Result<Option<T>, ()> {
+        if let Some(v) = self.val.get() {
+            return Ok(Some(v.clone()));
+        }
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if let Some(v) = self.val.get() {
+            return Ok(Some(v.clone()));
+        }
+        tokio::time::timeout(to, fut).await.map_err(|_| ())?;
+        Ok(self.val.get().cloned())
+    }
+
+    pub(crate) async fn wait_while<F: Fn() -> bool>(&self, abort: F, to: Duration) -> Option<T> {
+        if let Some(v) = self.val.get() {
+            return Some(v.clone());
+        }
+        if self.rejected.load(std::sync::atomic::Ordering::Acquire) || abort() {
+            return None;
+        }
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if let Some(v) = self.val.get() {
+            return Some(v.clone());
+        }
+        if self.rejected.load(std::sync::atomic::Ordering::Acquire) || abort() {
+            return None;
+        }
+        let _ = tokio::time::timeout(to, fut).await;
+        self.val.get().cloned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_quic_server<F, Fut>(
     bind: SocketAddr,
     cfg: &ListenerConfig,
     workdir: &Path,
     tr: quinn::TransportConfig,
     label: &'static str,
+    enable_0rtt: bool,
     cancel: CancellationToken,
     on_conn: F,
 ) -> Result<()>
@@ -548,7 +619,7 @@ where
     F: Fn(quinn::Incoming) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let tls_cfg = if label == "HALO" {
+    let tls_cfg = if enable_0rtt {
         build_quic_listener_tls(cfg, workdir, &["h3"])?
     } else {
         build_listener_tls(cfg, workdir, &["h3"])?

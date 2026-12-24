@@ -25,7 +25,7 @@ impl LogFormat {
             )),
         }
     }
-    pub fn from_u8(v: u8) -> Self {
+    fn from_u8(v: u8) -> Self {
         if v == 1 {
             Self::Json
         } else {
@@ -61,7 +61,7 @@ impl LogLevel {
     pub fn short_tag(&self) -> &'static str {
         ["OFF  ", "ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"][*self as usize]
     }
-    pub fn from_u8(v: u8) -> Self {
+    fn from_u8(v: u8) -> Self {
         [
             Self::Silent,
             Self::Error,
@@ -133,9 +133,6 @@ impl LogHub {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<LogEvent> {
         self.tx.subscribe()
-    }
-    pub fn log(&self, l: LogLevel, msg: impl AsRef<str>) {
-        self.emit(l, "", "", msg);
     }
     #[inline]
     pub fn enabled(&self, l: LogLevel) -> bool {

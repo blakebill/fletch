@@ -485,7 +485,10 @@ fn parse_logical(ltype: &str, payload: &str, depth: usize) -> Result<RuleMatcher
         let m = if matches!(rt.as_str(), "AND" | "OR" | "NOT") {
             parse_logical(&rt, body, depth + 1)?
         } else {
-            let pl = if matches!(rt.as_str(), "DOMAIN-REGEX" | "DST-PORT" | "SRC-PORT") {
+            let pl = if matches!(
+                rt.as_str(),
+                "DOMAIN-REGEX" | "DST-PORT" | "SRC-PORT" | "IN-PORT"
+            ) {
                 body
             } else {
                 body.split(',').next().unwrap_or("").trim()

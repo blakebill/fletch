@@ -381,9 +381,6 @@ pub fn resolve_provider_path_checked(
     }
     Ok(res)
 }
-pub fn resolve_provider_path(w: &Path, s: &str, n: &str, c: Option<&str>, e: &str) -> PathBuf {
-    resolve_provider_path_checked(w, s, n, c, e, false).unwrap_or_else(|_| def_path(w, s, n, e))
-}
 pub(crate) type RebuiltRegistry<E> = (HashMap<String, Arc<E>>, Vec<Arc<E>>, Vec<Arc<E>>);
 pub(crate) fn rebuild_registry<C: PartialEq, E: Deref<Target = ProviderMeta>>(
     cfgs: &HashMap<String, C>,
