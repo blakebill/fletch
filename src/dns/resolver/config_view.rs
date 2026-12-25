@@ -23,12 +23,23 @@ pub enum UpstreamKind {
         host: String,
         port: u16,
         sni: String,
+        skip_cert_verify: bool,
     },
     Doh {
         url: String,
         host: String,
         port: u16,
         path: String,
+        sni: String,
+        skip_cert_verify: bool,
+        prefer_h3: bool,
+        force_h3: bool,
+    },
+    Doq {
+        host: String,
+        port: u16,
+        sni: String,
+        skip_cert_verify: bool,
     },
 }
 use UpstreamKind as UK;
@@ -43,17 +54,34 @@ impl Spec {
     pub fn upstream_endpoint(&self) -> Option<(Network, &str, u16)> {
         match &self.kind {
             UK::System => None,
-            UK::Udp(h, p) => Some((Network::Udp, h, *p)),
+            UK::Udp(h, p)
+            | UK::Doq {
+                host: h, port: p, ..
+            } => Some((Network::Udp, h, *p)),
+            UK::Doh {
+                host: h,
+                port: p,
+                force_h3,
+                ..
+            } => Some((
+                if *force_h3 {
+                    Network::Udp
+                } else {
+                    Network::Tcp
+                },
+                h,
+                *p,
+            )),
             UK::Tcp(h, p)
             | UK::Tls {
-                host: h, port: p, ..
-            }
-            | UK::Doh {
                 host: h, port: p, ..
             } => Some((Network::Tcp, h, *p)),
         }
     }
     pub fn parse(raw: &str) -> Option<Self> {
+        Self::parse_with_prefer_h3(raw, false)
+    }
+    pub fn parse_with_prefer_h3(raw: &str, default_prefer_h3: bool) -> Option<Self> {
         let t = raw.trim();
         if t.is_empty() {
             return None;
@@ -61,11 +89,38 @@ impl Spec {
         let (a, f) = t
             .split_once('#')
             .map_or((t, None), |(a, f)| (a.trim(), Some(f.trim())));
-        let detour = f
-            .and_then(|s| s.split('&').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('='))
-            .map(Into::into);
+        let mut detour: Option<String> = None;
+        let mut sni_override: Option<String> = None;
+        let mut skip_cert_verify = false;
+        let mut h3_override: Option<bool> = None;
+        if let Some(frag) = f {
+            for part in frag.split('&').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((k, v)) = part.split_once('=') {
+                    let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim());
+                    let vb = matches!(
+                        vt.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+                    match kl.as_str() {
+                        "sni" | "servername" => {
+                            let clean = strip_b(vt);
+                            if !clean.is_empty() {
+                                sni_override = Some(clean.into());
+                            }
+                        }
+                        "skip-cert-verify" | "skip_cert_verify" | "insecure" => {
+                            skip_cert_verify = vb;
+                        }
+                        "h3" | "http3" => {
+                            h3_override = Some(vb);
+                        }
+                        _ => {}
+                    }
+                } else if detour.is_none() {
+                    detour = Some(part.into());
+                }
+            }
+        }
         let (sc, r) = a
             .split_once("://")
             .unwrap_or(if a.eq_ignore_ascii_case("system") {
@@ -73,10 +128,16 @@ impl Spec {
             } else {
                 ("udp", a)
             });
-        let kind = match sc.to_ascii_lowercase().as_str() {
+        let sc_low = sc.to_ascii_lowercase();
+        let kind = match sc_low.as_str() {
             "dhcp" => UK::System,
-            "https" => {
-                let u = url::Url::parse(a).ok()?;
+            "https" | "doh" | "h3" | "doh3" | "http3" => {
+                let norm_url = if sc_low == "https" {
+                    a.to_string()
+                } else {
+                    format!("https://{r}")
+                };
+                let u = url::Url::parse(&norm_url).ok()?;
                 let mut path: String = match u.path() {
                     "" | "/" => "/dns-query",
                     p => p,
@@ -86,19 +147,36 @@ impl Spec {
                     path.push('?');
                     path.push_str(q);
                 }
+                let host: String = strip_b(u.host_str()?).into();
+                let force_h3 = matches!(sc_low.as_str(), "h3" | "doh3" | "http3");
+                let prefer_h3 = force_h3 || h3_override.unwrap_or(default_prefer_h3);
                 UK::Doh {
-                    url: a.into(),
-                    host: strip_b(u.host_str()?).into(),
+                    url: norm_url,
+                    sni: sni_override.unwrap_or_else(|| host.clone()),
+                    host,
                     port: u.port().unwrap_or(443),
                     path,
+                    skip_cert_verify,
+                    prefer_h3,
+                    force_h3,
                 }
             }
-            "tls" => {
+            "tls" | "dot" => {
                 let (h, p) = split_hp(r, 853)?;
                 UK::Tls {
-                    sni: h.clone(),
+                    sni: sni_override.unwrap_or_else(|| h.clone()),
                     host: h,
                     port: p,
+                    skip_cert_verify,
+                }
+            }
+            "quic" | "doq" => {
+                let (h, p) = split_hp(r, 853)?;
+                UK::Doq {
+                    sni: sni_override.unwrap_or_else(|| h.clone()),
+                    host: h,
+                    port: p,
+                    skip_cert_verify,
                 }
             }
             "tcp" => {
@@ -331,7 +409,12 @@ pub(super) fn build_cfg(
         }
     }
     whosts.sort_by_cached_key(|(k, v)| (wc_key(k), matches!(v, Hv::Alias(_))));
-    let pl = |l: &[String]| l.iter().filter_map(|s| Spec::parse(s)).collect::<Vec<_>>();
+    let pref_h3 = cfg.prefer_h3;
+    let pl = |l: &[String]| {
+        l.iter()
+            .filter_map(|s| Spec::parse_with_prefer_h3(s, pref_h3))
+            .collect::<Vec<_>>()
+    };
     let or_fb = |s: &[String], f: &[Spec]| {
         let l = pl(s);
         if l.is_empty() {

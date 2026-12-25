@@ -5,6 +5,9 @@ use crate::common::{
 };
 use crate::proxy::PacketRelay;
 use crate::rules::RuleSetLookup;
+use crate::transport::h3::{
+    encode_h3_data_frame, encode_h3_headers_frame, read_h3_headers_map, read_quic_varint_async,
+};
 use hickory_proto::op::{Message, ResponseCode::*};
 use hickory_proto::rr::RecordType as RT;
 use hyper::{
@@ -12,6 +15,7 @@ use hyper::{
     header::{ACCEPT, CONTENT_TYPE},
     Method, Request,
 };
+use quinn::{crypto::rustls::QuicClientConfig, Endpoint, EndpointConfig, TransportConfig, VarInt};
 use std::future::Future;
 use std::net::{
     IpAddr::{self, V4, V6},
@@ -25,6 +29,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
 };
+use tokio_util::sync::CancellationToken;
 use {
     anyhow::{anyhow, bail, Result},
     bytes::Bytes,
@@ -128,10 +133,36 @@ pub(super) async fn stream_one<
 ) -> Result<(Vec<u8>, Message)> {
     let res = match &srv.kind {
         UK::Doh {
-            host, port, path, ..
-        } => doh_pooled(r, view_gen, mk_key(), host, *port, path, req, dial).await,
-        UK::Tls { sni, .. } => {
-            framed(tls_conn(&r.tls_cfg, sni, dial().await?).await?, req, "DoT").await
+            sni,
+            port,
+            path,
+            skip_cert_verify,
+            ..
+        } => {
+            doh_pooled(
+                r,
+                view_gen,
+                mk_key(),
+                sni,
+                *port,
+                path,
+                *skip_cert_verify,
+                req,
+                dial,
+            )
+            .await
+        }
+        UK::Tls {
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let tls_cfg = if *skip_cert_verify {
+                &r.tls_insecure
+            } else {
+                &r.tls_cfg
+            };
+            framed(tls_conn(tls_cfg, sni, dial().await?).await?, req, "DoT").await
         }
         _ => framed(dial().await?, req, "TCP DNS").await,
     };
@@ -220,6 +251,7 @@ pub(super) async fn doh_pooled<
     h: &str,
     p: u16,
     path: &str,
+    skip_cert_verify: bool,
     req: &[u8],
     dial: F,
 ) -> Result<(Vec<u8>, Message)> {
@@ -251,7 +283,12 @@ pub(super) async fn doh_pooled<
             p.remove(&key);
         }
     }
-    let tls = tls_conn(&r.doh_tls, bare, dial().await?).await?;
+    let tls_cfg = if skip_cert_verify {
+        &r.doh_insecure
+    } else {
+        &r.doh_tls
+    };
+    let tls = tls_conn(tls_cfg, bare, dial().await?).await?;
     let (h2, io) = (
         tls.get_ref().1.alpn_protocol() == Some(b"h2"),
         TokioIo::new(tls),
@@ -292,6 +329,302 @@ pub(super) async fn doh_pooled<
     }
     Ok(resp)
 }
+enum QuicDialTarget {
+    Direct(SocketAddr),
+    Detour(Arc<dyn PacketRelay>, TargetAddr),
+}
+
+fn spawn_relay_udp_bridge(
+    relay: Arc<dyn PacketRelay>,
+    target: TargetAddr,
+) -> Result<(SocketAddr, CancellationToken)> {
+    let bridge_std = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    bridge_std.set_nonblocking(true)?;
+    let bridge_addr = bridge_std.local_addr()?;
+    let bridge = Arc::new(UdpSocket::from_std(bridge_std)?);
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    tokio::spawn(async move {
+        let mut client_peer: Option<SocketAddr> = None;
+        let (mut lbuf, mut rbuf) = (vec![0u8; 4096], vec![0u8; 4096]);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_c.cancelled() => break,
+                res = bridge.recv_from(&mut lbuf) => match res {
+                    Ok((n, src)) if n > 0 => {
+                        client_peer = Some(src);
+                        if relay.send_to(&lbuf[..n], &target).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if is_transient_udp_err(&e) => {}
+                    _ => break,
+                },
+                res = relay.recv_from(&mut rbuf) => match res {
+                    Ok((n, _)) if n > 0 => {
+                        if let Some(peer) = client_peer {
+                            let _ = bridge.send_to(&rbuf[..n], peer).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    Ok((bridge_addr, cancel))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_dns_quic_conn(
+    r: &DnsResolver,
+    view_gen: u64,
+    key: &str,
+    target: QuicDialTarget,
+    sni: &str,
+    skip_cert_verify: bool,
+    is_h3: bool,
+    timeout_ms: u64,
+) -> Result<(quinn::Connection, Option<PooledDnsQuic>)> {
+    let (gen, now) = (r.current_doh_gen(), Instant::now());
+    let use_pool = view_gen == gen.1;
+    let fresh = |e: &PooledDnsQuic, n| {
+        e.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
+    };
+    if use_pool {
+        let mut pool = r.quic_pool.lock();
+        if let Some(e) = pool.get_mut(key) {
+            if fresh(e, now) {
+                e.idle = now + DOH_IDLE;
+                return Ok((e.conn.clone(), None));
+            }
+        }
+    }
+    let tls_cfg = match (is_h3, skip_cert_verify) {
+        (true, false) => r.doh3_tls.clone(),
+        (true, true) => r.doh3_insecure.clone(),
+        (false, false) => r.doq_tls.clone(),
+        (false, true) => r.doq_insecure.clone(),
+    };
+    let mut tr = TransportConfig::default();
+    tr.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
+    tr.keep_alive_interval(Some(Duration::from_secs(10)));
+    let mut qcfg = quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls_cfg).map_err(|e| anyhow!("DNS QUIC TLS: {e}"))?,
+    ));
+    qcfg.transport_config(Arc::new(tr));
+
+    let (remote, relay_cancel) = match target {
+        QuicDialTarget::Direct(sa) => (sa, None),
+        QuicDialTarget::Detour(rel, tgt) => {
+            let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
+            (addr, Some(cancel))
+        }
+    };
+    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+    cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
+    let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+    let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
+    ep.set_default_client_config(qcfg);
+    let clean_sni = strip_b(sni);
+    let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
+        "localhost"
+    } else {
+        clean_sni
+    };
+    let connecting = ep
+        .connect(remote, tls_name)
+        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))?;
+    let conn = match timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting).await {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(c) = relay_cancel {
+                c.cancel();
+            }
+            ep.close(0u32.into(), b"fail");
+            return Err(e);
+        }
+    };
+    let h3_ctrl = if is_h3 {
+        match conn.open_uni().await {
+            Ok(mut u) => u.write_all(&[0, 4, 0]).await.ok().map(|()| u),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let entry = PooledDnsQuic {
+        ep,
+        conn: conn.clone(),
+        _h3_ctrl: h3_ctrl,
+        exp: Instant::now() + DOH_AGE,
+        idle: Instant::now() + DOH_IDLE,
+        g: gen,
+        relay_cancel,
+    };
+    if use_pool {
+        let (n, mut p) = (Instant::now(), r.quic_pool.lock());
+        let cur_gen = r.current_doh_gen();
+        if gen == cur_gen && view_gen == cur_gen.1 {
+            p.retain(|_, e| fresh(e, n));
+            if p.len() >= DOH_MAX && !p.contains_key(key) {
+                if let Some(ev) = p.iter().min_by_key(|x| x.1.idle).map(|x| x.0.clone()) {
+                    p.remove(&ev);
+                }
+            }
+            p.insert(key.to_string(), entry);
+            return Ok((conn, None));
+        }
+    }
+    Ok((conn, Some(entry)))
+}
+
+async fn doq_exchange(conn: &quinn::Connection, req: &[u8]) -> Result<(Vec<u8>, Message)> {
+    if req.len() < 2 {
+        bail!("DoQ short request");
+    }
+    let orig_id = [req[0], req[1]];
+    let mut q = req.to_vec();
+    q[0] = 0;
+    q[1] = 0;
+    let n = u16::try_from(q.len()).map_err(|_| anyhow!("DoQ >64KiB"))?;
+    let (mut send, mut recv) = timed(2000, "DoQ open_bi", conn.open_bi()).await?;
+    let mut frame = Vec::with_capacity(2 + q.len());
+    frame.extend_from_slice(&n.to_be_bytes());
+    frame.extend_from_slice(&q);
+    timed(2500, "DoQ write", async {
+        send.write_all(&frame).await?;
+        send.finish().map_err(|e| anyhow!("DoQ finish: {e}"))
+    })
+    .await?;
+    let mut lb = [0u8; 2];
+    timed(3000, "DoQ len", recv.read_exact(&mut lb)).await?;
+    let rlen = u16::from_be_bytes(lb) as usize;
+    if rlen < 12 {
+        bail!("DoQ short response ({rlen}B)");
+    }
+    let mut resp = vec![0u8; rlen];
+    timed(3000, "DoQ body", recv.read_exact(&mut resp)).await?;
+    resp[0] = orig_id[0];
+    resp[1] = orig_id[1];
+    let msg = validate_resp(req, &resp)?;
+    Ok((resp, msg))
+}
+
+async fn doh3_exchange(
+    conn: &quinn::Connection,
+    authority: &str,
+    path: &str,
+    req: &[u8],
+) -> Result<(Vec<u8>, Message)> {
+    let (mut send, mut recv) = timed(2000, "DoH3 open_bi", conn.open_bi()).await?;
+    let cl = req.len().to_string();
+    let hdr = encode_h3_headers_frame(
+        &[0, 0],
+        &[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", authority),
+            (":path", path),
+            ("content-type", DOH_CT),
+            ("accept", DOH_CT),
+            ("content-length", &cl),
+        ],
+    );
+    let data = encode_h3_data_frame(req);
+    timed(2500, "DoH3 write", async {
+        send.write_all(&hdr).await?;
+        send.write_all(&data).await?;
+        send.finish().map_err(|e| anyhow!("DoH3 finish: {e}"))
+    })
+    .await?;
+    let resp_hdrs = timed(3000, "DoH3 headers", read_h3_headers_map(&mut recv, "DoH3")).await?;
+    let status = resp_hdrs.get(":status").map(String::as_str).unwrap_or("");
+    if !status.starts_with('2') {
+        bail!("DoH3 status '{status}'");
+    }
+    let mut body = Vec::new();
+    timed(3000, "DoH3 body", async {
+        loop {
+            let ft = match read_quic_varint_async(&mut recv).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let fl = read_quic_varint_async(&mut recv).await? as usize;
+            if fl > 65536 || body.len().saturating_add(fl) > 65536 {
+                bail!("DoH3 body > 64KiB");
+            }
+            if ft == 0 {
+                let start = body.len();
+                body.resize(start + fl, 0);
+                if fl > 0 {
+                    recv.read_exact(&mut body[start..]).await?;
+                }
+            } else if fl > 0 {
+                let mut skip = vec![0u8; fl];
+                recv.read_exact(&mut skip).await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?;
+    let msg = validate_resp(req, &body)?;
+    Ok((body, msg))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn quic_dns_pooled(
+    r: &DnsResolver,
+    view_gen: u64,
+    key: String,
+    make_target: impl Fn() -> Result<QuicDialTarget>,
+    sni: &str,
+    port: u16,
+    path: Option<&str>,
+    skip_cert_verify: bool,
+    req: &[u8],
+    timeout_ms: u64,
+) -> Result<(Vec<u8>, Message)> {
+    let is_h3 = path.is_some();
+    let bare = strip_b(sni);
+    let auth = match (bare.contains(':'), port == 443) {
+        (true, true) => format!("[{bare}]"),
+        (true, false) => format!("[{bare}]:{port}"),
+        (false, true) => bare.into(),
+        (false, false) => format!("{bare}:{port}"),
+    };
+    for attempt in 0..2 {
+        let had_cached = r.quic_pool.lock().contains_key(&key);
+        let (conn, _ephemeral) = dial_dns_quic_conn(
+            r,
+            view_gen,
+            &key,
+            make_target()?,
+            sni,
+            skip_cert_verify,
+            is_h3,
+            timeout_ms,
+        )
+        .await?;
+        let res = match path {
+            Some(p) => doh3_exchange(&conn, &auth, p, req).await,
+            None => doq_exchange(&conn, req).await,
+        };
+        match res {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                r.quic_pool.lock().remove(&key);
+                if attempt == 0 && had_cached {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    bail!("DNS QUIC failed")
+}
+
 pub(super) async fn wire_one(
     r: &DnsResolver,
     c: &Cfg,
@@ -315,6 +648,67 @@ pub(super) async fn wire_one(
     if let (Some(nm), Some(dl)) = (det, dl) {
         return IN_DNS_DETOUR
             .scope(true, async move {
+                match &srv.kind {
+                    UK::Doq {
+                        sni,
+                        skip_cert_verify,
+                        ..
+                    } => {
+                        let tgt = strip_b(h).parse().map_or_else(
+                            |_| TargetAddr::Domain(h.into(), p),
+                            |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
+                        );
+                        let rel = timed(3000, "detour DoQ UDP", dl.dial_dns_udp(&nm, h, p)).await?;
+                        let key = format!("detour-doq:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
+                        return quic_dns_pooled(
+                            r,
+                            c.gen,
+                            key,
+                            || Ok(QuicDialTarget::Detour(rel.clone(), tgt.clone())),
+                            sni,
+                            p,
+                            None,
+                            *skip_cert_verify,
+                            req,
+                            3000,
+                        )
+                        .await;
+                    }
+                    UK::Doh {
+                        path,
+                        sni,
+                        skip_cert_verify,
+                        force_h3: true,
+                        ..
+                    } => {
+                        if let Ok(rel) =
+                            timed(2000, "detour DoH3 UDP", dl.dial_dns_udp(&nm, h, p)).await
+                        {
+                            let tgt = strip_b(h).parse().map_or_else(
+                                |_| TargetAddr::Domain(h.into(), p),
+                                |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
+                            );
+                            let key = format!("detour-h3:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
+                            if let Ok(v) = quic_dns_pooled(
+                                r,
+                                c.gen,
+                                key,
+                                || Ok(QuicDialTarget::Detour(rel.clone(), tgt.clone())),
+                                sni,
+                                p,
+                                Some(path),
+                                *skip_cert_verify,
+                                req,
+                                2500,
+                            )
+                            .await
+                            {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let mut tr = None;
                 if is_udp {
                     if let Ok(rel) = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await {
@@ -334,7 +728,7 @@ pub(super) async fn wire_one(
                     c.gen,
                     srv,
                     req,
-                    || format!("detour:{nm}|{h}:{p}"),
+                    || format!("detour:{nm}|{h}:{p}|{}", srv.raw),
                     tr,
                     || timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p)),
                 )
@@ -355,6 +749,55 @@ pub(super) async fn wire_one(
         .await?,
         p,
     );
+    match &srv.kind {
+        UK::Doq {
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            let key = format!("direct-doq|{sa}|{sni}|{}", *skip_cert_verify);
+            return quic_dns_pooled(
+                r,
+                c.gen,
+                key,
+                || Ok(QuicDialTarget::Direct(sa)),
+                sni,
+                p,
+                None,
+                *skip_cert_verify,
+                req,
+                3000,
+            )
+            .await;
+        }
+        UK::Doh {
+            path,
+            sni,
+            skip_cert_verify,
+            prefer_h3: true,
+            force_h3,
+            ..
+        } => {
+            let key = format!("direct-h3|{sa}|{sni}|{}", *skip_cert_verify);
+            let h3_res = quic_dns_pooled(
+                r,
+                c.gen,
+                key,
+                || Ok(QuicDialTarget::Direct(sa)),
+                sni,
+                p,
+                Some(path),
+                *skip_cert_verify,
+                req,
+                if *force_h3 { 3000 } else { 1500 },
+            )
+            .await;
+            if *force_h3 || h3_res.is_ok() {
+                return h3_res;
+            }
+        }
+        _ => {}
+    }
     let mut tr = None;
     if is_udp {
         let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
@@ -369,7 +812,7 @@ pub(super) async fn wire_one(
         c.gen,
         srv,
         req,
-        || format!("direct|{sa}|{h}"),
+        || format!("direct|{sa}|{}", srv.raw),
         tr,
         || dial_physical_tcp(sa, Duration::from_millis(2500)),
     )
@@ -444,7 +887,18 @@ pub fn bind_egress_socket_options(sock: &Socket, is_v6: bool) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = is_v6;
+        let mark = ROUTING_MARK.load(Relaxed);
+        if mark != 0 {
+            let _ = sock.set_mark(mark);
+        }
+        if let Some(dev) = crate::dns::resolver::current_egress_iface() {
+            let _ = sock.bind_device(Some(dev.as_bytes()));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (sock, is_v6);
 }
 pub(super) fn bind_physical_socket(v6: bool, lo: bool, tcp: bool) -> Result<Socket> {

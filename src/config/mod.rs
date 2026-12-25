@@ -59,7 +59,9 @@ impl PartialEq for ExplicitFlag {
 }
 
 cfg_struct!(RawConfig {
-    (port, socks_port, mixed_port): u16,
+    (port, socks_port, mixed_port, redir_port, tproxy_port): u16,
+    #[serde(deserialize_with = "de_u32_lenient")] routing_mark: u32,
+    #[serde(deserialize_with = "de_string_lenient")] interface_name: String,
     #[serde(deserialize_with = "de_bool_lenient")] (allow_lan, ipv6, geo_auto_update): bool,
     #[serde(deserialize_with = "de_bool_lenient")] (tcp_concurrent, unified_delay, geodata_mode): bool = true,
     (keep_alive_idle, keep_alive_interval): u64 = 15,
@@ -298,6 +300,20 @@ fn yaml_u16(v: Value) -> Option<u16> {
         _ => None,
     }
 }
+fn yaml_u32(v: Value) -> Option<u32> {
+    match v {
+        Value::Number(n) => u32::try_from(n.as_u64()?).ok(),
+        Value::String(s) => {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
 macro_rules! de_lenient {
     (opt $fn:ident, $t:ty, $p:ident) => {
         fn $fn<'de, D: Deserializer<'de>>(d: D) -> DeRes<Option<$t>, D::Error> {
@@ -318,6 +334,7 @@ de_lenient!(opt de_opt_bool_lenient, bool, yaml_bool);
 de_lenient!(opt de_opt_u16_lenient, u16, yaml_u16);
 de_lenient!(req de_bool_lenient, bool, yaml_bool, false, "invalid boolean");
 de_lenient!(req de_u16_lenient, u16, yaml_u16, 0, "invalid port");
+de_lenient!(req de_u32_lenient, u32, yaml_u32, 0, "invalid u32");
 fn de_string_lenient<'de, D: Deserializer<'de>>(d: D) -> DeRes<String, D::Error> {
     Ok(Option::<Value>::deserialize(d)?
         .and_then(yaml_scalar)
@@ -848,6 +865,7 @@ fn validate_listeners(ls: &[ListenerConfig], known: &HashSet<&str>) -> Result<()
         };
         let proto = l.proto.trim().to_ascii_lowercase();
         match proto.as_str() {
+            "redir" | "tproxy" => {}
             "mixed" | "http" | "socks" | "socks5" => {
                 if l.tls == Some(true) {
                     req_tls(&proto)?;

@@ -436,6 +436,23 @@ pub(crate) fn normalize_stack_name(raw: &str) -> String {
 }
 fn collect_local_ports(cfg: &RawConfig) -> HashSet<u16> {
     let mut ps: HashSet<u16> = Tunnel::listen_ports_from_config(cfg).into_iter().collect();
+    for p in [cfg.redir_port, cfg.tproxy_port] {
+        if p > 0 {
+            ps.insert(p);
+        }
+    }
+    if cfg.dns.enable {
+        if let Some(p) = cfg
+            .dns
+            .listen
+            .trim()
+            .rsplit_once(':')
+            .and_then(|(_, s)| s.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+        {
+            ps.insert(p);
+        }
+    }
     for l in &cfg.listeners {
         if l.port > 0 {
             ps.insert(l.port);
@@ -506,6 +523,7 @@ fn needs_more_sniff_bytes(buf: &[u8]) -> bool {
 impl Tunnel {
     pub fn from_config(mut cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
         crate::init_crypto_provider();
+        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
         let (mtu, geo) = (
             normalize_tun_mtu(cfg.tun.mtu),
             Arc::new(GeoDatabase::open(workdir)),
@@ -757,6 +775,7 @@ impl Tunnel {
             self.dns.set_rule_sets(staged_rp);
         }
         self.dns.commit_config_view(&cfg.dns, dns_view, store_fake);
+        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
         LogHub::global().set_level(log);
         let (mtu, stack, groups) = (
             cfg.tun.mtu,

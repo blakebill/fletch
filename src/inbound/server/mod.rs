@@ -14,7 +14,10 @@ use crate::{
         Metadata, Network, TargetAddr,
     },
     config::ListenerConfig,
-    inbound::mixed::{start_mixed_listener_with_opts, MixedListenerOptions},
+    inbound::{
+        mixed::{start_mixed_listener_with_opts, MixedListenerOptions},
+        tproxy::{start_redir_listener, start_tproxy_listener, TproxyListenerOptions},
+    },
     klog_debug, klog_warn,
     log_store::LogLevel::{Info, Warning},
     proxy::outbound::{
@@ -1071,6 +1074,28 @@ pub async fn start_configured_listeners(
         for &(ip, req) in &ips {
             let bind = SocketAddr::new(ip, l.port);
             let res: Result<()> = match proto.as_str() {
+                "redir" => {
+                    let opts = TproxyListenerOptions {
+                        inbound_name: l.name.clone(),
+                        inbound_port: l.port,
+                        special_proxy: l.proxy.clone(),
+                        allow_udp: false,
+                    };
+                    start_redir_listener(bind, opts, tun.clone(), cancel.clone())
+                        .await
+                        .map(|_| ())
+                }
+                "tproxy" => {
+                    let opts = TproxyListenerOptions {
+                        inbound_name: l.name.clone(),
+                        inbound_port: l.port,
+                        special_proxy: l.proxy.clone(),
+                        allow_udp: l.udp.unwrap_or(true),
+                    };
+                    start_tproxy_listener(bind, opts, tun.clone(), cancel.clone())
+                        .await
+                        .map(|_| ())
+                }
                 "mixed" | "http" | "socks" | "socks5" => {
                     let mut users: Vec<(String, String)> = l
                         .users

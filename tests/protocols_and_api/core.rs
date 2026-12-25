@@ -4987,4 +4987,304 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
     drop(blocker);
 }
 
+#[tokio::test]
+async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
+    use fletch::transport::h3::{
+        encode_h3_data_frame, encode_h3_response_headers, read_h3_headers_map,
+    };
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record};
+
+    init_crypto_provider();
+    let make_dns_answer = |req_wire: &[u8], ip: Ipv4Addr| -> Vec<u8> {
+        let req = Message::from_vec(req_wire).unwrap();
+        let mut resp = Message::new();
+        resp.set_id(req.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(ResponseCode::NoError);
+        if let Some(q) = req.queries().first() {
+            resp.add_query(q.clone());
+            resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
+        }
+        resp.to_vec().unwrap()
+    };
+
+    // 1. In-process DoQ (RFC 9250) server verifying query ID == 0 & connection reuse
+    let doq_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let doq_addr = {
+        let (cert, key) = generate_self_signed_tls();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"doq".to_vec()];
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        let ep = Endpoint::new(
+            EndpointConfig::default(),
+            Some(qsrv),
+            udp,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let conns_c = doq_conns.clone();
+        tokio::spawn(async move {
+            while let Some(inc) = ep.accept().await {
+                let cc = conns_c.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else {
+                        return;
+                    };
+                    cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let mut lb = [0u8; 2];
+                            if recv.read_exact(&mut lb).await.is_err() {
+                                return;
+                            }
+                            let n = u16::from_be_bytes(lb) as usize;
+                            let mut q = vec![0u8; n];
+                            if recv.read_exact(&mut q).await.is_err() {
+                                return;
+                            }
+                            assert_eq!(
+                                (q[0], q[1]),
+                                (0, 0),
+                                "RFC 9250 DoQ query message ID must be 0"
+                            );
+                            let resp = make_dns_answer(&q, Ipv4Addr::new(203, 0, 113, 77));
+                            let mut frame = Vec::with_capacity(2 + resp.len());
+                            frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                            frame.extend_from_slice(&resp);
+                            let _ = send.write_all(&frame).await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    // 2. In-process DoH3 server verifying custom path & :authority SNI override
+    let doh3_addr = {
+        let (cert, key) = generate_self_signed_tls();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        let ep = Endpoint::new(
+            EndpointConfig::default(),
+            Some(qsrv),
+            udp,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some(inc) = ep.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else {
+                        return;
+                    };
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let hdrs = read_h3_headers_map(&mut recv, "test-doh3").await.unwrap();
+                            assert_eq!(
+                                hdrs.get(":path").map(String::as_str),
+                                Some("/dns-query/dev42")
+                            );
+                            assert_eq!(
+                                hdrs.get(":authority").map(String::as_str),
+                                Some(format!("www.example.com:{}", addr.port()).as_str())
+                            );
+                            let ft = read_quic_varint_async(&mut recv).await.unwrap();
+                            assert_eq!(ft, 0);
+                            let fl = read_quic_varint_async(&mut recv).await.unwrap() as usize;
+                            let mut q = vec![0u8; fl];
+                            recv.read_exact(&mut q).await.unwrap();
+                            let resp = make_dns_answer(&q, Ipv4Addr::new(198, 51, 100, 88));
+                            let rh = encode_h3_response_headers(
+                                "200",
+                                &[("content-type", "application/dns-message")],
+                            );
+                            let rd = encode_h3_data_frame(&resp);
+                            let _ = send.write_all(&rh).await;
+                            let _ = send.write_all(&rd).await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    // 3. In-process TCP DoH (HTTP/1.1+TLS) server without UDP QUIC to verify prefer-h3 fallback
+    let doh_tcp_addr = {
+        let (cert, key) = generate_self_signed_tls();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(srv_tls));
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = ln.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let mut total = 0usize;
+                    let header_end = loop {
+                        let Ok(n) = tls.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        total += n;
+                        if let Some(p) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let cl: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while total < header_end + cl {
+                        let Ok(n) = tls.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                    }
+                    let resp = make_dns_answer(
+                        &buf[header_end..header_end + cl],
+                        Ipv4Addr::new(192, 0, 2, 55),
+                    );
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.len()
+                    );
+                    let _ = tls.write_all(http.as_bytes()).await;
+                    let _ = tls.write_all(&resp).await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+        addr
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    // Verify DoQ + connection pooling across 2 distinct domains
+    let mut cfg_doq = fletch::config::DnsConfig::default();
+    cfg_doq.enable = true;
+    cfg_doq.nameserver = vec![format!(
+        "quic://127.0.0.1:{}#sni=localhost&skip-cert-verify=true",
+        doq_addr.port()
+    )];
+    let r_doq = DnsResolver::new(&cfg_doq, &Default::default(), geo.clone(), false);
+    let ips1 = r_doq.resolve("a.doq.test").await.unwrap();
+    let ips2 = r_doq.resolve("b.doq.test").await.unwrap();
+    assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]);
+    assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]);
+    assert_eq!(
+        doq_conns.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "DoQ resolver must reuse pooled QUIC connection"
+    );
+
+    // Verify DoH3 + custom path + SNI override
+    let mut cfg_h3 = fletch::config::DnsConfig::default();
+    cfg_h3.enable = true;
+    cfg_h3.nameserver = vec![format!(
+        "h3://127.0.0.1:{}/dns-query/dev42#sni=www.example.com&skip-cert-verify=true",
+        doh3_addr.port()
+    )];
+    let r_h3 = DnsResolver::new(&cfg_h3, &Default::default(), geo.clone(), false);
+    let ips_h3 = r_h3.resolve("app.doh3.test").await.unwrap();
+    assert_eq!(ips_h3, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]);
+
+    // Verify prefer-h3: true gracefully falls back to TCP DoH when UDP/QUIC fails
+    let mut cfg_fb = fletch::config::DnsConfig::default();
+    cfg_fb.enable = true;
+    cfg_fb.prefer_h3 = true;
+    cfg_fb.nameserver = vec![format!(
+        "https://127.0.0.1:{}/dns-query#sni=localhost&skip-cert-verify=true",
+        doh_tcp_addr.port()
+    )];
+    let r_fb = DnsResolver::new(&cfg_fb, &Default::default(), geo, false);
+    let ips_fb = r_fb.resolve("fallback.doh.test").await.unwrap();
+    assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]);
+}
+
+#[test]
+fn linux_router_config_fields_and_listeners_validate() {
+    let yaml = r#"
+mixed-port: 7890
+redir-port: 7892
+tproxy-port: 7893
+routing-mark: "0x1a0a"
+interface-name: eth1
+allow-lan: true
+listeners:
+  - name: in-tproxy
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7894
+    udp: true
+  - name: in-redir
+    type: redir
+    listen: 0.0.0.0
+    port: 7895
+dns:
+  enable: true
+  listen: 0.0.0.0:7874
+  prefer-h3: true
+  nameserver:
+    - quic://dns.adguard-dns.com:853#PROXY
+    - h3://dns.nextdns.io/abc123#PROXY
+    - https://223.5.5.5/dns-query#DIRECT&sni=dns.alidns.com
+    - tls://192.168.1.2:853#DIRECT&skip-cert-verify=true
+rules:
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    assert_eq!(cfg.redir_port, 7892);
+    assert_eq!(cfg.tproxy_port, 7893);
+    assert_eq!(cfg.routing_mark, 0x1a0a);
+    assert_eq!(cfg.interface_name, "eth1");
+    assert_eq!(cfg.listeners.len(), 2);
+
+    let cfg_dec =
+        parse_and_validate_yaml("routing-mark: 6666\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    assert_eq!(cfg_dec.routing_mark, 6666);
+}
+
 // ==================== VLESS REALITY + uTLS + XTLS-Vision + XUDP Tests ====================

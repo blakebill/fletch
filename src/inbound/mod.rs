@@ -3,11 +3,12 @@ pub mod mixed;
 mod rebinder;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod tproxy;
 #[cfg(feature = "client")]
 pub mod tun;
 mod udp_pool;
 
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", target_os = "linux"))]
 pub(crate) use fake_rev::inbound_mono_ms;
 pub use fake_rev::{canon_ip, FakeRev, PlannedUdpSlot, UdpReturnMode, UdpSlotKey, MAX_FAKE_REV};
 pub use rebinder::{

@@ -6,6 +6,7 @@ use super::tun;
 use std::sync::atomic::AtomicBool;
 use {
     super::mixed::{resolve_inbound_bind_ips, start_mixed_listener},
+    super::tproxy::bind_transparent_listeners,
     crate::{
         config::{ListenerConfig, RawConfig, TunConfig},
         dns::start_dns_listener,
@@ -27,6 +28,7 @@ use {
 };
 type Slot<T> = (CancellationToken, Option<T>);
 type MixedSlot = (bool, String, bool, Vec<u16>);
+type TransparentSlot = (bool, String, bool, u16, u16);
 #[cfg(feature = "client")]
 type TunSlot = (TunConfig, bool, CancellationToken, tun::TunHandle);
 pub fn should_use_system_tcp(stack: &str) -> bool {
@@ -131,6 +133,7 @@ pub struct LiveInboundRebinder {
     pending_tun_mtu: AtomicU32,
     op_lock: Mutex<()>,
     mixed: Mutex<Slot<MixedSlot>>,
+    transparent: Mutex<Slot<TransparentSlot>>,
     listeners: Mutex<Slot<(bool, Vec<ListenerConfig>)>>,
     dns: Mutex<Slot<String>>,
     #[cfg(feature = "client")]
@@ -143,7 +146,8 @@ impl LiveInboundRebinder {
         root: CancellationToken,
         manage_tun: bool,
     ) -> Arc<Self> {
-        let (m, l, d) = (
+        let (m, tr, l, d) = (
+            Mutex::new((root.child_token(), None)),
             Mutex::new((root.child_token(), None)),
             Mutex::new((root.child_token(), None)),
             Mutex::new((root.child_token(), None)),
@@ -158,6 +162,7 @@ impl LiveInboundRebinder {
             pending_tun_mtu: AtomicU32::new(0),
             op_lock: Mutex::new(()),
             mixed: m,
+            transparent: tr,
             listeners: l,
             dns: d,
             #[cfg(feature = "client")]
@@ -168,6 +173,42 @@ impl LiveInboundRebinder {
         let ps = Tunnel::listen_ports_from_config(c);
         self.rebind(c.allow_lan, c.bind_address.clone(), c.ipv6, ps)
             .await
+    }
+    pub async fn bind_initial_transparent(&self, c: &RawConfig) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.rebind_transparent_locked(
+            c.allow_lan,
+            c.bind_address.clone(),
+            c.ipv6,
+            c.redir_port,
+            c.tproxy_port,
+        )
+        .await
+    }
+    async fn rebind_transparent_locked(
+        &self,
+        lan: bool,
+        addr: String,
+        v6: bool,
+        redir_port: u16,
+        tproxy_port: u16,
+    ) -> Result<()> {
+        let Some(t) = self.tunnel.upgrade() else {
+            return Ok(());
+        };
+        let want =
+            (redir_port > 0 || tproxy_port > 0).then_some((lan, addr, v6, redir_port, tproxy_port));
+        let mut st = self.transparent.lock().await;
+        if st.1 == want {
+            return Ok(());
+        }
+        let ov = st.1.as_ref().is_some_and(|p| {
+            (redir_port > 0 && (p.3 == redir_port || p.4 == redir_port))
+                || (tproxy_port > 0 && (p.3 == tproxy_port || p.4 == tproxy_port))
+        });
+        swap_slot!(st, self.root, want, ov.then_some(25), 15, |s, tok, ph| {
+            bind_transparent_listeners(&t, s.0, &s.1, s.2, s.3, s.4, &tok, ph)
+        })
     }
     async fn rebind_locked(
         &self,
@@ -367,6 +408,11 @@ impl LiveInboundRebinder {
             s.1 = None;
         }
         {
+            let mut s = self.transparent.lock().await;
+            s.0.cancel();
+            s.1 = None;
+        }
+        {
             let mut s = self.listeners.lock().await;
             s.0.cancel();
             s.1 = None;
@@ -406,8 +452,9 @@ impl InboundRebinder for LiveInboundRebinder {
     }
     async fn sync_runtime_services(&self, c: &RawConfig) -> Result<()> {
         let _op = self.op_lock.lock().await;
-        let (pm, pl, pd) = (
+        let (pm, pt, pl, pd) = (
             self.mixed.lock().await.1.clone(),
+            self.transparent.lock().await.1.clone(),
             self.listeners.lock().await.1.clone(),
             self.dns.lock().await.1.clone(),
         );
@@ -421,20 +468,42 @@ impl InboundRebinder for LiveInboundRebinder {
         if chg {
             self.rebind_locked(w.0, w.1, w.2, w.3).await?;
         }
-        let mut res = self.sync_listeners_locked(&c.listeners, c.ipv6).await;
+        let mut res = self
+            .rebind_transparent_locked(
+                c.allow_lan,
+                c.bind_address.clone(),
+                c.ipv6,
+                c.redir_port,
+                c.tproxy_port,
+            )
+            .await;
         if res.is_ok() {
-            res = self.sync_dns_locked(c.dns.enable, &c.dns.listen).await;
+            res = self.sync_listeners_locked(&c.listeners, c.ipv6).await;
             if res.is_ok() {
-                res = self.sync_tun_locked(&c.tun, c.ipv6).await;
+                res = self.sync_dns_locked(c.dns.enable, &c.dns.listen).await;
+                if res.is_ok() {
+                    res = self.sync_tun_locked(&c.tun, c.ipv6).await;
+                    if res.is_err() {
+                        let _ = self
+                            .sync_dns_locked(pd.is_some(), pd.as_deref().unwrap_or(""))
+                            .await;
+                    }
+                }
                 if res.is_err() {
-                    let _ = self
-                        .sync_dns_locked(pd.is_some(), pd.as_deref().unwrap_or(""))
-                        .await;
+                    let (pv6, pls) = pl.clone().unwrap_or((false, Vec::new()));
+                    let _ = self.sync_listeners_locked(&pls, pv6).await;
                 }
             }
             if res.is_err() {
-                let (pv6, pls) = pl.clone().unwrap_or((false, Vec::new()));
-                let _ = self.sync_listeners_locked(&pls, pv6).await;
+                if let Some((pl_lan, pl_addr, pl_v6, pl_r, pl_t)) = pt.clone() {
+                    let _ = self
+                        .rebind_transparent_locked(pl_lan, pl_addr, pl_v6, pl_r, pl_t)
+                        .await;
+                } else {
+                    let _ = self
+                        .rebind_transparent_locked(false, String::new(), false, 0, 0)
+                        .await;
+                }
             }
         }
         if res.is_err() && chg {

@@ -619,7 +619,7 @@ impl FakeRev {
         }
     }
 
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn resolve_tun_src(
         &self,
         src: TargetAddr,
@@ -654,7 +654,7 @@ impl FakeRev {
         }
     }
 
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn resolve_tun_src_with_lock(
         fk: &SyncRwLock<Self>,
         src: TargetAddr,

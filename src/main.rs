@@ -205,6 +205,10 @@ async fn main() {
         .await
         .unwrap_or_else(|e| fatal("inbound", format_args!("{e:#}")));
     rebinder
+        .bind_initial_transparent(&init_cfg)
+        .await
+        .unwrap_or_else(|e| fatal("inbound", format_args!("{e:#}")));
+    rebinder
         .sync_listeners(&init_cfg.listeners, init_cfg.ipv6)
         .await
         .unwrap_or_else(|e| fatal("server", format_args!("{e:#}")));

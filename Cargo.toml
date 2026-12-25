@@ -27,7 +27,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 bytes = "1"
 futures-util = "0.3"
 async-trait = "0.1"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
 # TLS, WebSocket, HTTP/1+2, QUIC, Controller (strictly ring backend, never aws-lc-rs)
@@ -81,6 +81,9 @@ anyhow = "1"
 
 # Userspace TCP/IP stack for TUN
 smoltcp = { version = "0.12", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -411,10 +411,12 @@ async fn geo_op(s: HubState, compile: bool) -> Response {
 async fn get_configs(State(s): S) -> impl IntoResponse {
     let c = s.tunnel.config.read().clone();
     Json(
-        json!({ "port": c.port, "socks-port": c.socks_port, "mixed-port": c.mixed_port, "allow-lan": c.allow_lan,
-        "bind-address": c.bind_address, "mode": s.tunnel.get_mode().as_str(),
-        "log-level": LogHub::global().level().as_str(), "ipv6": c.ipv6,
-        "tun": { "enable": s.tunnel.effective_tun_enabled(),
+        json!({ "port": c.port, "socks-port": c.socks_port, "mixed-port": c.mixed_port,
+        "redir-port": c.redir_port, "tproxy-port": c.tproxy_port,
+        "routing-mark": c.routing_mark, "interface-name": c.interface_name,
+        "allow-lan": c.allow_lan, "bind-address": c.bind_address,
+        "mode": s.tunnel.get_mode().as_str(), "log-level": LogHub::global().level().as_str(),
+        "ipv6": c.ipv6, "tun": { "enable": s.tunnel.effective_tun_enabled(),
             "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu() } }),
     )
 }

@@ -74,6 +74,8 @@ pub trait DnsDetourDialer: Send + Sync {
 }
 pub static EGRESS_IPV4_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 pub static EGRESS_IPV6_IF_INDEX: AtomicU32 = AtomicU32::new(0);
+pub static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
+static EGRESS_IFACE_NAME: RwLock<String> = RwLock::new(String::new());
 pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static EGRESS_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -84,6 +86,27 @@ pub fn current_egress_generation() -> u64 {
 #[inline]
 pub fn bump_egress_generation() {
     EGRESS_GENERATION.fetch_add(1, AcqRel);
+}
+pub fn set_linux_egress_options(mark: u32, iface: &str) {
+    let trimmed = iface.trim();
+    let prev_mark = ROUTING_MARK.swap(mark, AcqRel);
+    let iface_changed = {
+        let cur = EGRESS_IFACE_NAME.read();
+        cur.as_str() != trimmed
+    };
+    if iface_changed {
+        let mut w = EGRESS_IFACE_NAME.write();
+        w.clear();
+        w.push_str(trimmed);
+    }
+    if prev_mark != mark || iface_changed {
+        bump_egress_generation();
+    }
+}
+#[cfg(target_os = "linux")]
+pub(super) fn current_egress_iface() -> Option<String> {
+    let cur = EGRESS_IFACE_NAME.read();
+    (!cur.is_empty()).then(|| cur.clone())
 }
 const MAX_REC: usize = 500;
 const DOH_MAX: usize = 32;
@@ -182,6 +205,23 @@ struct PooledDoh {
     idle: Instant,
     g: DohGen,
 }
+pub(super) struct PooledDnsQuic {
+    pub(super) ep: quinn::Endpoint,
+    pub(super) conn: quinn::Connection,
+    pub(super) _h3_ctrl: Option<quinn::SendStream>,
+    pub(super) exp: Instant,
+    pub(super) idle: Instant,
+    pub(super) g: DohGen,
+    pub(super) relay_cancel: Option<tokio_util::sync::CancellationToken>,
+}
+impl Drop for PooledDnsQuic {
+    fn drop(&mut self) {
+        if let Some(c) = self.relay_cancel.take() {
+            c.cancel();
+        }
+        self.ep.close(0u32.into(), b"evict");
+    }
+}
 #[derive(Clone)]
 struct FOut {
     ips: Arc<[IpAddr]>,
@@ -223,9 +263,16 @@ pub struct DnsResolver {
     inflight: FMap,
     health: Mutex<HashMap<String, UpHealth>>,
     doh_pool: Mutex<HashMap<String, PooledDoh>>,
+    quic_pool: Mutex<HashMap<String, PooledDnsQuic>>,
     history: Mutex<History>,
     tls_cfg: Arc<rustls::ClientConfig>,
+    tls_insecure: Arc<rustls::ClientConfig>,
     doh_tls: Arc<rustls::ClientConfig>,
+    doh_insecure: Arc<rustls::ClientConfig>,
+    doq_tls: Arc<rustls::ClientConfig>,
+    doq_insecure: Arc<rustls::ClientConfig>,
+    doh3_tls: Arc<rustls::ClientConfig>,
+    doh3_insecure: Arc<rustls::ClientConfig>,
 }
 impl DnsResolver {
     pub fn new(
@@ -243,16 +290,26 @@ impl DnsResolver {
         store: bool,
         doh_tls: Option<Arc<rustls::ClientConfig>>,
     ) -> Arc<Self> {
-        use crate::transport::tls::{build_rustls_client_config as mk_tls, TlsOptions};
+        use crate::transport::tls::{
+            build_quic_rustls_client_config as mk_qtls, build_rustls_client_config as mk_tls,
+            TlsOptions,
+        };
         fn d<T: Default>() -> T {
             T::default()
         }
         crate::init_crypto_provider();
-        let mk = |alpn| {
+        let mk = |alpn: Vec<String>, skip: bool| {
             mk_tls(&TlsOptions {
                 sni: String::new(),
                 alpn,
-                skip_cert_verify: false,
+                skip_cert_verify: skip,
+            })
+        };
+        let mkq = |alpn: Vec<String>, skip: bool| {
+            mk_qtls(&TlsOptions {
+                sni: String::new(),
+                alpn,
+                skip_cert_verify: skip,
             })
         };
         let ring = (0..MAX_REC)
@@ -291,8 +348,15 @@ impl DnsResolver {
             health: d(),
             inflight: d(),
             doh_pool: d(),
-            tls_cfg: mk(vec![]),
-            doh_tls: doh_tls.unwrap_or_else(|| mk(vec!["h2".into(), "http/1.1".into()])),
+            quic_pool: d(),
+            tls_cfg: mk(vec![], false),
+            tls_insecure: mk(vec![], true),
+            doh_tls: doh_tls.unwrap_or_else(|| mk(vec!["h2".into(), "http/1.1".into()], false)),
+            doh_insecure: mk(vec!["h2".into(), "http/1.1".into()], true),
+            doq_tls: mkq(vec!["doq".into()], false),
+            doq_insecure: mkq(vec!["doq".into()], true),
+            doh3_tls: mkq(vec!["h3".into()], false),
+            doh3_insecure: mkq(vec!["h3".into()], true),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             history: Mutex::new(History { ring, ..d() }),
         });
@@ -341,6 +405,7 @@ impl DnsResolver {
         self.inflight.lock().clear();
         self.health.lock().clear();
         self.doh_pool.lock().clear();
+        self.quic_pool.lock().clear();
     }
     pub fn reload_from_config(
         &self,
@@ -463,6 +528,7 @@ impl DnsResolver {
         self.inflight.lock().clear();
         self.health.lock().clear();
         self.doh_pool.lock().clear();
+        self.quic_pool.lock().clear();
     }
     fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {
         if srvs.len() <= 1 {

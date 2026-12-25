@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod linux_tun;
 pub mod stack;
 pub mod system_tcp;
 pub mod win_route;
@@ -55,6 +57,8 @@ struct WinTun {
 pub struct TunHandle {
     #[cfg(windows)]
     win: Option<WinTun>,
+    #[cfg(target_os = "linux")]
+    linux: Option<linux_tun::LinuxTun>,
     eff_stack: &'static str,
     stop: Arc<AtomicBool>,
     tunnel: Arc<Tunnel>,
@@ -67,9 +71,13 @@ impl TunHandle {
         self.stop.store(true, SeqCst);
         clear_tun(&self.tunnel);
     }
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
     pub async fn close(mut self) {
         self.mark_stopped();
+        #[cfg(target_os = "linux")]
+        if let Some(lt) = self.linux.take() {
+            lt.close().await;
+        }
         #[cfg(windows)]
         if let Some(mut w) = self.win.take() {
             if let Some(s) = w.sys.take() {
@@ -95,6 +103,10 @@ impl TunHandle {
 impl Drop for TunHandle {
     fn drop(&mut self) {
         self.mark_stopped();
+        #[cfg(target_os = "linux")]
+        if let Some(mut lt) = self.linux.take() {
+            lt.cleanup_sync();
+        }
         #[cfg(windows)]
         if let Some(mut w) = self.win.take() {
             if let Some(s) = w.sys.take() {
@@ -469,7 +481,25 @@ pub async fn start_tun(
         tunnel: tun,
     })
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn start_tun(
+    cfg: TunConfig,
+    enable_v6: bool,
+    _workdir: &Path,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<TunHandle> {
+    let (lt, stop) = linux_tun::start_linux_tun(cfg, enable_v6, tun.clone(), sd)
+        .await
+        .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
+    Ok(TunHandle {
+        linux: Some(lt),
+        eff_stack: "smoltcp",
+        stop,
+        tunnel: tun,
+    })
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn start_tun(
     _: TunConfig,
     _: bool,
@@ -478,6 +508,6 @@ pub async fn start_tun(
     _: CancellationToken,
 ) -> Result<TunHandle> {
     Err(anyhow!(
-        "Start TUN listening error: Wintun is only supported on Windows"
+        "Start TUN listening error: TUN is only supported on Windows and Linux"
     ))
 }
