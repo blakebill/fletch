@@ -209,6 +209,8 @@ pub struct StreamObserveHooks {
     pub on_close_throughput: Option<ThroughputCb>,
 }
 
+const ABORT_BEFORE_FIRST_BYTE_GRACE: Duration = Duration::from_millis(500);
+
 pub struct FirstByteObserveStream {
     inner: BoxedStream,
     created_at: Option<Instant>,
@@ -272,6 +274,23 @@ impl FirstByteObserveStream {
 impl Drop for FirstByteObserveStream {
     fn drop(&mut self) {
         self.fire_throughput();
+        if self.on_first_write.is_some() {
+            if self
+                .write_at
+                .is_some_and(|t| t.elapsed() >= ABORT_BEFORE_FIRST_BYTE_GRACE)
+            {
+                self.on_first_byte = None;
+                let e = io::Error::new(K::TimedOut, "aborted during first write");
+                Self::fire(&mut self.on_first_write, Some(&e), self.write_at);
+            }
+        } else if self.on_first_byte.is_some()
+            && self
+                .armed_at
+                .is_some_and(|t| t.elapsed() >= ABORT_BEFORE_FIRST_BYTE_GRACE)
+        {
+            let e = io::Error::new(K::TimedOut, "aborted before first byte");
+            Self::fire(&mut self.on_first_byte, Some(&e), self.armed_at);
+        }
     }
 }
 impl AsyncRead for FirstByteObserveStream {
@@ -336,6 +355,7 @@ impl AsyncWrite for FirstByteObserveStream {
         let res = Pin::new(&mut t.inner).poll_write(cx, b);
         match &res {
             Poll::Ready(Ok(0)) if ws.is_some() => {
+                t.on_first_byte = None;
                 let e = io::Error::new(K::WriteZero, "write zero on first write");
                 Self::fire(&mut t.on_first_write, Some(&e), ws);
                 return Poll::Ready(Err(e));
@@ -346,7 +366,10 @@ impl AsyncWrite for FirstByteObserveStream {
                 }
                 Self::fire(&mut t.on_first_write, None, ws);
             }
-            Poll::Ready(Err(e)) => Self::fire(&mut t.on_first_write, Some(e), ws),
+            Poll::Ready(Err(e)) => {
+                t.on_first_byte = None;
+                Self::fire(&mut t.on_first_write, Some(e), ws);
+            }
             Poll::Pending => {}
         }
         res
@@ -731,4 +754,88 @@ pub async fn relay_bidirectional_managed<
     half_close_timeout: Duration,
 ) -> IoResult<(u64, u64)> {
     run_relay(client, remote, cancel, half_close_timeout, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn first_byte_observe_drop_fires_only_after_grace_when_armed() {
+        let fires = Arc::new(AtomicUsize::new(0));
+        // 1. Idle (armed_at == None) drop after grace must not fire
+        {
+            let (s, _peer) = tokio::io::duplex(64);
+            let f = fires.clone();
+            let mut obs = FirstByteObserveStream::new(Box::new(s), move |_, _| {
+                f.fetch_add(1, Ordering::SeqCst);
+            });
+            obs.created_at = Some(Instant::now() - Duration::from_millis(600));
+            drop(obs);
+        }
+        assert_eq!(fires.load(Ordering::SeqCst), 0);
+
+        // 2. Armed drop before grace must not fire
+        {
+            let (s, _peer) = tokio::io::duplex(64);
+            let f = fires.clone();
+            let mut obs = FirstByteObserveStream::new(Box::new(s), move |_, _| {
+                f.fetch_add(1, Ordering::SeqCst);
+            });
+            obs.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            drop(obs);
+        }
+        assert_eq!(fires.load(Ordering::SeqCst), 0);
+
+        // 3. Armed drop at or after grace fires TimedOut error
+        let got_timeout = Arc::new(AtomicUsize::new(0));
+        {
+            let (s, _peer) = tokio::io::duplex(64);
+            let f = fires.clone();
+            let gt = got_timeout.clone();
+            let mut obs = FirstByteObserveStream::new(Box::new(s), move |err, _| {
+                f.fetch_add(1, Ordering::SeqCst);
+                if err.is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+                    gt.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            obs.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            obs.armed_at = Some(Instant::now() - ABORT_BEFORE_FIRST_BYTE_GRACE);
+            drop(obs);
+        }
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
+        assert_eq!(got_timeout.load(Ordering::SeqCst), 1);
+
+        // 4. First-write callback stalled past grace fires TimedOut and clears on_first_byte
+        let write_fires = Arc::new(AtomicUsize::new(0));
+        let byte_fires = Arc::new(AtomicUsize::new(0));
+        {
+            let (s, _peer) = tokio::io::duplex(64);
+            let wf = write_fires.clone();
+            let bf = byte_fires.clone();
+            let mut obs = FirstByteObserveStream::from_hooks(
+                Box::new(s),
+                StreamObserveHooks {
+                    on_first_write: Some(Box::new(move |err, _| {
+                        if err.is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+                            wf.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })),
+                    on_first_byte: Some(Box::new(move |_, _| {
+                        bf.fetch_add(1, Ordering::SeqCst);
+                    })),
+                    on_close_throughput: None,
+                },
+            );
+            obs.write_at = Some(Instant::now() - ABORT_BEFORE_FIRST_BYTE_GRACE);
+            drop(obs);
+        }
+        assert_eq!(write_fires.load(Ordering::SeqCst), 1);
+        assert_eq!(byte_fires.load(Ordering::SeqCst), 0);
+    }
 }

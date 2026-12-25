@@ -129,6 +129,16 @@ impl OutboundHandler for WeakGroupMember {
             .and_then(|h| h.last_delay(u))
             .or_else(|| self.history.as_deref().and_then(|h| h.last_delay(u)))
     }
+    fn last_delay_with_seq(&self, u: &str) -> Option<(u16, u64)> {
+        self.weak
+            .upgrade()
+            .and_then(|h| h.last_delay_with_seq(u))
+            .or_else(|| {
+                self.history
+                    .as_deref()
+                    .and_then(|h| h.last_delay_with_seq(u))
+            })
+    }
     fn record_delay(&self, u: &str, d: u16) {
         if let Some(h) = self.weak.upgrade() {
             h.record_delay(u, d);

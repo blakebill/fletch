@@ -140,8 +140,8 @@ impl SmartGroup {
                     self.prior_ms.store(now, Relaxed);
                 }
                 for p in res.members.iter() {
-                    if let Some(d) = p.last_delay(&self.test_url) {
-                        eng.set_url_test_prior(p.name(), d);
+                    if let Some((d, seq)) = p.last_delay_with_seq(&self.test_url) {
+                        eng.set_url_test_prior_seq(p.name(), d, seq);
                     }
                 }
             }
@@ -149,10 +149,22 @@ impl SmartGroup {
         res
     }
     fn current_member(&self) -> Option<Handler> {
-        let (res, cur) = (self.base.source.resolve_cached(), self.sel.read());
-        res.tag_index
-            .get(cur.as_str())
-            .map(|&i| &res.members[i])
+        let res = self.ensure_synced(false);
+        let eng = self.engine.load();
+        let pref = eng.preferred();
+        if !pref.is_empty() {
+            if let Some(&i) = res.tag_index.get(pref.as_str()) {
+                return Some(res.members[i].clone());
+            }
+        }
+        let cur = self.sel.read().clone();
+        if !cur.is_empty() && eng.is_member_healthy(&cur) {
+            if let Some(&i) = res.tag_index.get(cur.as_str()) {
+                return Some(res.members[i].clone());
+            }
+        }
+        eng.select_top_idx("", Tcp)
+            .and_then(|i| res.members.get(i))
             .or_else(|| res.members.first())
             .cloned()
     }
@@ -324,10 +336,11 @@ impl SmartGroup {
             }
         }
     }
-    fn commit_defer(
+    fn commit_tcp_observe(
         c: &TcpObserveCtx,
         dial: Duration,
         step: Duration,
+        defer: bool,
         err: Option<&std::io::Error>,
         fail_reason: &str,
     ) {
@@ -335,10 +348,12 @@ impl SmartGroup {
             return;
         }
         let tot = dial + step;
-        let tot_ms = ms(tot);
-        let (ok, cls) = match err {
+        let phase = if defer { "handshake" } else { "tcp" };
+        let (ok, dur, tot_dur, cls) = match err {
             Some(e) => {
-                c.engine.record_for(&c.bucket, Tcp, &c.tag, Failure, tot_ms);
+                let fail_ms = ms(tot);
+                c.engine
+                    .record_for(&c.bucket, Tcp, &c.tag, Failure, fail_ms);
                 c.engine.note_selection_decision(
                     &c.group,
                     &c.bucket,
@@ -346,27 +361,21 @@ impl SmartGroup {
                     Tcp,
                     &c.tag,
                     Some(fail_reason),
-                    Some(tot_ms),
+                    Some(ms(if defer { tot } else { step })),
                 );
                 c.engine.forget_host_for(&c.bucket, Tcp, &c.tag);
-                (false, classify_io_error(e))
+                (false, step, tot, classify_io_error(e))
             }
             None => {
-                c.engine.record_for(&c.bucket, Tcp, &c.tag, Success, tot_ms);
+                let (ok_step, ok_tot) = if defer { (step, tot) } else { (dial, dial) };
+                c.engine
+                    .record_for(&c.bucket, Tcp, &c.tag, Success, ms(ok_tot));
                 c.engine.remember_host_for(&c.bucket, Tcp, &c.tag);
-                (true, "")
+                (true, ok_step, ok_tot, "")
             }
         };
-        DialFeedbackStore::global().add_legacy_signal_durations(
-            &c.group,
-            &c.tag,
-            "tcp",
-            "handshake",
-            ok,
-            step,
-            tot,
-            cls,
-        );
+        DialFeedbackStore::global()
+            .add_legacy_signal_durations(&c.group, &c.tag, "tcp", phase, ok, dur, tot_dur, cls);
     }
     #[allow(clippy::too_many_arguments)]
     fn finish_tcp(
@@ -393,7 +402,7 @@ impl SmartGroup {
             tag,
             committed: AtomicBool::new(false),
         });
-        if defer && !soft {
+        if !soft {
             fb.add_supplemental_signal(&ctx.group, &ctx.tag, "tcp", "tcp", true, el, "");
             ctx.engine.note_selection_decision(
                 &ctx.group,
@@ -403,16 +412,6 @@ impl SmartGroup {
                 &ctx.tag,
                 reason_hint,
                 Some(ms(el)),
-            );
-        } else if !defer && !soft {
-            self.record_success_decision(
-                &ctx.engine,
-                Tcp,
-                &ctx.bucket,
-                &ctx.raw_host,
-                &ctx.tag,
-                el,
-                reason_hint,
             );
         } else {
             ctx.engine.note_selection_decision(
@@ -429,7 +428,7 @@ impl SmartGroup {
         let on_write = defer.then(|| {
             Box::new(move |err: Option<&std::io::Error>, wel: Duration| {
                 if err.is_some() {
-                    Self::commit_defer(&cw, el, wel, err, "hard_fail");
+                    Self::commit_tcp_observe(&cw, el, wel, defer, err, "hard_fail");
                 }
             }) as StreamCb
         });
@@ -451,18 +450,8 @@ impl SmartGroup {
                 fbel,
                 cls,
             );
-            if defer && (err.is_some() || !soft) {
-                Self::commit_defer(&ctx, el, fbel, err, "first_byte_fail");
-            } else if err.is_some() {
-                ctx.engine.note_selection_decision(
-                    &ctx.group,
-                    &ctx.bucket,
-                    &ctx.raw_host,
-                    Tcp,
-                    &ctx.tag,
-                    Some("first_byte_fail"),
-                    Some(ms(fbel)),
-                );
+            if err.is_some() || !soft {
+                Self::commit_tcp_observe(&ctx, el, fbel, defer, err, "first_byte_fail");
             }
         });
         d.stream = Box::new(FirstByteObserveStream::from_hooks(
@@ -542,7 +531,10 @@ impl OutboundHandler for SmartGroup {
         eng.set_mode(&self.mode);
         eng.sync_members(&res.tags);
         if let Some(prev_sel) = prev.current_selected() {
-            if !prev_sel.is_empty() && res.tag_index.contains_key(&prev_sel) {
+            if !prev_sel.is_empty()
+                && res.tag_index.contains_key(&prev_sel)
+                && eng.has_active_selection(&prev_sel)
+            {
                 *self.sel.write() = prev_sel;
             }
         }
@@ -743,6 +735,15 @@ impl OutboundHandler for SmartGroup {
                                         &eng, &bucket, tag1, t1, r1, &mut err, &mut soft, &mut fail_reason,
                                     ) {
                                         let hint = if !done0 {
+                                            self.record_with(
+                                                &eng,
+                                                Tcp,
+                                                &bucket,
+                                                tag0,
+                                                SoftFail,
+                                                t0.elapsed(),
+                                                "hedged-timeout",
+                                            );
                                             Some("hedged_win")
                                         } else {
                                             fail_reason.or(Some("hedged_win"))
@@ -854,5 +855,245 @@ impl OutboundHandler for SmartGroup {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{Network, TargetAddr};
+    use crate::proxy::group::DynamicProviderLookup;
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        EofAfterWrite,
+        HangAfterWrite,
+        StallDial,
+        OkReply,
+    }
+
+    struct MockNode {
+        name: String,
+        mode: MockMode,
+        defer: bool,
+        history: DelayHistory,
+    }
+
+    impl MockNode {
+        fn new(name: &str, mode: MockMode, defer: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.into(),
+                mode,
+                defer,
+                history: DelayHistory::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl OutboundHandler for MockNode {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Mock"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        fn delay_history(&self) -> Option<&DelayHistory> {
+            Some(&self.history)
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> Result<DialedTcp> {
+            let (local, mut peer) = tokio::io::duplex(256);
+            match self.mode {
+                MockMode::EofAfterWrite => {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        let _ = peer.read(&mut buf).await;
+                        drop(peer);
+                    });
+                }
+                MockMode::HangAfterWrite => {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        let _ = peer.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        drop(peer);
+                    });
+                }
+                MockMode::StallDial => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                MockMode::OkReply => {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        let _ = peer.read(&mut buf).await;
+                        let _ = peer.write_all(b"OK").await;
+                    });
+                }
+            }
+            Ok(DialedTcp {
+                stream: Box::new(local),
+                chain: vec![self.name.clone()],
+                needs_handshake_on_first_write: self.defer,
+            })
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
+            bail!("udp unsupported")
+        }
+    }
+
+    fn make_smart(nodes: Vec<Arc<MockNode>>) -> Arc<SmartGroup> {
+        let mut map: HashMap<String, Handler> = HashMap::new();
+        let mut names = Vec::new();
+        let fallback: Handler = nodes[0].clone();
+        for n in nodes {
+            names.push(n.name.clone());
+            map.insert(n.name.clone(), n);
+        }
+        let reg = Arc::new(RwLock::new(map));
+        let prov: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>> = Arc::new(RwLock::new(None));
+        let src = MemberSource::new(
+            names.clone(),
+            vec![],
+            false,
+            false,
+            names,
+            None,
+            None,
+            None,
+            reg,
+            prov,
+        );
+        SmartGroup::new(
+            "Smart".into(),
+            "balanced".into(),
+            "http://test.invalid/204".into(),
+            true,
+            false,
+            None,
+            src,
+            fallback,
+        )
+    }
+
+    fn meta_for(host: &str) -> Metadata {
+        Metadata::from_target(
+            Network::Tcp,
+            "Test",
+            None,
+            TargetAddr::Domain(host.into(), 80),
+        )
+    }
+
+    #[tokio::test]
+    async fn smart_eof_after_dial_fails_to_offline_for_non_defer_and_defer() {
+        for defer in [false, true] {
+            // 1. Single dead member: 3 consecutive EOFs must transition alive=false (no 0->1->0 reset)
+            let solo_dead = MockNode::new("solo-dead", MockMode::EofAfterWrite, defer);
+            let solo = make_smart(vec![solo_dead.clone()]);
+            solo.engine().set_url_test_prior_seq("solo-dead", 10, 1);
+            for _ in 0..3 {
+                let mut d = solo.dial_tcp(&meta_for("eof.example")).await.unwrap();
+                d.stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+                let mut buf = [0u8; 8];
+                assert_eq!(d.stream.read(&mut buf).await.unwrap(), 0);
+            }
+            let solo_snap = solo.engine().snapshot(Tcp);
+            let solo_st = solo_snap.iter().find(|m| m.tag == "solo-dead").unwrap();
+            assert!(!solo_st.alive, "defer={defer}: dead node must turn offline");
+            assert!(solo_st.consecutive_fails >= 3, "defer={defer}");
+
+            // 2. Dead first + healthy second: 1st EOF penalizes dead node and 2nd request switches to good
+            let dead = MockNode::new("node-dead", MockMode::EofAfterWrite, defer);
+            let good = MockNode::new("node-good", MockMode::OkReply, defer);
+            let grp = make_smart(vec![dead.clone(), good.clone()]);
+            grp.engine().set_url_test_prior_seq("node-dead", 10, 1);
+            grp.engine().set_url_test_prior_seq("node-good", 200, 1);
+
+            let mut d1 = grp.dial_tcp(&meta_for("eof.example")).await.unwrap();
+            assert_eq!(d1.chain.first().map(String::as_str), Some("node-dead"));
+            d1.stream
+                .write_all(b"GET / HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(d1.stream.read(&mut buf).await.unwrap(), 0);
+
+            let d2 = grp.dial_tcp(&meta_for("eof.example")).await.unwrap();
+            assert_eq!(
+                d2.chain.first().map(String::as_str),
+                Some("node-good"),
+                "defer={defer}: second request must fail over to node-good"
+            );
+            let snap = grp.engine().snapshot(Tcp);
+            let dead_st = snap.iter().find(|m| m.tag == "node-dead").unwrap();
+            assert!(dead_st.consecutive_fails >= 1, "defer={defer}");
+            assert!(dead_st.penalty > 0.0, "defer={defer}");
+            assert_eq!(grp.current_selected().as_deref(), Some("node-good"));
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_hang_before_first_byte_records_failure_on_drop() {
+        let dead = MockNode::new("node-hang", MockMode::HangAfterWrite, false);
+        let good = MockNode::new("node-good", MockMode::OkReply, false);
+        let grp = make_smart(vec![dead.clone(), good.clone()]);
+        grp.engine().set_url_test_prior_seq("node-hang", 10, 1);
+        grp.engine().set_url_test_prior_seq("node-good", 200, 1);
+
+        let mut d = grp.dial_tcp(&meta_for("hang.example")).await.unwrap();
+        assert_eq!(d.chain.first().map(String::as_str), Some("node-hang"));
+        d.stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        drop(d);
+
+        let snap = grp.engine().snapshot(Tcp);
+        let hang_st = snap.iter().find(|m| m.tag == "node-hang").unwrap();
+        assert!(hang_st.consecutive_fails >= 1);
+        assert!(hang_st.penalty > 0.0);
+        assert_eq!(grp.current_selected().as_deref(), Some("node-good"));
+    }
+
+    #[tokio::test]
+    async fn smart_hedged_loser_is_penalized_and_inherit_skips_cold_fallback() {
+        let slow = MockNode::new("node-slow", MockMode::StallDial, false);
+        let fast = MockNode::new("node-fast", MockMode::OkReply, false);
+        let grp = make_smart(vec![slow.clone(), fast.clone()]);
+
+        // Before any traffic, inherit_runtime_state must NOT bake cold-start members[0] into sel
+        let grp2 = make_smart(vec![slow.clone(), fast.clone()]);
+        grp2.inherit_runtime_state(grp.as_ref());
+        assert!(grp2.sel.read().is_empty());
+
+        // Set prior so node-slow starts as order[0]
+        grp.engine().set_url_test_prior_seq("node-slow", 10, 1);
+        grp.engine().set_url_test_prior_seq("node-fast", 40, 1);
+        let d = grp.dial_tcp(&meta_for("hedge.example")).await.unwrap();
+        assert_eq!(d.chain.first().map(String::as_str), Some("node-fast"));
+
+        let snap = grp.engine().snapshot(Tcp);
+        let slow_st = snap.iter().find(|m| m.tag == "node-slow").unwrap();
+        assert!(slow_st.consecutive_fails >= 1);
+        assert!(slow_st.penalty > 0.0);
+        assert_eq!(grp.current_selected().as_deref(), Some("node-fast"));
+    }
+
+    #[tokio::test]
+    async fn smart_current_selected_skips_offline_first_member() {
+        let dead = MockNode::new("node-first-dead", MockMode::EofAfterWrite, false);
+        let good = MockNode::new("node-second-good", MockMode::OkReply, false);
+        let grp = make_smart(vec![dead.clone(), good.clone()]);
+
+        dead.record_delay("http://test.invalid/204", 0);
+        good.record_delay("http://test.invalid/204", 25);
+        assert_eq!(grp.current_selected().as_deref(), Some("node-second-good"));
+
+        // Even if sel was stale on node-first-dead, current_selected skips unhealthy sel
+        *grp.sel.write() = "node-first-dead".into();
+        assert_eq!(grp.current_selected().as_deref(), Some("node-second-good"));
     }
 }

@@ -58,6 +58,7 @@ pub struct MemberStats {
     pub alive: bool,
     pub url_test_latency_ms: u16,
     pub has_url_test_prior: bool,
+    last_url_test_seq: u64,
     pub attempts: i32,
     pub first_byte_attempts: i32,
     pub first_byte_samples: i32,
@@ -490,17 +491,85 @@ impl SmartEngine {
             s.tag_idx.get(tag).copied().or(s.preferred)
         };
     }
+    pub fn is_member_healthy(&self, tag: &str) -> bool {
+        let s = self.inner.lock();
+        let Some(&i) = s.tag_idx.get(tag) else {
+            return false;
+        };
+        if s.preferred == Some(i) {
+            return true;
+        }
+        let m = &s.stats[SmartNetwork::Tcp as usize][i];
+        m.alive && m.consecutive_fails == 0
+    }
+    pub fn has_active_selection(&self, tag: &str) -> bool {
+        let s = self.inner.lock();
+        let Some(&i) = s.tag_idx.get(tag) else {
+            return false;
+        };
+        if s.preferred == Some(i) {
+            return true;
+        }
+        let m = &s.stats[SmartNetwork::Tcp as usize][i];
+        m.samples > 0 && m.alive && m.consecutive_fails == 0
+    }
     pub fn set_url_test_prior(&self, tag: &str, ms: u16) {
+        self.set_url_test_prior_seq(tag, ms, 0);
+    }
+    pub fn set_url_test_prior_seq(&self, tag: &str, ms: u16, seq: u64) {
         let s = &mut *self.inner.lock();
         let Some(&i) = s.tag_idx.get(tag) else { return };
+        if seq != 0
+            && s.stats[0][i].last_url_test_seq == seq
+            && s.stats[1][i].last_url_test_seq == seq
+        {
+            return;
+        }
+        let now = Instant::now();
+        let fail_pen = s.opts.penalty_base * 4.0;
         for v in &mut s.stats {
             let m = &mut v[i];
+            m.last_url_test_seq = seq;
             (m.url_test_latency_ms, m.has_url_test_prior) = (ms, ms > 0);
-            if m.samples == 0 {
-                if ms == 0 {
-                    m.alive = false;
-                } else if m.consecutive_fails == 0 {
-                    m.alive = true;
+            if ms == 0 {
+                m.alive = false;
+                m.consecutive_fails = m.consecutive_fails.max(3);
+                m.penalty = m.penalty.max(fail_pen);
+                (m.last_failure, m.last_penalty_decay, m.success_since_fail) =
+                    (Some(now), Some(now), 0);
+            } else if !m.alive || m.consecutive_fails > 0 {
+                m.alive = true;
+                m.consecutive_fails = 0;
+                m.penalty *= 0.25;
+                m.clamp(now);
+            }
+        }
+        if ms == 0 {
+            s.hosts.retain(|_, (_, h)| *h as usize != i);
+            if i <= u16::MAX as usize {
+                let idx16 = i as u16;
+                for (_, ts) in s.targets.values_mut() {
+                    if let Ok(p) = ts.binary_search_by_key(&idx16, |x| x.0) {
+                        let l = &mut ts[p].1;
+                        l.alive = false;
+                        l.consecutive_fails = l.consecutive_fails.max(3);
+                        l.penalty = l.penalty.max(fail_pen);
+                        (l.last_failure, l.last_penalty_decay, l.success_since_fail) =
+                            (Some(now), Some(now), 0);
+                    }
+                }
+            }
+        } else if i <= u16::MAX as usize {
+            let idx16 = i as u16;
+            for (_, ts) in s.targets.values_mut() {
+                if let Ok(p) = ts.binary_search_by_key(&idx16, |x| x.0) {
+                    let l = &mut ts[p].1;
+                    if !l.alive || l.consecutive_fails > 0 {
+                        l.alive = true;
+                        l.consecutive_fails = 0;
+                        l.penalty *= 0.25;
+                        l.clamp(now);
+                    }
                 }
             }
         }
@@ -1160,4 +1229,62 @@ fn with_key<R>(tgt: &str, net: SmartNetwork, f: impl FnOnce(Option<&str>) -> R) 
         *d = s.to_ascii_lowercase();
     }
     f(Some(std::str::from_utf8(&b[..=t.len()]).unwrap_or("")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_test_prior_seq_marks_sampled_member_offline_dedups_and_recovers() {
+        let eng = SmartEngine::new(
+            &["dead-first".into(), "healthy-second".into()],
+            SmartOptions::for_mode("balanced"),
+        );
+        eng.record_for(
+            "example.com",
+            SmartNetwork::Tcp,
+            "dead-first",
+            Outcome::Success,
+            15.0,
+        );
+        eng.remember_host_for("example.com", SmartNetwork::Tcp, "dead-first");
+        assert!(eng.has_active_selection("dead-first"));
+
+        // Timeout probe (ms=0, seq=1) marks both TCP and UDP offline even with samples > 0
+        eng.set_url_test_prior_seq("dead-first", 0, 1);
+        let tcp = eng.snapshot(SmartNetwork::Tcp);
+        let udp = eng.snapshot(SmartNetwork::Udp);
+        assert!(!tcp[0].alive);
+        assert!(tcp[0].consecutive_fails >= 3);
+        assert!(!udp[0].alive);
+        assert!(!eng.is_member_healthy("dead-first"));
+        assert!(!eng.has_active_selection("dead-first"));
+        assert_eq!(
+            eng.select_top_idx("example.com", SmartNetwork::Tcp),
+            Some(1)
+        );
+
+        // Sticky host binding should have been evicted so healthy-second is picked
+        let json = eng.inspect_json("Smart", "balanced", 8);
+        assert!(json["buckets"].as_array().unwrap().is_empty());
+
+        // Real-traffic success after seq=1 must NOT be clobbered when stale seq=1 is re-sent
+        eng.record_for(
+            "example.com",
+            SmartNetwork::Tcp,
+            "dead-first",
+            Outcome::Success,
+            20.0,
+        );
+        eng.set_url_test_prior_seq("dead-first", 0, 1);
+        assert!(eng.is_member_healthy("dead-first"));
+
+        // New timeout probe (seq=2) marks offline again, then positive probe (seq=3) recovers
+        eng.set_url_test_prior_seq("dead-first", 0, 2);
+        assert!(!eng.is_member_healthy("dead-first"));
+        eng.set_url_test_prior_seq("dead-first", 32, 3);
+        assert!(eng.is_member_healthy("dead-first"));
+        assert!(eng.snapshot(SmartNetwork::Udp)[0].alive);
+    }
 }

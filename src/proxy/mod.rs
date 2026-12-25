@@ -53,13 +53,17 @@ impl DialedUdp {
 pub struct DelayHistoryEntry {
     pub time: String,
     pub delay: u16,
+    #[serde(skip)]
+    pub seq: u64,
 }
 #[derive(Debug, Default)]
 pub struct DelayHistory {
     inner: RwLock<Vec<(String, Vec<DelayHistoryEntry>)>>,
+    seq: std::sync::atomic::AtomicU64,
 }
 impl DelayHistory {
     pub fn record(&self, url: &str, delay: u16) {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         let mut st = self.inner.write();
         let mut e = st
             .iter()
@@ -74,6 +78,7 @@ impl DelayHistory {
         e.1.push(DelayHistoryEntry {
             time: chrono::Utc::now().to_rfc3339(),
             delay,
+            seq,
         });
         if e.1.len() > 10 {
             e.1.drain(0..e.1.len() - 10);
@@ -81,13 +86,16 @@ impl DelayHistory {
         st.push(e);
     }
     pub fn last_delay(&self, url: &str) -> Option<u16> {
+        self.last_delay_with_seq(url).map(|(d, _)| d)
+    }
+    pub fn last_delay_with_seq(&self, url: &str) -> Option<(u16, u64)> {
         let st = self.inner.read();
         let hit = (!url.is_empty())
             .then(|| st.iter().find(|(u, _)| u == url))
             .flatten();
         hit.or_else(|| st.last())
             .and_then(|(_, l)| l.last())
-            .map(|e| e.delay)
+            .map(|e| (e.delay, e.seq))
     }
     pub fn history_snapshot(&self) -> Vec<DelayHistoryEntry> {
         self.inner
@@ -172,6 +180,11 @@ pub trait OutboundHandler: Send + Sync {
     }
     fn last_delay(&self, u: &str) -> Option<u16> {
         self.delay_history().and_then(|h| h.last_delay(u))
+    }
+    fn last_delay_with_seq(&self, u: &str) -> Option<(u16, u64)> {
+        self.delay_history()
+            .and_then(|h| h.last_delay_with_seq(u))
+            .or_else(|| self.last_delay(u).map(|d| (d, 0)))
     }
     fn record_delay(&self, u: &str, d: u16) {
         if let Some(h) = self.delay_history() {
