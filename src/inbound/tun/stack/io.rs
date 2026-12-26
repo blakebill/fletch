@@ -1,5 +1,5 @@
 use {
-    super::packet::{build_udp_ip_packet, build_udp_ip_packets_for_mtu, write_udp_ip_packet_into},
+    super::packet::{build_udp_ip_packet, build_udp_ip_packets_for_mtu},
     bytes::Bytes,
     parking_lot::Mutex as SyncMutex,
     smoltcp::{
@@ -79,7 +79,7 @@ impl PacketPool {
     }
 }
 #[cfg(windows)]
-use super::super::wintun_ffi::WintunSession;
+use {super::super::wintun_ffi::WintunSession, super::packet::write_udp_ip_packet_into};
 #[derive(Clone)]
 pub enum TunTxSink {
     Channel(mpsc::Sender<Vec<u8>>),
@@ -168,6 +168,7 @@ impl TunTxSink {
             }
         }
     }
+    #[cfg_attr(not(windows), allow(clippy::ptr_arg))]
     pub async fn send_udp_one(
         &self,
         src: SocketAddr,
