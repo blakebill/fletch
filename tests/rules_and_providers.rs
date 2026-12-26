@@ -2116,3 +2116,171 @@ dns:
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
     }
 }
+
+#[test]
+fn provider_refresh_and_config_reload_do_not_stall_single_thread_tokio_runtime() {
+    use fletch::config::{RawConfig, RuleProviderConfig};
+    use fletch::dns::DnsResolver;
+    use fletch::hub::{start_controller, ProviderControllerHook};
+    use fletch::provider::rule_provider::RuleProviderEntry;
+    use fletch::provider::ProviderManager;
+    use fletch::tunnel::Tunnel;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_util::sync::CancellationToken;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let rules_dir = tmp.path().join("rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+
+        // Build a large YAML rule-provider (~15,000 domains) so synchronous YAML parsing +
+        // FGD compilation + atomic disk writes + mmap takes tens/hundreds of ms.
+        let mut yaml = String::with_capacity(600_000);
+        yaml.push_str("payload:\n");
+        for i in 0..15_000usize {
+            yaml.push_str(&format!("  - '+.bench-rule-{i}.example.com'\n"));
+        }
+        let rule_path = rules_dir.join("large-domain.yaml");
+        std::fs::write(&rule_path, &yaml).unwrap();
+
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let base_cfg = RawConfig::default();
+        let dns = Arc::new(DnsResolver::new(
+            &base_cfg.dns,
+            &base_cfg.hosts,
+            geo.clone(),
+            false,
+        ));
+
+        let entry = RuleProviderEntry::new(
+            "large-domain".to_string(),
+            RuleProviderConfig {
+                provider_type: "file".to_string(),
+                behavior: "domain".to_string(),
+                format: Some("yaml".to_string()),
+                path: Some(rule_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            tmp.path(),
+        );
+
+        let measure_max_lag = |fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>| async move {
+            let done = Arc::new(AtomicBool::new(false));
+            let max_lag_us = Arc::new(AtomicU64::new(0));
+            let ticks = Arc::new(AtomicU64::new(0));
+
+            let done_c = done.clone();
+            let max_lag_c = max_lag_us.clone();
+            let ticks_c = ticks.clone();
+            let tick_period = Duration::from_millis(2);
+            let ticker = tokio::spawn(async move {
+                let mut iv = tokio::time::interval(tick_period);
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                iv.tick().await;
+                let mut last = Instant::now();
+                while !done_c.load(Ordering::Relaxed) {
+                    iv.tick().await;
+                    let now = Instant::now();
+                    let lag = now.duration_since(last).saturating_sub(tick_period);
+                    let lag_us = lag.as_micros() as u64;
+                    max_lag_c.fetch_max(lag_us, Ordering::Relaxed);
+                    ticks_c.fetch_add(1, Ordering::Relaxed);
+                    last = now;
+                }
+            });
+
+            // Let ticker warm up one tick
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            max_lag_us.store(0, Ordering::Relaxed);
+            ticks.store(0, Ordering::Relaxed);
+
+            let t0 = Instant::now();
+            fut.await;
+            let elapsed = t0.elapsed();
+
+            done.store(true, Ordering::Relaxed);
+            let _ = ticker.await;
+            (
+                Duration::from_micros(max_lag_us.load(Ordering::Relaxed)),
+                elapsed,
+                ticks.load(Ordering::Relaxed),
+            )
+        };
+
+        // 1. Measure RuleProviderEntry::refresh lag on single-threaded runtime
+        let (refresh_max_lag, refresh_elapsed, refresh_ticks) = measure_max_lag(Box::pin(async {
+            let count = entry.refresh(&dns, &geo).await.unwrap();
+            assert_eq!(count, 15_000);
+        }))
+        .await;
+        #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
+        assert!(entry.is_fgd_mmap());
+
+        // 2. Measure PUT /configs reload lag with a fresh large rule-provider on disk
+        let reload_rule_path = rules_dir.join("reload-large-domain.yaml");
+        std::fs::write(&reload_rule_path, &yaml).unwrap();
+        let cfg_yaml = format!(
+            "mode: rule\nrule-providers:\n  reload-large:\n    type: file\n    behavior: domain\n    format: yaml\n    path: \"{}\"\nrules:\n  - RULE-SET,reload-large,DIRECT\n  - MATCH,DIRECT\n",
+            reload_rule_path.to_string_lossy().replace('\\', "/")
+        );
+        let cfg_path = tmp.path().join("reload_config.yaml");
+        std::fs::write(&cfg_path, &cfg_yaml).unwrap();
+
+        let tunnel = Tunnel::from_config(RawConfig::default(), tmp.path()).unwrap();
+        let pm = ProviderManager::new(&RawConfig::default(), tmp.path(), tunnel.clone());
+        let sd = CancellationToken::new();
+        pm.start(sd.clone()).await;
+        let ctl_addr = start_controller(
+            "127.0.0.1:0",
+            String::new(),
+            None,
+            tunnel.clone(),
+            Some(pm.clone() as Arc<dyn ProviderControllerHook>),
+            sd.clone(),
+        )
+        .await
+        .unwrap();
+
+        let body = serde_json::json!({ "path": cfg_path.to_string_lossy() }).to_string();
+        let (reload_max_lag, reload_elapsed, reload_ticks) = measure_max_lag(Box::pin(async {
+            let mut stream = TcpStream::connect(ctl_addr).await.unwrap();
+            let req = format!(
+                "PUT /configs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 204"),
+                "expected 204 from PUT /configs, got: {resp_str}"
+            );
+        }))
+        .await;
+
+        sd.cancel();
+
+        eprintln!(
+            "[BENCH] refresh: elapsed={refresh_elapsed:?} max_lag={refresh_max_lag:?} ticks={refresh_ticks} | put_configs reload: elapsed={reload_elapsed:?} max_lag={reload_max_lag:?} ticks={reload_ticks}"
+        );
+
+        assert!(
+            refresh_max_lag < Duration::from_millis(25),
+            "Tokio event loop stalled during RuleProviderEntry::refresh: max_lag={refresh_max_lag:?} (elapsed={refresh_elapsed:?}, ticks={refresh_ticks})"
+        );
+        assert!(
+            reload_max_lag < Duration::from_millis(25),
+            "Tokio event loop stalled during PUT /configs reload: max_lag={reload_max_lag:?} (elapsed={reload_elapsed:?}, ticks={reload_ticks})"
+        );
+    });
+}
