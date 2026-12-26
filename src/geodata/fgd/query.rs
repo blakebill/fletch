@@ -278,7 +278,7 @@ pub(super) fn match_louds(d: &[u8], m: &LoudsMeta, key: &[u8]) -> bool {
                             }
                             continue;
                         }
-                        let Some(s) = nn.checked_sub(1).and_then(&sel1) else {
+                        let Some(s) = nn.checked_sub(1).and_then(sel1) else {
                             continue;
                         };
                         let mut nbi = s + 1;
@@ -352,7 +352,7 @@ pub(super) fn match_louds(d: &[u8], m: &LoudsMeta, key: &[u8]) -> bool {
                 restart = true;
                 continue;
             }
-            let Some(s) = nid.checked_sub(1).and_then(&sel1) else {
+            let Some(s) = nid.checked_sub(1).and_then(sel1) else {
                 return false;
             };
             bi = s + 1;

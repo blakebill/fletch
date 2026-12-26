@@ -2722,6 +2722,10 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
         );
 
         // Second cycle: trigger retired_fb EOF immediately after promotion -> primary continues cleanly
+        while tokio::time::timeout(Duration::from_millis(15), relay.recv_from(&mut buf))
+            .await
+            .is_ok()
+        {}
         drive_udp_to_fallback(&proxy, name, &relay, &target, "R3").await;
         let fb_id_3 = find_halo_pool_snap(name).unwrap()["udpSessions"][0]["activeFallbackId"]
             .as_u64()
@@ -2753,7 +2757,18 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
         assert!(back_primary_2, "cycle 2 must promote back to Primary");
         // Kill retired_fb via TCP close while still inside drain window -> primary must NOT fail!
         proxy.kill_all_tcp();
-        let _ = tokio::time::timeout(Duration::from_millis(80), relay.recv_from(&mut buf)).await;
+        let eof_dl = Instant::now() + Duration::from_millis(220);
+        while find_halo_pool_snap(name).unwrap()["udpSessions"][0]["hasRetiredFallback"] == true
+            && Instant::now() < eof_dl
+        {
+            let rem = eof_dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20));
+            if rem.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(rem, relay.recv_from(&mut buf)).await;
+        }
         assert_eq!(
             find_halo_pool_snap(name).unwrap()["udpSessions"][0]["hasRetiredFallback"],
             false,
@@ -4233,6 +4248,7 @@ rules:
     }
 
     // Advance under 35% drop up to 28 packets (still Primary), then queue 120ms-delayed pre-switch SEQ:0034:LATE:
+    let h2_before_j1 = halo_h2_dials_count();
     proxy_any.set_udp_mode(TEST_UDP_DROP35);
     for seq in 6u32..=33 {
         let body = make_udp_pkt(&format!("SEQ:{seq:04}:D1:"), 220);
@@ -4272,7 +4288,6 @@ rules:
 
     // Stop dropping so 120ms-delayed SEQ:0034 arrives cleanly while Fallback (H2) is active!
     proxy_any.set_udp_mode(TEST_UDP_PASS);
-    let h2_before_j1 = halo_h2_dials_count();
     for seq in 63u32..=67 {
         let body = make_udp_pkt(&format!("SEQ:{seq:04}:FB:"), 180);
         to_stack_tx
