@@ -1,0 +1,84 @@
+default_install_hook_types:
+  - pre-commit
+  - pre-push
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-merge-conflict
+
+  - repo: local
+    hooks:
+      - id: bash-syntax
+        name: Validate shell scripts (bash -n)
+        entry: bash -n scripts/install.sh scripts/package-deb.sh
+        language: system
+        pass_filenames: false
+        files: ^scripts/(install|package-deb)\.sh$
+        stages: [pre-commit]
+
+      - id: license-and-asset-guard
+        name: Verify LICENSE header and forbidden Wintun DLLs
+        entry: >-
+          python -c "import os, sys;
+          assert os.path.isfile('LICENSE'), 'Missing LICENSE file';
+          first = open('LICENSE', encoding='utf-8').readline();
+          assert 'GNU GENERAL PUBLIC LICENSE' in first, f'Unexpected LICENSE header: {first!r}';
+          forbidden = [p for p in ('assets/wintun_amd64.dll', 'assets/wintun_arm64.dll') if os.path.exists(p)];
+          assert not forbidden, f'Forbidden binary assets present: {forbidden}'"
+        language: python
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+
+      - id: cargo-fmt
+        name: cargo fmt --check (Unix LF)
+        entry: cargo fmt --check -- --config newline_style=Unix
+        language: system
+        pass_filenames: false
+        types: [rust]
+        stages: [pre-commit]
+
+      - id: cargo-clippy
+        name: cargo clippy (ci-test, correctness & suspicious)
+        entry: cargo clippy --profile ci-test --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+        language: system
+        pass_filenames: false
+        files: (\.rs$|^Cargo\.(toml|lock)$)
+        stages: [pre-commit]
+
+      - id: cargo-check-client
+        name: cargo check feature gate (client)
+        entry: cargo check --profile ci-test --locked --no-default-features --features client
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: cargo-check-server
+        name: cargo check feature gate (server)
+        entry: cargo check --profile ci-test --locked --no-default-features --features server
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: cargo-check-bench
+        name: cargo check feature gate (bench)
+        entry: cargo check --profile ci-test --locked --features bench
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: cargo-test
+        name: cargo test (ci-test, single-threaded)
+        entry: cargo test --profile ci-test --locked -- --test-threads=1
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
