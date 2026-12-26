@@ -9,7 +9,7 @@ use crate::proxy::group::{
     smart_engine::{
         derive_smart_bucket,
         Outcome::{self, Failure, SoftFail, Success},
-        SmartEngine,
+        SmartDialPlan, SmartEngine,
         SmartNetwork::{self, Tcp, Udp},
         SmartOptions,
     },
@@ -139,10 +139,14 @@ impl SmartGroup {
                 if force || chg {
                     self.prior_ms.store(now, Relaxed);
                 }
+                let mut updates = Vec::with_capacity(res.members.len());
                 for p in res.members.iter() {
                     if let Some((d, seq)) = p.last_delay_with_seq(&self.test_url) {
-                        eng.set_url_test_prior_seq(p.name(), d, seq);
+                        updates.push((p.name(), d, seq));
                     }
+                }
+                if !updates.is_empty() {
+                    eng.sync_url_test_priors(&updates);
                 }
             }
         }
@@ -183,17 +187,14 @@ impl SmartGroup {
         &self,
         m: &Metadata,
         net: SmartNetwork,
-    ) -> Option<(Arc<ResolvedMembers>, String, String, Vec<usize>)> {
+    ) -> Option<(Arc<ResolvedMembers>, String, String, SmartDialPlan)> {
         let res = self.ensure_synced(false);
         if res.members.is_empty() {
             return None;
         }
-        let ((bucket, raw_host), mut order) = (
-            self.bucket_and_host(m),
-            Vec::with_capacity(res.members.len()),
-        );
-        self.engine.load().order_indices(&bucket, net, &mut order);
-        Some((res, bucket, raw_host, order))
+        let (bucket, raw_host) = self.bucket_and_host(m);
+        let plan = self.engine.load().prepare_dial_plan(&bucket, net);
+        Some((res, bucket, raw_host, plan))
     }
     #[allow(clippy::too_many_arguments)]
     fn record_with(
@@ -207,12 +208,7 @@ impl SmartGroup {
         c: &str,
     ) {
         let ns = net.as_str();
-        eng.record_for(bucket, net, tag, o, ms(el));
-        if o == Success {
-            eng.remember_host_for(bucket, net, tag);
-        } else {
-            eng.forget_host_for(bucket, net, tag);
-        }
+        eng.record_with_host(bucket, net, tag, o, ms(el));
         DialFeedbackStore::global().add_legacy_signal(
             &self.base.name,
             tag,
@@ -235,17 +231,15 @@ impl SmartGroup {
         reason_hint: Option<&str>,
     ) {
         let (ns, rtt) = (net.as_str(), ms(el));
-        eng.record_for(bucket, net, tag, Success, rtt);
-        eng.note_selection_decision(
+        eng.record_success_decision(
             &self.base.name,
             bucket,
             raw_host,
             net,
             tag,
+            rtt,
             reason_hint,
-            Some(rtt),
         );
-        eng.remember_host_for(bucket, net, tag);
         DialFeedbackStore::global().add_legacy_signal(&self.base.name, tag, ns, ns, true, el, "");
     }
     fn on_fail_elapsed(
@@ -300,6 +294,7 @@ impl SmartGroup {
         eng: &SmartEngine,
         bucket: &str,
         tag: &str,
+        th: f64,
         t0: Instant,
         res: Result<DialedTcp>,
         err: &mut Option<anyhow::Error>,
@@ -314,7 +309,7 @@ impl SmartGroup {
                 None
             }
             Ok(d) => {
-                let (el, th) = (t0.elapsed(), eng.soft_fail_threshold_ms(tag));
+                let el = t0.elapsed();
                 let rtt = ms(el);
                 if th > 0.0 && rtt > th {
                     crate::klog_warn!(
@@ -335,47 +330,6 @@ impl SmartGroup {
                 }
             }
         }
-    }
-    fn commit_tcp_observe(
-        c: &TcpObserveCtx,
-        dial: Duration,
-        step: Duration,
-        defer: bool,
-        err: Option<&std::io::Error>,
-        fail_reason: &str,
-    ) {
-        if c.committed.swap(true, AcqRel) {
-            return;
-        }
-        let tot = dial + step;
-        let phase = if defer { "handshake" } else { "tcp" };
-        let (ok, dur, tot_dur, cls) = match err {
-            Some(e) => {
-                let fail_ms = ms(tot);
-                c.engine
-                    .record_for(&c.bucket, Tcp, &c.tag, Failure, fail_ms);
-                c.engine.note_selection_decision(
-                    &c.group,
-                    &c.bucket,
-                    &c.raw_host,
-                    Tcp,
-                    &c.tag,
-                    Some(fail_reason),
-                    Some(ms(if defer { tot } else { step })),
-                );
-                c.engine.forget_host_for(&c.bucket, Tcp, &c.tag);
-                (false, step, tot, classify_io_error(e))
-            }
-            None => {
-                let (ok_step, ok_tot) = if defer { (step, tot) } else { (dial, dial) };
-                c.engine
-                    .record_for(&c.bucket, Tcp, &c.tag, Success, ms(ok_tot));
-                c.engine.remember_host_for(&c.bucket, Tcp, &c.tag);
-                (true, ok_step, ok_tot, "")
-            }
-        };
-        DialFeedbackStore::global()
-            .add_legacy_signal_durations(&c.group, &c.tag, "tcp", phase, ok, dur, tot_dur, cls);
     }
     #[allow(clippy::too_many_arguments)]
     fn finish_tcp(
@@ -427,8 +381,30 @@ impl SmartGroup {
         let cw = ctx.clone();
         let on_write = defer.then(|| {
             Box::new(move |err: Option<&std::io::Error>, wel: Duration| {
-                if err.is_some() {
-                    Self::commit_tcp_observe(&cw, el, wel, defer, err, "hard_fail");
+                if let Some(e) = err {
+                    if !cw.committed.swap(true, AcqRel) {
+                        let tot = el + wel;
+                        let tot_ms = ms(tot);
+                        cw.engine.commit_tcp_observe_failure(
+                            &cw.group,
+                            &cw.bucket,
+                            &cw.raw_host,
+                            &cw.tag,
+                            tot_ms,
+                            "hard_fail",
+                            tot_ms,
+                        );
+                        DialFeedbackStore::global().add_legacy_signal_durations(
+                            &cw.group,
+                            &cw.tag,
+                            "tcp",
+                            "handshake",
+                            false,
+                            wel,
+                            tot,
+                            classify_io_error(e),
+                        );
+                    }
                 }
             }) as StreamCb
         });
@@ -439,8 +415,39 @@ impl SmartGroup {
         });
         let on_byte: StreamCb = Box::new(move |err, fbel| {
             let cls = err.map(classify_io_error).unwrap_or("");
-            ctx.engine
-                .record_first_byte_for(&ctx.bucket, Tcp, &ctx.tag, err.is_none(), ms(fbel));
+            let should_commit = (err.is_some() || !soft) && !ctx.committed.swap(true, AcqRel);
+            let tot = el + fbel;
+            let (ok, dur, tot_dur) = match err {
+                Some(_) => {
+                    ctx.engine.commit_tcp_first_byte(
+                        &ctx.group,
+                        &ctx.bucket,
+                        &ctx.raw_host,
+                        &ctx.tag,
+                        false,
+                        ms(fbel),
+                        should_commit,
+                        ms(tot),
+                        Some(("first_byte_fail", ms(if defer { tot } else { fbel }))),
+                    );
+                    (false, fbel, tot)
+                }
+                None => {
+                    let (ok_step, ok_tot) = if defer { (fbel, tot) } else { (el, el) };
+                    ctx.engine.commit_tcp_first_byte(
+                        &ctx.group,
+                        &ctx.bucket,
+                        &ctx.raw_host,
+                        &ctx.tag,
+                        true,
+                        ms(fbel),
+                        should_commit,
+                        ms(ok_tot),
+                        None,
+                    );
+                    (true, ok_step, ok_tot)
+                }
+            };
             fb.add_supplemental_signal(
                 &ctx.group,
                 &ctx.tag,
@@ -450,8 +457,11 @@ impl SmartGroup {
                 fbel,
                 cls,
             );
-            if err.is_some() || !soft {
-                Self::commit_tcp_observe(&ctx, el, fbel, defer, err, "first_byte_fail");
+            if should_commit {
+                let phase = if defer { "handshake" } else { "tcp" };
+                fb.add_legacy_signal_durations(
+                    &ctx.group, &ctx.tag, "tcp", phase, ok, dur, tot_dur, cls,
+                );
             }
         });
         d.stream = Box::new(FirstByteObserveStream::from_hooks(
@@ -559,8 +569,9 @@ impl OutboundHandler for SmartGroup {
     }
     fn relay_candidates(&self, m: &Metadata) -> Option<Vec<Handler>> {
         self.base.note_traffic(m);
-        let (res, _, _, order) = self.prepare(m, Tcp)?;
-        let cands: Vec<Handler> = order
+        let (res, _, _, plan) = self.prepare(m, Tcp)?;
+        let cands: Vec<Handler> = plan
+            .order
             .into_iter()
             .filter_map(|i| res.members.get(i).cloned())
             .take(3)
@@ -680,7 +691,7 @@ impl OutboundHandler for SmartGroup {
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         self.base.note_traffic(meta);
         run_with_group_depth(&self.base.name, async {
-            let Some((res, bucket, raw_host, order)) = self.prepare(meta, Tcp) else {
+            let Some((res, bucket, raw_host, plan)) = self.prepare(meta, Tcp) else {
                 return self.base.fallback.dial_tcp(meta).await;
             };
             let eng = self.engine.load_full();
@@ -688,19 +699,24 @@ impl OutboundHandler for SmartGroup {
             let mut soft: Option<(DialedTcp, String, Duration, f64)> = None;
             let mut fail_reason: Option<&'static str> = None;
             let mut next_idx = 0usize;
-            if order.len() >= 2 {
-                if let (Some(p0), Some(p1)) =
-                    (res.members.get(order[0]), res.members.get(order[1]))
-                {
+            if plan.order.len() >= 2 {
+                if let (Some(p0), Some(p1)) = (
+                    res.members.get(plan.order[0]),
+                    res.members.get(plan.order[1]),
+                ) {
                     let (tag0, tag1) = (p0.name(), p1.name());
-                    let hedge = eng.hedge_delay_ms(tag0);
+                    let (th0, th1) = (
+                        plan.soft_fail_thresholds[0],
+                        plan.soft_fail_thresholds[1],
+                    );
+                    let hedge = plan.hedge_delay;
                     let t0 = Instant::now();
                     let mut fut0 = p0.dial_tcp(meta);
                     let hedged = tokio::select! {
                         biased;
                         r0 = &mut fut0 => {
                             if let Some((d, el, rtt)) = self.eval_tcp_attempt(
-                                &eng, &bucket, tag0, t0, r0, &mut err, &mut soft, &mut fail_reason,
+                                &eng, &bucket, tag0, th0, t0, r0, &mut err, &mut soft, &mut fail_reason,
                             ) {
                                 self.update_sel(tag0, &bucket, rtt);
                                 return Ok(self.finish_tcp(
@@ -721,7 +737,7 @@ impl OutboundHandler for SmartGroup {
                                 r0 = &mut fut0, if !done0 => {
                                     done0 = true;
                                     if let Some((d, el, rtt)) = self.eval_tcp_attempt(
-                                        &eng, &bucket, tag0, t0, r0, &mut err, &mut soft, &mut fail_reason,
+                                        &eng, &bucket, tag0, th0, t0, r0, &mut err, &mut soft, &mut fail_reason,
                                     ) {
                                         self.update_sel(tag0, &bucket, rtt);
                                         return Ok(self.finish_tcp(
@@ -732,7 +748,7 @@ impl OutboundHandler for SmartGroup {
                                 r1 = &mut fut1, if !done1 => {
                                     done1 = true;
                                     if let Some((d, el, rtt)) = self.eval_tcp_attempt(
-                                        &eng, &bucket, tag1, t1, r1, &mut err, &mut soft, &mut fail_reason,
+                                        &eng, &bucket, tag1, th1, t1, r1, &mut err, &mut soft, &mut fail_reason,
                                     ) {
                                         let hint = if !done0 {
                                             self.record_with(
@@ -760,13 +776,17 @@ impl OutboundHandler for SmartGroup {
                     }
                 }
             }
-            for p in order[next_idx..].iter().filter_map(|&i| res.members.get(i)) {
-                let (tag, t0) = (p.name(), Instant::now());
+            for (pos, &idx) in plan.order.iter().enumerate().skip(next_idx) {
+                let Some(p) = res.members.get(idx) else {
+                    continue;
+                };
+                let (tag, th, t0) = (p.name(), plan.soft_fail_thresholds[pos], Instant::now());
                 let r = p.dial_tcp(meta).await;
                 if let Some((d, el, rtt)) = self.eval_tcp_attempt(
                     &eng,
                     &bucket,
                     tag,
+                    th,
                     t0,
                     r,
                     &mut err,
@@ -816,12 +836,13 @@ impl OutboundHandler for SmartGroup {
             bail!("UDP disabled on smart group '{}'", self.base.name);
         }
         run_with_group_depth(&self.base.name, async {
-            let Some((res, bucket, raw_host, order)) = self.prepare(meta, Udp) else {
+            let Some((res, bucket, raw_host, plan)) = self.prepare(meta, Udp) else {
                 return self.base.fallback.dial_udp(meta).await;
             };
             let eng = self.engine.load_full();
             let (mut err, mut had_fail) = (None, false);
-            for p in order
+            for p in plan
+                .order
                 .into_iter()
                 .filter_map(|i| res.members.get(i))
                 .filter(|p| p.support_udp())

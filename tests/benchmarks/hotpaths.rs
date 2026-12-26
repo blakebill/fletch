@@ -1297,3 +1297,126 @@ async fn bench_v0140_hundred_x_hotpaths() {
 }
 
 // ==================== 7. M2 Reproducible 4-Protocol + Impairment Benchmark Suite ====================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_engine_saturated_lru_and_prior_sync_benchmark() {
+    use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
+
+    const MEMBERS: usize = 64;
+    const TASKS: usize = 16;
+    const OPS_PER_TASK: usize = 1_000;
+    const PRIOR_ROUNDS: usize = 200;
+
+    let tags: Vec<String> = (0..MEMBERS).map(|i| format!("node-{i:02}")).collect();
+    let engine = Arc::new(SmartEngine::new(&tags, SmartOptions::for_mode("balanced")));
+
+    // Saturate caches: 4,096 hosts, 1,024 targets, 4,096 last_selected across 64 members
+    for i in 0..4_096usize {
+        let host = format!("seed-{i:04}.example.com");
+        let tag = &tags[i % MEMBERS];
+        engine.remember_host_for(&host, SmartNetwork::Tcp, tag);
+        engine.note_selection_decision(
+            "SmartBench",
+            &host,
+            &host,
+            SmartNetwork::Tcp,
+            tag,
+            None,
+            Some(25.0),
+        );
+    }
+    for i in 0..1_024usize {
+        let tgt = format!("bucket-{i:04}.example.com");
+        for m in 0..MEMBERS {
+            engine.record_for(
+                &tgt,
+                SmartNetwork::Tcp,
+                &tags[m],
+                Outcome::Success,
+                20.0 + (m as f64),
+            );
+        }
+    }
+
+    // 1. Saturated-cache concurrent write + selection under 16 tasks
+    let wall_start = Instant::now();
+    let mut joins = Vec::with_capacity(TASKS);
+    for tid in 0..TASKS {
+        let eng = engine.clone();
+        let tags_c = tags.clone();
+        joins.push(tokio::spawn(async move {
+            let mut lats_us = Vec::with_capacity(OPS_PER_TASK);
+            for op in 0..OPS_PER_TASK {
+                let id = tid * OPS_PER_TASK + op;
+                let bucket = format!("churn-{id:06}.example.com");
+                let tag = &tags_c[id % MEMBERS];
+                let t0 = Instant::now();
+                let cands = eng.select_for(&bucket, SmartNetwork::Tcp);
+                black_box(&cands);
+                eng.record_for(&bucket, SmartNetwork::Tcp, tag, Outcome::Success, 18.5);
+                eng.remember_host_for(&bucket, SmartNetwork::Tcp, tag);
+                eng.note_selection_decision(
+                    "SmartBench",
+                    &bucket,
+                    &bucket,
+                    SmartNetwork::Tcp,
+                    tag,
+                    None,
+                    Some(18.5),
+                );
+                lats_us.push(t0.elapsed().as_nanos() as u64);
+            }
+            lats_us
+        }));
+    }
+    let mut all_ns = Vec::with_capacity(TASKS * OPS_PER_TASK);
+    for j in joins {
+        all_ns.extend(j.await.unwrap());
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    all_ns.sort_unstable();
+    let pct_us = |p: f64| -> f64 {
+        let idx = ((all_ns.len() as f64) * p).min((all_ns.len() - 1) as f64) as usize;
+        all_ns[idx] as f64 / 1_000.0
+    };
+    let ops_per_sec = (TASKS * OPS_PER_TASK) as f64 / wall_secs;
+
+    // 2. Periodic 500ms prior sync bursts across 64 members & 1,024 target buckets
+    let mut sync_ns = Vec::with_capacity(PRIOR_ROUNDS);
+    let mut updates: Vec<(&str, u16, u64)> = Vec::with_capacity(MEMBERS);
+    for round in 0..PRIOR_ROUNDS {
+        let seq = (round + 1) as u64;
+        updates.clear();
+        for (idx, tag) in tags.iter().enumerate() {
+            let ms = if (round + idx) % 16 == 0 {
+                0
+            } else {
+                20 + ((idx * 3) as u16)
+            };
+            updates.push((tag.as_str(), ms, seq));
+        }
+        let t0 = Instant::now();
+        engine.sync_url_test_priors(&updates);
+        sync_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+    sync_ns.sort_unstable();
+    let sync_pct_us = |p: f64| -> f64 {
+        let idx = ((sync_ns.len() as f64) * p).min((sync_ns.len() - 1) as f64) as usize;
+        sync_ns[idx] as f64 / 1_000.0
+    };
+
+    println!("\n========== SMART ENGINE SATURATED LRU & PRIOR SYNC BENCHMARK ==========");
+    println!(
+        "[Saturated Write+Select (16 tasks x {OPS_PER_TASK} ops, 64 members, 4096 hosts, 1024 targets)]\n  Throughput : {ops_per_sec:.0} ops/s ({wall_secs:.3}s)\n  Latency    : P50={:.1}us P95={:.1}us P99={:.1}us",
+        pct_us(0.50),
+        pct_us(0.95),
+        pct_us(0.99),
+    );
+    println!(
+        "[500ms Prior Sync Burst ({PRIOR_ROUNDS} rounds x {MEMBERS} members, 1024 targets)]\n  Latency    : P50={:.1}us P95={:.1}us P99={:.1}us",
+        sync_pct_us(0.50),
+        sync_pct_us(0.95),
+        sync_pct_us(0.99),
+    );
+    println!("=======================================================================\n");
+}
