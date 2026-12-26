@@ -1264,30 +1264,77 @@ async fn compute_scope(
             }
         }
     }
-    let prim = query_group(r, c, qh, &c.ns, sc, rs_override).await.ok();
-    let need_fb = !c.fb.is_empty()
-        && match &prim {
-            Some((ips, _, _, None)) if !ips.is_empty() => {
-                c.fb_doms.iter().any(|p| wildcard_domain_match(p, qh))
-                    || ips.iter().any(|&ip| {
-                        c.fb_cidrs.iter().any(|x| x.contains(&ip))
-                            || (c.fb_geoip
-                                && !r.geo.match_geoip_bound(
-                                    &c.fb_code,
-                                    c.fb_geoip_priv,
-                                    ip,
-                                    &c.fb_geoip_bind,
-                                ))
-                    })
+    if !c.fb.is_empty() && c.fb_doms.iter().any(|p| wildcard_domain_match(p, qh)) {
+        if let Ok((fb, frc, ft, fv)) = query_group(r, c, qh, &c.fb, sc, rs_override).await {
+            if !fb.is_empty() || auth_rc(frc) {
+                return done(fb, frc, ft, fv, "fallback", &c.fb);
             }
+        }
+        if let Some((ips, rc, ttl, via)) = query_group(r, c, qh, &c.ns, sc, rs_override)
+            .await
+            .ok()
+            .filter(|(i, r, _, _)| !i.is_empty() || auth_rc(*r))
+        {
+            let t = if !ips.is_empty() {
+                ttl
+            } else {
+                ttl.map(|v| v.min(10)).or(Some(10))
+            };
+            return done(ips, rc, t, via, "nameserver", &c.ns);
+        }
+        return done(
+            system_lookup(qh, c.ipv6).await?,
+            NoError,
+            Some(60),
+            None,
+            "system",
+            &[],
+        );
+    }
+    let (prim, fb_res) = if c.fb.is_empty() {
+        (
+            query_group(r, c, qh, &c.ns, sc, rs_override).await.ok(),
+            None,
+        )
+    } else {
+        let prim_fut = query_group(r, c, qh, &c.ns, sc, rs_override);
+        let fb_fut = query_group(r, c, qh, &c.fb, sc, rs_override);
+        tokio::pin!(prim_fut);
+        tokio::pin!(fb_fut);
+        let mut fb_buf: Option<Result<QOut>> = None;
+        let prim = loop {
+            tokio::select! {
+                res = &mut prim_fut => break res.ok(),
+                res = &mut fb_fut, if fb_buf.is_none() => fb_buf = Some(res),
+            }
+        };
+        let need_fb = match &prim {
+            Some((ips, _, _, None)) if !ips.is_empty() => ips.iter().any(|&ip| {
+                c.fb_cidrs.iter().any(|x| x.contains(&ip))
+                    || (c.fb_geoip
+                        && !r.geo.match_geoip_bound(
+                            &c.fb_code,
+                            c.fb_geoip_priv,
+                            ip,
+                            &c.fb_geoip_bind,
+                        ))
+            }),
             Some((ips, _, _, Some(_))) if !ips.is_empty() => false,
             _ => true,
         };
-    if need_fb {
-        if let Ok((fb, frc, ft, fv)) = query_group(r, c, qh, &c.fb, sc, rs_override).await {
-            if !fb.is_empty() || (prim.as_ref().is_none_or(|x| x.0.is_empty()) && auth_rc(frc)) {
-                return done(fb, frc, ft, fv, "fallback", &c.fb);
-            }
+        let fb_res = if need_fb {
+            Some(match fb_buf {
+                Some(res) => res,
+                None => fb_fut.await,
+            })
+        } else {
+            None
+        };
+        (prim, fb_res)
+    };
+    if let Some(Ok((fb, frc, ft, fv))) = fb_res {
+        if !fb.is_empty() || (prim.as_ref().is_none_or(|x| x.0.is_empty()) && auth_rc(frc)) {
+            return done(fb, frc, ft, fv, "fallback", &c.fb);
         }
     }
     if let Some((ips, rc, ttl, via)) = prim.filter(|(i, r, _, _)| !i.is_empty() || auth_rc(*r)) {
