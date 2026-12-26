@@ -168,6 +168,7 @@ impl TunTxSink {
             }
         }
     }
+    #[cfg_attr(not(windows), allow(clippy::ptr_arg))]
     pub async fn send_udp_one(
         &self,
         src: SocketAddr,

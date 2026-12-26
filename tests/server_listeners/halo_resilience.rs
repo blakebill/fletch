@@ -4248,6 +4248,7 @@ rules:
     }
 
     // Advance under 35% drop up to 28 packets (still Primary), then queue 120ms-delayed pre-switch SEQ:0034:LATE:
+    let h2_before_j1 = halo_h2_dials_count();
     proxy_any.set_udp_mode(TEST_UDP_DROP35);
     for seq in 6u32..=33 {
         let body = make_udp_pkt(&format!("SEQ:{seq:04}:D1:"), 220);
@@ -4287,7 +4288,6 @@ rules:
 
     // Stop dropping so 120ms-delayed SEQ:0034 arrives cleanly while Fallback (H2) is active!
     proxy_any.set_udp_mode(TEST_UDP_PASS);
-    let h2_before_j1 = halo_h2_dials_count();
     for seq in 63u32..=67 {
         let body = make_udp_pkt(&format!("SEQ:{seq:04}:FB:"), 180);
         to_stack_tx

@@ -3041,6 +3041,16 @@ async fn halo_v0211_sharded_udp_stream_credit_exhaustion_and_shutdown() {
             .unwrap()
             .unwrap();
         assert_eq!(&ubuf[..n], b"SC5B-WARM");
+        relay_b
+            .send_to(b"SC5B-WARM-1", &targets_8[1])
+            .await
+            .unwrap();
+        let (n1, _) = tokio::time::timeout(Duration::from_secs(2), relay_b.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..n1], b"SC5B-WARM-1");
+        assert_eq!(mock_b.active_bi_streams.load(Ordering::Acquire), 2);
 
         // Drop HaloOutbound right away (cancelling shutdown) and reset shard 0 -> failover aborts immediately with Err
         drop(ob_b);
