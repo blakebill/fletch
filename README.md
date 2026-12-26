@@ -363,6 +363,16 @@ Complete protocol specification, security analysis, test vectors, and benchmarks
 
 ## Development & Testing
 
+Install the [pre-commit](https://pre-commit.com/) hooks (commit-stage lint/format checks and push-stage feature-gate/test checks) and see [`AGENTS.md`](AGENTS.md) for the complete local CI parity guide:
+
+```bash
+# Install both pre-commit and pre-push git hooks
+pre-commit install --hook-type pre-commit --hook-type pre-push
+
+# Run all commit-stage checks manually
+pre-commit run --all-files
+```
+
 ```bash
 # Format with pure LF line endings
 cargo fmt -- --config newline_style=Unix

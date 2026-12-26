@@ -1801,11 +1801,11 @@ async fn smart_engine_saturated_lru_and_prior_sync_benchmark() {
     }
     for i in 0..1_024usize {
         let tgt = format!("bucket-{i:04}.example.com");
-        for m in 0..MEMBERS {
+        for (m, tag) in tags.iter().enumerate() {
             engine.record_for(
                 &tgt,
                 SmartNetwork::Tcp,
-                &tags[m],
+                tag,
                 Outcome::Success,
                 20.0 + (m as f64),
             );
