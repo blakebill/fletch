@@ -46,6 +46,34 @@ type PReg = Arc<ProxyProviderRegistry>;
 type RReg = Arc<RuleProviderRegistry>;
 type PVec = Vec<Arc<ProxyProviderEntry>>;
 type RVec = Vec<Arc<RuleProviderEntry>>;
+static PROVIDER_BLOCKING_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+pub(crate) fn provider_blocking_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    PROVIDER_BLOCKING_SEM.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .clamp(2, 4);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+pub(crate) async fn run_provider_blocking<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = provider_blocking_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| anyhow!("provider blocking semaphore closed: {e}"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| anyhow!("provider blocking task failed: {e}"))
+}
 pub async fn fetch_url_bytes(
     u: &str,
     dns: &Arc<DnsResolver>,
@@ -170,7 +198,8 @@ pub async fn fetch_url_bytes(
     }
     bail!("HTTP redirect limit")
 }
-pub(crate) fn file_sig(path: &Path) -> Option<(u64, u128)> {
+pub(crate) type FileSig = (u64, u128);
+pub(crate) fn file_sig(path: &Path) -> Option<FileSig> {
     let md = std::fs::metadata(path).ok()?;
     Some((
         md.len(),
@@ -248,6 +277,9 @@ impl ProviderMeta {
     pub(crate) fn record_cache_sig(&self) {
         *self.source_sig.write() = file_sig(&self.cache_path);
     }
+    pub(crate) fn set_cache_sig(&self, sig: Option<(u64, u128)>) {
+        *self.source_sig.write() = sig;
+    }
     pub(crate) fn touch_updated(&self) {
         *self.updated_at.write() = chrono::Utc::now().to_rfc3339();
     }
@@ -272,7 +304,15 @@ impl ProviderMeta {
         dns: &Arc<DnsResolver>,
     ) -> Result<(Vec<u8>, bool)> {
         if !self.is_http() {
-            return Ok((self.read_cached_bytes()?, false));
+            let path = self.cache_path.clone();
+            let (b, sig) = run_provider_blocking(move || {
+                let b = std::fs::read(&path).with_context(|| format!("read {:?}", path))?;
+                let sig = file_sig(&path);
+                Ok::<_, anyhow::Error>((b, sig))
+            })
+            .await??;
+            self.set_cache_sig(sig);
+            return Ok((b, false));
         }
         let u = self
             .url
@@ -284,11 +324,17 @@ impl ProviderMeta {
             true,
         ))
     }
-    pub(crate) fn persist_raw(&self, bytes: &[u8]) {
-        if let Err(e) = write_bytes_atomic(&self.cache_path, bytes) {
-            crate::klog_warn!("{}-provider '{}' persist failed: {e}", self.kind, self.name);
+    pub(crate) fn persist_raw_to_path(
+        kind: &str,
+        name: &str,
+        cache_path: &Path,
+        bytes: &[u8],
+    ) -> Option<Option<(u64, u128)>> {
+        if let Err(e) = write_bytes_atomic(cache_path, bytes) {
+            crate::klog_warn!("{kind}-provider '{name}' persist failed: {e}");
+            None
         } else {
-            self.record_cache_sig();
+            Some(file_sig(cache_path))
         }
     }
 }
@@ -426,27 +472,36 @@ pub struct ProviderManager {
     epoch: RwLock<ProviderEpoch>,
     epoch_seq: AtomicU64,
 }
-fn load_disk<E: Deref<Target = ProviderMeta>>(
+async fn load_disk_async<E>(
     es: Vec<Arc<E>>,
-    k: &str,
-    f: impl Fn(&E) -> Result<usize>,
-) -> Vec<(Arc<E>, bool)> {
-    es.into_iter()
-        .map(|e| {
-            (
-                e.clone(),
-                f(&e).map_or_else(
-                    |err| {
-                        if !e.is_http() {
-                            crate::klog_warn!("{k}-provider '{}' load failed: {err:#}", e.name);
-                        }
-                        false
-                    },
-                    |n| n > 0,
-                ),
-            )
-        })
-        .collect()
+    k: &'static str,
+    f: impl Fn(&E) -> Result<usize> + Send + Sync + 'static,
+) -> Vec<(Arc<E>, bool)>
+where
+    E: Deref<Target = ProviderMeta> + Send + Sync + 'static,
+{
+    if es.is_empty() {
+        return Vec::new();
+    }
+    let f = Arc::new(f);
+    let mut futs = Vec::with_capacity(es.len());
+    for e in es {
+        let f = f.clone();
+        futs.push(async move {
+            let e_clone = e.clone();
+            let loaded = match run_provider_blocking(move || f(&e_clone)).await {
+                Ok(Ok(n)) => n > 0,
+                Ok(Err(err)) | Err(err) => {
+                    if !e.is_http() {
+                        crate::klog_warn!("{k}-provider '{}' load failed: {err:#}", e.name);
+                    }
+                    false
+                }
+            };
+            (e, loaded)
+        });
+    }
+    futures_util::future::join_all(futs).await
 }
 async fn run_group<E, Fut>(
     fresh: Vec<(Arc<E>, bool)>,
@@ -592,8 +647,12 @@ impl ProviderManager {
         my_seq: u64,
         swap: Option<(PReg, RReg)>,
     ) {
-        let fp = load_disk(fp, "proxy", |e| e.load_from_disk(&self.tunnel.dns, tc));
-        let fr = load_disk(fr, "rule", |e| e.load_from_disk(&self.tunnel.geo));
+        let dns = self.tunnel.dns.clone();
+        let geo = self.tunnel.geo.clone();
+        let (fp, fr) = tokio::join!(
+            load_disk_async(fp, "proxy", move |e| e.load_from_disk(&dns, tc)),
+            load_disk_async(fr, "rule", move |e| e.load_from_disk(&geo)),
+        );
         if stop.is_cancelled() || self.epoch_seq.load(Ordering::Acquire) != my_seq {
             return;
         }
@@ -648,30 +707,48 @@ impl ProviderControllerHook for ProviderManager {
         }?;
         Some(e.refresh(&self.tunnel.dns, &self.tunnel.geo).await)
     }
-    fn prepare_reload_providers(
+    async fn prepare_reload_providers(
         &self,
         cfg: &RawConfig,
     ) -> Option<(StagedProviders, Box<dyn Any + Send + Sync>)> {
-        let (ps, fp, rp, rs, fr, rr) = {
+        let (prev_proxies, prev_proxy_cfgs, prev_tc, prev_rules, prev_rule_cfgs) = {
             let ep = self.epoch.read();
+            (
+                ep.proxies.clone(),
+                ep.proxy_cfgs.clone(),
+                ep.tcp_concurrent,
+                ep.rules.clone(),
+                ep.rule_cfgs.clone(),
+            )
+        };
+        let next_proxy_cfgs = cfg.proxy_providers.clone();
+        let next_rule_cfgs = cfg.rule_providers.clone();
+        let tc = cfg.tcp_concurrent;
+        let workdir = self.workdir.clone();
+        let geo = self.tunnel.geo.clone();
+        let (ps, fp, rp, rs, fr, rr) = run_provider_blocking(move || {
             let (ps, fp, rp) = ProxyProviderRegistry::from_previous(
-                &cfg.proxy_providers,
-                &self.workdir,
-                Some((&ep.proxies, &ep.proxy_cfgs, ep.tcp_concurrent)),
-                cfg.tcp_concurrent,
+                &next_proxy_cfgs,
+                &workdir,
+                Some((&prev_proxies, &prev_proxy_cfgs, prev_tc)),
+                tc,
             );
             let (rs, fr, rr) = RuleProviderRegistry::from_previous(
-                &cfg.rule_providers,
-                &self.workdir,
-                self.tunnel.geo.clone(),
-                Some((&ep.rules, &ep.rule_cfgs)),
+                &next_rule_cfgs,
+                &workdir,
+                geo,
+                Some((&prev_rules, &prev_rule_cfgs)),
             );
             (ps, fp, rp, rs, fr, rr)
-        };
-        let fresh_proxies = load_disk(fp, "proxy", |e| {
-            e.load_from_disk(&self.tunnel.dns, cfg.tcp_concurrent)
-        });
-        let fresh_rules = load_disk(fr, "rule", |e| e.load_from_disk(&self.tunnel.geo));
+        })
+        .await
+        .ok()?;
+        let dns = self.tunnel.dns.clone();
+        let geo = self.tunnel.geo.clone();
+        let (fresh_proxies, fresh_rules) = tokio::join!(
+            load_disk_async(fp, "proxy", move |e| e.load_from_disk(&dns, tc)),
+            load_disk_async(fr, "rule", move |e| e.load_from_disk(&geo)),
+        );
         let lookups: StagedProviders = (
             ps.clone() as Arc<dyn DynamicProviderLookup>,
             rs.clone() as Arc<dyn RuleSetLookup>,
