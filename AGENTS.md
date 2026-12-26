@@ -10,6 +10,7 @@ Run these checks locally before pushing commits or tagging a release.
 
 ```bash
 bash -n scripts/install.sh scripts/package-deb.sh
+shellcheck scripts/install.sh scripts/package-deb.sh
 test -f LICENSE && head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
 test ! -e assets/wintun_amd64.dll && test ! -e assets/wintun_arm64.dll
 ```
@@ -20,13 +21,19 @@ test ! -e assets/wintun_amd64.dll && test ! -e assets/wintun_arm64.dll
 cargo fmt --check -- --config newline_style=Unix
 ```
 
-### 3. Static Analysis (`clippy`)
+### 3. Strict Static Analysis (`clippy`)
+
+All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI. Do not suppress warnings with crate-wide `#![allow(...)]` attributes.
 
 ```bash
-cargo clippy --profile ci-test --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+# Linux (x86_64-unknown-linux-gnu)
+cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 ```
 
-*(In Linux amd64 CI, this runs with `--target x86_64-unknown-linux-gnu`.)*
+```powershell
+# Windows (x86_64-pc-windows-msvc)
+cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+```
 
 ### 4. Feature-Gate Checks (`cargo check`)
 

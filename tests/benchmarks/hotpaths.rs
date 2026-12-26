@@ -1532,7 +1532,7 @@ rules:
 
     // 2. Active 4-stream bulk transfer while 512 idle sockets remain open
     let mut active_handles = Vec::with_capacity(ACTIVE_STREAMS);
-    let mut recvd = vec![0usize; ACTIVE_STREAMS];
+    let mut recvd = [0usize; ACTIVE_STREAMS];
     for i in 0..ACTIVE_STREAMS {
         let mut s = TcpSocket::new(
             TcpSocketBuffer::new(vec![0u8; 256 * 1024]),
@@ -1693,8 +1693,8 @@ rules:
     for _ in 0..waves {
         let mut wave_handles = Vec::with_capacity(SYN_BURST_CONC);
         let mut wave_starts = Vec::with_capacity(SYN_BURST_CONC);
-        let mut wave_done = vec![false; SYN_BURST_CONC];
-        let mut wave_bytes = vec![0usize; SYN_BURST_CONC];
+        let mut wave_done = [false; SYN_BURST_CONC];
+        let mut wave_bytes = [0usize; SYN_BURST_CONC];
         for _ in 0..SYN_BURST_CONC {
             let mut s = TcpSocket::new(
                 TcpSocketBuffer::new(vec![0u8; 4 * 1024]),
