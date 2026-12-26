@@ -219,13 +219,14 @@ impl CompiledRuleSetData {
         }
     }
 }
-pub struct RuleSetDataCell(ArcSwap<CompiledRuleSetData>);
+#[derive(Clone)]
+pub struct RuleSetDataCell(Arc<ArcSwap<CompiledRuleSetData>>);
 impl RuleSetDataCell {
     pub fn new(v: CompiledRuleSetData) -> Self {
-        Self(ArcSwap::from_pointee(v))
+        Self(Arc::new(ArcSwap::from_pointee(v)))
     }
     pub fn from_arc(v: Arc<CompiledRuleSetData>) -> Self {
-        Self(ArcSwap::from(v))
+        Self(Arc::new(ArcSwap::from(v)))
     }
     #[inline]
     pub fn read(&self) -> Guard<Arc<CompiledRuleSetData>> {
@@ -250,13 +251,23 @@ struct FgdMetaSidecar {
     format: String,
 }
 type BuiltSet = (Option<Vec<u8>>, Vec<String>, Option<Arc<RuleEngine>>, usize);
+type CommitResult = (usize, Option<Option<super::FileSig>>);
 pub struct RuleProviderEntry {
     meta: ProviderMeta,
     pub behavior: RuleBehavior,
     pub format: RuleFormat,
     sidecar_base: PathBuf,
     pub data: RuleSetDataCell,
-    commit_lock: Mutex<()>,
+    commit_lock: Arc<Mutex<()>>,
+}
+struct RuleCommitCtx {
+    name: String,
+    cache_path: PathBuf,
+    sidecar_base: PathBuf,
+    behavior: RuleBehavior,
+    format: RuleFormat,
+    data: RuleSetDataCell,
+    commit_lock: Arc<Mutex<()>>,
 }
 impl Deref for RuleProviderEntry {
     type Target = ProviderMeta;
@@ -305,7 +316,7 @@ impl RuleProviderEntry {
             format,
             sidecar_base,
             data: RuleSetDataCell::new(CompiledRuleSetData::Empty),
-            commit_lock: Mutex::new(()),
+            commit_lock: Arc::new(Mutex::new(())),
         }
     }
     pub(crate) fn clone_shell(&self) -> Self {
@@ -315,7 +326,18 @@ impl RuleProviderEntry {
             format: self.format,
             sidecar_base: self.sidecar_base.clone(),
             data: RuleSetDataCell::from_arc(self.data.0.load_full()),
-            commit_lock: Mutex::new(()),
+            commit_lock: Arc::new(Mutex::new(())),
+        }
+    }
+    fn commit_ctx(&self) -> RuleCommitCtx {
+        RuleCommitCtx {
+            name: self.name.clone(),
+            cache_path: self.cache_path.clone(),
+            sidecar_base: self.sidecar_base.clone(),
+            behavior: self.behavior,
+            format: self.format,
+            data: self.data.clone(),
+            commit_lock: self.commit_lock.clone(),
         }
     }
     fn sidecar(&self, sfx: &str) -> PathBuf {
@@ -386,15 +408,32 @@ impl RuleProviderEntry {
         self.meta.check_path()?;
         let _g = self.refresh_lock.lock().await;
         let (b, http) = self.meta.fetch_source_bytes(dns).await?;
-        let built = self.build_bytes(&b, geo)?;
-        if http && built.3 == 0 {
-            bail!("http rule-provider '{}' returned 0 rules", self.name);
+        let ctx = self.commit_ctx();
+        let geo = geo.clone();
+        let (n, new_sig) = super::run_provider_blocking(move || {
+            let built = ctx.build_bytes(&b, &geo)?;
+            if http && built.3 == 0 {
+                bail!("http rule-provider '{}' returned 0 rules", ctx.name);
+            }
+            ctx.commit_built(built, http.then_some(b.as_slice()))
+        })
+        .await??;
+        if let Some(sig) = new_sig {
+            self.meta.set_cache_sig(sig);
         }
-        self.commit_built(built, http.then_some(b.as_slice()))
+        self.meta.touch_updated();
+        Ok(n)
     }
     pub fn apply_bytes(&self, raw: &[u8], geo: &Arc<GeoDatabase>) -> Result<usize> {
         self.meta.check_path()?;
-        self.commit_built(self.build_bytes(raw, geo)?, None)
+        let ctx = self.commit_ctx();
+        let built = ctx.build_bytes(raw, geo)?;
+        let (n, new_sig) = ctx.commit_built(built, None)?;
+        if let Some(sig) = new_sig {
+            self.meta.set_cache_sig(sig);
+        }
+        self.meta.touch_updated();
+        Ok(n)
     }
     fn build_compiled(
         &self,
@@ -403,51 +442,97 @@ impl RuleProviderEntry {
         fb: &Option<Arc<RuleEngine>>,
         count: usize,
     ) -> Result<CompiledRuleSetData> {
-        use {CompiledRuleSetData as C, RuleBehavior::*};
-        Ok(match self.behavior {
-            Domain => {
-                let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
-                C::DomainFgd {
-                    handle: fgd.resolve_geosite("set"),
-                    fgd,
-                    wildcards: wcs.to_vec(),
-                    count,
-                }
+        build_compiled_for_behavior(self.behavior, fgd, wcs, fb, count)
+    }
+    pub fn to_json(&self) -> Jv {
+        let d = self.data.load();
+        json!({ "name": self.name, "type": "Rule",
+    "behavior": self.behavior.as_str(), "format": self.format.as_str(), "vehicleType": self.vehicle_type,
+    "ruleCount": d.count(), "fgdMmap": d.is_mmap(), "updatedAt": self.updated_at.read().clone() })
+    }
+}
+fn build_compiled_for_behavior(
+    behavior: RuleBehavior,
+    fgd: Option<FgdFile>,
+    wcs: &[String],
+    fb: &Option<Arc<RuleEngine>>,
+    count: usize,
+) -> Result<CompiledRuleSetData> {
+    use {CompiledRuleSetData as C, RuleBehavior::*};
+    Ok(match behavior {
+        Domain => {
+            let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
+            C::DomainFgd {
+                handle: fgd.resolve_geosite("set"),
+                fgd,
+                wildcards: wcs.to_vec(),
+                count,
             }
-            IpCidr => {
-                let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
-                C::IpCidrFgd {
-                    handle: fgd.resolve_geoip("set"),
-                    fgd,
-                    count,
-                }
+        }
+        IpCidr => {
+            let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
+            C::IpCidrFgd {
+                handle: fgd.resolve_geoip("set"),
+                fgd,
+                count,
             }
-            Classical => {
-                let (gs, gnr, gr) = fgd.as_ref().map_or((None, None, None), |f| {
-                    (
-                        f.resolve_geosite("set"),
-                        f.resolve_geoip(IP_NR),
-                        f.resolve_geoip(IP_R),
-                    )
-                });
-                let needs_ip =
-                    gr.is_some() || fb.as_deref().is_some_and(RuleEngine::any_rule_needs_ip);
-                C::Classical {
-                    fgd,
-                    gs_handle: gs,
-                    gi_nores_handle: gnr,
-                    gi_res_handle: gr,
-                    fallback: fb.clone(),
-                    needs_ip,
-                    count,
-                }
+        }
+        Classical => {
+            let (gs, gnr, gr) = fgd.as_ref().map_or((None, None, None), |f| {
+                (
+                    f.resolve_geosite("set"),
+                    f.resolve_geoip(IP_NR),
+                    f.resolve_geoip(IP_R),
+                )
+            });
+            let needs_ip = gr.is_some() || fb.as_deref().is_some_and(RuleEngine::any_rule_needs_ip);
+            C::Classical {
+                fgd,
+                gs_handle: gs,
+                gi_nores_handle: gnr,
+                gi_res_handle: gr,
+                fallback: fb.clone(),
+                needs_ip,
+                count,
             }
+        }
+    })
+}
+impl RuleCommitCtx {
+    fn sidecar(&self, sfx: &str) -> PathBuf {
+        let mut os = self.sidecar_base.as_os_str().to_os_string();
+        os.push(sfx);
+        os.into()
+    }
+    fn fgd_cache_path(&self) -> PathBuf {
+        self.sidecar(".fgd")
+    }
+    fn source_meta(&self) -> Option<FgdMetaSidecar> {
+        let (src_len, src_mtime_ns) = file_sig(&self.cache_path)?;
+        Some(FgdMetaSidecar {
+            src_len,
+            src_mtime_ns,
+            behavior: self.behavior.as_str().into(),
+            format: self.format.as_str().into(),
         })
     }
-    fn commit_built(&self, (fgd, wcs, fb, count): BuiltSet, raw: Option<&[u8]>) -> Result<usize> {
-        if let Some(bytes) = raw {
-            self.meta.persist_raw(bytes);
-        }
+    fn build_compiled(
+        &self,
+        fgd: Option<FgdFile>,
+        wcs: &[String],
+        fb: &Option<Arc<RuleEngine>>,
+        count: usize,
+    ) -> Result<CompiledRuleSetData> {
+        build_compiled_for_behavior(self.behavior, fgd, wcs, fb, count)
+    }
+    fn commit_built(
+        &self,
+        (fgd, wcs, fb, count): BuiltSet,
+        raw: Option<&[u8]>,
+    ) -> Result<CommitResult> {
+        let new_sig = raw.and_then(|bytes| {
+            ProviderMeta::persist_raw_to_path("rule", &self.name, &self.cache_path, bytes)
+        });
         if self.behavior == RuleBehavior::Domain {
             let p = self.sidecar(".fgd.wc");
             if !wcs.is_empty() {
@@ -484,8 +569,7 @@ impl RuleProviderEntry {
                 let _ = write_bytes_atomic(&self.sidecar(".fgd.meta"), &mb);
             }
         }
-        self.meta.touch_updated();
-        Ok(n)
+        Ok((n, new_sig))
     }
     fn build_bytes(&self, raw: &[u8], geo: &Arc<GeoDatabase>) -> Result<BuiltSet> {
         if self.format == RuleFormat::Mrs {
@@ -662,12 +746,6 @@ impl RuleProviderEntry {
                 Ok((fgd, vec![], fb, n))
             }
         }
-    }
-    pub fn to_json(&self) -> Jv {
-        let d = self.data.load();
-        json!({ "name": self.name, "type": "Rule",
-    "behavior": self.behavior.as_str(), "format": self.format.as_str(), "vehicleType": self.vehicle_type,
-    "ruleCount": d.count(), "fgdMmap": d.is_mmap(), "updatedAt": self.updated_at.read().clone() })
     }
 }
 fn extract_lines(text: &str, format: RuleFormat) -> Result<Vec<String>> {
