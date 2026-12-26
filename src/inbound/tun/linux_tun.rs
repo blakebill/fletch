@@ -283,7 +283,11 @@ pub(super) async fn start_linux_tun(
     tun.tun_mtu.store(mtu, Release);
     tun.config.write().tun.mtu = mtu;
 
-    let afd = Arc::new(AsyncFd::new(file).map_err(|e| anyhow!("AsyncFd /dev/net/tun: {e}"))?);
+    // SAFETY: `file` is an owned `std::fs::File` whose raw fd remains valid and open
+    // for the entire lifetime of the returned `AsyncFd`.
+    let afd = Arc::new(
+        unsafe { AsyncFd::register(file) }.map_err(|e| anyhow!("AsyncFd /dev/net/tun: {e}"))?,
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let pool = Arc::new(PacketPool::new(1024));
     let (tx_out, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);

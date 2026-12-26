@@ -24,10 +24,12 @@ jobs:
             runner: windows-2025
             target: x86_64-pc-windows-msvc
             pe_machine: 34404
+            run_lints: true
           - win_arch: arm64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             pe_machine: 43620
+            run_lints: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,6 +39,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
@@ -69,6 +72,17 @@ jobs:
           }
           clang --version
           if ($LASTEXITCODE -ne 0) { throw "clang --version failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Clippy static checks (Windows ${{ matrix.win_arch }})
+        if: matrix.run_lints
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo clippy --profile ci-test --locked --target $env:TARGET --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
           exit 0
 
@@ -145,7 +159,9 @@ jobs:
           persist-credentials: false
 
       - name: Validate shell scripts
-        run: bash -n scripts/install.sh scripts/package-deb.sh
+        run: |
+          bash -n scripts/install.sh scripts/package-deb.sh
+          shellcheck scripts/install.sh scripts/package-deb.sh
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -166,7 +182,7 @@ jobs:
           test ! -e assets/wintun_amd64.dll
           test ! -e assets/wintun_arm64.dll
           cargo fmt --check -- --config newline_style=Unix
-          cargo clippy --profile ci-test --locked --target ${{ matrix.gnu_target }} --all-targets -- -D clippy::correctness -D clippy::suspicious
+          cargo clippy --profile ci-test --locked --target ${{ matrix.gnu_target }} --all-targets -- -D warnings
 
       - name: Check client, server, and bench feature gates
         if: matrix.run_lints

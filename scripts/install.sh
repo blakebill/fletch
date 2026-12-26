@@ -310,7 +310,7 @@ install_from_source() {
     install_deb "${tmp_dir}/dist/fletch_${ver}_${arch}.deb"
   else
     log "Installing compiled binary and systemd service..."
-    (cd "$src_dir" && bash scripts/package-deb.sh "$ver" "$arch" "target/release/fletch" "${tmp_dir}/dist" 2>/dev/null || true)
+    (cd "$src_dir" && bash scripts/package-deb.sh "$ver" "$arch" "target/release/fletch" "${tmp_dir}/dist" 2>/dev/null) || true
     if [ -f "${tmp_dir}/dist/fletch-linux-${arch}-v${ver}.tar.gz" ]; then
       install_from_tarball "${tmp_dir}/dist/fletch-linux-${arch}-v${ver}.tar.gz" "${tmp_dir}/ext"
     else
