@@ -1,13 +1,20 @@
-use crate::common::FastMap;
+use crate::common::{FastBuildHasher, FastMap};
 use {
+    lru::LruCache,
     parking_lot::Mutex,
     std::{
         collections::VecDeque,
         net::IpAddr,
+        num::NonZeroUsize,
         time::{Duration, Instant},
     },
 };
+type FastLru<K, V> = LruCache<K, V, FastBuildHasher>;
 const MAX_DECISIONS: usize = 128;
+#[inline]
+fn lru_cap(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n.max(1)).unwrap()
+}
 #[inline]
 fn nonneg(v: f64) -> f64 {
     if v.is_finite() {
@@ -68,6 +75,7 @@ pub struct MemberStats {
     pub ewma_kbps: f64,
     pub peak_kbps: f64,
     jitter_prior_ms: f64,
+    prior_gen: u64,
 }
 impl MemberStats {
     fn new(tag: String, weight: f64) -> Self {
@@ -440,15 +448,34 @@ pub fn derive_smart_bucket(
     }
     String::new()
 }
-#[derive(Default)]
+#[derive(Debug, Clone, Copy)]
+struct HostBinding {
+    ts: Instant,
+    idx: u16,
+    offline_gen: u64,
+}
+#[derive(Debug, Clone, Copy, Default)]
+struct PriorEpoch {
+    prior_gen: u64,
+    offline_gen: u64,
+    recover_gen: u64,
+    last_offline: Option<Instant>,
+    last_recover: Option<Instant>,
+}
+pub(crate) struct SmartDialPlan {
+    pub order: Vec<usize>,
+    pub hedge_delay: Duration,
+    pub soft_fail_thresholds: Vec<f64>,
+}
 struct EngineInner {
     opts: SmartOptions,
     tags: Vec<String>,
     tag_idx: FastMap<String, usize>,
     stats: [Vec<MemberStats>; 2],
-    hosts: FastMap<String, (Instant, u16)>,
-    targets: FastMap<String, (Instant, Vec<(u16, MemberStats)>)>,
-    last_selected: FastMap<String, (Instant, String)>,
+    prior_epochs: Vec<PriorEpoch>,
+    hosts: FastLru<String, HostBinding>,
+    targets: FastLru<String, Vec<(u16, MemberStats)>>,
+    last_selected: FastLru<String, String>,
     decisions: VecDeque<SmartDecisionEvent>,
     decision_seq: u64,
     group_name: String,
@@ -458,23 +485,49 @@ struct EngineInner {
     outage_until: Option<Instant>,
     scratch: Vec<(usize, f64, f64, i32)>,
 }
+impl EngineInner {
+    fn new(opts: SmartOptions) -> Self {
+        let hosts = LruCache::with_hasher(lru_cap(opts.max_hosts), FastBuildHasher);
+        let targets = LruCache::with_hasher(lru_cap(opts.max_targets), FastBuildHasher);
+        let last_selected = LruCache::with_hasher(lru_cap(opts.max_hosts.max(64)), FastBuildHasher);
+        Self {
+            opts,
+            tags: Vec::new(),
+            tag_idx: FastMap::default(),
+            stats: [Vec::new(), Vec::new()],
+            prior_epochs: Vec::new(),
+            hosts,
+            targets,
+            last_selected,
+            decisions: VecDeque::new(),
+            decision_seq: 0,
+            group_name: String::new(),
+            last_egress_gen: crate::dns::resolver::current_egress_generation(),
+            preferred: None,
+            recent_hard_fails: Vec::new(),
+            outage_until: None,
+            scratch: Vec::new(),
+        }
+    }
+}
 pub struct SmartEngine {
     inner: Mutex<EngineInner>,
 }
 impl SmartEngine {
     pub fn new(tags: &[String], opts: SmartOptions) -> Self {
         let e = Self {
-            inner: Mutex::new(EngineInner {
-                opts,
-                last_egress_gen: crate::dns::resolver::current_egress_generation(),
-                ..Default::default()
-            }),
+            inner: Mutex::new(EngineInner::new(opts)),
         };
         e.sync_members(tags);
         e
     }
     pub fn set_mode(&self, mode: &str) {
-        self.inner.lock().opts = SmartOptions::for_mode(mode);
+        let s = &mut *self.inner.lock();
+        let opts = SmartOptions::for_mode(mode);
+        s.hosts.resize(lru_cap(opts.max_hosts));
+        s.targets.resize(lru_cap(opts.max_targets));
+        s.last_selected.resize(lru_cap(opts.max_hosts.max(64)));
+        s.opts = opts;
     }
     pub fn sync_members(&self, tags: &[String]) {
         self.inner.lock().sync_members(tags);
@@ -518,99 +571,152 @@ impl SmartEngine {
     }
     pub fn set_url_test_prior_seq(&self, tag: &str, ms: u16, seq: u64) {
         let s = &mut *self.inner.lock();
-        let Some(&i) = s.tag_idx.get(tag) else { return };
-        if seq != 0
-            && s.stats[0][i].last_url_test_seq == seq
-            && s.stats[1][i].last_url_test_seq == seq
-        {
+        s.apply_url_test_prior_seq(tag, ms, seq, Instant::now());
+    }
+    pub fn sync_url_test_priors(&self, updates: &[(&str, u16, u64)]) {
+        if updates.is_empty() {
             return;
         }
+        let s = &mut *self.inner.lock();
         let now = Instant::now();
-        let fail_pen = s.opts.penalty_base * 4.0;
-        for v in &mut s.stats {
-            let m = &mut v[i];
-            m.last_url_test_seq = seq;
-            (m.url_test_latency_ms, m.has_url_test_prior) = (ms, ms > 0);
-            if ms == 0 {
-                m.alive = false;
-                m.consecutive_fails = m.consecutive_fails.max(3);
-                m.penalty = m.penalty.max(fail_pen);
-                (m.last_failure, m.last_penalty_decay, m.success_since_fail) =
-                    (Some(now), Some(now), 0);
-            } else if !m.alive || m.consecutive_fails > 0 {
-                m.alive = true;
-                m.consecutive_fails = 0;
-                m.penalty *= 0.25;
-                m.clamp(now);
-            }
-        }
-        if ms == 0 {
-            s.hosts.retain(|_, (_, h)| *h as usize != i);
-            if i <= u16::MAX as usize {
-                let idx16 = i as u16;
-                for (_, ts) in s.targets.values_mut() {
-                    if let Ok(p) = ts.binary_search_by_key(&idx16, |x| x.0) {
-                        let l = &mut ts[p].1;
-                        l.alive = false;
-                        l.consecutive_fails = l.consecutive_fails.max(3);
-                        l.penalty = l.penalty.max(fail_pen);
-                        (l.last_failure, l.last_penalty_decay, l.success_since_fail) =
-                            (Some(now), Some(now), 0);
-                    }
-                }
-            }
-        } else if i <= u16::MAX as usize {
-            let idx16 = i as u16;
-            for (_, ts) in s.targets.values_mut() {
-                if let Ok(p) = ts.binary_search_by_key(&idx16, |x| x.0) {
-                    let l = &mut ts[p].1;
-                    if !l.alive || l.consecutive_fails > 0 {
-                        l.alive = true;
-                        l.consecutive_fails = 0;
-                        l.penalty *= 0.25;
-                        l.clamp(now);
-                    }
-                }
-            }
+        for &(tag, ms, seq) in updates {
+            s.apply_url_test_prior_seq(tag, ms, seq, now);
         }
     }
     pub fn soft_fail_threshold_ms(&self, tag: &str) -> f64 {
         let s = self.inner.lock();
         s.tag_idx
             .get(tag)
-            .map(|&i| &s.stats[0][i])
-            .filter(|m| m.samples >= 2 && m.ewma_ms > 0.0 && m.ewma_ms.is_finite())
-            .map_or(5000.0, |m| {
-                (m.ewma_ms * s.opts.soft_fail_ratio).max(m.ewma_ms + s.opts.soft_fail_floor_ms)
-            })
+            .map_or(5000.0, |&i| s.soft_fail_threshold_for_idx(i))
     }
     pub fn record_for(&self, tgt: &str, net: SmartNetwork, tag: &str, out: Outcome, rtt: f64) {
         let s = &mut *self.inner.lock();
+        s.record_inner(tgt, net, tag, out, rtt, Instant::now());
+    }
+    pub(crate) fn record_with_host(
+        &self,
+        tgt: &str,
+        net: SmartNetwork,
+        tag: &str,
+        out: Outcome,
+        rtt: f64,
+    ) {
+        let s = &mut *self.inner.lock();
         let now = Instant::now();
-        if out == Outcome::Success {
-            s.outage_until = None;
-            s.recent_hard_fails.clear();
-        } else if out == Outcome::Failure {
-            if let Some(&idx) = s.tag_idx.get(tag) {
-                let was_healthy = s.stats[net as usize]
-                    .get(idx)
-                    .is_some_and(|m| m.alive && m.consecutive_fails == 0);
-                s.recent_hard_fails
-                    .retain(|(t, _)| now.saturating_duration_since(*t) <= Duration::from_secs(5));
-                if was_healthy && !s.recent_hard_fails.iter().any(|(_, i)| *i == idx) {
-                    s.recent_hard_fails.push((now, idx));
-                }
-                if s.recent_hard_fails.len() >= 3 {
-                    s.outage_until = Some(now + Duration::from_secs(10));
-                }
-                if s.outage_until.is_some_and(|u| now < u) {
-                    return;
-                }
-            }
+        s.record_inner(tgt, net, tag, out, rtt, now);
+        s.host_op_inner(tgt, net, tag, out == Outcome::Success, now);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_success_decision(
+        &self,
+        group: &str,
+        bucket: &str,
+        raw_host: &str,
+        net: SmartNetwork,
+        tag: &str,
+        rtt: f64,
+        reason_hint: Option<&str>,
+    ) {
+        let s = &mut *self.inner.lock();
+        let now = Instant::now();
+        s.record_inner(bucket, net, tag, Outcome::Success, rtt, now);
+        s.note_selection_decision_inner(
+            group,
+            bucket,
+            raw_host,
+            net,
+            tag,
+            reason_hint,
+            Some(rtt),
+            now,
+        );
+        s.host_op_inner(bucket, net, tag, true, now);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_tcp_first_byte(
+        &self,
+        group: &str,
+        bucket: &str,
+        raw_host: &str,
+        tag: &str,
+        ok: bool,
+        first_byte_ms: f64,
+        commit: bool,
+        commit_rtt_ms: f64,
+        fail_decision: Option<(&str, f64)>,
+    ) {
+        let s = &mut *self.inner.lock();
+        let now = Instant::now();
+        s.record_first_byte_inner(bucket, SmartNetwork::Tcp, tag, ok, first_byte_ms, now);
+        if !commit {
+            return;
         }
-        s.update(tgt, net, tag, |m, now, o| {
-            m.record(out, nonneg(rtt), now, o)
-        });
+        if ok {
+            s.record_inner(
+                bucket,
+                SmartNetwork::Tcp,
+                tag,
+                Outcome::Success,
+                commit_rtt_ms,
+                now,
+            );
+            s.host_op_inner(bucket, SmartNetwork::Tcp, tag, true, now);
+        } else {
+            s.record_inner(
+                bucket,
+                SmartNetwork::Tcp,
+                tag,
+                Outcome::Failure,
+                commit_rtt_ms,
+                now,
+            );
+            if let Some((reason, decision_rtt_ms)) = fail_decision {
+                s.note_selection_decision_inner(
+                    group,
+                    bucket,
+                    raw_host,
+                    SmartNetwork::Tcp,
+                    tag,
+                    Some(reason),
+                    Some(decision_rtt_ms),
+                    now,
+                );
+            }
+            s.host_op_inner(bucket, SmartNetwork::Tcp, tag, false, now);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_tcp_observe_failure(
+        &self,
+        group: &str,
+        bucket: &str,
+        raw_host: &str,
+        tag: &str,
+        fail_rtt_ms: f64,
+        fail_reason: &str,
+        decision_rtt_ms: f64,
+    ) {
+        let s = &mut *self.inner.lock();
+        let now = Instant::now();
+        s.record_inner(
+            bucket,
+            SmartNetwork::Tcp,
+            tag,
+            Outcome::Failure,
+            fail_rtt_ms,
+            now,
+        );
+        s.note_selection_decision_inner(
+            group,
+            bucket,
+            raw_host,
+            SmartNetwork::Tcp,
+            tag,
+            Some(fail_reason),
+            Some(decision_rtt_ms),
+            now,
+        );
+        s.host_op_inner(bucket, SmartNetwork::Tcp, tag, false, now);
     }
     pub fn record_first_byte_for(
         &self,
@@ -620,52 +726,16 @@ impl SmartEngine {
         ok: bool,
         ms: f64,
     ) {
-        let lat = nonneg(ms);
-        self.inner.lock().update(tgt, net, tag, |m, _, _| {
-            m.first_byte_attempts = (m.first_byte_attempts + 1).min(1_000_000);
-            if !ok {
-                m.first_byte_fail_rate += (1.0 - m.first_byte_fail_rate) * 0.25;
-                return;
-            }
-            m.first_byte_ewma_ms = if m.first_byte_samples == 0 {
-                lat
-            } else {
-                m.first_byte_ewma_ms * 0.7 + lat * 0.3
-            };
-            m.first_byte_samples = (m.first_byte_samples + 1).min(1000);
-            m.first_byte_fail_rate *= 0.75;
-        });
-    }
-    fn host_op(&self, host: &str, net: SmartNetwork, tag: &str, set: bool) {
         let s = &mut *self.inner.lock();
-        let Some(&i) = s.tag_idx.get(tag).filter(|&&i| i <= u16::MAX as usize) else {
-            return;
-        };
-        with_key(host, net, |k| {
-            if let Some(k) = k {
-                if !set {
-                    if s.hosts.get(k).is_some_and(|&(_, h)| h as usize == i) {
-                        s.hosts.remove(k);
-                    }
-                    return;
-                }
-                let now = Instant::now();
-                if let Some(v) = s.hosts.get_mut(k) {
-                    *v = (now, i as u16);
-                    return;
-                }
-                if s.hosts.len() >= s.opts.max_hosts {
-                    evict_oldest(&mut s.hosts);
-                }
-                s.hosts.insert(k.into(), (now, i as u16));
-            }
-        });
+        s.record_first_byte_inner(tgt, net, tag, ok, ms, Instant::now());
     }
     pub fn remember_host_for(&self, h: &str, n: SmartNetwork, t: &str) {
-        self.host_op(h, n, t, true);
+        let s = &mut *self.inner.lock();
+        s.host_op_inner(h, n, t, true, Instant::now());
     }
     pub fn forget_host_for(&self, h: &str, n: SmartNetwork, t: &str) {
-        self.host_op(h, n, t, false);
+        let s = &mut *self.inner.lock();
+        s.host_op_inner(h, n, t, false, Instant::now());
     }
     fn scored<R>(&self, h: &str, n: SmartNetwork, f: impl FnOnce(&EngineInner) -> R) -> R {
         let s = &mut *self.inner.lock();
@@ -683,11 +753,29 @@ impl SmartEngine {
                 .collect()
         })
     }
-    pub(crate) fn order_indices(&self, h: &str, n: SmartNetwork, out: &mut Vec<usize>) {
+    pub(crate) fn prepare_dial_plan(&self, h: &str, n: SmartNetwork) -> SmartDialPlan {
         self.scored(h, n, |s| {
-            out.clear();
-            out.extend(s.scratch.iter().map(|r| r.0));
-        });
+            let mut order = Vec::with_capacity(s.scratch.len());
+            let mut soft_fail_thresholds = if n == SmartNetwork::Tcp {
+                Vec::with_capacity(s.scratch.len())
+            } else {
+                Vec::new()
+            };
+            for r in &s.scratch {
+                order.push(r.0);
+                if n == SmartNetwork::Tcp {
+                    soft_fail_thresholds.push(s.soft_fail_threshold_for_idx(r.0));
+                }
+            }
+            let hedge_delay = order
+                .first()
+                .map_or(Duration::from_millis(260), |&i| s.hedge_delay_for_idx(i));
+            SmartDialPlan {
+                order,
+                hedge_delay,
+                soft_fail_thresholds,
+            }
+        })
     }
     pub(crate) fn select_top_idx(&self, h: &str, n: SmartNetwork) -> Option<usize> {
         self.scored(h, n, |s| s.scratch.first().map(|r| r.0))
@@ -707,30 +795,24 @@ impl SmartEngine {
         if kbps <= 0.0 {
             return;
         }
-        self.inner.lock().update(tgt, net, tag, |m, _, _| {
-            if m.throughput_samples == 0 {
-                m.ewma_kbps = kbps;
-            } else {
-                let a = if kbps > m.ewma_kbps { 0.45 } else { 0.15 };
-                m.ewma_kbps = m.ewma_kbps * (1.0 - a) + kbps * a;
-            }
-            m.peak_kbps = m.peak_kbps.max(kbps);
-            m.throughput_samples = (m.throughput_samples + 1).min(1000);
-        });
+        self.inner
+            .lock()
+            .update(tgt, net, tag, Instant::now(), |m, _, _| {
+                if m.throughput_samples == 0 {
+                    m.ewma_kbps = kbps;
+                } else {
+                    let a = if kbps > m.ewma_kbps { 0.45 } else { 0.15 };
+                    m.ewma_kbps = m.ewma_kbps * (1.0 - a) + kbps * a;
+                }
+                m.peak_kbps = m.peak_kbps.max(kbps);
+                m.throughput_samples = (m.throughput_samples + 1).min(1000);
+            });
     }
     pub fn hedge_delay_ms(&self, tag: &str) -> Duration {
         let s = self.inner.lock();
-        let Some(&i) = s.tag_idx.get(tag) else {
-            return Duration::from_millis(260);
-        };
-        let m = &s.stats[SmartNetwork::Tcp as usize][i];
-        if !m.alive || m.consecutive_fails > 0 {
-            Duration::from_millis(120)
-        } else if m.samples > 0 && m.ewma_ms.is_finite() && m.ewma_ms > 0.0 {
-            Duration::from_millis((m.ewma_ms * 1.8).clamp(180.0, 600.0) as u64)
-        } else {
-            Duration::from_millis(260)
-        }
+        s.tag_idx
+            .get(tag)
+            .map_or(Duration::from_millis(260), |&i| s.hedge_delay_for_idx(i))
     }
     #[allow(clippy::too_many_arguments)]
     pub fn note_selection_decision(
@@ -744,82 +826,16 @@ impl SmartEngine {
         rtt_ms: Option<f64>,
     ) {
         let s = &mut *self.inner.lock();
-        if !group.is_empty() && s.group_name != group {
-            s.group_name = group.to_string();
-        }
-        let is_notable = matches!(
+        s.note_selection_decision_inner(
+            group,
+            bucket,
+            raw_host,
+            net,
+            selected,
             reason_hint,
-            Some(
-                "hedged_win"
-                    | "hard_fail"
-                    | "soft_fail_latency"
-                    | "first_byte_fail"
-                    | "relay_retry"
-                    | "manual_pin"
-                    | "manual_unpin"
-                    | "egress_reset"
-            )
+            rtt_ms,
+            Instant::now(),
         );
-        let is_fail_or_meta = matches!(
-            reason_hint,
-            Some(
-                "hard_fail"
-                    | "soft_fail_latency"
-                    | "first_byte_fail"
-                    | "manual_unpin"
-                    | "egress_reset"
-            )
-        );
-        let key_src = if !bucket.is_empty() { bucket } else { raw_host };
-        let key_str = with_key(key_src, net, |k| k.map(str::to_owned));
-        let prev = key_str
-            .as_deref()
-            .and_then(|k| s.last_selected.get(k))
-            .map(|(_, tag)| tag.clone());
-        let switched = prev.as_deref().is_some_and(|p| p != selected);
-        let first_bind = prev.is_none() && !selected.is_empty() && !is_fail_or_meta;
-        if !first_bind && !switched && !is_notable {
-            return;
-        }
-        let reason = match reason_hint {
-            Some(r) if !r.is_empty() => r.to_string(),
-            _ if prev.is_none() => "initial_bind".to_string(),
-            _ => "better_score".to_string(),
-        };
-        let now = Instant::now();
-        let event_prev = prev.filter(|p| p != selected);
-        let (selected_cost, throughput_kbps) =
-            s.member_cost_and_kbps(key_str.as_deref(), net, selected, now);
-        let previous_cost = event_prev
-            .as_deref()
-            .and_then(|p| s.member_cost_and_kbps(key_str.as_deref(), net, p, now).0);
-        if !selected.is_empty() && !is_fail_or_meta {
-            if let Some(k) = key_str {
-                if let Some(v) = s.last_selected.get_mut(&k) {
-                    *v = (now, selected.to_string());
-                } else {
-                    if s.last_selected.len() >= s.opts.max_hosts.max(64) {
-                        evict_oldest(&mut s.last_selected);
-                    }
-                    s.last_selected.insert(k, (now, selected.to_string()));
-                }
-            }
-        }
-        s.push_decision(SmartDecisionEvent {
-            sequence: 0,
-            timestamp: 0,
-            group: group.to_string(),
-            bucket: bucket.to_string(),
-            raw_host: raw_host.to_string(),
-            network: net,
-            selected: selected.to_string(),
-            previous: event_prev,
-            reason,
-            selected_cost,
-            previous_cost,
-            rtt_ms: rtt_ms.filter(|v| v.is_finite()).map(|v| v.max(0.0)),
-            throughput_kbps,
-        });
     }
     pub fn decisions_json(&self, group: &str, limit: usize) -> Vec<serde_json::Value> {
         let s = self.inner.lock();
@@ -859,9 +875,15 @@ impl SmartEngine {
         let mut raw_buckets: Vec<(&'static str, &str, &str, u64)> = s
             .hosts
             .iter()
-            .filter_map(|(k, &(ts, idx))| {
-                let elapsed = now.saturating_duration_since(ts);
+            .filter_map(|(k, b)| {
+                let elapsed = now.saturating_duration_since(b.ts);
                 if elapsed > s.opts.host_sticky_ttl || k.len() < 2 {
+                    return None;
+                }
+                if s.prior_epochs
+                    .get(b.idx as usize)
+                    .is_none_or(|ep| b.offline_gen != ep.offline_gen)
+                {
                     return None;
                 }
                 let net_str = if k.as_bytes()[0] == b'u' {
@@ -869,7 +891,7 @@ impl SmartEngine {
                 } else {
                     "tcp"
                 };
-                let selected = s.tags.get(idx as usize)?.as_str();
+                let selected = s.tags.get(b.idx as usize)?.as_str();
                 let ttl_rem_ms = s.opts.host_sticky_ttl.saturating_sub(elapsed).as_millis() as u64;
                 Some((net_str, &k[1..], selected, ttl_rem_ms))
             })
@@ -909,12 +931,240 @@ impl SmartEngine {
     }
 }
 impl EngineInner {
+    fn soft_fail_threshold_for_idx(&self, i: usize) -> f64 {
+        let m = &self.stats[0][i];
+        if m.samples >= 2 && m.ewma_ms > 0.0 && m.ewma_ms.is_finite() {
+            (m.ewma_ms * self.opts.soft_fail_ratio).max(m.ewma_ms + self.opts.soft_fail_floor_ms)
+        } else {
+            5000.0
+        }
+    }
+    fn hedge_delay_for_idx(&self, i: usize) -> Duration {
+        let m = &self.stats[SmartNetwork::Tcp as usize][i];
+        if !m.alive || m.consecutive_fails > 0 {
+            Duration::from_millis(120)
+        } else if m.samples > 0 && m.ewma_ms.is_finite() && m.ewma_ms > 0.0 {
+            Duration::from_millis((m.ewma_ms * 1.8).clamp(180.0, 600.0) as u64)
+        } else {
+            Duration::from_millis(260)
+        }
+    }
+    fn apply_url_test_prior_seq(&mut self, tag: &str, ms: u16, seq: u64, now: Instant) {
+        let Some(&i) = self.tag_idx.get(tag) else {
+            return;
+        };
+        if seq != 0
+            && self.stats[0][i].last_url_test_seq == seq
+            && self.stats[1][i].last_url_test_seq == seq
+        {
+            return;
+        }
+        let fail_pen = self.opts.penalty_base * 4.0;
+        for v in &mut self.stats {
+            let m = &mut v[i];
+            m.last_url_test_seq = seq;
+            (m.url_test_latency_ms, m.has_url_test_prior) = (ms, ms > 0);
+            if ms == 0 {
+                m.alive = false;
+                m.consecutive_fails = m.consecutive_fails.max(3);
+                m.penalty = m.penalty.max(fail_pen);
+                (m.last_failure, m.last_penalty_decay, m.success_since_fail) =
+                    (Some(now), Some(now), 0);
+            } else if !m.alive || m.consecutive_fails > 0 {
+                m.alive = true;
+                m.consecutive_fails = 0;
+                m.penalty *= 0.25;
+                m.clamp(now);
+            }
+        }
+        let ep = &mut self.prior_epochs[i];
+        ep.prior_gen = ep.prior_gen.saturating_add(1);
+        if ms == 0 {
+            ep.offline_gen = ep.prior_gen;
+            ep.last_offline = Some(now);
+        } else {
+            ep.recover_gen = ep.prior_gen;
+            ep.last_recover = Some(now);
+        }
+    }
+    fn record_inner(
+        &mut self,
+        tgt: &str,
+        net: SmartNetwork,
+        tag: &str,
+        out: Outcome,
+        rtt: f64,
+        now: Instant,
+    ) {
+        if out == Outcome::Success {
+            self.outage_until = None;
+            self.recent_hard_fails.clear();
+        } else if out == Outcome::Failure {
+            if let Some(&idx) = self.tag_idx.get(tag) {
+                let was_healthy = self.stats[net as usize]
+                    .get(idx)
+                    .is_some_and(|m| m.alive && m.consecutive_fails == 0);
+                self.recent_hard_fails
+                    .retain(|(t, _)| now.saturating_duration_since(*t) <= Duration::from_secs(5));
+                if was_healthy && !self.recent_hard_fails.iter().any(|(_, i)| *i == idx) {
+                    self.recent_hard_fails.push((now, idx));
+                }
+                if self.recent_hard_fails.len() >= 3 {
+                    self.outage_until = Some(now + Duration::from_secs(10));
+                }
+                if self.outage_until.is_some_and(|u| now < u) {
+                    return;
+                }
+            }
+        }
+        self.update(tgt, net, tag, now, |m, now, o| {
+            m.record(out, nonneg(rtt), now, o)
+        });
+    }
+    fn record_first_byte_inner(
+        &mut self,
+        tgt: &str,
+        net: SmartNetwork,
+        tag: &str,
+        ok: bool,
+        ms: f64,
+        now: Instant,
+    ) {
+        let lat = nonneg(ms);
+        self.update(tgt, net, tag, now, |m, _, _| {
+            m.first_byte_attempts = (m.first_byte_attempts + 1).min(1_000_000);
+            if !ok {
+                m.first_byte_fail_rate += (1.0 - m.first_byte_fail_rate) * 0.25;
+                return;
+            }
+            m.first_byte_ewma_ms = if m.first_byte_samples == 0 {
+                lat
+            } else {
+                m.first_byte_ewma_ms * 0.7 + lat * 0.3
+            };
+            m.first_byte_samples = (m.first_byte_samples + 1).min(1000);
+            m.first_byte_fail_rate *= 0.75;
+        });
+    }
+    fn host_op_inner(&mut self, host: &str, net: SmartNetwork, tag: &str, set: bool, now: Instant) {
+        let Some(&i) = self.tag_idx.get(tag).filter(|&&i| i <= u16::MAX as usize) else {
+            return;
+        };
+        let offline_gen = self.prior_epochs[i].offline_gen;
+        with_key(host, net, |k| {
+            if let Some(k) = k {
+                if !set {
+                    if self.hosts.peek(k).is_some_and(|b| b.idx as usize == i) {
+                        self.hosts.pop(k);
+                    }
+                    return;
+                }
+                let binding = HostBinding {
+                    ts: now,
+                    idx: i as u16,
+                    offline_gen,
+                };
+                if let Some(v) = self.hosts.get_mut(k) {
+                    *v = binding;
+                    return;
+                }
+                self.hosts.put(k.into(), binding);
+            }
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn note_selection_decision_inner(
+        &mut self,
+        group: &str,
+        bucket: &str,
+        raw_host: &str,
+        net: SmartNetwork,
+        selected: &str,
+        reason_hint: Option<&str>,
+        rtt_ms: Option<f64>,
+        now: Instant,
+    ) {
+        if !group.is_empty() && self.group_name != group {
+            self.group_name = group.to_string();
+        }
+        let is_notable = matches!(
+            reason_hint,
+            Some(
+                "hedged_win"
+                    | "hard_fail"
+                    | "soft_fail_latency"
+                    | "first_byte_fail"
+                    | "relay_retry"
+                    | "manual_pin"
+                    | "manual_unpin"
+                    | "egress_reset"
+            )
+        );
+        let is_fail_or_meta = matches!(
+            reason_hint,
+            Some(
+                "hard_fail"
+                    | "soft_fail_latency"
+                    | "first_byte_fail"
+                    | "manual_unpin"
+                    | "egress_reset"
+            )
+        );
+        let key_src = if !bucket.is_empty() { bucket } else { raw_host };
+        let key_str = with_key(key_src, net, |k| k.map(str::to_owned));
+        let prev = key_str
+            .as_deref()
+            .and_then(|k| self.last_selected.peek(k))
+            .cloned();
+        let switched = prev.as_deref().is_some_and(|p| p != selected);
+        let first_bind = prev.is_none() && !selected.is_empty() && !is_fail_or_meta;
+        if !first_bind && !switched && !is_notable {
+            return;
+        }
+        let reason = match reason_hint {
+            Some(r) if !r.is_empty() => r.to_string(),
+            _ if prev.is_none() => "initial_bind".to_string(),
+            _ => "better_score".to_string(),
+        };
+        let event_prev = prev.filter(|p| p != selected);
+        let (selected_cost, throughput_kbps) =
+            self.member_cost_and_kbps(key_str.as_deref(), net, selected, now);
+        let previous_cost = event_prev
+            .as_deref()
+            .and_then(|p| self.member_cost_and_kbps(key_str.as_deref(), net, p, now).0);
+        if !selected.is_empty() && !is_fail_or_meta {
+            if let Some(k) = key_str {
+                if let Some(v) = self.last_selected.get_mut(&k) {
+                    v.clear();
+                    v.push_str(selected);
+                } else {
+                    self.last_selected.put(k, selected.to_string());
+                }
+            }
+        }
+        self.push_decision(SmartDecisionEvent {
+            sequence: 0,
+            timestamp: 0,
+            group: group.to_string(),
+            bucket: bucket.to_string(),
+            raw_host: raw_host.to_string(),
+            network: net,
+            selected: selected.to_string(),
+            previous: event_prev,
+            reason,
+            selected_cost,
+            previous_cost,
+            rtt_ms: rtt_ms.filter(|v| v.is_finite()).map(|v| v.max(0.0)),
+            throughput_kbps,
+        });
+    }
     fn sync_members(&mut self, tags: &[String]) {
-        let (mut map, mut nt, mut ni, mut ns) = (
+        let (mut map, mut nt, mut ni, mut ns, mut np) = (
             vec![None; self.tags.len()],
             Vec::new(),
             FastMap::default(),
             [Vec::new(), Vec::new()],
+            Vec::new(),
         );
         for t in tags.iter().filter(|t| !t.is_empty()) {
             if ni.contains_key(t) {
@@ -932,10 +1182,11 @@ impl EngineInner {
                     |o| std::mem::take(&mut self.stats[n][o]),
                 ));
             }
+            np.push(oi.map_or_else(PriorEpoch::default, |o| self.prior_epochs[o]));
             ni.insert(t.clone(), i);
             nt.push(t.clone());
         }
-        (self.tags, self.tag_idx, self.stats) = (nt, ni, ns);
+        (self.tags, self.tag_idx, self.stats, self.prior_epochs) = (nt, ni, ns, np);
         let rm = |i: &mut u16| {
             map.get(*i as usize)
                 .copied()
@@ -943,54 +1194,73 @@ impl EngineInner {
                 .map(|n| *i = n)
                 .is_some()
         };
-        self.hosts.retain(|_, (_, i)| rm(i));
+        let mut stale_hosts = Vec::new();
+        for (k, b) in self.hosts.iter_mut() {
+            if !rm(&mut b.idx) {
+                stale_hosts.push(k.clone());
+            }
+        }
+        for k in stale_hosts {
+            self.hosts.pop(&k);
+        }
         self.preferred = self
             .preferred
             .and_then(|o| map.get(o).copied().flatten().map(usize::from));
         self.recent_hard_fails.clear();
-        self.targets.retain(|_, (_, l)| {
+        let mut empty_targets = Vec::new();
+        for (k, l) in self.targets.iter_mut() {
             l.retain_mut(|(i, _)| rm(i));
             l.sort_unstable_by_key(|x| x.0);
-            !l.is_empty()
-        });
+            if l.is_empty() {
+                empty_targets.push(k.clone());
+            }
+        }
+        for k in empty_targets {
+            self.targets.pop(&k);
+        }
     }
     fn update(
         &mut self,
         tgt: &str,
         net: SmartNetwork,
         tag: &str,
+        now: Instant,
         f: impl Fn(&mut MemberStats, Instant, &SmartOptions),
     ) {
         let Some(&idx) = self.tag_idx.get(tag) else {
             return;
         };
-        let (now, ms) = (Instant::now(), &mut self.stats[net as usize]);
+        let ms = &mut self.stats[net as usize];
         let w = ms[idx].weight;
         f(&mut ms[idx], now, &self.opts);
         if idx > u16::MAX as usize {
             return;
         }
+        let ep = self.prior_epochs[idx];
         with_key(tgt, net, |k| {
             if let Some(k) = k {
-                if !self.targets.contains_key(k) {
-                    if self.targets.len() >= self.opts.max_targets {
-                        if let Some(old) = evict_oldest(&mut self.targets) {
-                            self.hosts.remove(&old);
-                            self.last_selected.remove(&old);
+                if let Some(ts) = self.targets.get_mut(k) {
+                    match ts.binary_search_by_key(&(idx as u16), |x| x.0) {
+                        Ok(p) => {
+                            let l = &mut ts[p].1;
+                            reconcile_local(l, &ep, &self.opts);
+                            f(l, now, &self.opts);
+                        }
+                        Err(p) => {
+                            let mut m = MemberStats::new(tag.into(), w);
+                            m.prior_gen = ep.prior_gen;
+                            f(&mut m, now, &self.opts);
+                            ts.insert(p, (idx as u16, m));
                         }
                     }
-                    self.targets.insert(k.into(), (now, Vec::new()));
+                    return;
                 }
-                let v = self.targets.get_mut(k).unwrap();
-                v.0 = now;
-                let ts = &mut v.1;
-                match ts.binary_search_by_key(&(idx as u16), |x| x.0) {
-                    Ok(p) => f(&mut ts[p].1, now, &self.opts),
-                    Err(p) => {
-                        let mut m = MemberStats::new(tag.into(), w);
-                        f(&mut m, now, &self.opts);
-                        ts.insert(p, (idx as u16, m));
-                    }
+                let mut m = MemberStats::new(tag.into(), w);
+                m.prior_gen = ep.prior_gen;
+                f(&mut m, now, &self.opts);
+                if let Some((old, _)) = self.targets.push(k.into(), vec![(idx as u16, m)]) {
+                    self.hosts.pop(&old);
+                    self.last_selected.pop(&old);
                 }
             }
         });
@@ -1028,9 +1298,10 @@ impl EngineInner {
         let mut kbps = (m.throughput_samples > 0 && m.ewma_kbps.is_finite() && m.ewma_kbps > 0.0)
             .then_some(m.ewma_kbps);
         if let Some(k) = key {
-            if let Some((_, ts)) = self.targets.get_mut(k) {
+            if let Some(ts) = self.targets.peek_mut(k) {
                 if let Ok(p) = ts.binary_search_by_key(&(idx as u16), |x| x.0) {
                     let l = &mut ts[p].1;
+                    reconcile_local(l, &self.prior_epochs[idx], &self.opts);
                     let n = l.attempts + l.first_byte_attempts;
                     if n > 0 {
                         l.decay(now, &self.opts);
@@ -1062,8 +1333,11 @@ impl EngineInner {
                     m.consecutive_fails = m.consecutive_fails.min(1);
                 }
             }
-            for (_, ts) in self.targets.values_mut() {
-                for (_, m) in ts.iter_mut() {
+            for (_, ts) in self.targets.iter_mut() {
+                for (m_idx, m) in ts.iter_mut() {
+                    if let Some(ep) = self.prior_epochs.get(*m_idx as usize) {
+                        reconcile_local(m, ep, &self.opts);
+                    }
                     m.penalty *= 0.25;
                     if m.penalty < 0.05 {
                         m.penalty = 0.0;
@@ -1096,6 +1370,7 @@ impl EngineInner {
                 EngineInner {
                     opts,
                     stats,
+                    prior_epochs,
                     hosts,
                     targets,
                     preferred,
@@ -1110,10 +1385,9 @@ impl EngineInner {
             }
             let (mut total, mut ti, mut min_b, mut has_healthy_sampled) =
                 (0i32, 0usize, f64::INFINITY, false);
-            let mut tlist = key.and_then(|k| targets.get_mut(k)).map(|t| {
-                t.0 = now;
-                t.1.as_mut_slice()
-            });
+            let mut tlist = key
+                .and_then(|k| targets.get_mut(k))
+                .map(|t| t.as_mut_slice());
             for (idx, m) in members.iter_mut().enumerate() {
                 m.decay(now, opts);
                 let (mut sc, mut att) = (m.cost(now, opts), m.attempts + m.first_byte_attempts);
@@ -1128,6 +1402,7 @@ impl EngineInner {
                         .get_mut(ti)
                         .filter(|x| x.0 as usize == idx)
                         .map_or(0, |(_, l)| {
+                            reconcile_local(l, &prior_epochs[idx], opts);
                             let n = l.attempts + l.first_byte_attempts;
                             if n > 0 {
                                 l.decay(now, opts);
@@ -1163,9 +1438,14 @@ impl EngineInner {
             scratch.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             let lim = min_b * 2.0 + 50.0;
             let sticky = key
-                .and_then(|k| hosts.get(k))
-                .filter(|(t, _)| now.saturating_duration_since(*t) <= opts.host_sticky_ttl)
-                .map(|(_, i)| *i as usize);
+                .and_then(|k| hosts.peek(k))
+                .filter(|b| {
+                    now.saturating_duration_since(b.ts) <= opts.host_sticky_ttl
+                        && prior_epochs
+                            .get(b.idx as usize)
+                            .is_some_and(|ep| b.offline_gen == ep.offline_gen)
+                })
+                .map(|b| b.idx as usize);
             if let Some(want) = sticky {
                 if let Some(p) = scratch.iter().position(|r| r.0 == want) {
                     let sticky_base = scratch[p].2;
@@ -1204,10 +1484,61 @@ impl EngineInner {
         });
     }
 }
-fn evict_oldest<V>(m: &mut FastMap<String, (Instant, V)>) -> Option<String> {
-    let k = m.iter().min_by_key(|(_, v)| v.0)?.0.clone();
-    m.remove(&k);
-    Some(k)
+#[inline]
+fn apply_prior_offline(l: &mut MemberStats, t: Instant, fail_pen: f64) {
+    l.alive = false;
+    l.consecutive_fails = l.consecutive_fails.max(3);
+    l.penalty = l.penalty.max(fail_pen);
+    (l.last_failure, l.last_penalty_decay, l.success_since_fail) = (Some(t), Some(t), 0);
+}
+#[inline]
+fn apply_prior_recover(l: &mut MemberStats, t: Instant) {
+    if !l.alive || l.consecutive_fails > 0 {
+        l.alive = true;
+        l.consecutive_fails = 0;
+        l.penalty *= 0.25;
+        l.clamp(t);
+    }
+}
+#[inline]
+fn reconcile_local(l: &mut MemberStats, ep: &PriorEpoch, opts: &SmartOptions) {
+    if l.prior_gen >= ep.prior_gen {
+        return;
+    }
+    let fail_pen = opts.penalty_base * 4.0;
+    let has_off = ep.offline_gen > l.prior_gen;
+    let has_rec = ep.recover_gen > l.prior_gen;
+    match (has_off, has_rec) {
+        (true, true) => {
+            if ep.offline_gen < ep.recover_gen {
+                if let Some(t) = ep.last_offline {
+                    apply_prior_offline(l, t, fail_pen);
+                }
+                if let Some(t) = ep.last_recover {
+                    apply_prior_recover(l, t);
+                }
+            } else {
+                if let Some(t) = ep.last_recover {
+                    apply_prior_recover(l, t);
+                }
+                if let Some(t) = ep.last_offline {
+                    apply_prior_offline(l, t, fail_pen);
+                }
+            }
+        }
+        (true, false) => {
+            if let Some(t) = ep.last_offline {
+                apply_prior_offline(l, t, fail_pen);
+            }
+        }
+        (false, true) => {
+            if let Some(t) = ep.last_recover {
+                apply_prior_recover(l, t);
+            }
+        }
+        (false, false) => {}
+    }
+    l.prior_gen = ep.prior_gen;
 }
 fn with_key<R>(tgt: &str, net: SmartNetwork, f: impl FnOnce(Option<&str>) -> R) -> R {
     let (t, pfx) = (
@@ -1286,5 +1617,67 @@ mod tests {
         eng.set_url_test_prior_seq("dead-first", 32, 3);
         assert!(eng.is_member_healthy("dead-first"));
         assert!(eng.snapshot(SmartNetwork::Udp)[0].alive);
+    }
+
+    #[test]
+    fn lazy_prior_reconciliation_across_unvisited_buckets_and_sticky_filtering() {
+        let eng = SmartEngine::new(
+            &["m0".into(), "m1".into()],
+            SmartOptions::for_mode("balanced"),
+        );
+        // Populate two distinct target buckets + sticky bindings for m0
+        for bucket in ["unvisited-a.example", "unvisited-b.example"] {
+            for _ in 0..4 {
+                eng.record_for(bucket, SmartNetwork::Tcp, "m0", Outcome::Success, 10.0);
+                eng.record_for(bucket, SmartNetwork::Tcp, "m1", Outcome::Success, 200.0);
+            }
+            eng.remember_host_for(bucket, SmartNetwork::Tcp, "m0");
+        }
+        assert_eq!(
+            eng.inspect_json("Smart", "balanced", 8)["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Batch prior sync: m0 goes offline (seq=1) without visiting either bucket
+        eng.sync_url_test_priors(&[("m0", 0, 1), ("m1", 50, 1)]);
+        // inspect_json must immediately filter out stale sticky bindings for m0
+        assert!(eng.inspect_json("Smart", "balanced", 8)["buckets"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // Selecting on unvisited-a.example lazily reconciles m0 offline and picks m1
+        assert_eq!(
+            eng.select_top_idx("unvisited-a.example", SmartNetwork::Tcp),
+            Some(1)
+        );
+
+        // Multiple transitions before visiting unvisited-b.example: recover (seq=2), offline (seq=3), recover (seq=4)
+        eng.sync_url_test_priors(&[("m0", 12, 2)]);
+        // Stale sticky binding from offline_gen=0 remains filtered even after recovery
+        assert!(eng.inspect_json("Smart", "balanced", 8)["buckets"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        eng.sync_url_test_priors(&[("m0", 0, 3)]);
+        eng.sync_url_test_priors(&[("m0", 12, 4)]);
+        assert!(eng.is_member_healthy("m0"));
+
+        // Visiting unvisited-b.example after multiple transitions reconciles m0 to alive/healthy
+        assert_eq!(
+            eng.select_top_idx("unvisited-b.example", SmartNetwork::Tcp),
+            Some(0)
+        );
+        // Re-binding sticky host on current offline_gen shows up in inspect_json
+        eng.remember_host_for("unvisited-b.example", SmartNetwork::Tcp, "m0");
+        assert_eq!(
+            eng.inspect_json("Smart", "balanced", 8)["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
