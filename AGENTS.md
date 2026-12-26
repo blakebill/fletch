@@ -1,6 +1,6 @@
 # AGENTS.md — Local CI Parity Guide for Fletch
 
-This guide mirrors `.github/workflows/ci.yml` so developers and coding agents can run every check locally before committing or pushing.
+This guide mirrors `.github/workflows/ci.yml` so developers and coding agents can run every check locally before committing, pushing, or tagging a release.
 
 ## Guardrails
 
@@ -81,6 +81,8 @@ cargo check --profile ci-test --locked --features bench
 
 ## Full Test Suite
 
+`Cargo.toml` sets `test = false` on the library and binary targets; all tests live in the five integration test targets and are run sequentially (`--test-threads=1`).
+
 ### Linux (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`)
 
 Mirrors `Run full test suite (Linux)` in `.github/workflows/ci.yml`:
@@ -156,3 +158,9 @@ sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "dis
 sudo grep -q "# user-customized" /etc/fletch/config.yaml
 sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
 ```
+
+## Release Gating
+
+- The release workflow (`.github/workflows/release.yml`) checks in the `meta` job that `.github/workflows/ci.yml` has at least one completed run with `conclusion == "success"` for the commit SHA being released before starting build or publish jobs.
+- Tag pushes (`v*`) always enforce this CI check.
+- For emergency hotfixes, a maintainer may trigger `.github/workflows/release.yml` via `workflow_dispatch` with `skip_ci_check: true` (logged as a workflow warning) and/or `run_tests: true` to run the full test suite inline during the release build.

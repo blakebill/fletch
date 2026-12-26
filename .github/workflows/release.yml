@@ -26,6 +26,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_ci_check:
+        description: 'Skip requiring a passing CI run for this commit (emergency hotfix only)'
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -39,6 +44,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -108,6 +114,69 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_release=$($shouldRelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           exit 0
+
+      - name: Verify passing CI run for commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          SKIP_CI_CHECK: ${{ inputs.skip_ci_check }}
+        run: |
+          $sha = $env:COMMIT_SHA
+          $repo = $env:GITHUB_REPO
+
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:SKIP_CI_CHECK -eq "true") {
+            Write-Host "::warning::Skipping CI verification check for commit $sha because workflow_dispatch input skip_ci_check=true was explicitly set."
+            exit 0
+          }
+
+          $maxWaitSeconds = 90
+          $pollIntervalSeconds = 15
+          $elapsed = 0
+
+          while ($true) {
+            $rawJson = gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to query CI workflow runs (.github/workflows/ci.yml) for commit $sha (gh api exit code $LASTEXITCODE)."
+            }
+
+            $response = ($rawJson -join "`n") | ConvertFrom-Json
+            $rawRuns = if ($null -ne $response.workflow_runs) { @($response.workflow_runs) } else { @() }
+            $runs = if ($rawRuns.Count -gt 0) { @($rawRuns | Sort-Object -Property created_at -Descending) } else { @() }
+
+            $passing = @($runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" })
+            if ($passing.Count -gt 0) {
+              $ok = $passing[0]
+              Write-Host "Verified passing CI run #$($ok.id) for commit $sha ($($ok.html_url))."
+              exit 0
+            }
+
+            $active = @($runs | Where-Object { $_.status -ne "completed" })
+            if ($active.Count -gt 0) {
+              if ($elapsed -lt $maxWaitSeconds) {
+                $activeSummary = ($active | ForEach-Object { "#$($_.id) ($($_.status))" }) -join ", "
+                Write-Host "CI run(s) still in progress for commit ${sha}: $activeSummary. Waiting ${pollIntervalSeconds}s (${elapsed}/${maxWaitSeconds}s elapsed)..."
+                Start-Sleep -Seconds $pollIntervalSeconds
+                $elapsed += $pollIntervalSeconds
+                continue
+              }
+
+              $latestActive = $active[0]
+              Write-Host "::error::CI workflow (.github/workflows/ci.yml) is still $($latestActive.status) for commit $sha after ${maxWaitSeconds}s (run #$($latestActive.id): $($latestActive.html_url)). Wait for CI to finish and re-run this release workflow."
+              exit 1
+            }
+
+            if ($runs.Count -eq 0) {
+              Write-Host "::error::No CI workflow runs (.github/workflows/ci.yml) found for commit $sha. Push the commit so CI runs and passes before releasing."
+              exit 1
+            }
+
+            $latest = $runs[0]
+            Write-Host "::error::No passing CI workflow run (.github/workflows/ci.yml) found for commit $sha. Latest CI run #$($latest.id) finished with status '$($latest.status)' and conclusion '$($latest.conclusion)' ($($latest.html_url))."
+            exit 1
+          }
 
   build-windows:
     needs: meta
