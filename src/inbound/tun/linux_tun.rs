@@ -283,8 +283,7 @@ pub(super) async fn start_linux_tun(
     tun.tun_mtu.store(mtu, Release);
     tun.config.write().tun.mtu = mtu;
 
-    // SAFETY: `file` is an owned `std::fs::File` whose raw fd remains valid and open
-    // for the entire lifetime of the returned `AsyncFd`.
+    // SAFETY: `file` owns a valid open `/dev/net/tun` fd and is not closed or replaced while owned by `AsyncFd`.
     let afd = Arc::new(
         unsafe { AsyncFd::register(file) }.map_err(|e| anyhow!("AsyncFd /dev/net/tun: {e}"))?,
     );

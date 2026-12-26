@@ -79,9 +79,7 @@ impl PacketPool {
     }
 }
 #[cfg(windows)]
-use super::super::wintun_ffi::WintunSession;
-#[cfg(windows)]
-use super::packet::write_udp_ip_packet_into;
+use {super::super::wintun_ffi::WintunSession, super::packet::write_udp_ip_packet_into};
 #[derive(Clone)]
 pub enum TunTxSink {
     Channel(mpsc::Sender<Vec<u8>>),

@@ -505,8 +505,7 @@ mod imp {
         sock.bind(&bind.into())
             .with_context(|| format!("bind tproxy udp {bind}"))?;
         let std_udp: std::net::UdpSocket = sock.into();
-        // SAFETY: `std_udp` is an owned `UdpSocket` whose raw fd remains valid and open
-        // for the entire lifetime of the returned `AsyncFd`.
+        // SAFETY: `std_udp` owns a valid open UDP socket fd and is not closed or replaced while owned by `AsyncFd`.
         let afd = unsafe { AsyncFd::register(std_udp) }?;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
