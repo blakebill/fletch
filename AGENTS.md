@@ -1,0 +1,158 @@
+# AGENTS.md — Local CI Parity Guide for Fletch
+
+This guide mirrors `.github/workflows/ci.yml` so developers and coding agents can run every check locally before committing or pushing.
+
+## Guardrails
+
+- Run every command in strict mode and never mask non-zero exit codes (do not append `|| true` to verification commands unless explicitly shown below for optional host tuning).
+- Do not weaken, skip, or remove existing checks in `.github/workflows/ci.yml`.
+- Do not bypass hooks with `--no-verify`.
+- Never commit `assets/wintun_amd64.dll` or `assets/wintun_arm64.dll` into the repository.
+
+## Pre-commit Setup
+
+Install the `pre-commit` framework (`pip install pre-commit` or `pipx install pre-commit`), then install both commit and push hooks:
+
+```bash
+pre-commit install --hook-type pre-commit --hook-type pre-push
+```
+
+Run hooks manually at any time:
+
+```bash
+# Validate hook configuration
+pre-commit validate-config
+
+# Run commit-stage hooks across all tracked files
+pre-commit run --all-files
+
+# Run pre-push stage hooks (feature gates + full test suite)
+pre-commit run --hook-stage pre-push --all-files
+```
+
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash -n`, `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy`.
+- **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
+
+## Static Checks & Lints
+
+Mirrors `test-linux` (`Validate shell scripts` and `Format and Clippy static checks` in `.github/workflows/ci.yml`):
+
+```bash
+# 1. Validate shell script syntax
+bash -n scripts/install.sh scripts/package-deb.sh
+
+# 2. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
+test -f LICENSE
+head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
+test ! -e assets/wintun_amd64.dll
+test ! -e assets/wintun_arm64.dll
+
+# 3. Check Rust formatting (enforces Unix LF line endings)
+cargo fmt --check -- --config newline_style=Unix
+
+# 4. Run Clippy static checks (matches CI target; omit --target to check host target)
+cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D clippy::correctness -D clippy::suspicious
+```
+
+Cross-platform host-target equivalent (Linux or Windows):
+
+```bash
+cargo clippy --profile ci-test --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+```
+
+## Feature-Gate Checks
+
+Mirrors `Check client, server, and bench feature gates` in `.github/workflows/ci.yml`:
+
+```bash
+# With explicit CI target (replace x86_64-unknown-linux-gnu with your target triple or omit --target for host)
+cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features client
+cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features server
+cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench
+```
+
+Host-target equivalents (used in the `pre-push` hook on Linux and Windows):
+
+```bash
+cargo check --profile ci-test --locked --no-default-features --features client
+cargo check --profile ci-test --locked --no-default-features --features server
+cargo check --profile ci-test --locked --features bench
+```
+
+## Full Test Suite
+
+### Linux (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`)
+
+Mirrors `Run full test suite (Linux)` in `.github/workflows/ci.yml`:
+
+```bash
+# Optional: raise socket buffer limits for QUIC tests (best-effort on Linux)
+sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
+
+# Exact CI test targets
+GNU_TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
+cargo test --profile ci-test --locked --target "$GNU_TARGET" --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
+```
+
+Host-target shorthand (matches the `pre-push` hook):
+
+```bash
+cargo test --profile ci-test --locked -- --test-threads=1
+```
+
+### Windows (`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`)
+
+Mirrors `Build fletch.exe and test binaries` and `Run full test suite (Windows)` in `.github/workflows/ci.yml` (`pwsh`):
+
+```powershell
+# Set TARGET to x86_64-pc-windows-msvc (amd64, PE_MACHINE=34404) or aarch64-pc-windows-msvc (arm64, PE_MACHINE=43620)
+$env:TARGET = "x86_64-pc-windows-msvc"
+
+# Build binary and test binaries without running
+cargo test --profile ci-test --locked --target $env:TARGET --bin fletch --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated --no-run
+
+# Smoke-check built CLI
+$exe = "target/$($env:TARGET)/ci-test/fletch.exe"
+& $exe --version
+& $exe geodata --help
+& $exe keygen --help
+
+# Run full sequential test suite
+cargo test --profile ci-test --locked --target $env:TARGET --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
+```
+
+## Linux Binary Smoke Checks & Debian Packaging Verification
+
+Mirrors `Build binary, tests, and verify Debian package` in `.github/workflows/ci.yml`:
+
+```bash
+GNU_TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
+DEB_ARCH="amd64"                      # or arm64
+
+# 1. Build binary and integration test executables
+cargo test --profile ci-test --locked --target "$GNU_TARGET" --bin fletch --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated --no-run
+
+# 2. Smoke-check CLI commands
+BIN="target/${GNU_TARGET}/ci-test/fletch"
+"$BIN" --version
+"$BIN" geodata --help
+"$BIN" keygen reality
+"$BIN" keygen halo
+
+# 3. Package and inspect .deb artifact
+VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' Cargo.toml | head -n 1)"
+bash scripts/package-deb.sh "$VER" "$DEB_ARCH" "$BIN" dist/ci
+sha256sum "$BIN" "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
+dpkg-deb --info "dist/ci/fletch_${VER}_${DEB_ARCH}.deb"
+
+# 4. Verify install, license files, config check, conffile preservation, and purge (requires root/sudo on Debian/Ubuntu)
+sudo DEBIAN_FRONTEND=noninteractive dpkg -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
+test -f /usr/share/doc/fletch/LICENSE
+test -f /usr/share/doc/fletch/copyright
+fletch --version
+sudo -u fletch fletch -t -c /etc/fletch/config.yaml -d /var/lib/fletch
+echo "# user-customized" | sudo tee -a /etc/fletch/config.yaml >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
+sudo grep -q "# user-customized" /etc/fletch/config.yaml
+sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
+```
