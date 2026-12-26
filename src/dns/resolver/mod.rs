@@ -1264,38 +1264,21 @@ async fn compute_scope(
             }
         }
     }
-    if !c.fb.is_empty() && c.fb_doms.iter().any(|p| wildcard_domain_match(p, qh)) {
-        if let Ok((fb, frc, ft, fv)) = query_group(r, c, qh, &c.fb, sc, rs_override).await {
-            if !fb.is_empty() || auth_rc(frc) {
-                return done(fb, frc, ft, fv, "fallback", &c.fb);
-            }
-        }
-        if let Some((ips, rc, ttl, via)) = query_group(r, c, qh, &c.ns, sc, rs_override)
-            .await
-            .ok()
-            .filter(|(i, r, _, _)| !i.is_empty() || auth_rc(*r))
-        {
-            let t = if !ips.is_empty() {
-                ttl
-            } else {
-                ttl.map(|v| v.min(10)).or(Some(10))
-            };
-            return done(ips, rc, t, via, "nameserver", &c.ns);
-        }
-        return done(
-            system_lookup(qh, c.ipv6).await?,
-            NoError,
-            Some(60),
-            None,
-            "system",
-            &[],
-        );
-    }
     let (prim, fb_res) = if c.fb.is_empty() {
         (
             query_group(r, c, qh, &c.ns, sc, rs_override).await.ok(),
             None,
         )
+    } else if c.fb_doms.iter().any(|p| wildcard_domain_match(p, qh)) {
+        match query_group(r, c, qh, &c.fb, sc, rs_override).await {
+            Ok((fb, frc, ft, fv)) if !fb.is_empty() || auth_rc(frc) => {
+                (None, Some(Ok((fb, frc, ft, fv))))
+            }
+            _ => (
+                query_group(r, c, qh, &c.ns, sc, rs_override).await.ok(),
+                None,
+            ),
+        }
     } else {
         let prim_fut = query_group(r, c, qh, &c.ns, sc, rs_override);
         let fb_fut = query_group(r, c, qh, &c.fb, sc, rs_override);

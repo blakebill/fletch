@@ -1835,3 +1835,456 @@ async fn direct_outbound_blocks_nat64_and_special_use_egress_tcp_and_udp() {
         }
     }
 }
+
+// =========================================================================
+// Relocated SmartEngine, SmartGroup, Stream Observe, AuthGate & SS Replay Tests
+// =========================================================================
+
+#[test]
+fn url_test_prior_seq_marks_sampled_member_offline_dedups_and_recovers() {
+    use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
+
+    let eng = SmartEngine::new(
+        &["dead-first".into(), "healthy-second".into()],
+        SmartOptions::for_mode("balanced"),
+    );
+    eng.record_for(
+        "example.com",
+        SmartNetwork::Tcp,
+        "dead-first",
+        Outcome::Success,
+        15.0,
+    );
+    eng.remember_host_for("example.com", SmartNetwork::Tcp, "dead-first");
+    assert!(eng.has_active_selection("dead-first"));
+
+    // Timeout probe (ms=0, seq=1) marks both TCP and UDP offline even with samples > 0
+    eng.set_url_test_prior_seq("dead-first", 0, 1);
+    let tcp = eng.snapshot(SmartNetwork::Tcp);
+    let udp = eng.snapshot(SmartNetwork::Udp);
+    assert!(!tcp[0].alive);
+    assert!(tcp[0].consecutive_fails >= 3);
+    assert!(!udp[0].alive);
+    assert!(!eng.is_member_healthy("dead-first"));
+    assert!(!eng.has_active_selection("dead-first"));
+    assert_eq!(
+        eng.select_for("example.com", SmartNetwork::Tcp)[0].tag,
+        "healthy-second"
+    );
+
+    // Sticky host binding should have been evicted so healthy-second is picked
+    let json = eng.inspect_json("Smart", "balanced", 8);
+    assert!(json["buckets"].as_array().unwrap().is_empty());
+
+    // Real-traffic success after seq=1 must NOT be clobbered when stale seq=1 is re-sent
+    eng.record_for(
+        "example.com",
+        SmartNetwork::Tcp,
+        "dead-first",
+        Outcome::Success,
+        20.0,
+    );
+    eng.set_url_test_prior_seq("dead-first", 0, 1);
+    assert!(eng.is_member_healthy("dead-first"));
+
+    // New timeout probe (seq=2) marks offline again, then positive probe (seq=3) recovers
+    eng.set_url_test_prior_seq("dead-first", 0, 2);
+    assert!(!eng.is_member_healthy("dead-first"));
+    eng.set_url_test_prior_seq("dead-first", 32, 3);
+    assert!(eng.is_member_healthy("dead-first"));
+    assert!(eng.snapshot(SmartNetwork::Udp)[0].alive);
+}
+
+#[derive(Clone, Copy)]
+enum SmartMockMode {
+    EofAfterWrite,
+    HangAfterWrite,
+    StallDial,
+    OkReply,
+}
+
+struct SmartMockNode {
+    name: String,
+    mode: SmartMockMode,
+    defer: bool,
+    history: fletch::proxy::DelayHistory,
+}
+
+impl SmartMockNode {
+    fn new(name: &str, mode: SmartMockMode, defer: bool) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.into(),
+            mode,
+            defer,
+            history: fletch::proxy::DelayHistory::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl OutboundHandler for SmartMockNode {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proto_type(&self) -> &str {
+        "Mock"
+    }
+    fn support_udp(&self) -> bool {
+        false
+    }
+    fn delay_history(&self) -> Option<&fletch::proxy::DelayHistory> {
+        Some(&self.history)
+    }
+    async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
+        let (local, mut peer) = tokio::io::duplex(256);
+        match self.mode {
+            SmartMockMode::EofAfterWrite => {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = peer.read(&mut buf).await;
+                    drop(peer);
+                });
+            }
+            SmartMockMode::HangAfterWrite => {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = peer.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    drop(peer);
+                });
+            }
+            SmartMockMode::StallDial => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            SmartMockMode::OkReply => {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = peer.read(&mut buf).await;
+                    let _ = peer.write_all(b"OK").await;
+                });
+            }
+        }
+        Ok(fletch::proxy::DialedTcp {
+            stream: Box::new(local),
+            chain: vec![self.name.clone()],
+            needs_handshake_on_first_write: self.defer,
+        })
+    }
+    async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
+        bail!("udp unsupported")
+    }
+}
+
+fn make_smart_group(
+    nodes: Vec<Arc<SmartMockNode>>,
+) -> Arc<fletch::proxy::group::smart::SmartGroup> {
+    use fletch::proxy::group::{smart::SmartGroup, DynamicProviderLookup, MemberSource};
+
+    let mut map: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
+    let mut names = Vec::new();
+    let fallback: Arc<dyn OutboundHandler> = nodes[0].clone();
+    for n in nodes {
+        names.push(n.name.clone());
+        map.insert(n.name.clone(), n);
+    }
+    let reg = Arc::new(RwLock::new(map));
+    let prov: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>> = Arc::new(RwLock::new(None));
+    let src = MemberSource::new(
+        names.clone(),
+        vec![],
+        false,
+        false,
+        names,
+        None,
+        None,
+        None,
+        reg,
+        prov,
+    );
+    SmartGroup::new(
+        "Smart".into(),
+        "balanced".into(),
+        "http://test.invalid/204".into(),
+        true,
+        false,
+        None,
+        src,
+        fallback,
+    )
+}
+
+fn smart_meta_for(host: &str) -> Metadata {
+    Metadata::from_target(
+        Network::Tcp,
+        "Test",
+        None,
+        TargetAddr::Domain(host.into(), 80),
+    )
+}
+
+#[tokio::test]
+async fn smart_eof_after_dial_fails_to_offline_for_non_defer_and_defer() {
+    use fletch::proxy::group::smart_engine::SmartNetwork::Tcp;
+
+    for defer in [false, true] {
+        // 1. Single dead member: 3 consecutive EOFs must transition alive=false (no 0->1->0 reset)
+        let solo_dead = SmartMockNode::new("solo-dead", SmartMockMode::EofAfterWrite, defer);
+        let solo = make_smart_group(vec![solo_dead.clone()]);
+        solo.engine().set_url_test_prior_seq("solo-dead", 10, 1);
+        for _ in 0..3 {
+            let mut d = solo.dial_tcp(&smart_meta_for("eof.example")).await.unwrap();
+            d.stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(d.stream.read(&mut buf).await.unwrap(), 0);
+        }
+        let solo_snap = solo.engine().snapshot(Tcp);
+        let solo_st = solo_snap.iter().find(|m| m.tag == "solo-dead").unwrap();
+        assert!(!solo_st.alive, "defer={defer}: dead node must turn offline");
+        assert!(solo_st.consecutive_fails >= 3, "defer={defer}");
+
+        // 2. Dead first + healthy second: 1st EOF penalizes dead node and 2nd request switches to good
+        let dead = SmartMockNode::new("node-dead", SmartMockMode::EofAfterWrite, defer);
+        let good = SmartMockNode::new("node-good", SmartMockMode::OkReply, defer);
+        let grp = make_smart_group(vec![dead.clone(), good.clone()]);
+        grp.engine().set_url_test_prior_seq("node-dead", 10, 1);
+        grp.engine().set_url_test_prior_seq("node-good", 200, 1);
+
+        let mut d1 = grp.dial_tcp(&smart_meta_for("eof.example")).await.unwrap();
+        assert_eq!(d1.chain.first().map(String::as_str), Some("node-dead"));
+        d1.stream
+            .write_all(b"GET / HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(d1.stream.read(&mut buf).await.unwrap(), 0);
+
+        let d2 = grp.dial_tcp(&smart_meta_for("eof.example")).await.unwrap();
+        assert_eq!(
+            d2.chain.first().map(String::as_str),
+            Some("node-good"),
+            "defer={defer}: second request must fail over to node-good"
+        );
+        let snap = grp.engine().snapshot(Tcp);
+        let dead_st = snap.iter().find(|m| m.tag == "node-dead").unwrap();
+        assert!(dead_st.consecutive_fails >= 1, "defer={defer}");
+        assert!(dead_st.penalty > 0.0, "defer={defer}");
+        assert_eq!(grp.current_selected().as_deref(), Some("node-good"));
+    }
+}
+
+#[tokio::test]
+async fn smart_hang_before_first_byte_records_failure_on_drop() {
+    use fletch::proxy::group::smart_engine::SmartNetwork::Tcp;
+
+    let dead = SmartMockNode::new("node-hang", SmartMockMode::HangAfterWrite, false);
+    let good = SmartMockNode::new("node-good", SmartMockMode::OkReply, false);
+    let grp = make_smart_group(vec![dead.clone(), good.clone()]);
+    grp.engine().set_url_test_prior_seq("node-hang", 10, 1);
+    grp.engine().set_url_test_prior_seq("node-good", 200, 1);
+
+    let mut d = grp.dial_tcp(&smart_meta_for("hang.example")).await.unwrap();
+    assert_eq!(d.chain.first().map(String::as_str), Some("node-hang"));
+    d.stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    drop(d);
+
+    let snap = grp.engine().snapshot(Tcp);
+    let hang_st = snap.iter().find(|m| m.tag == "node-hang").unwrap();
+    assert!(hang_st.consecutive_fails >= 1);
+    assert!(hang_st.penalty > 0.0);
+    assert_eq!(grp.current_selected().as_deref(), Some("node-good"));
+}
+
+#[tokio::test]
+async fn smart_hedged_loser_is_penalized_and_inherit_skips_cold_fallback() {
+    use fletch::proxy::group::smart_engine::SmartNetwork::Tcp;
+
+    let slow = SmartMockNode::new("node-slow", SmartMockMode::StallDial, false);
+    let fast = SmartMockNode::new("node-fast", SmartMockMode::OkReply, false);
+    let grp = make_smart_group(vec![slow.clone(), fast.clone()]);
+
+    // Before any traffic, inherit_runtime_state must NOT bake cold-start members[0] into sel
+    let grp2 = make_smart_group(vec![slow.clone(), fast.clone()]);
+    grp2.inherit_runtime_state(grp.as_ref());
+    assert!(grp2.raw_selected_for_test().is_empty());
+
+    // Set prior so node-slow starts as order[0]
+    grp.engine().set_url_test_prior_seq("node-slow", 10, 1);
+    grp.engine().set_url_test_prior_seq("node-fast", 40, 1);
+    let d = grp
+        .dial_tcp(&smart_meta_for("hedge.example"))
+        .await
+        .unwrap();
+    assert_eq!(d.chain.first().map(String::as_str), Some("node-fast"));
+
+    let snap = grp.engine().snapshot(Tcp);
+    let slow_st = snap.iter().find(|m| m.tag == "node-slow").unwrap();
+    assert!(slow_st.consecutive_fails >= 1);
+    assert!(slow_st.penalty > 0.0);
+    assert_eq!(grp.current_selected().as_deref(), Some("node-fast"));
+}
+
+#[tokio::test]
+async fn smart_current_selected_skips_offline_first_member() {
+    let dead = SmartMockNode::new("node-first-dead", SmartMockMode::EofAfterWrite, false);
+    let good = SmartMockNode::new("node-second-good", SmartMockMode::OkReply, false);
+    let grp = make_smart_group(vec![dead.clone(), good.clone()]);
+
+    dead.record_delay("http://test.invalid/204", 0);
+    good.record_delay("http://test.invalid/204", 25);
+    assert_eq!(grp.current_selected().as_deref(), Some("node-second-good"));
+
+    // Even if sel was stale on node-first-dead, current_selected skips unhealthy sel
+    grp.set_raw_selected_for_test("node-first-dead");
+    assert_eq!(grp.current_selected().as_deref(), Some("node-second-good"));
+}
+
+#[tokio::test]
+async fn first_byte_observe_drop_fires_only_after_grace_when_armed() {
+    use fletch::common::stream::{FirstByteObserveStream, StreamObserveHooks};
+
+    let grace = Duration::from_millis(500);
+    let fires = Arc::new(AtomicUsize::new(0));
+    // 1. Idle (armed_at == None) drop after grace must not fire
+    {
+        let (s, _peer) = tokio::io::duplex(64);
+        let f = fires.clone();
+        let mut obs = FirstByteObserveStream::new(Box::new(s), move |_, _| {
+            f.fetch_add(1, Ordering::SeqCst);
+        });
+        obs.backdate_for_test(Some(Duration::from_millis(600)), None, None);
+        drop(obs);
+    }
+    assert_eq!(fires.load(Ordering::SeqCst), 0);
+
+    // 2. Armed drop before grace must not fire
+    {
+        let (s, _peer) = tokio::io::duplex(64);
+        let f = fires.clone();
+        let mut obs = FirstByteObserveStream::new(Box::new(s), move |_, _| {
+            f.fetch_add(1, Ordering::SeqCst);
+        });
+        obs.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        drop(obs);
+    }
+    assert_eq!(fires.load(Ordering::SeqCst), 0);
+
+    // 3. Armed drop at or after grace fires TimedOut error
+    let got_timeout = Arc::new(AtomicUsize::new(0));
+    {
+        let (s, _peer) = tokio::io::duplex(64);
+        let f = fires.clone();
+        let gt = got_timeout.clone();
+        let mut obs = FirstByteObserveStream::new(Box::new(s), move |err, _| {
+            f.fetch_add(1, Ordering::SeqCst);
+            if err.is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+                gt.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        obs.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        obs.backdate_for_test(None, None, Some(grace));
+        drop(obs);
+    }
+    assert_eq!(fires.load(Ordering::SeqCst), 1);
+    assert_eq!(got_timeout.load(Ordering::SeqCst), 1);
+
+    // 4. First-write callback stalled past grace fires TimedOut and clears on_first_byte
+    let write_fires = Arc::new(AtomicUsize::new(0));
+    let byte_fires = Arc::new(AtomicUsize::new(0));
+    {
+        let (s, _peer) = tokio::io::duplex(64);
+        let wf = write_fires.clone();
+        let bf = byte_fires.clone();
+        let mut obs = FirstByteObserveStream::from_hooks(
+            Box::new(s),
+            StreamObserveHooks {
+                on_first_write: Some(Box::new(move |err, _| {
+                    if err.is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+                        wf.fetch_add(1, Ordering::SeqCst);
+                    }
+                })),
+                on_first_byte: Some(Box::new(move |_, _| {
+                    bf.fetch_add(1, Ordering::SeqCst);
+                })),
+                on_close_throughput: None,
+            },
+        );
+        obs.backdate_for_test(None, Some(grace), None);
+        drop(obs);
+    }
+    assert_eq!(write_fires.load(Ordering::SeqCst), 1);
+    assert_eq!(byte_fires.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn once_auth_gate_concurrent_set_and_wait_never_loses_wakeup() {
+    use fletch::inbound::server::OnceAuthGate;
+
+    for i in 0..200u32 {
+        let gate = Arc::new(OnceAuthGate::<String>::new());
+        let g_set = gate.clone();
+        let g_w1 = gate.clone();
+        let g_w2 = gate.clone();
+        let s = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            g_set.set(format!("u{i}"));
+        });
+        let w1 = tokio::spawn(async move { g_w1.wait_timeout(Duration::from_secs(2)).await });
+        let w2 =
+            tokio::spawn(async move { g_w2.wait_while(|| false, Duration::from_secs(2)).await });
+        s.await.unwrap();
+        let want = format!("u{i}");
+        assert_eq!(w1.await.unwrap().unwrap().as_deref(), Some(want.as_str()));
+        assert_eq!(w2.await.unwrap().as_deref(), Some(want.as_str()));
+    }
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn classic_udp_salt_replay_rejects_duplicates_and_isolates_tcp_cache() {
+    use fletch::config::ListenerConfig;
+    use fletch::inbound::server::shadowsocks::check_ss_salt_replay_for_test;
+
+    let cfg: ListenerConfig = serde_yaml::from_str(
+        "name: test-ss\ntype: ss\nlisten: 127.0.0.1\nport: 1080\ncipher: aes-128-gcm\npassword: \"secret-pw\"\n",
+    )
+    .unwrap();
+    let salt = [0x42u8; 16];
+    let (udp_first, udp_dup, tcp_first, tcp_dup) =
+        check_ss_salt_replay_for_test(&cfg, &salt).unwrap();
+    assert!(udp_first);
+    assert!(!udp_dup);
+    // Recording a UDP salt must not pollute or collide with the TCP salt cache.
+    assert!(tcp_first);
+    assert!(!tcp_dup);
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn ss2022_replay_cache_decouples_from_peer_and_respects_ttl_and_key_id() {
+    use fletch::inbound::server::shadowsocks::{Ss2022ReplayCache, SS2022_UDP_REPLAY_TTL_SECS};
+
+    let mut cache = Ss2022ReplayCache::new(64, SS2022_UDP_REPLAY_TTL_SECS);
+    let (key_a, key_b) = (1usize, 2usize);
+    let csid = 0xdead_beef_cafe_0001u64;
+
+    // First packet accepted; duplicate rejected.
+    assert!(cache.check_at(key_a, csid, 0, 1000));
+    assert!(!cache.check_at(key_a, csid, 0, 1000));
+    assert!(!cache.check_at(key_a, csid, 0, 1060));
+
+    // Same csid under a different EIH user key is isolated.
+    assert!(cache.check_at(key_b, csid, 0, 1005));
+    assert!(!cache.check_at(key_b, csid, 0, 1005));
+
+    // Higher pid accepted and advances window.
+    assert!(cache.check_at(key_a, csid, 5, 1010));
+    assert!(!cache.check_at(key_a, csid, 5, 1010));
+    assert!(cache.check_at(key_a, csid, 3, 1010));
+    assert!(!cache.check_at(key_a, csid, 3, 1010));
+
+    // After TTL (> 65s) expires, sweep removes old entries and a fresh window starts.
+    cache.sweep_expired(1010 + SS2022_UDP_REPLAY_TTL_SECS + 1);
+    assert!(cache.check_at(key_a, csid, 0, 1010 + SS2022_UDP_REPLAY_TTL_SECS + 1));
+}

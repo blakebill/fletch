@@ -577,49 +577,34 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             Err(e) => return json_err(SC::BAD_REQUEST, format!("Invalid PUT /configs body: {e}")),
         }
     };
+    enum ReloadSource {
+        Payload(String),
+        File(PathBuf),
+    }
     let _op = s.tunnel.lock_config_op().await;
-    let (parsed, new_path) = if let Some(p) = b.payload.as_deref().filter(|x| !x.trim().is_empty())
-    {
-        let payload = p.to_string();
-        let parsed =
-            match tokio::task::spawn_blocking(move || parse_and_validate_yaml(&payload)).await {
-                Ok(res) => res,
-                Err(e) => {
-                    return json_err(
-                        SC::INTERNAL_SERVER_ERROR,
-                        format!("Config reload task failed: {e}"),
-                    )
-                }
-            };
-        (parsed, None)
+    let (src, new_path) = if let Some(p) = b.payload.as_deref().filter(|x| !x.trim().is_empty()) {
+        (ReloadSource::Payload(p.to_string()), None)
     } else if let Some(p) = b.path.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
         let path = PathBuf::from(p);
-        let load_path = path.clone();
-        let parsed =
-            match tokio::task::spawn_blocking(move || load_config_from_file(&load_path)).await {
-                Ok(res) => res,
-                Err(e) => {
-                    return json_err(
-                        SC::INTERNAL_SERVER_ERROR,
-                        format!("Config reload task failed: {e}"),
-                    )
-                }
-            };
-        (parsed, Some(path))
+        (ReloadSource::File(path.clone()), Some(path))
     } else if let Some(saved) = s.tunnel.config_path() {
-        let parsed = match tokio::task::spawn_blocking(move || load_config_from_file(&saved)).await
-        {
-            Ok(res) => res,
-            Err(e) => {
-                return json_err(
-                    SC::INTERNAL_SERVER_ERROR,
-                    format!("Config reload task failed: {e}"),
-                )
-            }
-        };
-        (parsed, None)
+        (ReloadSource::File(saved), None)
     } else {
         return NC.into_response();
+    };
+    let parsed = match crate::provider::run_provider_blocking(move || match src {
+        ReloadSource::Payload(y) => parse_and_validate_yaml(&y),
+        ReloadSource::File(p) => load_config_from_file(&p),
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return json_err(
+                SC::INTERNAL_SERVER_ERROR,
+                format!("Config reload task failed: {e}"),
+            )
+        }
     };
     let cfg = match parsed {
         Ok(c) => c,
@@ -630,12 +615,8 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             )
         }
     };
-    let prepared = match s.provider_hook.as_ref() {
-        Some(h) => h.prepare_reload_providers(&cfg).await,
-        None => None,
-    };
-    let (staged_lookups, staged_state) = match prepared {
-        Some((lookups, state)) => (Some(lookups), Some(state)),
+    let (staged_lookups, staged_state) = match s.provider_hook.as_ref() {
+        Some(h) => h.prepare_reload_providers(&cfg).await.unzip(),
         None => (None, None),
     };
     if let Err(e) = s

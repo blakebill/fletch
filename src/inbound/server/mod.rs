@@ -538,14 +538,21 @@ where
     Ok(())
 }
 
-pub(crate) struct OnceAuthGate<T> {
+#[doc(hidden)]
+pub struct OnceAuthGate<T> {
     val: std::sync::OnceLock<T>,
     rejected: std::sync::atomic::AtomicBool,
     notify: Notify,
 }
 
+impl<T: Clone> Default for OnceAuthGate<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Clone> OnceAuthGate<T> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             val: std::sync::OnceLock::new(),
             rejected: std::sync::atomic::AtomicBool::new(false),
@@ -557,7 +564,7 @@ impl<T: Clone> OnceAuthGate<T> {
         self.val.get()
     }
 
-    pub(crate) fn set(&self, v: T) {
+    pub fn set(&self, v: T) {
         let _ = self.val.set(v);
         self.notify.notify_waiters();
     }
@@ -572,7 +579,8 @@ impl<T: Clone> OnceAuthGate<T> {
         self.notify.notified()
     }
 
-    pub(crate) async fn wait_timeout(&self, to: Duration) -> Result<Option<T>, ()> {
+    #[allow(clippy::result_unit_err)]
+    pub async fn wait_timeout(&self, to: Duration) -> Result<Option<T>, ()> {
         if let Some(v) = self.val.get() {
             return Ok(Some(v.clone()));
         }
@@ -586,7 +594,7 @@ impl<T: Clone> OnceAuthGate<T> {
         Ok(self.val.get().cloned())
     }
 
-    pub(crate) async fn wait_while<F: Fn() -> bool>(&self, abort: F, to: Duration) -> Option<T> {
+    pub async fn wait_while<F: Fn() -> bool>(&self, abort: F, to: Duration) -> Option<T> {
         if let Some(v) = self.val.get() {
             return Some(v.clone());
         }
@@ -1220,32 +1228,4 @@ pub async fn start_configured_listeners(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn once_auth_gate_concurrent_set_and_wait_never_loses_wakeup() {
-        for i in 0..200u32 {
-            let gate = Arc::new(OnceAuthGate::<String>::new());
-            let g_set = gate.clone();
-            let g_w1 = gate.clone();
-            let g_w2 = gate.clone();
-            let s = tokio::spawn(async move {
-                tokio::task::yield_now().await;
-                g_set.set(format!("u{i}"));
-            });
-            let w1 = tokio::spawn(async move { g_w1.wait_timeout(Duration::from_secs(2)).await });
-            let w2 =
-                tokio::spawn(
-                    async move { g_w2.wait_while(|| false, Duration::from_secs(2)).await },
-                );
-            s.await.unwrap();
-            let want = format!("u{i}");
-            assert_eq!(w1.await.unwrap().unwrap().as_deref(), Some(want.as_str()));
-            assert_eq!(w2.await.unwrap().as_deref(), Some(want.as_str()));
-        }
-    }
 }

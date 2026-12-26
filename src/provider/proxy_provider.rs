@@ -167,6 +167,13 @@ impl ProxyProviderEntry {
             Ok::<_, anyhow::Error>((built, idx, new_sig))
         })
         .await??;
+        Ok(self.commit_built((built, idx), new_sig))
+    }
+    fn commit_built(
+        &self,
+        (built, idx): BuiltProxies,
+        new_sig: Option<Option<super::FileSig>>,
+    ) -> usize {
         let count = built.len();
         *self.by_name.write() = idx;
         *self.proxies.write() = built;
@@ -177,7 +184,7 @@ impl ProxyProviderEntry {
             self.meta.set_cache_sig(sig);
         }
         self.meta.touch_updated();
-        Ok(count)
+        count
     }
     fn apply_bytes(
         &self,
@@ -187,7 +194,7 @@ impl ProxyProviderEntry {
         req_ne: bool,
     ) -> Result<usize> {
         let has_existing = !self.proxies.read().is_empty();
-        let (built, idx) = build_proxy_entries(
+        let built = build_proxy_entries(
             &self.name,
             self.filter.as_ref(),
             self.exclude_filter.as_ref(),
@@ -198,14 +205,7 @@ impl ProxyProviderEntry {
             req_ne,
             has_existing,
         )?;
-        let count = built.len();
-        *self.by_name.write() = idx;
-        *self.proxies.write() = built;
-        if let Some(ref g) = self.generation {
-            g.fetch_add(1, Ordering::AcqRel);
-        }
-        self.meta.touch_updated();
-        Ok(count)
+        Ok(self.commit_built(built, None))
     }
     pub fn to_json(&self) -> Jv {
         let ps: Vec<Jv> = self

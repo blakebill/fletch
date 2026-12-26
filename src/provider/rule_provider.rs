@@ -256,9 +256,8 @@ pub struct RuleProviderEntry {
     meta: ProviderMeta,
     pub behavior: RuleBehavior,
     pub format: RuleFormat,
-    sidecar_base: PathBuf,
     pub data: RuleSetDataCell,
-    commit_lock: Arc<Mutex<()>>,
+    core: Arc<RuleCommitCtx>,
 }
 struct RuleCommitCtx {
     name: String,
@@ -310,55 +309,49 @@ impl RuleProviderEntry {
                 .join("cache/rules")
                 .join(format!("{}.{ext}", sanitize_provider_filename(&meta.name)))
         };
+        let data = RuleSetDataCell::new(CompiledRuleSetData::Empty);
+        let core = Arc::new(RuleCommitCtx {
+            name: meta.name.clone(),
+            cache_path: meta.cache_path.clone(),
+            sidecar_base,
+            behavior,
+            format,
+            data: data.clone(),
+            commit_lock: Arc::new(Mutex::new(())),
+        });
         Self {
             meta,
             behavior,
             format,
-            sidecar_base,
-            data: RuleSetDataCell::new(CompiledRuleSetData::Empty),
-            commit_lock: Arc::new(Mutex::new(())),
+            data,
+            core,
         }
     }
     pub(crate) fn clone_shell(&self) -> Self {
-        Self {
-            meta: self.meta.clone_shell(),
+        let meta = self.meta.clone_shell();
+        let data = RuleSetDataCell::from_arc(self.data.0.load_full());
+        let core = Arc::new(RuleCommitCtx {
+            name: meta.name.clone(),
+            cache_path: meta.cache_path.clone(),
+            sidecar_base: self.core.sidecar_base.clone(),
             behavior: self.behavior,
             format: self.format,
-            sidecar_base: self.sidecar_base.clone(),
-            data: RuleSetDataCell::from_arc(self.data.0.load_full()),
+            data: data.clone(),
             commit_lock: Arc::new(Mutex::new(())),
-        }
-    }
-    fn commit_ctx(&self) -> RuleCommitCtx {
-        RuleCommitCtx {
-            name: self.name.clone(),
-            cache_path: self.cache_path.clone(),
-            sidecar_base: self.sidecar_base.clone(),
+        });
+        Self {
+            meta,
             behavior: self.behavior,
             format: self.format,
-            data: self.data.clone(),
-            commit_lock: self.commit_lock.clone(),
+            data,
+            core,
         }
-    }
-    fn sidecar(&self, sfx: &str) -> PathBuf {
-        let mut os = self.sidecar_base.as_os_str().to_os_string();
-        os.push(sfx);
-        os.into()
     }
     pub fn fgd_cache_path(&self) -> PathBuf {
-        self.sidecar(".fgd")
+        self.core.fgd_cache_path()
     }
     pub fn is_fgd_mmap(&self) -> bool {
         self.data.load().is_mmap()
-    }
-    fn source_meta(&self) -> Option<FgdMetaSidecar> {
-        let (src_len, src_mtime_ns) = file_sig(&self.cache_path)?;
-        Some(FgdMetaSidecar {
-            src_len,
-            src_mtime_ns,
-            behavior: self.behavior.as_str().into(),
-            format: self.format.as_str().into(),
-        })
     }
     pub fn load_from_disk(&self, geo: &Arc<GeoDatabase>) -> Result<usize> {
         self.meta.check_path()?;
@@ -370,15 +363,15 @@ impl RuleProviderEntry {
         self.apply_bytes(&self.meta.read_cached_bytes()?, geo)
     }
     fn try_mount_fgd(&self) -> Option<usize> {
-        let _c = self.commit_lock.lock();
-        let mb = std::fs::read(self.sidecar(".fgd.meta")).ok()?;
-        if serde_json::from_slice::<FgdMetaSidecar>(&mb).ok()? != self.source_meta()? {
+        let _c = self.core.commit_lock.lock();
+        let mb = std::fs::read(self.core.sidecar(".fgd.meta")).ok()?;
+        if serde_json::from_slice::<FgdMetaSidecar>(&mb).ok()? != self.core.source_meta()? {
             return None;
         }
-        let fgd = FgdFile::open_mmap(&self.fgd_cache_path()).ok()?;
+        let fgd = FgdFile::open_mmap(&self.core.fgd_cache_path()).ok()?;
         let (wcs, n) = match self.behavior {
             RuleBehavior::Domain if fgd.geosite_count() > 0 => {
-                let wp = self.sidecar(".fgd.wc");
+                let wp = self.core.sidecar(".fgd.wc");
                 let w = if wp.exists() {
                     std::fs::read_to_string(&wp)
                         .ok()?
@@ -398,7 +391,7 @@ impl RuleProviderEntry {
             _ => return None,
         };
         self.data.store(Arc::new(
-            self.build_compiled(Some(fgd), &wcs, &None, n).ok()?,
+            self.core.build_compiled(Some(fgd), &wcs, &None, n).ok()?,
         ));
         self.meta.record_cache_sig();
         self.meta.touch_updated();
@@ -408,7 +401,7 @@ impl RuleProviderEntry {
         self.meta.check_path()?;
         let _g = self.refresh_lock.lock().await;
         let (b, http) = self.meta.fetch_source_bytes(dns).await?;
-        let ctx = self.commit_ctx();
+        let ctx = self.core.clone();
         let geo = geo.clone();
         let (n, new_sig) = super::run_provider_blocking(move || {
             let built = ctx.build_bytes(&b, &geo)?;
@@ -426,23 +419,13 @@ impl RuleProviderEntry {
     }
     pub fn apply_bytes(&self, raw: &[u8], geo: &Arc<GeoDatabase>) -> Result<usize> {
         self.meta.check_path()?;
-        let ctx = self.commit_ctx();
-        let built = ctx.build_bytes(raw, geo)?;
-        let (n, new_sig) = ctx.commit_built(built, None)?;
+        let built = self.core.build_bytes(raw, geo)?;
+        let (n, new_sig) = self.core.commit_built(built, None)?;
         if let Some(sig) = new_sig {
             self.meta.set_cache_sig(sig);
         }
         self.meta.touch_updated();
         Ok(n)
-    }
-    fn build_compiled(
-        &self,
-        fgd: Option<FgdFile>,
-        wcs: &[String],
-        fb: &Option<Arc<RuleEngine>>,
-        count: usize,
-    ) -> Result<CompiledRuleSetData> {
-        build_compiled_for_behavior(self.behavior, fgd, wcs, fb, count)
     }
     pub fn to_json(&self) -> Jv {
         let d = self.data.load();
@@ -450,53 +433,6 @@ impl RuleProviderEntry {
     "behavior": self.behavior.as_str(), "format": self.format.as_str(), "vehicleType": self.vehicle_type,
     "ruleCount": d.count(), "fgdMmap": d.is_mmap(), "updatedAt": self.updated_at.read().clone() })
     }
-}
-fn build_compiled_for_behavior(
-    behavior: RuleBehavior,
-    fgd: Option<FgdFile>,
-    wcs: &[String],
-    fb: &Option<Arc<RuleEngine>>,
-    count: usize,
-) -> Result<CompiledRuleSetData> {
-    use {CompiledRuleSetData as C, RuleBehavior::*};
-    Ok(match behavior {
-        Domain => {
-            let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
-            C::DomainFgd {
-                handle: fgd.resolve_geosite("set"),
-                fgd,
-                wildcards: wcs.to_vec(),
-                count,
-            }
-        }
-        IpCidr => {
-            let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
-            C::IpCidrFgd {
-                handle: fgd.resolve_geoip("set"),
-                fgd,
-                count,
-            }
-        }
-        Classical => {
-            let (gs, gnr, gr) = fgd.as_ref().map_or((None, None, None), |f| {
-                (
-                    f.resolve_geosite("set"),
-                    f.resolve_geoip(IP_NR),
-                    f.resolve_geoip(IP_R),
-                )
-            });
-            let needs_ip = gr.is_some() || fb.as_deref().is_some_and(RuleEngine::any_rule_needs_ip);
-            C::Classical {
-                fgd,
-                gs_handle: gs,
-                gi_nores_handle: gnr,
-                gi_res_handle: gr,
-                fallback: fb.clone(),
-                needs_ip,
-                count,
-            }
-        }
-    })
 }
 impl RuleCommitCtx {
     fn sidecar(&self, sfx: &str) -> PathBuf {
@@ -523,7 +459,46 @@ impl RuleCommitCtx {
         fb: &Option<Arc<RuleEngine>>,
         count: usize,
     ) -> Result<CompiledRuleSetData> {
-        build_compiled_for_behavior(self.behavior, fgd, wcs, fb, count)
+        use {CompiledRuleSetData as C, RuleBehavior::*};
+        Ok(match self.behavior {
+            Domain => {
+                let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
+                C::DomainFgd {
+                    handle: fgd.resolve_geosite("set"),
+                    fgd,
+                    wildcards: wcs.to_vec(),
+                    count,
+                }
+            }
+            IpCidr => {
+                let fgd = fgd.ok_or_else(|| anyhow!("missing FGD"))?;
+                C::IpCidrFgd {
+                    handle: fgd.resolve_geoip("set"),
+                    fgd,
+                    count,
+                }
+            }
+            Classical => {
+                let (gs, gnr, gr) = fgd.as_ref().map_or((None, None, None), |f| {
+                    (
+                        f.resolve_geosite("set"),
+                        f.resolve_geoip(IP_NR),
+                        f.resolve_geoip(IP_R),
+                    )
+                });
+                let needs_ip =
+                    gr.is_some() || fb.as_deref().is_some_and(RuleEngine::any_rule_needs_ip);
+                C::Classical {
+                    fgd,
+                    gs_handle: gs,
+                    gi_nores_handle: gnr,
+                    gi_res_handle: gr,
+                    fallback: fb.clone(),
+                    needs_ip,
+                    count,
+                }
+            }
+        })
     }
     fn commit_built(
         &self,

@@ -326,17 +326,15 @@ async fn reload_from_saved_config(
         return;
     };
     let _op = tunnel.lock_config_op().await;
-    let parsed = match tokio::task::spawn_blocking(move || load_config_from_file(&path)).await {
-        Ok(res) => res,
-        Err(e) => Err(anyhow::anyhow!("config reload task failed: {e}")),
-    };
+    let parsed = fletch::provider::run_provider_blocking(move || load_config_from_file(&path))
+        .await
+        .and_then(|r| r);
     match parsed {
         Ok(new_cfg) => {
-            let prepared = provider_mgr.prepare_reload_providers(&new_cfg).await;
-            let (staged_lookups, staged_state) = match prepared {
-                Some((lookups, state)) => (Some(lookups), Some(state)),
-                None => (None, None),
-            };
+            let (staged_lookups, staged_state) = provider_mgr
+                .prepare_reload_providers(&new_cfg)
+                .await
+                .unzip();
             match tunnel
                 .reload_config_with_providers(new_cfg.clone(), staged_lookups)
                 .await

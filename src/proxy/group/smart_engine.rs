@@ -618,19 +618,14 @@ impl SmartEngine {
         reason_hint: Option<&str>,
     ) {
         let s = &mut *self.inner.lock();
-        let now = Instant::now();
-        s.record_inner(bucket, net, tag, Outcome::Success, rtt, now);
-        s.note_selection_decision_inner(
-            group,
-            bucket,
-            raw_host,
+        s.commit_outcome_inner(
+            (group, bucket, raw_host),
             net,
             tag,
-            reason_hint,
-            Some(rtt),
-            now,
+            (Outcome::Success, rtt),
+            Some((reason_hint, Some(rtt))),
+            Instant::now(),
         );
-        s.host_op_inner(bucket, net, tag, true, now);
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_tcp_first_byte(
@@ -651,39 +646,22 @@ impl SmartEngine {
         if !commit {
             return;
         }
-        if ok {
-            s.record_inner(
-                bucket,
-                SmartNetwork::Tcp,
-                tag,
-                Outcome::Success,
-                commit_rtt_ms,
-                now,
-            );
-            s.host_op_inner(bucket, SmartNetwork::Tcp, tag, true, now);
+        let (out, decision) = if ok {
+            (Outcome::Success, None)
         } else {
-            s.record_inner(
-                bucket,
-                SmartNetwork::Tcp,
-                tag,
+            (
                 Outcome::Failure,
-                commit_rtt_ms,
-                now,
-            );
-            if let Some((reason, decision_rtt_ms)) = fail_decision {
-                s.note_selection_decision_inner(
-                    group,
-                    bucket,
-                    raw_host,
-                    SmartNetwork::Tcp,
-                    tag,
-                    Some(reason),
-                    Some(decision_rtt_ms),
-                    now,
-                );
-            }
-            s.host_op_inner(bucket, SmartNetwork::Tcp, tag, false, now);
-        }
+                fail_decision.map(|(reason, dec_rtt)| (Some(reason), Some(dec_rtt))),
+            )
+        };
+        s.commit_outcome_inner(
+            (group, bucket, raw_host),
+            SmartNetwork::Tcp,
+            tag,
+            (out, commit_rtt_ms),
+            decision,
+            now,
+        );
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_tcp_observe_failure(
@@ -697,26 +675,14 @@ impl SmartEngine {
         decision_rtt_ms: f64,
     ) {
         let s = &mut *self.inner.lock();
-        let now = Instant::now();
-        s.record_inner(
-            bucket,
+        s.commit_outcome_inner(
+            (group, bucket, raw_host),
             SmartNetwork::Tcp,
             tag,
-            Outcome::Failure,
-            fail_rtt_ms,
-            now,
+            (Outcome::Failure, fail_rtt_ms),
+            Some((Some(fail_reason), Some(decision_rtt_ms))),
+            Instant::now(),
         );
-        s.note_selection_decision_inner(
-            group,
-            bucket,
-            raw_host,
-            SmartNetwork::Tcp,
-            tag,
-            Some(fail_reason),
-            Some(decision_rtt_ms),
-            now,
-        );
-        s.host_op_inner(bucket, SmartNetwork::Tcp, tag, false, now);
     }
     pub fn record_first_byte_for(
         &self,
@@ -965,16 +931,9 @@ impl EngineInner {
             m.last_url_test_seq = seq;
             (m.url_test_latency_ms, m.has_url_test_prior) = (ms, ms > 0);
             if ms == 0 {
-                m.alive = false;
-                m.consecutive_fails = m.consecutive_fails.max(3);
-                m.penalty = m.penalty.max(fail_pen);
-                (m.last_failure, m.last_penalty_decay, m.success_since_fail) =
-                    (Some(now), Some(now), 0);
-            } else if !m.alive || m.consecutive_fails > 0 {
-                m.alive = true;
-                m.consecutive_fails = 0;
-                m.penalty *= 0.25;
-                m.clamp(now);
+                apply_prior_offline(m, now, fail_pen);
+            } else {
+                apply_prior_recover(m, now);
             }
         }
         let ep = &mut self.prior_epochs[i];
@@ -986,6 +945,24 @@ impl EngineInner {
             ep.recover_gen = ep.prior_gen;
             ep.last_recover = Some(now);
         }
+    }
+    fn commit_outcome_inner(
+        &mut self,
+        ctx: (&str, &str, &str),
+        net: SmartNetwork,
+        tag: &str,
+        (out, rtt): (Outcome, f64),
+        decision: Option<(Option<&str>, Option<f64>)>,
+        now: Instant,
+    ) {
+        let (group, bucket, raw_host) = ctx;
+        self.record_inner(bucket, net, tag, out, rtt, now);
+        if let Some((reason, dec_rtt)) = decision {
+            self.note_selection_decision_inner(
+                group, bucket, raw_host, net, tag, reason, dec_rtt, now,
+            );
+        }
+        self.host_op_inner(bucket, net, tag, out == Outcome::Success, now);
     }
     fn record_inner(
         &mut self,
@@ -1324,13 +1301,7 @@ impl EngineInner {
             self.recent_hard_fails.clear();
             for v in &mut self.stats {
                 for m in v.iter_mut() {
-                    m.penalty *= 0.25;
-                    if m.penalty < 0.05 {
-                        m.penalty = 0.0;
-                        m.last_penalty_decay = None;
-                    }
-                    m.alive = true;
-                    m.consecutive_fails = m.consecutive_fails.min(1);
+                    reset_member_on_egress_change(m);
                 }
             }
             for (_, ts) in self.targets.iter_mut() {
@@ -1338,13 +1309,7 @@ impl EngineInner {
                     if let Some(ep) = self.prior_epochs.get(*m_idx as usize) {
                         reconcile_local(m, ep, &self.opts);
                     }
-                    m.penalty *= 0.25;
-                    if m.penalty < 0.05 {
-                        m.penalty = 0.0;
-                        m.last_penalty_decay = None;
-                    }
-                    m.alive = true;
-                    m.consecutive_fails = m.consecutive_fails.min(1);
+                    reset_member_on_egress_change(m);
                 }
             }
             let group = self.group_name.clone();
@@ -1485,6 +1450,16 @@ impl EngineInner {
     }
 }
 #[inline]
+fn reset_member_on_egress_change(m: &mut MemberStats) {
+    m.penalty *= 0.25;
+    if m.penalty < 0.05 {
+        m.penalty = 0.0;
+        m.last_penalty_decay = None;
+    }
+    m.alive = true;
+    m.consecutive_fails = m.consecutive_fails.min(1);
+}
+#[inline]
 fn apply_prior_offline(l: &mut MemberStats, t: Instant, fail_pen: f64) {
     l.alive = false;
     l.consecutive_fails = l.consecutive_fails.max(3);
@@ -1560,124 +1535,4 @@ fn with_key<R>(tgt: &str, net: SmartNetwork, f: impl FnOnce(Option<&str>) -> R) 
         *d = s.to_ascii_lowercase();
     }
     f(Some(std::str::from_utf8(&b[..=t.len()]).unwrap_or("")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn url_test_prior_seq_marks_sampled_member_offline_dedups_and_recovers() {
-        let eng = SmartEngine::new(
-            &["dead-first".into(), "healthy-second".into()],
-            SmartOptions::for_mode("balanced"),
-        );
-        eng.record_for(
-            "example.com",
-            SmartNetwork::Tcp,
-            "dead-first",
-            Outcome::Success,
-            15.0,
-        );
-        eng.remember_host_for("example.com", SmartNetwork::Tcp, "dead-first");
-        assert!(eng.has_active_selection("dead-first"));
-
-        // Timeout probe (ms=0, seq=1) marks both TCP and UDP offline even with samples > 0
-        eng.set_url_test_prior_seq("dead-first", 0, 1);
-        let tcp = eng.snapshot(SmartNetwork::Tcp);
-        let udp = eng.snapshot(SmartNetwork::Udp);
-        assert!(!tcp[0].alive);
-        assert!(tcp[0].consecutive_fails >= 3);
-        assert!(!udp[0].alive);
-        assert!(!eng.is_member_healthy("dead-first"));
-        assert!(!eng.has_active_selection("dead-first"));
-        assert_eq!(
-            eng.select_top_idx("example.com", SmartNetwork::Tcp),
-            Some(1)
-        );
-
-        // Sticky host binding should have been evicted so healthy-second is picked
-        let json = eng.inspect_json("Smart", "balanced", 8);
-        assert!(json["buckets"].as_array().unwrap().is_empty());
-
-        // Real-traffic success after seq=1 must NOT be clobbered when stale seq=1 is re-sent
-        eng.record_for(
-            "example.com",
-            SmartNetwork::Tcp,
-            "dead-first",
-            Outcome::Success,
-            20.0,
-        );
-        eng.set_url_test_prior_seq("dead-first", 0, 1);
-        assert!(eng.is_member_healthy("dead-first"));
-
-        // New timeout probe (seq=2) marks offline again, then positive probe (seq=3) recovers
-        eng.set_url_test_prior_seq("dead-first", 0, 2);
-        assert!(!eng.is_member_healthy("dead-first"));
-        eng.set_url_test_prior_seq("dead-first", 32, 3);
-        assert!(eng.is_member_healthy("dead-first"));
-        assert!(eng.snapshot(SmartNetwork::Udp)[0].alive);
-    }
-
-    #[test]
-    fn lazy_prior_reconciliation_across_unvisited_buckets_and_sticky_filtering() {
-        let eng = SmartEngine::new(
-            &["m0".into(), "m1".into()],
-            SmartOptions::for_mode("balanced"),
-        );
-        // Populate two distinct target buckets + sticky bindings for m0
-        for bucket in ["unvisited-a.example", "unvisited-b.example"] {
-            for _ in 0..4 {
-                eng.record_for(bucket, SmartNetwork::Tcp, "m0", Outcome::Success, 10.0);
-                eng.record_for(bucket, SmartNetwork::Tcp, "m1", Outcome::Success, 200.0);
-            }
-            eng.remember_host_for(bucket, SmartNetwork::Tcp, "m0");
-        }
-        assert_eq!(
-            eng.inspect_json("Smart", "balanced", 8)["buckets"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-
-        // Batch prior sync: m0 goes offline (seq=1) without visiting either bucket
-        eng.sync_url_test_priors(&[("m0", 0, 1), ("m1", 50, 1)]);
-        // inspect_json must immediately filter out stale sticky bindings for m0
-        assert!(eng.inspect_json("Smart", "balanced", 8)["buckets"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        // Selecting on unvisited-a.example lazily reconciles m0 offline and picks m1
-        assert_eq!(
-            eng.select_top_idx("unvisited-a.example", SmartNetwork::Tcp),
-            Some(1)
-        );
-
-        // Multiple transitions before visiting unvisited-b.example: recover (seq=2), offline (seq=3), recover (seq=4)
-        eng.sync_url_test_priors(&[("m0", 12, 2)]);
-        // Stale sticky binding from offline_gen=0 remains filtered even after recovery
-        assert!(eng.inspect_json("Smart", "balanced", 8)["buckets"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        eng.sync_url_test_priors(&[("m0", 0, 3)]);
-        eng.sync_url_test_priors(&[("m0", 12, 4)]);
-        assert!(eng.is_member_healthy("m0"));
-
-        // Visiting unvisited-b.example after multiple transitions reconciles m0 to alive/healthy
-        assert_eq!(
-            eng.select_top_idx("unvisited-b.example", SmartNetwork::Tcp),
-            Some(0)
-        );
-        // Re-binding sticky host on current offline_gen shows up in inspect_json
-        eng.remember_host_for("unvisited-b.example", SmartNetwork::Tcp, "m0");
-        assert_eq!(
-            eng.inspect_json("Smart", "balanced", 8)["buckets"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-    }
 }

@@ -57,7 +57,7 @@ pub(crate) fn provider_blocking_semaphore() -> &'static Arc<tokio::sync::Semapho
         Arc::new(tokio::sync::Semaphore::new(permits))
     })
 }
-pub(crate) async fn run_provider_blocking<F, T>(f: F) -> Result<T>
+pub async fn run_provider_blocking<F, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
