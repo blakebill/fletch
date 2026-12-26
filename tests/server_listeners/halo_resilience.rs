@@ -909,7 +909,8 @@ listeners:
 
         let ssrf_yaml = format!(
             r#"mixed-port: 0
-log-level: warning
+ipv6: true
+log-level: debug
 hosts:
   rebind-loopback.test: 127.0.0.1
   rebind-imds.test: 169.254.169.254
@@ -953,6 +954,59 @@ listeners:
                 );
             }
         }
+        // NAT64 and special-use IPv4/IPv6 bypass targets must all be rejected with blocked private/local egress
+        hub.set_level(LogLevel::Debug);
+        while rx.try_recv().is_ok() {}
+        let bypass_targets = [
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::127.0.0.1",
+            "fec0::1",
+            "2002:7f00:1::",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "0.0.0.1",
+        ];
+        for raw_ip in bypass_targets {
+            let ip: std::net::IpAddr = raw_ip.parse().unwrap();
+            let meta = Metadata::from_target(
+                Network::Tcp,
+                "Test",
+                None,
+                TargetAddr::Ip(SocketAddr::new(ip, 80)),
+            );
+            if let Ok(mut d) = ob_ssrf.dial_tcp(&meta).await {
+                let _ = d.stream.write_all(b"probe").await;
+                let _ = d.stream.flush().await;
+                let mut buf = [0u8; 16];
+                let res =
+                    tokio::time::timeout(Duration::from_millis(800), d.stream.read(&mut buf)).await;
+                assert!(
+                    matches!(res, Ok(Ok(0)) | Ok(Err(_))),
+                    "special-use/NAT64 TCP to {raw_ip}:80 must be blocked, got {res:?}"
+                );
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let mut saw_block = false;
+            let expected_dst = format!("blocked private/local egress to {ip}:80");
+            while tokio::time::Instant::now() < deadline {
+                while let Ok(ev) = rx.try_recv() {
+                    if ev.payload.contains(&expected_dst) {
+                        saw_block = true;
+                        break;
+                    }
+                }
+                if saw_block {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                saw_block,
+                "server listener must log '{expected_dst}' for bypass target {raw_ip}"
+            );
+        }
+        hub.set_level(prev_lvl);
         // UDP DNS-rebinding to 127.0.0.1 must also be blocked post-DNS
         let udp_meta = Metadata::from_target(
             Network::Udp,

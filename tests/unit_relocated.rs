@@ -1258,3 +1258,154 @@ fn dial_feedback_store_preserves_relay_error_class() {
     assert_eq!(snap.events.len(), 1);
     assert_eq!(snap.events[0].error_class, "relay");
 }
+
+#[test]
+fn private_ip_and_egress_filter_cover_iana_special_use_and_ipv6_transition_ranges() {
+    use fletch::geodata::is_private_ip;
+    use fletch::proxy::outbound::direct::is_private_or_local;
+
+    let blocked = [
+        // IPv4 special-use ranges
+        "0.0.0.0",
+        "0.0.0.1",
+        "0.255.255.255",
+        "10.0.0.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "239.255.255.250",
+        "240.0.0.1",
+        "255.255.255.255",
+        // IPv6 special-use and transition bypasses
+        "::",
+        "::1",
+        "::127.0.0.1",
+        "::1.1.1.1",
+        "::ffff:127.0.0.1",
+        "::ffff:0.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:1.1.1.1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::0.0.0.1",
+        "64:ff9b:1::10.0.0.1",
+        "64:ff9b:1::1.1.1.1",
+        "100::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:2::1",
+        "2001:db8::1",
+        "2002:7f00:1::",
+        "2002:a9fe:a9fe::1",
+        "2002:0a00:0001::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "fe80::1",
+        "fec0::1",
+        "ff02::1",
+    ];
+
+    for raw in blocked {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(is_private_ip(ip), "is_private_ip must block {raw}");
+        assert!(
+            is_private_or_local(ip),
+            "is_private_or_local must block {raw}"
+        );
+    }
+
+    let allowed = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "9.255.255.255",
+        "11.0.0.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.0.1.1",
+        "198.17.255.255",
+        "198.20.0.0",
+        "223.255.255.255",
+        "2606:4700:4700::1111",
+        "2001:4860:4860::8888",
+        "2001:2:1::1",
+        "2001:db9::1",
+        "100:0:0:1::1",
+        "::ffff:1.1.1.1",
+        "64:ff9b::1.1.1.1",
+        "64:ff9b::8.8.8.8",
+        "2002:0101:0101::1",
+    ];
+
+    for raw in allowed {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(!is_private_ip(ip), "is_private_ip must allow {raw}");
+        assert!(
+            !is_private_or_local(ip),
+            "is_private_or_local must allow {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_outbound_blocks_nat64_and_special_use_egress_tcp_and_udp() {
+    use fletch::proxy::outbound::direct::DirectOutbound;
+
+    let dns = make_test_resolver(&DnsConfig::default(), None);
+    let direct = DirectOutbound::new("DIRECT", dns, false);
+    let targets = [
+        "169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::10.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "::127.0.0.1",
+        "fec0::1",
+        "2002:7f00:1::",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "0.0.0.1",
+    ];
+
+    for raw in targets {
+        let ip: IpAddr = raw.parse().unwrap();
+        let sa = SocketAddr::new(ip, 80);
+
+        let mut tcp_meta = Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(sa));
+        tcp_meta.block_private_egress = true;
+        let tcp_err = match direct.dial_tcp(&tcp_meta).await {
+            Ok(_) => panic!("TCP egress to {raw} must be blocked"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            tcp_err.contains("blocked private/local egress"),
+            "unexpected TCP error for {raw}: {tcp_err}"
+        );
+
+        let mut udp_meta = Metadata::from_target(Network::Udp, "Test", None, TargetAddr::Ip(sa));
+        udp_meta.block_private_egress = true;
+        if let Ok(dialed) = direct.dial_udp(&udp_meta).await {
+            let udp_err = dialed
+                .conn
+                .send_to(b"probe", &TargetAddr::Ip(sa))
+                .await
+                .expect_err(&format!("UDP egress to {raw} must be blocked"))
+                .to_string();
+            assert!(
+                udp_err.contains("blocked private/local UDP egress"),
+                "unexpected UDP error for {raw}: {udp_err}"
+            );
+        }
+    }
+}
