@@ -1258,3 +1258,429 @@ fn dial_feedback_store_preserves_relay_error_class() {
     assert_eq!(snap.events.len(), 1);
     assert_eq!(snap.events[0].error_class, "relay");
 }
+
+// =========================================================================
+// Concurrent DNS Fallback & Domain Short-Circuit Tests
+// =========================================================================
+
+#[derive(Clone)]
+enum MockDnsReply {
+    A(Ipv4Addr, u32),
+    Cname { target: String, ttl: u32 },
+    Empty(hickory_proto::op::ResponseCode),
+    ServFail,
+}
+
+async fn spawn_custom_udp_dns<F>(delay: Duration, hits: Arc<AtomicUsize>, handler: F) -> SocketAddr
+where
+    F: Fn(&str) -> MockDnsReply + Send + Sync + 'static,
+{
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = sock.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let req_bytes = buf[..n].to_vec();
+            let sock_c = sock.clone();
+            let hits_c = hits.clone();
+            let handler_c = handler.clone();
+            tokio::spawn(async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let Ok(req) = Message::from_vec(&req_bytes) else {
+                    return;
+                };
+                let Some(q) = req.queries().first().cloned() else {
+                    return;
+                };
+                let qname = q
+                    .name()
+                    .to_utf8()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_op_code(OpCode::Query);
+                resp.set_recursion_desired(true);
+                resp.set_recursion_available(true);
+                resp.add_query(q.clone());
+                match handler_c(&qname) {
+                    MockDnsReply::A(ip, ttl) => {
+                        resp.add_answer(Record::from_rdata(q.name().clone(), ttl, RData::A(A(ip))));
+                    }
+                    MockDnsReply::Cname { target, ttl } => {
+                        let name = hickory_proto::rr::Name::from_ascii(&target).unwrap();
+                        resp.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            ttl,
+                            RData::CNAME(hickory_proto::rr::rdata::CNAME(name)),
+                        ));
+                    }
+                    MockDnsReply::Empty(rc) => {
+                        resp.set_response_code(rc);
+                    }
+                    MockDnsReply::ServFail => {
+                        resp.set_response_code(hickory_proto::op::ResponseCode::ServFail);
+                    }
+                }
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = sock_c.send_to(&wire, peer).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn build_test_geo_db(
+    geosites: &[(&str, &[&str])],
+    geoips: &[(&str, &[&str])],
+) -> (tempfile::TempDir, Arc<GeoDatabase>) {
+    use fletch::geodata::fgd::{compile_fgd_bytes, FgdGeoIpInput, FgdGeoSiteInput};
+    let tmp = tempfile::tempdir().unwrap();
+    let gs: Vec<(String, FgdGeoSiteInput)> = geosites
+        .iter()
+        .map(|(code, suffixes)| {
+            (
+                (*code).to_string(),
+                FgdGeoSiteInput {
+                    suffixes: suffixes.iter().map(|s| (*s).to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let gi: Vec<(String, FgdGeoIpInput)> = geoips
+        .iter()
+        .map(|(code, cidrs)| {
+            let nets: Vec<ipnet::IpNet> = cidrs.iter().map(|c| c.parse().unwrap()).collect();
+            ((*code).to_string(), FgdGeoIpInput::from_cidrs(&nets, false))
+        })
+        .collect();
+    let (bytes, _, _) = compile_fgd_bytes(&gs, &gi);
+    std::fs::write(tmp.path().join("fletch.fgd"), &bytes).unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    (tmp, geo)
+}
+
+fn build_a_query_packet(domain: &str) -> Vec<u8> {
+    let mut msg = Message::new();
+    msg.set_id(0x1234);
+    msg.set_message_type(MessageType::Query);
+    msg.set_op_code(OpCode::Query);
+    msg.set_recursion_desired(true);
+    let name = hickory_proto::rr::Name::from_ascii(domain).unwrap();
+    msg.add_query(hickory_proto::op::Query::query(
+        name,
+        hickory_proto::rr::RecordType::A,
+    ));
+    msg.to_vec().unwrap()
+}
+
+#[tokio::test]
+async fn fallback_filter_parity_geoip_ipcidr_domain_failure_nxdomain_and_cname_via() {
+    use fletch::config::FallbackFilterConfig;
+    use hickory_proto::op::ResponseCode;
+
+    let (_tmp, geo) = build_test_geo_db(
+        &[("cn", &["policy-geosite.example"])],
+        &[("cn", &["114.114.114.0/24"]), ("us", &["8.8.8.0/24"])],
+    );
+
+    let cn_ip = Ipv4Addr::new(114, 114, 114, 114);
+    let us_ip = Ipv4Addr::new(8, 8, 8, 8);
+    let cidr_ip = Ipv4Addr::new(198, 18, 0, 5);
+    let fb_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let pol_ip = Ipv4Addr::new(223, 5, 5, 5);
+    let cname_pol_ip = Ipv4Addr::new(9, 9, 9, 9);
+
+    let prim_hits = Arc::new(AtomicUsize::new(0));
+    let fb_hits = Arc::new(AtomicUsize::new(0));
+    let pol_hits = Arc::new(AtomicUsize::new(0));
+
+    let prim_addr = spawn_custom_udp_dns(Duration::ZERO, prim_hits.clone(), move |dom| match dom {
+        "domestic.example" => MockDnsReply::A(cn_ip, 60),
+        "overseas.example" => MockDnsReply::A(us_ip, 60),
+        "cidr-hit.example" => MockDnsReply::A(cidr_ip, 60),
+        "forced.fb-dom.example" => MockDnsReply::A(cn_ip, 60),
+        "fb-fail.fb-dom.example" => MockDnsReply::A(cn_ip, 60),
+        "prim-fail.example" => MockDnsReply::ServFail,
+        "prim-nx-fb-ok.example" => MockDnsReply::Empty(ResponseCode::NXDomain),
+        "prim-nx-fb-nx.example" => MockDnsReply::Empty(ResponseCode::NXDomain),
+        "prim-nx-fb-fail.example" => MockDnsReply::Empty(ResponseCode::NXDomain),
+        "cname-hosts.example" => MockDnsReply::Cname {
+            target: "hosts-target.example.".into(),
+            ttl: 60,
+        },
+        "cname-policy.example" => MockDnsReply::Cname {
+            target: "policy-target.example.".into(),
+            ttl: 60,
+        },
+        _ => MockDnsReply::A(cn_ip, 60),
+    })
+    .await;
+
+    let fb_addr = spawn_custom_udp_dns(Duration::ZERO, fb_hits.clone(), move |dom| match dom {
+        "fb-fail.fb-dom.example" => MockDnsReply::ServFail,
+        "prim-nx-fb-nx.example" => MockDnsReply::Empty(ResponseCode::NXDomain),
+        "prim-nx-fb-fail.example" => MockDnsReply::ServFail,
+        _ => MockDnsReply::A(fb_ip, 60),
+    })
+    .await;
+
+    let pol_addr = spawn_custom_udp_dns(Duration::ZERO, pol_hits.clone(), move |dom| match dom {
+        "policy-target.example" => MockDnsReply::A(cname_pol_ip, 60),
+        _ => MockDnsReply::A(pol_ip, 60),
+    })
+    .await;
+
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "hosts-target.example".to_string(),
+        StringOrVec::One(us_ip.to_string()),
+    );
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{prim_addr}")],
+        fallback: vec![format!("udp://{fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec!["198.18.0.0/16".to_string()],
+            domain: vec![
+                "+.fb-dom.example".to_string(),
+                "+.policy-geosite.example".to_string(),
+            ],
+        },
+        ..Default::default()
+    };
+    cfg.nameserver_policy.insert(
+        "geosite:cn".to_string(),
+        StringOrVec::One(format!("udp://{pol_addr}")),
+    );
+    cfg.nameserver_policy.insert(
+        "policy-target.example".to_string(),
+        StringOrVec::One(format!("udp://{pol_addr}")),
+    );
+
+    let resolver = DnsResolver::new(&cfg, &hosts, geo.clone(), false);
+
+    // 1. nameserver-policy (geosite:cn) takes precedence over fallback-filter.domain
+    let ips = resolver
+        .resolve("sub.policy-geosite.example")
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(pol_ip)]);
+    assert_eq!(pol_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Domestic IP passes geoip:CN -> accepted from primary
+    let ips = resolver.resolve("domestic.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(cn_ip)]);
+
+    // 3. Overseas IP fails geoip:CN -> uses fallback
+    let ips = resolver.resolve("overseas.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(fb_ip)]);
+
+    // 4. IP matching ipcidr -> uses fallback
+    let ips = resolver.resolve("cidr-hit.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(fb_ip)]);
+
+    // 5. fallback-filter.domain short-circuits directly to fallback without querying primary
+    let prim_before = prim_hits.load(Ordering::SeqCst);
+    let ips = resolver.resolve("forced.fb-dom.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(fb_ip)]);
+    assert_eq!(
+        prim_hits.load(Ordering::SeqCst),
+        prim_before,
+        "fallback-filter.domain match must short-circuit without querying primary"
+    );
+
+    // 6. fallback-filter.domain falls back to primary when fallback fails
+    let ips = resolver.resolve("fb-fail.fb-dom.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(cn_ip)]);
+
+    // 7. Primary failure -> uses fallback
+    let ips = resolver.resolve("prim-fail.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(fb_ip)]);
+
+    // 8. Empty primary NXDomain -> uses fallback when fallback returns IPs
+    let ips = resolver.resolve("prim-nx-fb-ok.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(fb_ip)]);
+
+    // 9. Empty primary NXDomain + fallback NXDomain -> returns NXDomain
+    let wire_resp = resolver
+        .handle_dns_packet(&build_a_query_packet("prim-nx-fb-nx.example"))
+        .await
+        .unwrap();
+    let msg = Message::from_vec(&wire_resp).unwrap();
+    assert_eq!(msg.response_code(), ResponseCode::NXDomain);
+
+    // 10. Empty primary NXDomain + fallback failure -> returns primary NXDomain
+    let wire_resp = resolver
+        .handle_dns_packet(&build_a_query_packet("prim-nx-fb-fail.example"))
+        .await
+        .unwrap();
+    let msg = Message::from_vec(&wire_resp).unwrap();
+    assert_eq!(msg.response_code(), ResponseCode::NXDomain);
+
+    // 11. CnameVia hosts override: primary CNAME -> hosts (overseas IP) must NOT trigger fallback
+    let ips = resolver.resolve("cname-hosts.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(us_ip)]);
+
+    // 12. CnameVia nameserver-policy override: primary CNAME -> policy (overseas IP) must NOT trigger fallback
+    let ips = resolver.resolve("cname-policy.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(cname_pol_ip)]);
+
+    // 13. Custom geoip-code (US): US IP accepted from primary, CN IP triggers fallback
+    let cfg_us = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{prim_addr}")],
+        fallback: vec![format!("udp://{fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "US".to_string(),
+            ipcidr: vec![],
+            domain: vec![],
+        },
+        ..Default::default()
+    };
+    let resolver_us = DnsResolver::new(&cfg_us, &HashMap::new(), geo, false);
+    assert_eq!(
+        resolver_us.resolve("overseas.example").await.unwrap(),
+        vec![IpAddr::V4(us_ip)]
+    );
+    assert_eq!(
+        resolver_us.resolve("domestic.example").await.unwrap(),
+        vec![IpAddr::V4(fb_ip)]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_fallback_and_domain_short_circuit_latency() {
+    use fletch::config::FallbackFilterConfig;
+
+    let (_tmp, geo) = build_test_geo_db(&[], &[("cn", &["114.114.114.0/24"])]);
+    let prim_hits = Arc::new(AtomicUsize::new(0));
+    let fb_hits = Arc::new(AtomicUsize::new(0));
+
+    let prim_addr = spawn_custom_udp_dns(
+        Duration::from_millis(120),
+        prim_hits.clone(),
+        move |dom| match dom {
+            "overseas-geoip.example" => MockDnsReply::A(Ipv4Addr::new(8, 8, 8, 8), 60),
+            "overseas-cidr.example" => MockDnsReply::A(Ipv4Addr::new(198, 18, 0, 9), 60),
+            _ => MockDnsReply::A(Ipv4Addr::new(114, 114, 114, 114), 60),
+        },
+    )
+    .await;
+    let fb_addr = spawn_custom_udp_dns(Duration::from_millis(120), fb_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(1, 1, 1, 1), 60)
+    })
+    .await;
+
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{prim_addr}")],
+        fallback: vec![format!("udp://{fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec!["198.18.0.0/16".to_string()],
+            domain: vec!["+.fb-shortcircuit.example".to_string()],
+        },
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    // 1. fallback-filter.domain short-circuit: ~120 ms, 0 primary hits
+    let t_dom = Instant::now();
+    let ips_dom = resolver
+        .resolve("app.fb-shortcircuit.example")
+        .await
+        .unwrap();
+    let d_dom = t_dom.elapsed();
+    assert_eq!(ips_dom, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    assert_eq!(
+        prim_hits.load(Ordering::SeqCst),
+        0,
+        "domain short-circuit must not query primary"
+    );
+    assert!(
+        d_dom < Duration::from_millis(210),
+        "fallback-filter.domain cache miss took {d_dom:?} (expected < 210ms, sequential is >= 240ms)"
+    );
+
+    // 2. GeoIP-filtered cache miss: concurrent primary + fallback ~120 ms
+    let t_geo = Instant::now();
+    let ips_geo = resolver.resolve("overseas-geoip.example").await.unwrap();
+    let d_geo = t_geo.elapsed();
+    assert_eq!(ips_geo, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    assert!(
+        d_geo < Duration::from_millis(210),
+        "GeoIP-filtered cache miss took {d_geo:?} (expected < 210ms, sequential is >= 240ms)"
+    );
+
+    // 3. CIDR-filtered cache miss: concurrent primary + fallback ~120 ms
+    let t_cidr = Instant::now();
+    let ips_cidr = resolver.resolve("overseas-cidr.example").await.unwrap();
+    let d_cidr = t_cidr.elapsed();
+    assert_eq!(ips_cidr, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    assert!(
+        d_cidr < Duration::from_millis(210),
+        "CIDR-filtered cache miss took {d_cidr:?} (expected < 210ms, sequential is >= 240ms)"
+    );
+}
+
+#[tokio::test]
+async fn fast_domestic_primary_cancels_slow_fallback_without_health_penalty() {
+    use fletch::config::FallbackFilterConfig;
+
+    let (_tmp, geo) = build_test_geo_db(&[], &[("cn", &["114.114.114.0/24"])]);
+    let prim_hits = Arc::new(AtomicUsize::new(0));
+    let fb_hits = Arc::new(AtomicUsize::new(0));
+
+    let prim_addr = spawn_custom_udp_dns(Duration::from_millis(10), prim_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(114, 114, 114, 114), 60)
+    })
+    .await;
+    let fb_addr = spawn_custom_udp_dns(Duration::from_millis(300), fb_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(1, 1, 1, 1), 60)
+    })
+    .await;
+
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{prim_addr}")],
+        fallback: vec![format!("udp://{fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec![],
+            domain: vec!["+.after-cancel.example".to_string()],
+        },
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    // Domestic lookup must return in primary RTT (~10 ms) without waiting for 300 ms fallback
+    let t0 = Instant::now();
+    let ips = resolver.resolve("fast-domestic.example").await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "domestic primary waited for slow fallback: took {elapsed:?}"
+    );
+
+    // Dropped fallback future must not record false failure penalties; subsequent fallback query succeeds
+    let ips_fb = resolver
+        .resolve("check.after-cancel.example")
+        .await
+        .unwrap();
+    assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+}

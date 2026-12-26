@@ -495,7 +495,7 @@ dns:
   - `nameserver`: primary query pool (up to 3 servers raced with a `180 ms` stagger and in-flight singleflight deduplication).
   - `direct-nameserver`: used for `DIRECT` outbounds (falls back to `nameserver`; respects `nameserver-policy` when `direct-nameserver-follow-policy: true`).
   - `nameserver-policy`: supports comma-separated exact domains, wildcards, `geosite:<category>`, and `rule-set:<name>` keys, ordered automatically by specificity.
-  - `fallback` + `fallback-filter`: triggers fallback resolvers when primary answers fail the `geoip` (`geoip-code`, default `CN`), `ipcidr`, or `domain` filter criteria.
+  - `fallback` + `fallback-filter`: `fallback-filter.domain` matches short-circuit directly to `fallback` without waiting on `nameserver` (falling back to `nameserver` only if `fallback` fails). For other uncached queries, `nameserver` and `fallback` are queried concurrently so GeoIP (`geoip-code`, default `CN`) or `ipcidr` fallback triggers avoid a second sequential RTT; when `nameserver` passes all filters, the primary answer is returned immediately and the in-flight `fallback` future is cancelled. **Operator note**: domestic cache misses send one speculative query to `fallback` until `nameserver` completes, which may increase upstream query volume (rate-limit budget) and proxy detour bandwidth when `fallback` uses `#PROXY`.
 
 ### Fake-IP & 16-Slot Wire Fast-Path
 
