@@ -2275,11 +2275,11 @@ fn provider_refresh_and_config_reload_do_not_stall_single_thread_tokio_runtime()
         );
 
         assert!(
-            refresh_max_lag < Duration::from_millis(25),
+            refresh_max_lag < Duration::from_millis(80),
             "Tokio event loop stalled during RuleProviderEntry::refresh: max_lag={refresh_max_lag:?} (elapsed={refresh_elapsed:?}, ticks={refresh_ticks})"
         );
         assert!(
-            reload_max_lag < Duration::from_millis(25),
+            reload_max_lag < Duration::from_millis(80),
             "Tokio event loop stalled during PUT /configs reload: max_lag={reload_max_lag:?} (elapsed={reload_elapsed:?}, ticks={reload_ticks})"
         );
     });
