@@ -161,23 +161,45 @@ mod imp {
         TcpListener::from_std(sock.into()).with_context(|| format!("adopt transparent tcp {bind}"))
     }
 
-    pub async fn start_redir_listener(
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TransparentMode {
+        Redir,
+        Tproxy,
+    }
+
+    async fn start_transparent_tcp(
+        mode: TransparentMode,
         bind: SocketAddr,
         mut opts: TproxyListenerOptions,
         tun: Arc<Tunnel>,
         cancel: CancellationToken,
     ) -> Result<SocketAddr> {
-        let ln = bind_tcp_socket(bind, false)?;
+        let is_tproxy = mode == TransparentMode::Tproxy;
+        let proto = if is_tproxy { "tproxy" } else { "redir" };
+        let ln = bind_tcp_socket(bind, is_tproxy)?;
         let local = ln.local_addr()?;
         if opts.inbound_port == 0 {
             opts.inbound_port = local.port();
         }
-        crate::flog_event!(
-            Info,
-            "inbound",
-            "redir_ready",
-            "REDIRECT TCP listening at {local}"
-        );
+        if is_tproxy && opts.allow_udp {
+            spawn_tproxy_udp(local, opts.clone(), tun.clone(), cancel.clone())?;
+        }
+        if is_tproxy {
+            crate::flog_event!(
+                Info,
+                "inbound",
+                "tproxy_ready",
+                "TPROXY TCP{} listening at {local}",
+                if opts.allow_udp { "+UDP" } else { "" }
+            );
+        } else {
+            crate::flog_event!(
+                Info,
+                "inbound",
+                "redir_ready",
+                "REDIRECT TCP listening at {local}"
+            );
+        }
         let sem = Arc::new(Semaphore::new(MAX_TRANSPARENT_TCP_CONNS));
         tokio::spawn(async move {
             loop {
@@ -186,7 +208,7 @@ mod imp {
                     r = ln.accept() => r,
                 };
                 let Ok((stream, peer)) = res else {
-                    klog_warn!("[redir] accept error: {}", res.unwrap_err());
+                    klog_warn!("[{proto}] accept error: {}", res.unwrap_err());
                     sleep(Duration::from_millis(50)).await;
                     continue;
                 };
@@ -197,19 +219,24 @@ mod imp {
                 let (t, o) = (tun.clone(), opts.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let Ok(orig_dst) = recover_redir_dst(&stream) else {
+                    let Ok(orig_dst) = (if is_tproxy {
+                        stream.local_addr()
+                    } else {
+                        recover_redir_dst(&stream)
+                    }) else {
                         return;
                     };
+                    let direct_self = !is_tproxy && stream.local_addr().ok() == Some(orig_dst);
                     if orig_dst.port() == 0
-                        || stream.local_addr().ok() == Some(orig_dst)
+                        || direct_self
                         || is_self_target(orig_dst, local, o.inbound_port)
                     {
-                        klog_debug!("[redir] dropped self-loop {peer} -> {orig_dst}");
+                        klog_debug!("[{proto}] dropped self-loop {peer} -> {orig_dst}");
                         return;
                     }
-                    let meta = make_meta(Network::Tcp, "redir", &o, peer, orig_dst);
+                    let meta = make_meta(Network::Tcp, proto, &o, peer, orig_dst);
                     if let Err(e) = t.handle_tcp_stream(Box::new(stream), meta).await {
-                        klog_debug!("[redir] {peer} -> {orig_dst} closed: {e:#}");
+                        klog_debug!("[{proto}] {peer} -> {orig_dst} closed: {e:#}");
                     }
                 });
             }
@@ -217,25 +244,50 @@ mod imp {
         Ok(local)
     }
 
+    pub async fn start_redir_listener(
+        bind: SocketAddr,
+        opts: TproxyListenerOptions,
+        tun: Arc<Tunnel>,
+        cancel: CancellationToken,
+    ) -> Result<SocketAddr> {
+        start_transparent_tcp(TransparentMode::Redir, bind, opts, tun, cancel).await
+    }
+
+    pub async fn start_tproxy_listener(
+        bind: SocketAddr,
+        opts: TproxyListenerOptions,
+        tun: Arc<Tunnel>,
+        cancel: CancellationToken,
+    ) -> Result<SocketAddr> {
+        start_transparent_tcp(TransparentMode::Tproxy, bind, opts, tun, cancel).await
+    }
+
+    #[inline]
+    fn sockaddr_in_to_std(sin: &libc::sockaddr_in) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
+            u16::from_be(sin.sin_port),
+        ))
+    }
+
+    #[inline]
+    fn sockaddr_in6_to_std(sin6: &libc::sockaddr_in6) -> SocketAddr {
+        SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(sin6.sin6_addr.s6_addr),
+            u16::from_be(sin6.sin6_port),
+            sin6.sin6_flowinfo,
+            sin6.sin6_scope_id,
+        ))
+    }
+
     unsafe fn sockaddr_to_std(ss: &libc::sockaddr_storage) -> Option<SocketAddr> {
         match ss.ss_family as libc::c_int {
-            libc::AF_INET => {
-                let sin = &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in);
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let port = u16::from_be(sin.sin_port);
-                Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
-            }
-            libc::AF_INET6 => {
-                let sin6 = &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
-                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                let port = u16::from_be(sin6.sin6_port);
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    ip,
-                    port,
-                    sin6.sin6_flowinfo,
-                    sin6.sin6_scope_id,
-                )))
-            }
+            libc::AF_INET => Some(sockaddr_in_to_std(
+                &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in),
+            )),
+            libc::AF_INET6 => Some(sockaddr_in6_to_std(
+                &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in6),
+            )),
             _ => None,
         }
     }
@@ -284,24 +336,16 @@ mod imp {
                 let ty = (*cmsg).cmsg_type;
                 let clen = (*cmsg).cmsg_len as usize;
                 if lvl == libc::SOL_IP && ty == LINUX_IP_ORIGDSTADDR && clen >= min_v4 {
-                    let sin_ptr = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in;
-                    let sin = std::ptr::read_unaligned(sin_ptr);
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    let port = u16::from_be(sin.sin_port);
-                    orig_dst = Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+                    let sin =
+                        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in);
+                    orig_dst = Some(sockaddr_in_to_std(&sin));
                     break;
                 }
                 if lvl == libc::SOL_IPV6 && ty == LINUX_IPV6_ORIGDSTADDR && clen >= min_v6 {
-                    let sin6_ptr = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6;
-                    let sin6 = std::ptr::read_unaligned(sin6_ptr);
-                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let port = u16::from_be(sin6.sin6_port);
-                    orig_dst = Some(SocketAddr::V6(SocketAddrV6::new(
-                        ip,
-                        port,
-                        sin6.sin6_flowinfo,
-                        sin6.sin6_scope_id,
-                    )));
+                    let sin6 = std::ptr::read_unaligned(
+                        libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6
+                    );
+                    orig_dst = Some(sockaddr_in6_to_std(&sin6));
                     break;
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -574,63 +618,6 @@ mod imp {
         Ok(())
     }
 
-    pub async fn start_tproxy_listener(
-        bind: SocketAddr,
-        mut opts: TproxyListenerOptions,
-        tun: Arc<Tunnel>,
-        cancel: CancellationToken,
-    ) -> Result<SocketAddr> {
-        let ln = bind_tcp_socket(bind, true)?;
-        let local = ln.local_addr()?;
-        if opts.inbound_port == 0 {
-            opts.inbound_port = local.port();
-        }
-        if opts.allow_udp {
-            spawn_tproxy_udp(local, opts.clone(), tun.clone(), cancel.clone())?;
-        }
-        crate::flog_event!(
-            Info,
-            "inbound",
-            "tproxy_ready",
-            "TPROXY TCP{} listening at {local}",
-            if opts.allow_udp { "+UDP" } else { "" }
-        );
-        let sem = Arc::new(Semaphore::new(MAX_TRANSPARENT_TCP_CONNS));
-        tokio::spawn(async move {
-            loop {
-                let res = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    r = ln.accept() => r,
-                };
-                let Ok((stream, peer)) = res else {
-                    klog_warn!("[tproxy] accept error: {}", res.unwrap_err());
-                    sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    continue;
-                };
-                tune_tcp_stream(&stream);
-                let (t, o) = (tun.clone(), opts.clone());
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let Ok(orig_dst) = stream.local_addr() else {
-                        return;
-                    };
-                    if orig_dst.port() == 0 || is_self_target(orig_dst, local, o.inbound_port) {
-                        klog_debug!("[tproxy] dropped self-loop {peer} -> {orig_dst}");
-                        return;
-                    }
-                    let meta = make_meta(Network::Tcp, "tproxy", &o, peer, orig_dst);
-                    if let Err(e) = t.handle_tcp_stream(Box::new(stream), meta).await {
-                        klog_debug!("[tproxy] {peer} -> {orig_dst} closed: {e:#}");
-                    }
-                });
-            }
-        });
-        Ok(local)
-    }
-
     pub async fn bind_transparent_listeners(
         t: &Arc<Tunnel>,
         lan: bool,
@@ -645,41 +632,35 @@ mod imp {
             return Ok(());
         }
         let ips = resolve_inbound_bind_ips(lan, addr, v6);
-        if redir_port > 0 {
-            for &(ip, req) in &ips {
-                let opts = TproxyListenerOptions {
-                    inbound_name: "redir-port".into(),
-                    inbound_port: redir_port,
-                    special_proxy: None,
-                    allow_udp: false,
-                };
-                if let Err(e) =
-                    start_redir_listener((ip, redir_port).into(), opts, t.clone(), c.clone()).await
-                {
-                    if req {
-                        c.cancel();
-                        return Err(e);
-                    }
-                    crate::flog_event!(
-                        Warning,
-                        "inbound",
-                        "ipv6_bind_skipped",
-                        "Optional redir {ph} ({ip}:{redir_port}): {e:#}"
-                    );
-                }
+        let specs = [
+            (
+                redir_port,
+                "redir-port",
+                "redir",
+                false,
+                TransparentMode::Redir,
+            ),
+            (
+                tproxy_port,
+                "tproxy-port",
+                "tproxy",
+                true,
+                TransparentMode::Tproxy,
+            ),
+        ];
+        for (port, name, tag, allow_udp, mode) in specs {
+            if port == 0 {
+                continue;
             }
-        }
-        if tproxy_port > 0 {
             for &(ip, req) in &ips {
                 let opts = TproxyListenerOptions {
-                    inbound_name: "tproxy-port".into(),
-                    inbound_port: tproxy_port,
+                    inbound_name: name.into(),
+                    inbound_port: port,
                     special_proxy: None,
-                    allow_udp: true,
+                    allow_udp,
                 };
                 if let Err(e) =
-                    start_tproxy_listener((ip, tproxy_port).into(), opts, t.clone(), c.clone())
-                        .await
+                    start_transparent_tcp(mode, (ip, port).into(), opts, t.clone(), c.clone()).await
                 {
                     if req {
                         c.cancel();
@@ -689,7 +670,7 @@ mod imp {
                         Warning,
                         "inbound",
                         "ipv6_bind_skipped",
-                        "Optional tproxy {ph} ({ip}:{tproxy_port}): {e:#}"
+                        "Optional {tag} {ph} ({ip}:{port}): {e:#}"
                     );
                 }
             }

@@ -322,6 +322,22 @@ pub(super) async fn doh_pooled<
     }
     Ok(resp)
 }
+struct CancelOnDrop(Option<CancellationToken>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.cancel();
+        }
+    }
+}
+
+fn dns_target_addr(host: &str, port: u16) -> TargetAddr {
+    strip_b(host).parse().map_or_else(
+        |_| TargetAddr::Domain(host.into(), port),
+        |ip| TargetAddr::Ip(SocketAddr::new(ip, port)),
+    )
+}
+
 enum QuicTargetSpec<'a> {
     Direct(SocketAddr),
     Detour {
@@ -435,42 +451,16 @@ async fn dial_dns_quic_conn(
                 dl.dial_dns_udp(proxy, host, *port),
             )
             .await?;
-            let tgt = strip_b(host).parse().map_or_else(
-                |_| TargetAddr::Domain((*host).into(), *port),
-                |ip| TargetAddr::Ip(SocketAddr::new(ip, *port)),
-            );
+            let tgt = dns_target_addr(host, *port);
             let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
             (addr, Some(cancel))
         }
     };
-    let udp = match create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback()) {
-        Ok(u) => u,
-        Err(e) => {
-            if let Some(c) = relay_cancel {
-                c.cancel();
-            }
-            return Err(e);
-        }
-    };
+    let mut cancel_guard = CancelOnDrop(relay_cancel);
+    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
     cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
-    let rt = match quinn::default_runtime() {
-        Some(rt) => rt,
-        None => {
-            if let Some(c) = relay_cancel {
-                c.cancel();
-            }
-            bail!("no quinn runtime");
-        }
-    };
-    let mut ep = match Endpoint::new(EndpointConfig::default(), None, udp, rt) {
-        Ok(ep) => ep,
-        Err(e) => {
-            if let Some(c) = relay_cancel {
-                c.cancel();
-            }
-            return Err(e.into());
-        }
-    };
+    let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+    let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
     ep.set_default_client_config(qcfg);
     let clean_sni = strip_b(sni);
     let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
@@ -478,26 +468,13 @@ async fn dial_dns_quic_conn(
     } else {
         clean_sni
     };
-    let connecting = match ep.connect(remote, tls_name) {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(c) = relay_cancel {
-                c.cancel();
-            }
-            ep.close(0u32.into(), b"fail");
-            return Err(anyhow!("DNS QUIC connect: {e}"));
-        }
-    };
-    let conn = match timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting).await {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(c) = relay_cancel {
-                c.cancel();
-            }
-            ep.close(0u32.into(), b"fail");
-            return Err(e);
-        }
-    };
+    let connecting = ep
+        .connect(remote, tls_name)
+        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))
+        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
+    let conn = timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting)
+        .await
+        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
     let h3_ctrl = if is_h3 {
         crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
     } else {
@@ -507,7 +484,7 @@ async fn dial_dns_quic_conn(
         ep,
         conn,
         _h3_ctrl: h3_ctrl,
-        relay_cancel,
+        relay_cancel: cancel_guard.0.take(),
     });
     if use_pool {
         let mut to_drop = Vec::new();
@@ -704,6 +681,55 @@ async fn quic_dns_pooled(
     bail!("DNS QUIC failed")
 }
 
+async fn try_quic_wire_one(
+    r: &DnsResolver,
+    view_gen: u64,
+    srv: &Spec,
+    port: u16,
+    key_prefix: &str,
+    target: QuicTargetSpec<'_>,
+    req: &[u8],
+) -> Option<Result<(Vec<u8>, Message)>> {
+    let (proto_tag, path, sni, skip_cert_verify, force_quic, timeout_ms) = match &srv.kind {
+        UK::Doq {
+            sni,
+            skip_cert_verify,
+            ..
+        } => ("doq", None, sni.as_str(), *skip_cert_verify, true, 3000u64),
+        UK::Doh {
+            path,
+            sni,
+            skip_cert_verify,
+            prefer_h3: true,
+            force_h3,
+            ..
+        } => (
+            "h3",
+            Some(path.as_str()),
+            sni.as_str(),
+            *skip_cert_verify,
+            *force_h3,
+            if *force_h3 { 3000 } else { 1500 },
+        ),
+        _ => return None,
+    };
+    let key = format!("{proto_tag}:{key_prefix}|{sni}|{skip_cert_verify}");
+    let res = quic_dns_pooled(
+        r,
+        view_gen,
+        key,
+        &target,
+        sni,
+        port,
+        path,
+        skip_cert_verify,
+        req,
+        timeout_ms,
+    )
+    .await;
+    (force_quic || res.is_ok()).then_some(res)
+}
+
 pub(super) async fn wire_one(
     r: &DnsResolver,
     c: &Cfg,
@@ -727,77 +753,35 @@ pub(super) async fn wire_one(
     if let (Some(nm), Some(dl)) = (det, dl) {
         return IN_DNS_DETOUR
             .scope(true, async move {
-                match &srv.kind {
-                    UK::Doq {
-                        sni,
-                        skip_cert_verify,
-                        ..
-                    } => {
-                        let key = format!("detour-doq:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
-                        let spec = QuicTargetSpec::Detour {
-                            dl: &*dl,
-                            proxy: &nm,
-                            host: h,
-                            port: p,
-                            dial_timeout_ms: 3000,
-                        };
-                        return quic_dns_pooled(
-                            r,
-                            c.gen,
-                            key,
-                            &spec,
-                            sni,
-                            p,
-                            None,
-                            *skip_cert_verify,
-                            req,
-                            3000,
-                        )
-                        .await;
-                    }
+                let quic_to = match &srv.kind {
                     UK::Doh {
-                        path,
-                        sni,
-                        skip_cert_verify,
-                        prefer_h3: true,
-                        force_h3,
-                        ..
-                    } => {
-                        let key = format!("detour-h3:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
-                        let to_ms = if *force_h3 { 3000 } else { 1500 };
-                        let spec = QuicTargetSpec::Detour {
-                            dl: &*dl,
-                            proxy: &nm,
-                            host: h,
-                            port: p,
-                            dial_timeout_ms: to_ms,
-                        };
-                        let h3_res = quic_dns_pooled(
-                            r,
-                            c.gen,
-                            key,
-                            &spec,
-                            sni,
-                            p,
-                            Some(path),
-                            *skip_cert_verify,
-                            req,
-                            to_ms,
-                        )
-                        .await;
-                        if *force_h3 || h3_res.is_ok() {
-                            return h3_res;
-                        }
-                    }
-                    _ => {}
+                        force_h3: false, ..
+                    } => 1500,
+                    _ => 3000,
+                };
+                if let Some(res) = try_quic_wire_one(
+                    r,
+                    c.gen,
+                    srv,
+                    p,
+                    &format!("detour:{nm}|{h}:{p}"),
+                    QuicTargetSpec::Detour {
+                        dl: &*dl,
+                        proxy: &nm,
+                        host: h,
+                        port: p,
+                        dial_timeout_ms: quic_to,
+                    },
+                    req,
+                )
+                .await
+                {
+                    return res;
                 }
                 let mut tr = None;
                 if is_udp {
                     if let Ok(rel) = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await {
-                        let tgt = strip_b(h).parse().map_or_else(
-                            |_| TargetAddr::Domain(h.into(), p),
-                            |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
-                        );
+                        let tgt = dns_target_addr(h, p);
                         let v = udp_exch(UdpSrc::Det(&*rel, &tgt), req, &[400, 900, 1500]).await?;
                         if !is_trunc(&v.0) {
                             return Ok(v);
@@ -831,56 +815,18 @@ pub(super) async fn wire_one(
         .await?,
         p,
     );
-    match &srv.kind {
-        UK::Doq {
-            sni,
-            skip_cert_verify,
-            ..
-        } => {
-            let key = format!("direct-doq|{sa}|{sni}|{}", *skip_cert_verify);
-            let spec = QuicTargetSpec::Direct(sa);
-            return quic_dns_pooled(
-                r,
-                c.gen,
-                key,
-                &spec,
-                sni,
-                p,
-                None,
-                *skip_cert_verify,
-                req,
-                3000,
-            )
-            .await;
-        }
-        UK::Doh {
-            path,
-            sni,
-            skip_cert_verify,
-            prefer_h3: true,
-            force_h3,
-            ..
-        } => {
-            let key = format!("direct-h3|{sa}|{sni}|{}", *skip_cert_verify);
-            let spec = QuicTargetSpec::Direct(sa);
-            let h3_res = quic_dns_pooled(
-                r,
-                c.gen,
-                key,
-                &spec,
-                sni,
-                p,
-                Some(path),
-                *skip_cert_verify,
-                req,
-                if *force_h3 { 3000 } else { 1500 },
-            )
-            .await;
-            if *force_h3 || h3_res.is_ok() {
-                return h3_res;
-            }
-        }
-        _ => {}
+    if let Some(res) = try_quic_wire_one(
+        r,
+        c.gen,
+        srv,
+        p,
+        &format!("direct|{sa}"),
+        QuicTargetSpec::Direct(sa),
+        req,
+    )
+    .await
+    {
+        return res;
     }
     let mut tr = None;
     if is_udp {

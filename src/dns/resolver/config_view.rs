@@ -162,8 +162,7 @@ impl Spec {
                 }
             }
             "tls" | "dot" => {
-                let hp = r.split('/').next().unwrap_or(r);
-                let (h, p) = split_hp(hp, 853)?;
+                let (h, p) = split_hp(r, 853)?;
                 UK::Tls {
                     sni: sni_override.unwrap_or_else(|| h.clone()),
                     host: h,
@@ -172,8 +171,7 @@ impl Spec {
                 }
             }
             "quic" | "doq" => {
-                let hp = r.split('/').next().unwrap_or(r);
-                let (h, p) = split_hp(hp, 853)?;
+                let (h, p) = split_hp(r, 853)?;
                 UK::Doq {
                     sni: sni_override.unwrap_or_else(|| h.clone()),
                     host: h,
@@ -182,13 +180,11 @@ impl Spec {
                 }
             }
             "tcp" => {
-                let hp = r.split('/').next().unwrap_or(r);
-                let (h, p) = split_hp(hp, 53)?;
+                let (h, p) = split_hp(r, 53)?;
                 UK::Tcp(h, p)
             }
             "udp" => {
-                let hp = r.split('/').next().unwrap_or(r);
-                let (h, p) = split_hp(hp, 53)?;
+                let (h, p) = split_hp(r, 53)?;
                 UK::Udp(h, p)
             }
             _ => return None,
@@ -223,7 +219,7 @@ pub(super) fn strip_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
         .then(|| s[p.len()..].trim())
 }
 pub(super) fn split_hp(raw: &str, def: u16) -> Option<(String, u16)> {
-    let s = raw.trim();
+    let s = raw.trim().split('/').next().unwrap_or("").trim();
     if s.is_empty() {
         return None;
     }

@@ -10,19 +10,13 @@ use {
         config::normalize_tun_mtu, klog_error, klog_info, klog_warn, log_store::LogLevel::Info,
     },
     ipnet::Ipv6Net,
-    stack::{
-        classify_tun_packet, is_ip_fragment, run_tcp_shard_batched, run_udp_worker,
-        DnsHijackMatcher, IpFragReassembler, PacketPool, TunPacketRoute as R, TunTxSink,
-    },
-    std::{
-        thread,
-        time::{Duration, Instant},
-    },
+    stack::DnsHijackMatcher,
+    std::thread,
     system_tcp::{
         derive_nat_v4, derive_nat_v6, run_system_tcp_self_probe, SystemTcpAction as A,
         SystemTcpHandle, SystemTcpNat,
     },
-    tokio::{spawn, sync::mpsc, time::timeout},
+    tokio::time::timeout,
     win_route::{delete_system_tcp_firewall_rule, ensure_system_tcp_firewall_rule, TunRouteGuard},
     windows_sys::Win32::{Foundation::HANDLE, System::Threading::WaitForSingleObject},
     wintun_ffi::{ensure_wintun_dll, WintunAdapter, WintunLibrary, WintunSession},
@@ -40,6 +34,15 @@ use {
         },
     },
     tokio_util::sync::CancellationToken,
+};
+#[cfg(any(windows, target_os = "linux"))]
+use {
+    stack::{
+        classify_tun_packet, is_ip_fragment, run_tcp_shard_batched, run_udp_worker,
+        IpFragReassembler, PacketPool, TunPacketRoute as R, TunTxSink,
+    },
+    std::time::{Duration, Instant},
+    tokio::{spawn, sync::mpsc},
 };
 fn clear_tun(t: &Tunnel) {
     crate::dns::LINUX_TUN_ACTIVE.store(false, Relaxed);
@@ -155,6 +158,165 @@ pub fn should_use_system_tcp(stack: &str) -> bool {
     stack.trim().eq_ignore_ascii_case("system")
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+type TunDataWorkers = (
+    usize,
+    Vec<tokio::task::JoinHandle<()>>,
+    Vec<mpsc::Sender<Vec<Vec<u8>>>>,
+    mpsc::Sender<Vec<u8>>,
+);
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn spawn_tun_data_workers(
+    cfg: &TunConfig,
+    tun: &Arc<Tunnel>,
+    sink: TunTxSink,
+    pool: &Arc<PacketPool>,
+    sd: &CancellationToken,
+) -> TunDataWorkers {
+    let shards = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+    tun.clear_tun_stack_wakers();
+    let mut workers = Vec::with_capacity(shards + 3);
+    let mut tcp_txs = Vec::with_capacity(shards);
+    for _ in 0..shards {
+        let (tx, rx) = mpsc::channel(256);
+        let (c, t, s, p, k) = (
+            cfg.clone(),
+            tun.clone(),
+            sink.clone(),
+            pool.clone(),
+            sd.clone(),
+        );
+        tcp_txs.push(tx);
+        workers.push(spawn(async move {
+            run_tcp_shard_batched(c, t, rx, s, p, k).await;
+        }));
+    }
+    let (utx, urx) = mpsc::channel(2048);
+    let (c, t, p, k) = (cfg.clone(), tun.clone(), pool.clone(), sd.clone());
+    workers.push(spawn(async move {
+        run_udp_worker(c, t, urx, sink, p, k).await;
+    }));
+    (shards, workers, tcp_txs, utx)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) struct TunRxBatcher {
+    pool: Arc<PacketPool>,
+    tcp_txs: Vec<mpsc::Sender<Vec<Vec<u8>>>>,
+    udp_tx: mpsc::Sender<Vec<u8>>,
+    loc: Vec<Vec<u8>>,
+    bs: Vec<Vec<Vec<u8>>>,
+    reasm: IpFragReassembler,
+    last_sweep: Instant,
+    batch_count: usize,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl TunRxBatcher {
+    const SHARD_BATCH: usize = 24;
+
+    pub(super) fn new(
+        pool: Arc<PacketPool>,
+        tcp_txs: Vec<mpsc::Sender<Vec<Vec<u8>>>>,
+        udp_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        let shards = tcp_txs.len();
+        Self {
+            pool,
+            tcp_txs,
+            udp_tx,
+            loc: Vec::with_capacity(128),
+            bs: vec![Vec::with_capacity(Self::SHARD_BATCH); shards],
+            reasm: IpFragReassembler::default(),
+            last_sweep: Instant::now(),
+            batch_count: 0,
+        }
+    }
+
+    pub(super) fn take_buf(&mut self, cap: usize) -> Vec<u8> {
+        if self.loc.is_empty() {
+            self.pool.pop_batch(&mut self.loc, 64);
+        }
+        self.loc.pop().unwrap_or_else(|| Vec::with_capacity(cap))
+    }
+
+    pub(super) fn recycle(&mut self, buf: Vec<u8>) {
+        if self.loc.len() < 128 && buf.capacity() <= 16_384 {
+            self.loc.push(buf);
+        }
+    }
+
+    pub(super) fn reassemble(&mut self, pkt: Vec<u8>) -> Option<Vec<u8>> {
+        if !is_ip_fragment(&pkt) {
+            return Some(pkt);
+        }
+        let res = self.reasm.feed(&pkt);
+        self.recycle(pkt);
+        res
+    }
+
+    fn flush_shard(&mut self, idx: usize) -> bool {
+        if self.bs[idx].is_empty() {
+            return true;
+        }
+        let batch = std::mem::replace(&mut self.bs[idx], Vec::with_capacity(Self::SHARD_BATCH));
+        match self.tcp_txs[idx].try_send(batch) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                for b in returned {
+                    self.recycle(b);
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    pub(super) fn flush_all(&mut self) -> bool {
+        self.batch_count = 0;
+        for i in 0..self.bs.len() {
+            if !self.flush_shard(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn dispatch(&mut self, pkt: Vec<u8>) -> bool {
+        let shards = self.bs.len();
+        match classify_tun_packet(&pkt, shards) {
+            R::Tcp(s) => {
+                self.bs[s].push(pkt);
+                if self.bs[s].len() >= Self::SHARD_BATCH && !self.flush_shard(s) {
+                    return false;
+                }
+            }
+            R::Udp => match self.udp_tx.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(b)) => self.recycle(b),
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            },
+            R::Drop => self.recycle(pkt),
+        }
+        self.batch_count += 1;
+        if self.batch_count >= 64 {
+            return self.flush_all();
+        }
+        true
+    }
+
+    pub(super) fn maybe_sweep(&mut self) {
+        if self.last_sweep.elapsed() >= Duration::from_secs(2) {
+            self.reasm.sweep_expired();
+            self.last_sweep = Instant::now();
+        }
+    }
+}
+
 #[cfg(windows)]
 fn spawn_wintun_reader(
     sess: Arc<WintunSession>,
@@ -164,101 +326,43 @@ fn spawn_wintun_reader(
     pool: Arc<PacketPool>,
     sys: Option<(Arc<SystemTcpNat>, Arc<AtomicBool>)>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
-    use mpsc::error::TrySendError::{Closed, Full};
-    let (shards, wait_u) = (tcp_txs.len(), sess.read_wait_event() as usize);
+    let wait_u = sess.read_wait_event() as usize;
     thread::Builder::new()
         .name("fletch-wintun-rx".into())
         .spawn(move || {
-            const SB: usize = 24;
-            let (wh, mut loc) = (wait_u as HANDLE, Vec::with_capacity(128));
-            let mut bs = vec![Vec::with_capacity(SB); shards];
-            let mut reasm = IpFragReassembler::default();
-            let mut last_reasm_sweep = Instant::now();
-            let rec = |b: Vec<u8>, l: &mut Vec<Vec<u8>>| {
-                if l.len() < 128 && b.capacity() <= 16_384 {
-                    l.push(b);
-                }
-            };
-            let flush = |i: usize, bs: &mut [Vec<Vec<u8>>], l: &mut Vec<Vec<u8>>| -> bool {
-                if bs[i].is_empty() {
-                    return true;
-                }
-                match tcp_txs[i].try_send(std::mem::replace(&mut bs[i], Vec::with_capacity(SB))) {
-                    Ok(()) => true,
-                    Err(Full(r)) => {
-                        for b in r {
-                            rec(b, l);
-                        }
-                        true
-                    }
-                    Err(Closed(_)) => false,
-                }
-            };
-            let flush_all = |bs: &mut [Vec<Vec<u8>>], l: &mut Vec<Vec<u8>>| {
-                (0..shards).all(|s| flush(s, bs, l))
-            };
+            let wh = wait_u as HANDLE;
+            let mut rx = TunRxBatcher::new(pool, tcp_txs, udp_tx);
             while !stop.load(Relaxed) {
-                let mut n = 0usize;
                 while !stop.load(Relaxed) {
-                    if loc.is_empty() {
-                        pool.pop_batch(&mut loc, 64);
-                    }
-                    let mut pkt = loc.pop().unwrap_or_else(|| Vec::with_capacity(2048));
+                    let mut pkt = rx.take_buf(2048);
                     match sess.try_receive_into(&mut pkt) {
                         Ok(true) => {
-                            n += 1;
-                            if is_ip_fragment(&pkt) {
-                                match reasm.feed(&pkt) {
-                                    Some(full) => {
-                                        rec(pkt, &mut loc);
-                                        pkt = full;
-                                    }
-                                    None => {
-                                        rec(pkt, &mut loc);
-                                        continue;
-                                    }
-                                }
-                            }
+                            let Some(mut pkt) = rx.reassemble(pkt) else {
+                                continue;
+                            };
                             if let Some((ref nat, ref en)) = sys {
                                 if en.load(Acquire) {
                                     match nat.process_packet(&mut pkt) {
                                         A::Inject => {
                                             let _ = sess.send_packet(&pkt);
-                                            rec(pkt, &mut loc);
+                                            rx.recycle(pkt);
                                             continue;
                                         }
                                         A::Drop => {
-                                            rec(pkt, &mut loc);
+                                            rx.recycle(pkt);
                                             continue;
                                         }
                                         A::PassThrough => {}
                                     }
                                 }
                             }
-                            match classify_tun_packet(&pkt, shards) {
-                                R::Tcp(s) => {
-                                    bs[s].push(pkt);
-                                    if bs[s].len() >= SB && !flush(s, &mut bs, &mut loc) {
-                                        return;
-                                    }
-                                }
-                                R::Udp => match udp_tx.try_send(pkt) {
-                                    Ok(()) => {}
-                                    Err(Full(b)) => rec(b, &mut loc),
-                                    Err(Closed(_)) => return,
-                                },
-                                R::Drop => rec(pkt, &mut loc),
-                            }
-                            if n >= 64 {
-                                n = 0;
-                                if !flush_all(&mut bs, &mut loc) {
-                                    return;
-                                }
+                            if !rx.dispatch(pkt) {
+                                return;
                             }
                         }
                         Ok(false) => {
-                            rec(pkt, &mut loc);
-                            if !flush_all(&mut bs, &mut loc) {
+                            rx.recycle(pkt);
+                            if !rx.flush_all() {
                                 return;
                             }
                             break;
@@ -269,10 +373,7 @@ fn spawn_wintun_reader(
                         }
                     }
                 }
-                if last_reasm_sweep.elapsed() >= Duration::from_secs(2) {
-                    reasm.sweep_expired();
-                    last_reasm_sweep = Instant::now();
-                }
+                rx.maybe_sweep();
                 unsafe {
                     let _ = WaitForSingleObject(wh, 50);
                 }
@@ -383,43 +484,12 @@ pub async fn start_tun(
             }
         }
     }
-    let shards = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .clamp(2, 4);
     let (stop, pool) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(PacketPool::new(1024)),
     );
-    tun.clear_tun_stack_wakers();
-    let (mut workers, mut txs, sink) = (
-        Vec::with_capacity(shards + 1),
-        Vec::with_capacity(shards),
-        TunTxSink::Wintun(sess.clone()),
-    );
-    for _ in 0..shards {
-        let ((tx, rx), (c, t, s, p, k)) = (
-            mpsc::channel(256),
-            (
-                cfg.clone(),
-                tun.clone(),
-                sink.clone(),
-                pool.clone(),
-                sd.clone(),
-            ),
-        );
-        txs.push(tx);
-        workers.push(spawn(async move {
-            run_tcp_shard_batched(c, t, rx, s, p, k).await;
-        }));
-    }
-    let ((utx, urx), (c, t, p, k)) = (
-        mpsc::channel(2048),
-        (cfg.clone(), tun.clone(), pool.clone(), sd.clone()),
-    );
-    workers.push(spawn(async move {
-        run_udp_worker(c, t, urx, sink, p, k).await;
-    }));
+    let (shards, mut workers, txs, utx) =
+        spawn_tun_data_workers(&cfg, &tun, TunTxSink::Wintun(sess.clone()), &pool, &sd);
     let (sf, sk) = (stop.clone(), sd.clone());
     spawn(async move {
         sk.cancelled().await;
