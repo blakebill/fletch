@@ -39,6 +39,55 @@ fn opt_regex(opt: Option<&str>, name: &str, lbl: &str) -> Option<Regex> {
         .map_err(|e| crate::klog_warn!("proxy-provider '{name}' bad {lbl} '{p}': {e}"))
         .ok()
 }
+type BuiltProxies = (
+    Vec<Arc<dyn OutboundHandler>>,
+    HashMap<String, Arc<dyn OutboundHandler>>,
+);
+#[allow(clippy::too_many_arguments)]
+fn build_proxy_entries(
+    name: &str,
+    filter: Option<&Regex>,
+    exclude_filter: Option<&Regex>,
+    exclude_types: &[String],
+    raw: &[u8],
+    dns: &Arc<DnsResolver>,
+    tc: bool,
+    req_ne: bool,
+    has_existing: bool,
+) -> Result<BuiltProxies> {
+    let text = std::str::from_utf8(raw)
+        .context("not UTF-8")?
+        .trim_start_matches('\u{FEFF}');
+    let configs = parse_proxy_provider_payload(text)?;
+    if req_ne && configs.is_empty() {
+        bail!("proxy-provider '{name}' parsed 0 valid proxies");
+    }
+    let mut built = Vec::new();
+    for cfg in configs {
+        if filter.is_some_and(|re| !re.is_match(&cfg.name))
+            || exclude_filter.is_some_and(|re| re.is_match(&cfg.name))
+            || exclude_types
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&cfg.proto))
+        {
+            continue;
+        }
+        match build_outbound(&cfg, dns.clone(), tc) {
+            Ok(h) => built.push(h),
+            Err(e) => {
+                crate::klog_warn!("proxy-provider '{name}' skip '{}': {e:#}", cfg.name)
+            }
+        }
+    }
+    if req_ne && built.is_empty() && has_existing {
+        bail!("proxy-provider '{name}' yielded 0 usable proxies");
+    }
+    let mut idx = HashMap::with_capacity(built.len());
+    for h in &built {
+        idx.entry(h.name().to_string()).or_insert_with(|| h.clone());
+    }
+    Ok((built, idx))
+}
 impl ProxyProviderEntry {
     pub fn new(name: String, cfg: ProxyProviderConfig, workdir: &Path) -> Self {
         let meta = ProviderMeta::new(
@@ -93,11 +142,42 @@ impl ProxyProviderEntry {
         self.meta.check_path()?;
         let _g = self.refresh_lock.lock().await;
         let (bytes, http) = self.meta.fetch_source_bytes(dns).await?;
-        let n = self.apply_bytes(&bytes, dns, tc, http)?;
-        if http {
-            self.meta.persist_raw(&bytes);
+        let name = self.name.clone();
+        let filter = self.filter.clone();
+        let exclude_filter = self.exclude_filter.clone();
+        let exclude_types = self.exclude_types.clone();
+        let cache_path = self.cache_path.clone();
+        let dns = dns.clone();
+        let has_existing = !self.proxies.read().is_empty();
+        let (built, idx, new_sig) = super::run_provider_blocking(move || {
+            let (built, idx) = build_proxy_entries(
+                &name,
+                filter.as_ref(),
+                exclude_filter.as_ref(),
+                &exclude_types,
+                &bytes,
+                &dns,
+                tc,
+                http,
+                has_existing,
+            )?;
+            let new_sig = http
+                .then(|| ProviderMeta::persist_raw_to_path("proxy", &name, &cache_path, &bytes))
+                .flatten();
+            Ok::<_, anyhow::Error>((built, idx, new_sig))
+        })
+        .await??;
+        let count = built.len();
+        *self.by_name.write() = idx;
+        *self.proxies.write() = built;
+        if let Some(ref g) = self.generation {
+            g.fetch_add(1, Ordering::AcqRel);
         }
-        Ok(n)
+        if let Some(sig) = new_sig {
+            self.meta.set_cache_sig(sig);
+        }
+        self.meta.touch_updated();
+        Ok(count)
     }
     fn apply_bytes(
         &self,
@@ -106,45 +186,19 @@ impl ProxyProviderEntry {
         tc: bool,
         req_ne: bool,
     ) -> Result<usize> {
-        let text = std::str::from_utf8(raw)
-            .context("not UTF-8")?
-            .trim_start_matches('\u{FEFF}');
-        let configs = parse_proxy_provider_payload(text)?;
-        if req_ne && configs.is_empty() {
-            bail!("proxy-provider '{}' parsed 0 valid proxies", self.name);
-        }
-        let mut built = Vec::new();
-        for cfg in configs {
-            if self
-                .filter
-                .as_ref()
-                .is_some_and(|re| !re.is_match(&cfg.name))
-                || self
-                    .exclude_filter
-                    .as_ref()
-                    .is_some_and(|re| re.is_match(&cfg.name))
-                || self
-                    .exclude_types
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case(&cfg.proto))
-            {
-                continue;
-            }
-            match build_outbound(&cfg, dns.clone(), tc) {
-                Ok(h) => built.push(h),
-                Err(e) => {
-                    crate::klog_warn!("proxy-provider '{}' skip '{}': {e:#}", self.name, cfg.name)
-                }
-            }
-        }
-        if req_ne && built.is_empty() && !self.proxies.read().is_empty() {
-            bail!("proxy-provider '{}' yielded 0 usable proxies", self.name);
-        }
+        let has_existing = !self.proxies.read().is_empty();
+        let (built, idx) = build_proxy_entries(
+            &self.name,
+            self.filter.as_ref(),
+            self.exclude_filter.as_ref(),
+            &self.exclude_types,
+            raw,
+            dns,
+            tc,
+            req_ne,
+            has_existing,
+        )?;
         let count = built.len();
-        let mut idx = HashMap::with_capacity(count);
-        for h in &built {
-            idx.entry(h.name().to_string()).or_insert_with(|| h.clone());
-        }
         *self.by_name.write() = idx;
         *self.proxies.write() = built;
         if let Some(ref g) = self.generation {

@@ -27,7 +27,7 @@ fn is_unroutable(
         || dns_view.map_or_else(|| dns.fakeip.is_fake_ip(ip), |v| v.is_fake_ip(ip))
         || (bc && matches!(ip, IpAddr::V4(v) if v.is_broadcast()))
 }
-fn is_private_or_local(ip: IpAddr) -> bool {
+pub fn is_private_or_local(ip: IpAddr) -> bool {
     ip.is_multicast() || crate::geodata::is_private_ip(ip)
 }
 fn is_self_loop(p: &PortSet, ip: IpAddr, port: u16) -> bool {

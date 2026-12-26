@@ -23,7 +23,7 @@ use axum::{
 };
 use std::{
     net::{IpAddr, SocketAddr},
-    path::{Path as FsPath, PathBuf},
+    path::PathBuf,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -59,7 +59,7 @@ pub trait ProviderControllerHook: Send + Sync {
     async fn refresh_proxy_provider(&self, name: &str) -> Option<anyhow::Result<usize>>;
     async fn refresh_rule_provider(&self, name: &str) -> Option<anyhow::Result<usize>>;
     async fn reload_providers(&self, _cfg: &crate::config::RawConfig) {}
-    fn prepare_reload_providers(
+    async fn prepare_reload_providers(
         &self,
         _cfg: &crate::config::RawConfig,
     ) -> Option<(StagedProviders, Box<dyn std::any::Any + Send + Sync>)> {
@@ -580,14 +580,44 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
     let _op = s.tunnel.lock_config_op().await;
     let (parsed, new_path) = if let Some(p) = b.payload.as_deref().filter(|x| !x.trim().is_empty())
     {
-        (parse_and_validate_yaml(p), None)
+        let payload = p.to_string();
+        let parsed =
+            match tokio::task::spawn_blocking(move || parse_and_validate_yaml(&payload)).await {
+                Ok(res) => res,
+                Err(e) => {
+                    return json_err(
+                        SC::INTERNAL_SERVER_ERROR,
+                        format!("Config reload task failed: {e}"),
+                    )
+                }
+            };
+        (parsed, None)
     } else if let Some(p) = b.path.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
-        (
-            load_config_from_file(FsPath::new(p)),
-            Some(PathBuf::from(p)),
-        )
+        let path = PathBuf::from(p);
+        let load_path = path.clone();
+        let parsed =
+            match tokio::task::spawn_blocking(move || load_config_from_file(&load_path)).await {
+                Ok(res) => res,
+                Err(e) => {
+                    return json_err(
+                        SC::INTERNAL_SERVER_ERROR,
+                        format!("Config reload task failed: {e}"),
+                    )
+                }
+            };
+        (parsed, Some(path))
     } else if let Some(saved) = s.tunnel.config_path() {
-        (load_config_from_file(&saved), None)
+        let parsed = match tokio::task::spawn_blocking(move || load_config_from_file(&saved)).await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                return json_err(
+                    SC::INTERNAL_SERVER_ERROR,
+                    format!("Config reload task failed: {e}"),
+                )
+            }
+        };
+        (parsed, None)
     } else {
         return NC.into_response();
     };
@@ -600,10 +630,10 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             )
         }
     };
-    let prepared = s
-        .provider_hook
-        .as_ref()
-        .and_then(|h| h.prepare_reload_providers(&cfg));
+    let prepared = match s.provider_hook.as_ref() {
+        Some(h) => h.prepare_reload_providers(&cfg).await,
+        None => None,
+    };
     let (staged_lookups, staged_state) = match prepared {
         Some((lookups, state)) => (Some(lookups), Some(state)),
         None => (None, None),
