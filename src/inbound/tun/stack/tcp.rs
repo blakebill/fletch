@@ -1,8 +1,9 @@
 use {
     super::{
         io::{
-            build_smoltcp_iface, choose_tcp_buf_sizes_for_mtu, ChannelStream, InboundItem,
-            InboundRx, PacketPool, TunTxSink, VirtualIpDevice, CHAN_CAP, STREAM_CHUNK,
+            build_smoltcp_iface, choose_tcp_buf_sizes_for_mtu, ChannelStream, DirtyDropGuard,
+            DirtyQueue, InboundItem, InboundRx, PacketPool, TunTxSink, VirtualIpDevice, CHAN_CAP,
+            MAX_TCP_CONNS, STREAM_CHUNK,
         },
         packet::{
             is_ip_fragment, is_unroutable_dst, is_unroutable_tun_src, ms, parse_ip_packet,
@@ -11,7 +12,7 @@ use {
         udp::{TunShared, UdpContext},
     },
     crate::{
-        common::{FastMap, Metadata, Network, TargetAddr},
+        common::{FastBuildHasher, FastMap, Metadata, Network, TargetAddr},
         config::{normalize_tun_mtu, TunConfig},
         dns::serve_dns_stream,
         tunnel::Tunnel,
@@ -25,6 +26,7 @@ use {
         wire::{IpAddress, IpListenEndpoint},
     },
     std::{
+        collections::HashSet,
         io::{
             self,
             ErrorKind::{ConnectionAborted, TimedOut},
@@ -42,16 +44,14 @@ use {
     },
     tokio::{
         spawn,
-        sync::{
-            mpsc::{self, error::TryRecvError},
-            Notify,
-        },
+        sync::mpsc::{self, error::TryRecvError},
         time::{interval, sleep_until, Instant as TInstant},
     },
     tokio_util::sync::CancellationToken,
 };
 
-const MAX_TCP_CONNS: usize = 2048;
+type FastSet<T> = HashSet<T, FastBuildHasher>;
+
 struct TcpBridge {
     h: SocketHandle,
     key: (SocketAddr, SocketAddr),
@@ -64,6 +64,7 @@ struct TcpBridge {
     ab: Arc<AtomicU8>,
     closing: Option<Instant>,
     created: Instant,
+    expiring: bool,
 }
 impl Drop for TcpBridge {
     fn drop(&mut self) {
@@ -140,9 +141,15 @@ struct SmolShard<'a> {
     dev: VirtualIpDevice,
     iface: Interface,
     socks: SocketSet<'a>,
-    brs: Vec<TcpBridge>,
-    keys: FastMap<(SocketAddr, SocketAddr), SocketHandle>,
-    notify: Arc<Notify>,
+    slots: Vec<Option<TcpBridge>>,
+    free_slots: Vec<usize>,
+    active_conns: usize,
+    keys: FastMap<(SocketAddr, SocketAddr), usize>,
+    expiring_slots: FastSet<usize>,
+    dirty: Arc<DirtyQueue>,
+    dirty_buf: Vec<usize>,
+    reap_buf: Vec<usize>,
+    bridge_visits: u64,
     start: Instant,
     mtu: u32,
 }
@@ -166,16 +173,15 @@ impl SmolShard<'_> {
             self.iface = build_smoltcp_iface(&mut self.dev, now);
         }
     }
-    fn remove_bridge_at(&mut self, pos: usize) {
-        let br = self.brs.swap_remove(pos);
-        self.keys.remove(&br.key);
-        self.socks.remove(br.h);
-    }
-    fn remove_bridge(&mut self, h: SocketHandle) {
-        if let Some(pos) = self.brs.iter().position(|b| b.h == h) {
-            self.remove_bridge_at(pos);
-        } else {
-            self.socks.remove(h);
+    fn remove_bridge(&mut self, slot_id: usize) {
+        if let Some(br) = self.slots.get_mut(slot_id).and_then(Option::take) {
+            self.active_conns -= 1;
+            self.keys.remove(&br.key);
+            if br.expiring {
+                self.expiring_slots.remove(&slot_id);
+            }
+            self.socks.remove(br.h);
+            self.free_slots.push(slot_id);
         }
     }
     fn drain_tx(&mut self) {
@@ -247,34 +253,52 @@ impl SmolShard<'_> {
         }
         let (is_syn, key) = ((flags & 0x17) == 0x02, (src, dst));
         if is_syn {
-            if let Some(&old) = self.keys.get(&key) {
-                if matches!(
-                    self.socks.get::<TcpSocket>(old).state(),
-                    TcpState::TimeWait | TcpState::Closed
-                ) {
-                    self.remove_bridge(old);
+            if let Some(&old_slot) = self.keys.get(&key) {
+                if let Some(old_br) = self.slots[old_slot].as_ref() {
+                    if matches!(
+                        self.socks.get::<TcpSocket>(old_br.h).state(),
+                        TcpState::TimeWait | TcpState::Closed
+                    ) {
+                        self.remove_bridge(old_slot);
+                    }
                 }
             }
         }
-        if !is_syn || self.keys.contains_key(&key) {
-            self.dev.rx_q.push_back(pkt);
+        if let Some(&slot_id) = self.keys.get(&key) {
+            self.dirty.push_no_notify(slot_id);
+            self.dev.rx_q.push_back((pkt, Some(slot_id)));
             return None;
         }
-        if self.brs.len() >= MAX_TCP_CONNS {
+        if !is_syn {
+            self.dev.rx_q.push_back((pkt, None));
+            return None;
+        }
+        if self.active_conns >= MAX_TCP_CONNS {
             return Some(pkt);
         }
+        let now = self.smol_at(Instant::now());
         if !self.dev.rx_q.is_empty() {
-            self.pump(false);
-            if self.keys.contains_key(&key) {
-                self.dev.rx_q.push_back(pkt);
+            while !self.dev.rx_q.is_empty() {
+                if matches!(
+                    self.iface
+                        .poll_ingress_single(now, &mut self.dev, &mut self.socks),
+                    PollIngressSingleResult::None
+                ) {
+                    break;
+                }
+            }
+            self.drain_tx();
+            if let Some(&slot_id) = self.keys.get(&key) {
+                self.dirty.push_no_notify(slot_id);
+                self.dev.rx_q.push_back((pkt, Some(slot_id)));
                 return None;
             }
-            if self.brs.len() >= MAX_TCP_CONNS {
+            if self.active_conns >= MAX_TCP_CONNS {
                 return Some(pkt);
             }
         }
         let (rxb, txb) =
-            choose_tcp_buf_sizes_for_mtu(self.brs.len(), self.shared.tun.tun_mtu.load(Relaxed));
+            choose_tcp_buf_sizes_for_mtu(self.active_conns, self.shared.tun.tun_mtu.load(Relaxed));
         let mut sock = TcpSocket::new(
             TcpSocketBuffer::new(vec![0u8; rxb]),
             TcpSocketBuffer::new(vec![0u8; txb]),
@@ -295,20 +319,26 @@ impl SmolShard<'_> {
             return Some(pkt);
         }
         let h = self.socks.add(sock);
-        self.dev.rx_q.push_back(pkt);
-        let now = self.smol_at(Instant::now());
-        let _ = self.iface.poll(now, &mut self.dev, &mut self.socks);
+        self.dev.rx_q.push_back((pkt, None));
+        let _ = self
+            .iface
+            .poll_ingress_single(now, &mut self.dev, &mut self.socks);
         self.drain_tx();
         if self.socks.get::<TcpSocket>(h).state() == TcpState::Listen {
             self.socks.remove(h);
             return None;
         }
+        let slot_id = self.free_slots.pop().unwrap_or_else(|| {
+            let id = self.slots.len();
+            self.slots.push(None);
+            id
+        });
         let ((to_tx, to_rx), (from_tx, from_rx)) =
             (mpsc::channel(CHAN_CAP), mpsc::channel(CHAN_CAP));
         let (tx_waker, ab) = (Arc::new(SyncMutex::new(None)), Arc::new(AtomicU8::new(0)));
-        let wake = self.notify.clone();
-        self.keys.insert(key, h);
-        self.brs.push(TcpBridge {
+        let dirty = self.dirty.clone();
+        self.keys.insert(key, slot_id);
+        self.slots[slot_id] = Some(TcpBridge {
             h,
             key,
             to_app: Some(to_tx),
@@ -320,16 +350,23 @@ impl SmolShard<'_> {
             ab: ab.clone(),
             closing: None,
             created: Instant::now(),
+            expiring: true,
         });
+        self.active_conns += 1;
+        self.expiring_slots.insert(slot_id);
+        self.dirty.push_no_notify(slot_id);
         let app = ChannelStream {
             rx: to_rx,
             rbuf: Bytes::new(),
             tx: from_tx,
             tx_waker,
-            wake: wake.clone(),
             fin_q: false,
             dirty_tx: false,
             last_cap: CHAN_CAP,
+            wake: DirtyDropGuard {
+                dirty: dirty.clone(),
+                slot_id,
+            },
         };
         let (tun, sd, dns) = (
             self.shared.tun.clone(),
@@ -339,21 +376,21 @@ impl SmolShard<'_> {
         spawn(async move {
             if dns {
                 tokio::select! {
-                    _ = sd.cancelled() => { ab.store(2, Release); wake.notify_one(); }
+                    _ = sd.cancelled() => { ab.store(2, Release); dirty.push(slot_id); }
                     _ = serve_dns_stream(app, &tun.dns, 4096) => {}
                 }
             } else {
                 let meta =
                     Metadata::from_target(Network::Tcp, "tun", Some(src), TargetAddr::Ip(dst));
                 tokio::select! {
-                    _ = sd.cancelled() => { ab.store(2, Release); wake.notify_one(); }
+                    _ = sd.cancelled() => { ab.store(2, Release); dirty.push(slot_id); }
                     res = tun.handle_tcp_stream(Box::new(app), meta) => {
                         if let Err(e) = res {
                             let imm = e
                                 .downcast_ref::<io::Error>()
                                 .is_some_and(|e| matches!(e.kind(), TimedOut | ConnectionAborted));
                             ab.store(if imm { 2 } else { 1 }, Release);
-                            wake.notify_one();
+                            dirty.push(slot_id);
                         }
                     }
                 }
@@ -361,16 +398,16 @@ impl SmolShard<'_> {
         });
         None
     }
-    fn pump(&mut self, udp_hot: bool) {
+    fn pump(&mut self, udp_hot: bool, sweep_expiring: bool) {
         use TcpState::*;
         let max_passes = if udp_hot { 2 } else { 8 };
-        let max_in = if self.mtu > 2000 && self.brs.len() >= 8 {
+        let max_in = if self.mtu > 2000 && self.active_conns >= 8 {
             12
         } else if udp_hot {
             16
         } else if self.mtu > 2000 {
             48
-        } else if self.brs.len() >= 8 {
+        } else if self.active_conns >= 8 {
             32
         } else {
             128
@@ -384,11 +421,13 @@ impl SmolShard<'_> {
         } else {
             512 * 1024
         };
+        let mut need_sweep = sweep_expiring;
         for _ in 0..max_passes {
             let (now_i, mut prog, mut maybe_reap) = (Instant::now(), false, false);
             let (now, dur) = (self.smol_at(now_i), |t: Instant| {
                 now_i.saturating_duration_since(t)
             });
+            let mut polled_in = 0usize;
             for _ in 0..max_in {
                 if matches!(
                     self.iface
@@ -397,8 +436,32 @@ impl SmolShard<'_> {
                 ) {
                     break;
                 }
+                polled_in += 1;
             }
-            for br in &mut self.brs {
+            for slot_id in self.dev.rx_polled_slots.drain(..) {
+                self.dirty.push_no_notify(slot_id);
+            }
+            let did_sweep = need_sweep;
+            if need_sweep {
+                need_sweep = false;
+                for &slot_id in &self.expiring_slots {
+                    self.dirty.push_no_notify(slot_id);
+                }
+                maybe_reap = !self.expiring_slots.is_empty();
+            }
+            let mut dirty_slots = std::mem::take(&mut self.dirty_buf);
+            dirty_slots.clear();
+            self.dirty.drain_into(&mut dirty_slots);
+            if !did_sweep && polled_in == 0 && dirty_slots.is_empty() {
+                self.dirty_buf = dirty_slots;
+                break;
+            }
+            for &slot_id in &dirty_slots {
+                let Some(br) = self.slots.get_mut(slot_id).and_then(Option::as_mut) else {
+                    continue;
+                };
+                self.bridge_visits += 1;
+                let mut slot_prog = false;
                 let sock = self.socks.get_mut::<TcpSocket>(br.h);
                 if br.to_app.as_ref().is_some_and(|tx| tx.is_closed()) {
                     br.to_app = None;
@@ -408,6 +471,10 @@ impl SmolShard<'_> {
                     br.pend = Bytes::new();
                     br.to_app = None;
                     br.closed = true;
+                    if !br.expiring {
+                        br.expiring = true;
+                        self.expiring_slots.insert(slot_id);
+                    }
                     maybe_reap = true;
                     if sock.state() != Closed {
                         sock.abort();
@@ -419,6 +486,10 @@ impl SmolShard<'_> {
                     br.to_app = None;
                     br.closed = true;
                     br.closing.get_or_insert(now_i);
+                    if !br.expiring {
+                        br.expiring = true;
+                        self.expiring_slots.insert(slot_id);
+                    }
                     maybe_reap = true;
                 }
                 while sock.can_recv() {
@@ -439,7 +510,7 @@ impl SmolShard<'_> {
                     }
                     p.send(c);
                     br.touch(sock.state(), now_i);
-                    prog = true;
+                    slot_prog = true;
                 }
                 while sock.can_send() {
                     if br.pend.is_empty() {
@@ -455,7 +526,7 @@ impl SmolShard<'_> {
                                 if b.is_empty() {
                                     if ab == 0 {
                                         br.close_tx(sock, true, now_i);
-                                        prog = true;
+                                        slot_prog = true;
                                     }
                                     break;
                                 }
@@ -465,7 +536,7 @@ impl SmolShard<'_> {
                             Err(TryRecvError::Disconnected) => {
                                 if ab == 0 {
                                     br.close_tx(sock, false, now_i);
-                                    prog = true;
+                                    slot_prog = true;
                                 }
                                 break;
                             }
@@ -480,7 +551,7 @@ impl SmolShard<'_> {
                             br.sent = true;
                             let _ = br.pend.split_to(n);
                             br.touch(sock.state(), now_i);
-                            prog = true;
+                            slot_prog = true;
                         }
                         _ => break,
                     }
@@ -489,6 +560,9 @@ impl SmolShard<'_> {
                 {
                     if sock.state() != Closed {
                         sock.abort();
+                        slot_prog = true;
+                    }
+                    if slot_prog {
                         prog = true;
                     }
                     continue;
@@ -500,7 +574,7 @@ impl SmolShard<'_> {
                     && br.from_app.is_empty()
                 {
                     br.close_tx(sock, false, now_i);
-                    prog = true;
+                    slot_prog = true;
                 }
                 let st = sock.state();
                 if matches!(st, CloseWait | LastAck | Closing | TimeWait | Closed)
@@ -508,7 +582,7 @@ impl SmolShard<'_> {
                     && br.to_app.is_some()
                 {
                     br.to_app = None;
-                    prog = true;
+                    slot_prog = true;
                 }
                 if ab == 0 && st == CloseWait && br.closed {
                     br.closing.get_or_insert(now_i);
@@ -524,38 +598,64 @@ impl SmolShard<'_> {
                     };
                     if !matches!(st, TimeWait | Closed) && dur(since) > secs(w) {
                         sock.abort();
-                        prog = true;
+                        slot_prog = true;
                     }
                 }
                 if st == SynReceived && dur(br.created) > secs(15) {
                     sock.abort();
-                    prog = true;
+                    slot_prog = true;
                 }
-                if !matches!(st, Established | SynSent) || br.closed || br.closing.is_some() {
+                let st = sock.state();
+                let should_expire = !matches!(st, Established | SynSent)
+                    || br.closed
+                    || br.closing.is_some()
+                    || ab != 0;
+                if should_expire {
+                    if !br.expiring {
+                        br.expiring = true;
+                        self.expiring_slots.insert(slot_id);
+                    }
                     maybe_reap = true;
+                } else if br.expiring {
+                    br.expiring = false;
+                    self.expiring_slots.remove(&slot_id);
                 }
-            }
-            let _ = self.iface.poll_egress(now, &mut self.dev, &mut self.socks);
-            self.drain_tx();
-            if maybe_reap {
-                let mut i = 0;
-                while i < self.brs.len() {
-                    let sock = self.socks.get::<TcpSocket>(self.brs[i].h);
-                    let st = sock.state();
-                    let tw =
-                        st == TimeWait && self.brs[i].closing.is_some_and(|t| dur(t) > secs(2));
-                    if st == Listen || tw || (st == Closed && sock.remote_endpoint().is_none()) {
-                        self.remove_bridge_at(i);
-                        prog = true;
-                    } else {
-                        if st == Closed {
-                            prog = true;
-                        }
-                        i += 1;
+                if slot_prog {
+                    prog = true;
+                    let has_pending_io = !br.pend.is_empty()
+                        || !br.from_app.is_empty()
+                        || (sock.can_recv() && br.to_app.is_some());
+                    if has_pending_io {
+                        self.dirty.push_no_notify(slot_id);
                     }
                 }
             }
-            if self.dev.rx_q.is_empty() && !prog {
+            self.dirty_buf = dirty_slots;
+            let _ = self.iface.poll_egress(now, &mut self.dev, &mut self.socks);
+            self.drain_tx();
+            if maybe_reap && !self.expiring_slots.is_empty() {
+                let mut reap_slots = std::mem::take(&mut self.reap_buf);
+                reap_slots.clear();
+                reap_slots.extend(self.expiring_slots.iter().copied());
+                for &slot_id in &reap_slots {
+                    let Some(br) = self.slots.get(slot_id).and_then(Option::as_ref) else {
+                        self.expiring_slots.remove(&slot_id);
+                        continue;
+                    };
+                    let sock = self.socks.get::<TcpSocket>(br.h);
+                    let st = sock.state();
+                    let tw = st == TimeWait && br.closing.is_some_and(|t| dur(t) > secs(2));
+                    if st == Listen || tw || (st == Closed && sock.remote_endpoint().is_none()) {
+                        self.remove_bridge(slot_id);
+                        prog = true;
+                    } else if st == Closed {
+                        self.dirty.push_no_notify(slot_id);
+                        prog = true;
+                    }
+                }
+                self.reap_buf = reap_slots;
+            }
+            if self.dev.rx_q.is_empty() && !prog && self.dirty.is_empty() {
                 break;
             }
         }
@@ -583,7 +683,7 @@ async fn run_stack_loop(
     };
     let mut dev = VirtualIpDevice::new(tunnel.tun_mtu.clone(), sink.clone());
     let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_millis(0));
-    let notify = Arc::new(Notify::new());
+    let dirty = Arc::new(DirtyQueue::new());
     let mut shard = SmolShard {
         shared: TunShared::new(&cfg, tunnel.clone(), sink.clone()),
         udp: udp_on.then(|| UdpContext::new(&sink, sd.clone())),
@@ -592,9 +692,15 @@ async fn run_stack_loop(
         dev,
         iface,
         socks: SocketSet::new(Vec::new()),
-        brs: Vec::new(),
+        slots: Vec::new(),
+        free_slots: Vec::new(),
+        active_conns: 0,
         keys: FastMap::default(),
-        notify: notify.clone(),
+        expiring_slots: FastSet::default(),
+        dirty: dirty.clone(),
+        dirty_buf: Vec::with_capacity(64),
+        reap_buf: Vec::with_capacity(64),
+        bridge_visits: 0,
         start: Instant::now(),
         mtu: init_mtu,
     };
@@ -610,8 +716,9 @@ async fn run_stack_loop(
     loop {
         shard.refresh_mtu();
         let mut woke_idle = false;
-        if shard.dev.rx_q.is_empty() {
-            let idle_ms = if shard.brs.is_empty() { 1000 } else { 50 };
+        let mut sweep_expiring = false;
+        if shard.dev.rx_q.is_empty() && shard.dirty.is_empty() {
+            let idle_ms = if shard.active_conns == 0 { 1000 } else { 50 };
             let next_ms = shard
                 .iface
                 .poll_delay(shard.smol_at(Instant::now()), &shard.socks)
@@ -649,10 +756,10 @@ async fn run_stack_loop(
                         InboundItem::One(p) => { shard.handle_inbound(p); n += 1; }
                         InboundItem::Many(v) => for p in v { shard.handle_inbound(p); n += 1; }
                     } } }
-            _ = notify.notified() => {}
-            Some(_) = wrx.recv() => { while wrx.try_recv().is_ok() {} }
-            _ = &mut poll_sleep => { dl = TInstant::now(); woke_idle = true; }
-            _ = tick.tick() => { woke_idle = true;
+            _ = dirty.notified() => {}
+            Some(_) = wrx.recv() => { while wrx.try_recv().is_ok() {} sweep_expiring = true; }
+            _ = &mut poll_sleep => { dl = TInstant::now(); woke_idle = true; sweep_expiring = true; }
+            _ = tick.tick() => { woke_idle = true; sweep_expiring = true;
                 if let Some(ref mut u) = shard.udp {
                     u.gc(&mut shard.shared, 60_000);
                 } else {
@@ -664,7 +771,7 @@ async fn run_stack_loop(
         }
         shard.refresh_mtu();
         let udp_hot = shard.shared.sink.is_udp_active();
-        shard.pump(udp_hot);
+        shard.pump(udp_hot, sweep_expiring);
         shard.dev.flush_rec(shard.pool.as_deref());
         if woke_idle {
             busy = 0;
@@ -687,4 +794,407 @@ async fn run_stack_loop(
     if exclusive {
         tunnel.set_tun_stack_waker(None);
     }
+}
+
+#[doc(hidden)]
+pub async fn verify_smol_shard_dirty_queue_and_reap(cfg: TunConfig, tunnel: Arc<Tunnel>) {
+    use smoltcp::{
+        iface::Config as SmolConfig,
+        phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+        wire::{HardwareAddress, IpCidr, Ipv4Address},
+    };
+    use std::collections::VecDeque;
+
+    struct TestDev {
+        rx: VecDeque<Vec<u8>>,
+        tx: VecDeque<Vec<u8>>,
+    }
+    struct TRx(Vec<u8>);
+    impl RxToken for TRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+    struct TTx<'a>(&'a mut VecDeque<Vec<u8>>);
+    impl TxToken for TTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push_back(b);
+            r
+        }
+    }
+    impl Device for TestDev {
+        type RxToken<'a> = TRx;
+        type TxToken<'a> = TTx<'a>;
+        fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            Some((TRx(self.rx.pop_front()?), TTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
+            Some(TTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut c = DeviceCapabilities::default();
+            c.medium = Medium::Ip;
+            c.max_transmission_unit = 1500;
+            c
+        }
+    }
+
+    let mtu = normalize_tun_mtu(cfg.mtu);
+    tunnel.tun_mtu.store(mtu, Release);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let sink = TunTxSink::Channel(out_tx);
+    let sd = CancellationToken::new();
+    let mut dev = VirtualIpDevice::new(tunnel.tun_mtu.clone(), sink.clone());
+    let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_millis(0));
+    let dirty = Arc::new(DirtyQueue::new());
+    let mut shard = SmolShard {
+        shared: TunShared::new(&cfg, tunnel.clone(), sink),
+        udp: None,
+        sd: sd.clone(),
+        pool: None,
+        dev,
+        iface,
+        socks: SocketSet::new(Vec::new()),
+        slots: Vec::new(),
+        free_slots: Vec::new(),
+        active_conns: 0,
+        keys: FastMap::default(),
+        expiring_slots: FastSet::default(),
+        dirty,
+        dirty_buf: Vec::with_capacity(64),
+        reap_buf: Vec::with_capacity(64),
+        bridge_visits: 0,
+        start: Instant::now(),
+        mtu,
+    };
+
+    let mut cdev = TestDev {
+        rx: VecDeque::new(),
+        tx: VecDeque::new(),
+    };
+    let mut ccfg = SmolConfig::new(HardwareAddress::Ip);
+    ccfg.random_seed = 0xDEAD_BEEF;
+    let mut ciface = Interface::new(ccfg, &mut cdev, SmolInstant::from_millis(0));
+    ciface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 30))
+            .unwrap();
+    });
+    ciface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 2))
+        .unwrap();
+    let mut csocks = SocketSet::new(Vec::new());
+
+    let step = |shard: &mut SmolShard<'_>,
+                ciface: &mut Interface,
+                cdev: &mut TestDev,
+                csocks: &mut SocketSet<'_>,
+                out_rx: &mut mpsc::Receiver<Vec<u8>>,
+                sweep: bool| {
+        let now = shard.smol_at(Instant::now());
+        let _ = ciface.poll(now, cdev, csocks);
+        while let Some(p) = cdev.tx.pop_front() {
+            shard.handle_inbound(p);
+        }
+        shard.pump(false, sweep);
+        while let Ok(p) = out_rx.try_recv() {
+            cdev.rx.push_back(p);
+        }
+        let now = shard.smol_at(Instant::now());
+        let _ = ciface.poll(now, cdev, csocks);
+        while let Some(p) = cdev.tx.pop_front() {
+            shard.handle_inbound(p);
+        }
+        shard.pump(false, false);
+        while let Ok(p) = out_rx.try_recv() {
+            cdev.rx.push_back(p);
+        }
+    };
+
+    // 1. Open 512 idle connections
+    const IDLE: usize = 512;
+    let mut idle_h = Vec::with_capacity(IDLE);
+    for i in 0..IDLE {
+        let mut s = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        s.set_nagle_enabled(false);
+        s.set_ack_delay(None);
+        s.connect(
+            ciface.context(),
+            (IpAddress::v4(10, 254, 254, 9), 8080),
+            20000 + i as u16,
+        )
+        .unwrap();
+        idle_h.push(csocks.add(s));
+    }
+    for _ in 0..64 {
+        step(
+            &mut shard,
+            &mut ciface,
+            &mut cdev,
+            &mut csocks,
+            &mut out_rx,
+            false,
+        );
+        if shard.dev.rx_q.is_empty()
+            && shard.expiring_slots.is_empty()
+            && idle_h
+                .iter()
+                .all(|&h| csocks.get::<TcpSocket>(h).state() == TcpState::Established)
+        {
+            break;
+        }
+    }
+    assert_eq!(shard.active_conns, IDLE);
+    assert!(
+        shard.expiring_slots.is_empty(),
+        "all 512 established idle connections should leave expiring_slots"
+    );
+
+    // 2. Open 1 active connection (echo port 444)
+    let mut act = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; 16384]),
+        TcpSocketBuffer::new(vec![0u8; 16384]),
+    );
+    act.set_nagle_enabled(false);
+    act.set_ack_delay(None);
+    act.connect(
+        ciface.context(),
+        (IpAddress::v4(10, 254, 254, 9), 444),
+        45000,
+    )
+    .unwrap();
+    let act_h = csocks.add(act);
+    for _ in 0..8 {
+        step(
+            &mut shard,
+            &mut ciface,
+            &mut cdev,
+            &mut csocks,
+            &mut out_rx,
+            false,
+        );
+        if csocks.get::<TcpSocket>(act_h).state() == TcpState::Established {
+            break;
+        }
+    }
+    assert_eq!(shard.active_conns, IDLE + 1);
+    assert!(shard.expiring_slots.is_empty());
+
+    // 3. Pump 20 active echo rounds and verify idle bridges are NOT scanned
+    tokio::task::yield_now().await;
+    shard.pump(false, false);
+    shard.bridge_visits = 0;
+    for round in 0..20u8 {
+        let msg = [round; 32];
+        csocks.get_mut::<TcpSocket>(act_h).send_slice(&msg).unwrap();
+        let mut got = 0usize;
+        for _ in 0..20 {
+            step(
+                &mut shard,
+                &mut ciface,
+                &mut cdev,
+                &mut csocks,
+                &mut out_rx,
+                false,
+            );
+            tokio::task::yield_now().await;
+            shard.pump(false, false);
+            while let Ok(p) = out_rx.try_recv() {
+                cdev.rx.push_back(p);
+            }
+            let now = shard.smol_at(Instant::now());
+            let _ = ciface.poll(now, &mut cdev, &mut csocks);
+            let s = csocks.get_mut::<TcpSocket>(act_h);
+            while s.can_recv() {
+                got += s.recv(|d| (d.len(), d.len())).unwrap_or(0);
+            }
+            if got >= msg.len() {
+                break;
+            }
+            tokio::time::sleep(ms(1)).await;
+        }
+        assert_eq!(got, msg.len(), "active echo round {round} failed");
+    }
+    assert!(
+        shard.bridge_visits < 200,
+        "pumping 1 active connection over 20 rounds with 512 idle connections scanned too many bridges: {}",
+        shard.bridge_visits
+    );
+
+    // 4. Verify aborted (ab == 2) connection is reaped without scanning idle bridges
+    let mut ab_s = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; 4096]),
+        TcpSocketBuffer::new(vec![0u8; 4096]),
+    );
+    ab_s.connect(
+        ciface.context(),
+        (IpAddress::v4(10, 254, 254, 9), 8080),
+        46001,
+    )
+    .unwrap();
+    let ab_h = csocks.add(ab_s);
+    for _ in 0..8 {
+        step(
+            &mut shard,
+            &mut ciface,
+            &mut cdev,
+            &mut csocks,
+            &mut out_rx,
+            false,
+        );
+        if csocks.get::<TcpSocket>(ab_h).state() == TcpState::Established {
+            break;
+        }
+    }
+    assert_eq!(shard.active_conns, IDLE + 2);
+    let ab_key = (
+        "198.18.0.1:46001".parse().unwrap(),
+        "10.254.254.9:8080".parse().unwrap(),
+    );
+    let ab_slot = *shard.keys.get(&ab_key).unwrap();
+    shard.bridge_visits = 0;
+    shard.slots[ab_slot].as_ref().unwrap().ab.store(2, Release);
+    shard.dirty.push(ab_slot);
+    shard.pump(false, false);
+    assert_eq!(shard.active_conns, IDLE + 1, "aborted slot must be reaped");
+    assert!(!shard.keys.contains_key(&ab_key));
+    assert!(
+        shard.bridge_visits <= 4,
+        "reaping aborted slot scanned too many bridges: {}",
+        shard.bridge_visits
+    );
+    csocks.remove(ab_h);
+
+    // 5. Verify SynReceived (>15s) connection is reaped on sweep without scanning idle bridges
+    let mut syn_s = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; 4096]),
+        TcpSocketBuffer::new(vec![0u8; 4096]),
+    );
+    syn_s
+        .connect(
+            ciface.context(),
+            (IpAddress::v4(10, 254, 254, 9), 8080),
+            46002,
+        )
+        .unwrap();
+    let syn_h = csocks.add(syn_s);
+    let now = shard.smol_at(Instant::now());
+    let _ = ciface.poll(now, &mut cdev, &mut csocks);
+    // Deliver ONLY the SYN (do not feed SYN-ACK back to client so shard stays in SynReceived)
+    while let Some(p) = cdev.tx.pop_front() {
+        shard.handle_inbound(p);
+    }
+    shard.pump(false, false);
+    while out_rx.try_recv().is_ok() {}
+    let syn_key = (
+        "198.18.0.1:46002".parse().unwrap(),
+        "10.254.254.9:8080".parse().unwrap(),
+    );
+    let syn_slot = *shard.keys.get(&syn_key).unwrap();
+    assert_eq!(
+        shard
+            .socks
+            .get::<TcpSocket>(shard.slots[syn_slot].as_ref().unwrap().h)
+            .state(),
+        TcpState::SynReceived
+    );
+    assert!(shard.expiring_slots.contains(&syn_slot));
+    // Backdate created > 15s and sweep
+    shard.slots[syn_slot].as_mut().unwrap().created = Instant::now() - secs(16);
+    shard.bridge_visits = 0;
+    shard.pump(false, true);
+    assert_eq!(
+        shard.active_conns,
+        IDLE + 1,
+        "expired SynReceived slot must be reaped"
+    );
+    assert!(shard.expiring_slots.is_empty());
+    assert!(
+        shard.bridge_visits <= 4,
+        "reaping SynReceived scanned too many bridges: {}",
+        shard.bridge_visits
+    );
+    csocks.remove(syn_h);
+
+    // 6. Verify TimeWait (>2s) connection is reaped on sweep without scanning idle bridges
+    let mut tw_s = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; 4096]),
+        TcpSocketBuffer::new(vec![0u8; 4096]),
+    );
+    tw_s.connect(
+        ciface.context(),
+        (IpAddress::v4(10, 254, 254, 9), 445),
+        46003,
+    )
+    .unwrap();
+    let tw_h = csocks.add(tw_s);
+    let tw_key = (
+        "198.18.0.1:46003".parse().unwrap(),
+        "10.254.254.9:445".parse().unwrap(),
+    );
+    // Port 445 closes from server side -> shard sends FIN -> client reads & closes -> shard enters TimeWait
+    for _ in 0..20 {
+        step(
+            &mut shard,
+            &mut ciface,
+            &mut cdev,
+            &mut csocks,
+            &mut out_rx,
+            false,
+        );
+        let s = csocks.get_mut::<TcpSocket>(tw_h);
+        while s.can_recv() {
+            let _ = s.recv(|d| (d.len(), ()));
+        }
+        if s.state() == TcpState::CloseWait {
+            s.close();
+        }
+        tokio::task::yield_now().await;
+        if let Some(&slot) = shard.keys.get(&tw_key) {
+            if shard
+                .socks
+                .get::<TcpSocket>(shard.slots[slot].as_ref().unwrap().h)
+                .state()
+                == TcpState::TimeWait
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(ms(1)).await;
+    }
+    let tw_slot = *shard
+        .keys
+        .get(&tw_key)
+        .expect("TimeWait slot should still exist");
+    assert_eq!(
+        shard
+            .socks
+            .get::<TcpSocket>(shard.slots[tw_slot].as_ref().unwrap().h)
+            .state(),
+        TcpState::TimeWait
+    );
+    assert!(shard.expiring_slots.contains(&tw_slot));
+    // Backdate closing > 2s and sweep
+    shard.slots[tw_slot].as_mut().unwrap().closing = Some(Instant::now() - secs(3));
+    shard.bridge_visits = 0;
+    shard.pump(false, true);
+    assert_eq!(
+        shard.active_conns,
+        IDLE + 1,
+        "expired TimeWait slot must be reaped"
+    );
+    assert!(shard.expiring_slots.is_empty());
+    assert!(
+        shard.bridge_visits <= 4,
+        "reaping TimeWait scanned too many bridges: {}",
+        shard.bridge_visits
+    );
+    csocks.remove(tw_h);
+
+    sd.cancel();
 }

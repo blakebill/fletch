@@ -17,5 +17,7 @@ pub use packet::{
     classify_tun_packet, internet_checksum, is_ip_fragment, parse_ip_packet, DnsHijackMatcher,
     ParsedIpPacket, TunPacketRoute,
 };
+#[doc(hidden)]
+pub use tcp::verify_smol_shard_dirty_queue_and_reap;
 pub use tcp::{run_tcp_shard, run_tcp_shard_batched, run_tun_stack};
 pub use udp::run_udp_worker;

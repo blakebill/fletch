@@ -14,7 +14,7 @@ use {
         net::SocketAddr,
         pin::Pin,
         sync::{
-            atomic::{AtomicU32, Ordering::*},
+            atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*},
             Arc,
         },
         task::{Context, Poll, Waker},
@@ -33,6 +33,80 @@ pub(super) const MAX_POOLED_CAP: usize = 16_384;
 pub(super) const RX_FLUSH: usize = 32;
 pub(super) const CHAN_CAP: usize = 24;
 pub(super) const STREAM_CHUNK: usize = 64 * 1024;
+pub(super) const MAX_TCP_CONNS: usize = 2048;
+
+pub(super) struct DirtyQueue {
+    queued: Box<[AtomicBool; MAX_TCP_CONNS]>,
+    count: AtomicUsize,
+    ring: SyncMutex<Vec<usize>>,
+    notify: Notify,
+}
+impl DirtyQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            queued: std::array::from_fn(|_| AtomicBool::new(false)).into(),
+            count: AtomicUsize::new(0),
+            ring: SyncMutex::new(Vec::with_capacity(64)),
+            notify: Notify::new(),
+        }
+    }
+    #[inline]
+    pub(super) fn push(&self, slot_id: usize) {
+        if slot_id < MAX_TCP_CONNS && !self.queued[slot_id].swap(true, SeqCst) {
+            self.ring.lock().push(slot_id);
+            self.count.fetch_add(1, Release);
+            self.notify.notify_one();
+        }
+    }
+    #[inline]
+    pub(super) fn push_no_notify(&self, slot_id: usize) {
+        if slot_id < MAX_TCP_CONNS && !self.queued[slot_id].swap(true, SeqCst) {
+            self.ring.lock().push(slot_id);
+            self.count.fetch_add(1, Release);
+        }
+    }
+    pub(super) fn drain_into(&self, out: &mut Vec<usize>) {
+        if self.count.load(Acquire) == 0 {
+            return;
+        }
+        let start = out.len();
+        {
+            let mut q = self.ring.lock();
+            if q.is_empty() {
+                return;
+            }
+            let n = q.len();
+            out.append(&mut *q);
+            self.count.fetch_sub(n, Release);
+        }
+        for &slot_id in &out[start..] {
+            self.queued[slot_id].store(false, SeqCst);
+        }
+    }
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.count.load(Acquire) == 0
+    }
+    #[inline]
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+pub(super) struct DirtyDropGuard {
+    pub(super) dirty: Arc<DirtyQueue>,
+    pub(super) slot_id: usize,
+}
+impl DirtyDropGuard {
+    #[inline]
+    pub(super) fn mark_dirty(&self) {
+        self.dirty.push(self.slot_id);
+    }
+}
+impl Drop for DirtyDropGuard {
+    fn drop(&mut self) {
+        self.dirty.push(self.slot_id);
+    }
+}
 pub struct PacketPool {
     max_cached: usize,
     bufs: SyncMutex<Vec<Vec<u8>>>,
@@ -256,7 +330,8 @@ impl TunTxSink {
 
 pub(super) struct VirtualIpDevice {
     pub(super) mtu: Arc<AtomicU32>,
-    pub(super) rx_q: VecDeque<Vec<u8>>,
+    pub(super) rx_q: VecDeque<(Vec<u8>, Option<usize>)>,
+    pub(super) rx_polled_slots: Vec<usize>,
     pub(super) rx_rec: Vec<Vec<u8>>,
     pub(super) tx_sink: TunTxSink,
     pub(super) tx_q: VecDeque<Vec<u8>>,
@@ -272,6 +347,7 @@ impl VirtualIpDevice {
         Self {
             mtu,
             rx_q: VecDeque::with_capacity(512),
+            rx_polled_slots: Vec::with_capacity(128),
             rx_rec: Vec::with_capacity(128),
             tx_sink,
             tx_q: VecDeque::with_capacity(if skip { 0 } else { 512 }),
@@ -341,7 +417,11 @@ impl Device for VirtualIpDevice {
     where
         Self: 'a;
     fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let rx = VRx(self.rx_q.pop_front()?, &mut self.rx_rec);
+        let (pkt, slot_id) = self.rx_q.pop_front()?;
+        if let Some(id) = slot_id {
+            self.rx_polled_slots.push(id);
+        }
+        let rx = VRx(pkt, &mut self.rx_rec);
         Some((rx, VTx(&self.tx_sink, &mut self.tx_q, &mut self.scratch)))
     }
     fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
@@ -363,10 +443,11 @@ pub(super) struct ChannelStream {
     pub(super) rbuf: Bytes,
     pub(super) tx: mpsc::Sender<Bytes>,
     pub(super) tx_waker: Arc<SyncMutex<Option<Waker>>>,
-    pub(super) wake: Arc<Notify>,
     pub(super) fin_q: bool,
     pub(super) dirty_tx: bool,
     pub(super) last_cap: usize,
+    // Declared last so `rx` and `tx` are dropped before `DirtyDropGuard` wakes the shard.
+    pub(super) wake: DirtyDropGuard,
 }
 impl ChannelStream {
     fn poll_permit(&mut self, cx: &Context<'_>) -> Poll<Result<mpsc::Permit<'_, Bytes>, ()>> {
@@ -386,7 +467,7 @@ impl ChannelStream {
                 }
                 Err(TrySendError::Full(())) if i == 0 => {
                     *self.tx_waker.lock() = Some(cx.waker().clone());
-                    self.wake.notify_one();
+                    self.wake.mark_dirty();
                 }
                 Err(TrySendError::Full(())) => return Poll::Pending,
             }
@@ -415,7 +496,7 @@ impl AsyncRead for ChannelStream {
                         s.rbuf = c;
                     }
                     if s.rx.len() >= CHAN_CAP / 2 {
-                        s.wake.notify_one();
+                        s.wake.mark_dirty();
                     }
                 }
                 Poll::Ready(Ok(()))
@@ -443,7 +524,7 @@ impl AsyncWrite for ChannelStream {
         }
         let cap_after = s.tx.capacity();
         if !s.dirty_tx || cap_before > s.last_cap || cap_after >= CHAN_CAP - 1 {
-            s.wake.notify_one();
+            s.wake.mark_dirty();
         }
         s.dirty_tx = cap_after < CHAN_CAP - 1;
         s.last_cap = cap_after;
@@ -454,7 +535,7 @@ impl AsyncWrite for ChannelStream {
         if s.dirty_tx {
             s.dirty_tx = false;
             s.last_cap = s.tx.capacity();
-            s.wake.notify_one();
+            s.wake.mark_dirty();
         }
         Poll::Ready(Ok(()))
     }
@@ -470,13 +551,8 @@ impl AsyncWrite for ChannelStream {
         }
         s.fin_q = true;
         s.dirty_tx = false;
-        s.wake.notify_one();
+        s.wake.mark_dirty();
         Poll::Ready(Ok(()))
-    }
-}
-impl Drop for ChannelStream {
-    fn drop(&mut self) {
-        self.wake.notify_one();
     }
 }
 #[inline]
