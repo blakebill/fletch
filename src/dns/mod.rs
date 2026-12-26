@@ -83,7 +83,7 @@ fn bind_dns_socket(addr: SocketAddr, tcp: bool) -> Result<Socket> {
         disable_udp_connreset_raw(s.as_raw_socket() as usize);
     }
     #[cfg(not(windows))]
-    if tcp {
+    {
         let _ = s.set_reuse_address(true);
     }
     s.set_nonblocking(true)?;

@@ -5,7 +5,7 @@ use {
     },
     crate::{
         config::{normalize_tun_mtu, TunConfig},
-        dns::ROUTING_MARK,
+        dns::{LINUX_TUN_ACTIVE, ROUTING_MARK},
         klog_error, klog_warn,
         log_store::LogLevel::Info,
         tunnel::Tunnel,
@@ -31,7 +31,51 @@ const LINUX_IFF_TUN: libc::c_short = 0x0001;
 const LINUX_IFF_NO_PI: libc::c_short = 0x1000;
 const LINUX_TUNSETIFF: u64 = 0x4004_54ca;
 const LINUX_AUTO_ROUTE_TABLE: &str = "2022";
+const LINUX_AUTO_ROUTE_MAIN_PREF: &str = "8999";
 const LINUX_AUTO_ROUTE_PREF: &str = "9000";
+
+fn del_ip_rule_pref(fam: &str, pref: &str) {
+    while Command::new("ip")
+        .args([fam, "rule", "del", "pref", pref])
+        .status()
+        .is_ok_and(|s| s.success())
+    {}
+}
+
+fn cleanup_linux_routes(dev: &str, had_auto_route: bool, has_v6: bool) {
+    if had_auto_route {
+        del_ip_rule_pref("-4", LINUX_AUTO_ROUTE_MAIN_PREF);
+        del_ip_rule_pref("-4", LINUX_AUTO_ROUTE_PREF);
+        let _ = Command::new("ip")
+            .args(["-4", "route", "flush", "table", LINUX_AUTO_ROUTE_TABLE])
+            .status();
+        if has_v6 {
+            del_ip_rule_pref("-6", LINUX_AUTO_ROUTE_MAIN_PREF);
+            del_ip_rule_pref("-6", LINUX_AUTO_ROUTE_PREF);
+            let _ = Command::new("ip")
+                .args(["-6", "route", "flush", "table", LINUX_AUTO_ROUTE_TABLE])
+                .status();
+        }
+    }
+    let _ = Command::new("ip")
+        .args(["link", "set", "dev", dev, "down"])
+        .status();
+}
+
+struct LinuxTunRollback<'a> {
+    dev: &'a str,
+    auto_route: bool,
+    has_v6: bool,
+    active: bool,
+}
+
+impl Drop for LinuxTunRollback<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            cleanup_linux_routes(self.dev, self.auto_route, self.has_v6);
+        }
+    }
+}
 
 pub(super) struct LinuxTun {
     dev: String,
@@ -59,25 +103,8 @@ impl LinuxTun {
     }
 
     fn cleanup_routes(&mut self) {
-        if self.auto_route_mark.take().is_some() {
-            let _ = Command::new("ip")
-                .args(["-4", "rule", "del", "pref", LINUX_AUTO_ROUTE_PREF])
-                .status();
-            let _ = Command::new("ip")
-                .args(["-4", "route", "flush", "table", LINUX_AUTO_ROUTE_TABLE])
-                .status();
-            if self.has_v6 {
-                let _ = Command::new("ip")
-                    .args(["-6", "rule", "del", "pref", LINUX_AUTO_ROUTE_PREF])
-                    .status();
-                let _ = Command::new("ip")
-                    .args(["-6", "route", "flush", "table", LINUX_AUTO_ROUTE_TABLE])
-                    .status();
-            }
-        }
-        let _ = Command::new("ip")
-            .args(["link", "set", "dev", &self.dev, "down"])
-            .status();
+        let had = self.auto_route_mark.take().is_some();
+        cleanup_linux_routes(&self.dev, had, self.has_v6);
     }
 }
 
@@ -171,11 +198,24 @@ pub(super) async fn start_linux_tun(
 
     let mtu_s = mtu.to_string();
     let v4_s = v4.to_string();
+    let mut rb = LinuxTunRollback {
+        dev: &dev,
+        auto_route: false,
+        has_v6: v6.is_some(),
+        active: true,
+    };
     run_ip(&["link", "set", "dev", &dev, "mtu", &mtu_s, "up"])?;
-    run_ip(&["-4", "addr", "replace", &v4_s, "dev", &dev])?;
+    // BusyBox ip addr often lacks `replace`; flush + add is idempotent on both BusyBox and iproute2.
+    let _ = Command::new("ip")
+        .args(["-4", "addr", "flush", "dev", &dev])
+        .status();
+    run_ip(&["-4", "addr", "add", &v4_s, "dev", &dev])?;
     if let Some(n6) = v6 {
         let v6_s = n6.to_string();
-        if let Err(e) = run_ip(&["-6", "addr", "replace", &v6_s, "dev", &dev]) {
+        let _ = Command::new("ip")
+            .args(["-6", "addr", "flush", "dev", &dev])
+            .status();
+        if let Err(e) = run_ip(&["-6", "addr", "add", &v6_s, "dev", &dev]) {
             klog_warn!("[TUN] Linux IPv6 address setup skipped on {dev}: {e:#}");
         }
     }
@@ -185,7 +225,10 @@ pub(super) async fn start_linux_tun(
         let mark = ROUTING_MARK.load(Relaxed);
         if mark > 0 {
             let mark_s = mark.to_string();
-            let _ = run_ip(&[
+            rb.auto_route = true;
+            del_ip_rule_pref("-4", LINUX_AUTO_ROUTE_MAIN_PREF);
+            del_ip_rule_pref("-4", LINUX_AUTO_ROUTE_PREF);
+            run_ip(&[
                 "-4",
                 "route",
                 "replace",
@@ -194,11 +237,19 @@ pub(super) async fn start_linux_tun(
                 &dev,
                 "table",
                 LINUX_AUTO_ROUTE_TABLE,
-            ]);
-            let _ = Command::new("ip")
-                .args(["-4", "rule", "del", "pref", LINUX_AUTO_ROUTE_PREF])
-                .status();
+            ])?;
             let _ = run_ip(&[
+                "-4",
+                "rule",
+                "add",
+                "table",
+                "main",
+                "suppress_prefixlength",
+                "0",
+                "pref",
+                LINUX_AUTO_ROUTE_MAIN_PREF,
+            ]);
+            run_ip(&[
                 "-4",
                 "rule",
                 "add",
@@ -209,8 +260,10 @@ pub(super) async fn start_linux_tun(
                 LINUX_AUTO_ROUTE_TABLE,
                 "pref",
                 LINUX_AUTO_ROUTE_PREF,
-            ]);
+            ])?;
             if v6.is_some() {
+                del_ip_rule_pref("-6", LINUX_AUTO_ROUTE_MAIN_PREF);
+                del_ip_rule_pref("-6", LINUX_AUTO_ROUTE_PREF);
                 let _ = run_ip(&[
                     "-6",
                     "route",
@@ -221,9 +274,17 @@ pub(super) async fn start_linux_tun(
                     "table",
                     LINUX_AUTO_ROUTE_TABLE,
                 ]);
-                let _ = Command::new("ip")
-                    .args(["-6", "rule", "del", "pref", LINUX_AUTO_ROUTE_PREF])
-                    .status();
+                let _ = run_ip(&[
+                    "-6",
+                    "rule",
+                    "add",
+                    "table",
+                    "main",
+                    "suppress_prefixlength",
+                    "0",
+                    "pref",
+                    LINUX_AUTO_ROUTE_MAIN_PREF,
+                ]);
                 let _ = run_ip(&[
                     "-6",
                     "rule",
@@ -331,14 +392,14 @@ pub(super) async fn start_linux_tun(
 
     // Reader task: reads raw IP packets from /dev/net/tun and dispatches to shards
     {
-        let (fd_r, sd_r, stop_r, pool_r) = (afd, sd.clone(), stop.clone(), pool);
+        let (fd_r, sd_r, stop_r, pool_r, tun_r) =
+            (afd, sd.clone(), stop.clone(), pool, tun.clone());
         workers.push(spawn(async move {
             const SB: usize = 24;
             let mut loc = Vec::with_capacity(128);
             let mut bs = vec![Vec::with_capacity(SB); shards];
             let mut reasm = IpFragReassembler::default();
             let mut last_sweep = Instant::now();
-            let cap = (mtu as usize + 64).clamp(2048, 65535);
             let rec = |b: Vec<u8>, l: &mut Vec<Vec<u8>>| {
                 if l.len() < 128 && b.capacity() <= 16_384 {
                     l.push(b);
@@ -368,6 +429,7 @@ pub(super) async fn start_linux_tun(
                 let Ok(mut g) = guard_res else {
                     break;
                 };
+                let cap = (tun_r.tun_mtu.load(Relaxed) as usize + 64).clamp(2048, 65535);
                 let mut n_batch = 0usize;
                 loop {
                     if loc.is_empty() {
@@ -447,6 +509,10 @@ pub(super) async fn start_linux_tun(
         }));
     }
 
+    rb.active = false;
+    drop(rb);
+    tun.register_linux_tun_device(&dev);
+    LINUX_TUN_ACTIVE.store(true, Relaxed);
     tun.set_tun_stack("smoltcp");
     tun.tun_active.store(true, Relaxed);
     crate::flog_event!(

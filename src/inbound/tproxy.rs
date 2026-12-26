@@ -27,7 +27,7 @@ mod imp {
                 stream::{tune_tcp_stream, tune_udp_socket},
                 FastMap, Metadata, Network, TargetAddr,
             },
-            dns::bind_egress_socket_options,
+            dns::ROUTING_MARK,
             inbound::{
                 canon_ip, inbound_mono_ms, mixed::resolve_inbound_bind_ips, FakeRev,
                 FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
@@ -52,7 +52,7 @@ mod imp {
         tokio::{
             io::unix::AsyncFd,
             net::{TcpListener, TcpStream, UdpSocket},
-            sync::{Mutex as AsyncMutex, Notify, Semaphore},
+            sync::{Notify, Semaphore},
             time::{interval, sleep},
         },
         tokio_util::sync::CancellationToken,
@@ -60,7 +60,6 @@ mod imp {
 
     const MAX_TRANSPARENT_TCP_CONNS: usize = 4096;
     const MAX_TPROXY_UDP_SESS: usize = 2048;
-    const MAX_REPLY_SOCKS_PER_SESS: usize = 8;
     const LINUX_IP_RECVORIGDSTADDR: libc::c_int = 20;
     const LINUX_IP_ORIGDSTADDR: libc::c_int = 20;
     const LINUX_IPV6_RECVORIGDSTADDR: libc::c_int = 74;
@@ -201,7 +200,10 @@ mod imp {
                     let Ok(orig_dst) = recover_redir_dst(&stream) else {
                         return;
                     };
-                    if is_self_target(orig_dst, local, o.inbound_port) {
+                    if orig_dst.port() == 0
+                        || stream.local_addr().ok() == Some(orig_dst)
+                        || is_self_target(orig_dst, local, o.inbound_port)
+                    {
                         klog_debug!("[redir] dropped self-loop {peer} -> {orig_dst}");
                         return;
                     }
@@ -238,6 +240,9 @@ mod imp {
         }
     }
 
+    #[repr(C, align(8))]
+    struct AlignedCmsg([u8; 256]);
+
     fn recv_tproxy_udp(
         fd: libc::c_int,
         buf: &mut [u8],
@@ -247,29 +252,38 @@ mod imp {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
         };
-        let mut cmsg_buf = [0u8; 256];
+        let mut cmsg_buf = AlignedCmsg([0u8; 256]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = (&mut src_storage as *mut libc::sockaddr_storage).cast();
         msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_buf.len() as _;
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.0.len() as _;
 
         let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
         if n < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated tproxy cmsg",
+            ));
         }
         let peer = unsafe { sockaddr_to_std(&src_storage) }
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid tproxy peer"))?;
 
         let mut orig_dst = None;
         unsafe {
+            let min_v4 = libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as _) as usize;
+            let min_v6 = libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in6>() as _) as usize;
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
             while !cmsg.is_null() {
                 let lvl = (*cmsg).cmsg_level;
                 let ty = (*cmsg).cmsg_type;
-                if lvl == libc::SOL_IP && ty == LINUX_IP_ORIGDSTADDR {
+                let clen = (*cmsg).cmsg_len as usize;
+                if lvl == libc::SOL_IP && ty == LINUX_IP_ORIGDSTADDR && clen >= min_v4 {
                     let sin_ptr = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in;
                     let sin = std::ptr::read_unaligned(sin_ptr);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
@@ -277,7 +291,7 @@ mod imp {
                     orig_dst = Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
                     break;
                 }
-                if lvl == libc::SOL_IPV6 && ty == LINUX_IPV6_ORIGDSTADDR {
+                if lvl == libc::SOL_IPV6 && ty == LINUX_IPV6_ORIGDSTADDR && clen >= min_v6 {
                     let sin6_ptr = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6;
                     let sin6 = std::ptr::read_unaligned(sin6_ptr);
                     let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
@@ -299,9 +313,7 @@ mod imp {
         Ok((n as usize, peer, dst))
     }
 
-    type ReplySockCache = Arc<AsyncMutex<Vec<(SocketAddr, Arc<UdpSocket>)>>>;
-
-    fn open_transparent_reply_socket(from_sa: SocketAddr) -> io::Result<UdpSocket> {
+    fn open_transparent_reply_socket(from_sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
         let dom = if from_sa.is_ipv6() {
             Domain::IPV6
         } else {
@@ -313,45 +325,32 @@ mod imp {
         }
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_reuse_port(true);
-        tune_udp_socket(&sock);
         set_transparent_sockopt(&sock, from_sa.is_ipv6())?;
-        bind_egress_socket_options(&sock, from_sa.is_ipv6());
+        // Only tag SO_MARK so OUTPUT mangle bypasses replies; never bind WAN SO_BINDTODEVICE on LAN replies.
+        let mark = ROUTING_MARK.load(Relaxed);
+        if mark != 0 {
+            let _ = sock.set_mark(mark);
+        }
         sock.set_nonblocking(true)?;
         sock.bind(&from_sa.into())?;
-        UdpSocket::from_std(sock.into())
+        Ok(sock.into())
     }
 
     async fn send_tproxy_udp_reply(
-        cache: &ReplySockCache,
         from_sa: SocketAddr,
         to_peer: SocketAddr,
         payload: &[u8],
     ) -> bool {
-        let existing = {
-            let g = cache.lock().await;
-            g.iter()
-                .find(|(a, _)| *a == from_sa)
-                .map(|(_, s)| s.clone())
+        let Ok(std_sock) = open_transparent_reply_socket(from_sa) else {
+            return true;
         };
-        let sock = if let Some(s) = existing {
-            s
-        } else {
-            let Ok(opened) = open_transparent_reply_socket(from_sa) else {
-                return true;
-            };
-            let arc = Arc::new(opened);
-            let mut g = cache.lock().await;
-            if let Some((_, s)) = g.iter().find(|(a, _)| *a == from_sa) {
-                s.clone()
-            } else {
-                if g.len() >= MAX_REPLY_SOCKS_PER_SESS {
-                    g.remove(0);
+        if let Err(e) = std_sock.send_to(payload, to_peer) {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                if let Ok(sock) = UdpSocket::from_std(std_sock) {
+                    let _ = sock.send_to(payload, to_peer).await;
                 }
-                g.push((from_sa, arc.clone()));
-                arc
             }
-        };
-        let _ = sock.send_to(payload, to_peer).await;
+        }
         true
     }
 
@@ -360,7 +359,6 @@ mod imp {
         fake: Arc<RwLock<FakeRev>>,
         last_active_ms: Arc<AtomicU64>,
         last_dst_ip: Arc<RwLock<IpAddr>>,
-        replies: ReplySockCache,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -375,7 +373,6 @@ mod imp {
         active_ms: Arc<AtomicU64>,
         sw: Arc<Notify>,
         fb_ip: Arc<RwLock<IpAddr>>,
-        replies: ReplySockCache,
     ) {
         let raw_target = TargetAddr::Ip(orig_dst);
         let Some(pre) = ph
@@ -386,12 +383,11 @@ mod imp {
         else {
             return;
         };
-        let (fk_rx, active_rx, fb_rx, ret_mode, rep_rx) = (
+        let (fk_rx, active_rx, fb_rx, ret_mode) = (
             fk.clone(),
             active_ms.clone(),
             fb_ip.clone(),
             pre.ret_mode.clone(),
-            replies.clone(),
         );
         let Ok(Some((ob_name, relay, act))) = ph
             .get_or_dial(
@@ -403,12 +399,11 @@ mod imp {
                 &pre.meta,
                 Some(sw),
                 move |rsrc, payload| {
-                    let (fk, active_ms, fb_ip, ret_mode, replies) = (
+                    let (fk, active_ms, fb_ip, ret_mode) = (
                         fk_rx.clone(),
                         active_rx.clone(),
                         fb_rx.clone(),
                         ret_mode.clone(),
-                        rep_rx.clone(),
                     );
                     async move {
                         let fb = *fb_ip.read();
@@ -422,7 +417,7 @@ mod imp {
                             return true;
                         };
                         active_ms.store(inbound_mono_ms(), Relaxed);
-                        send_tproxy_udp_reply(&replies, from_sa, peer, &payload).await
+                        send_tproxy_udp_reply(from_sa, peer, &payload).await
                     }
                 },
             )
@@ -521,7 +516,6 @@ mod imp {
                                             fake: Arc::new(RwLock::new(FakeRev::default())),
                                             last_active_ms: Arc::new(AtomicU64::new(now)),
                                             last_dst_ip: Arc::new(RwLock::new(orig_dst.ip())),
-                                            replies: Arc::new(AsyncMutex::new(Vec::new())),
                                         },
                                     );
                                 }
@@ -558,7 +552,6 @@ mod imp {
                                             sess.last_active_ms.clone(),
                                             sweep.clone(),
                                             sess.last_dst_ip.clone(),
-                                            sess.replies.clone(),
                                         ),
                                     );
                                 }
@@ -624,7 +617,7 @@ mod imp {
                     let Ok(orig_dst) = stream.local_addr() else {
                         return;
                     };
-                    if is_self_target(orig_dst, local, o.inbound_port) {
+                    if orig_dst.port() == 0 || is_self_target(orig_dst, local, o.inbound_port) {
                         klog_debug!("[tproxy] dropped self-loop {peer} -> {orig_dst}");
                         return;
                     }
@@ -643,11 +636,11 @@ mod imp {
         lan: bool,
         addr: &str,
         v6: bool,
-        redir_port: u16,
-        tproxy_port: u16,
+        ports: (u16, u16),
         c: &CancellationToken,
         ph: &str,
     ) -> Result<()> {
+        let (redir_port, tproxy_port) = ports;
         if redir_port == 0 && tproxy_port == 0 {
             return Ok(());
         }
@@ -738,11 +731,11 @@ mod imp {
         _lan: bool,
         _addr: &str,
         _v6: bool,
-        redir_port: u16,
-        tproxy_port: u16,
+        ports: (u16, u16),
         _c: &CancellationToken,
         _ph: &str,
     ) -> Result<()> {
+        let (redir_port, tproxy_port) = ports;
         if redir_port == 0 && tproxy_port == 0 {
             return Ok(());
         }

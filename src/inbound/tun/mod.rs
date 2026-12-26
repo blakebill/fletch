@@ -42,6 +42,7 @@ use {
     tokio_util::sync::CancellationToken,
 };
 fn clear_tun(t: &Tunnel) {
+    crate::dns::LINUX_TUN_ACTIVE.store(false, Relaxed);
     t.tun_active.store(false, Relaxed);
     t.unregister_tun_interface();
     t.clear_tun_stack_wakers();

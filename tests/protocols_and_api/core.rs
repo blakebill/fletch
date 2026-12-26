@@ -5203,12 +5203,14 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     let geo = Arc::new(GeoDatabase::open(tmp.path()));
 
     // Verify DoQ + connection pooling across 2 distinct domains
-    let mut cfg_doq = fletch::config::DnsConfig::default();
-    cfg_doq.enable = true;
-    cfg_doq.nameserver = vec![format!(
-        "quic://127.0.0.1:{}#sni=localhost&skip-cert-verify=true",
-        doq_addr.port()
-    )];
+    let cfg_doq = fletch::config::DnsConfig {
+        enable: true,
+        nameserver: vec![format!(
+            "quic://127.0.0.1:{}#sni=localhost&skip-cert-verify=true",
+            doq_addr.port()
+        )],
+        ..Default::default()
+    };
     let r_doq = DnsResolver::new(&cfg_doq, &Default::default(), geo.clone(), false);
     let ips1 = r_doq.resolve("a.doq.test").await.unwrap();
     let ips2 = r_doq.resolve("b.doq.test").await.unwrap();
@@ -5221,27 +5223,207 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     );
 
     // Verify DoH3 + custom path + SNI override
-    let mut cfg_h3 = fletch::config::DnsConfig::default();
-    cfg_h3.enable = true;
-    cfg_h3.nameserver = vec![format!(
-        "h3://127.0.0.1:{}/dns-query/dev42#sni=www.example.com&skip-cert-verify=true",
-        doh3_addr.port()
-    )];
+    let cfg_h3 = fletch::config::DnsConfig {
+        enable: true,
+        nameserver: vec![format!(
+            "h3://127.0.0.1:{}/dns-query/dev42#sni=www.example.com&skip-cert-verify=true",
+            doh3_addr.port()
+        )],
+        ..Default::default()
+    };
     let r_h3 = DnsResolver::new(&cfg_h3, &Default::default(), geo.clone(), false);
     let ips_h3 = r_h3.resolve("app.doh3.test").await.unwrap();
     assert_eq!(ips_h3, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]);
 
     // Verify prefer-h3: true gracefully falls back to TCP DoH when UDP/QUIC fails
-    let mut cfg_fb = fletch::config::DnsConfig::default();
-    cfg_fb.enable = true;
-    cfg_fb.prefer_h3 = true;
-    cfg_fb.nameserver = vec![format!(
-        "https://127.0.0.1:{}/dns-query#sni=localhost&skip-cert-verify=true",
-        doh_tcp_addr.port()
-    )];
-    let r_fb = DnsResolver::new(&cfg_fb, &Default::default(), geo, false);
+    let cfg_fb = fletch::config::DnsConfig {
+        enable: true,
+        prefer_h3: true,
+        nameserver: vec![format!(
+            "https://127.0.0.1:{}/dns-query#sni=localhost&skip-cert-verify=true",
+            doh_tcp_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_fb = DnsResolver::new(&cfg_fb, &Default::default(), geo.clone(), false);
     let ips_fb = r_fb.resolve("fallback.doh.test").await.unwrap();
     assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]);
+
+    // Verify trailing-slash quic://host:port/ parsing and 8-way concurrent cold-start safety
+    let cfg_conc = fletch::config::DnsConfig {
+        enable: true,
+        nameserver: vec![format!(
+            "quic://127.0.0.1:{}/#sni=localhost&skip-cert-verify=true",
+            doq_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_conc = DnsResolver::new(&cfg_conc, &Default::default(), geo.clone(), false);
+    let futs = (0..8).map(|i| {
+        let rr = r_conc.clone();
+        async move { rr.resolve(&format!("c{i}.conc.doq.test")).await }
+    });
+    for res in futures_util::future::join_all(futs).await {
+        assert_eq!(
+            res.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]
+        );
+    }
+
+    // Verify detoured #PROXY DoQ/DoH3 lazy UDP dial reuse, prefer-h3 fallback, and forced h3 error
+    struct MockUdpRelay {
+        sock: tokio::net::UdpSocket,
+    }
+    #[async_trait::async_trait]
+    impl fletch::proxy::PacketRelay for MockUdpRelay {
+        async fn send_to(&self, payload: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
+            let TargetAddr::Ip(sa) = target else {
+                anyhow::bail!("mock relay expects IP");
+            };
+            Ok(self.sock.send_to(payload, *sa).await?)
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            let (n, sa) = self.sock.recv_from(buf).await?;
+            Ok((n, TargetAddr::Ip(sa)))
+        }
+    }
+    struct MockDetourDialer {
+        udp_enabled: bool,
+        udp_dials: std::sync::atomic::AtomicUsize,
+        tcp_dials: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl fletch::dns::DnsDetourDialer for MockDetourDialer {
+        async fn dial_dns_tcp(
+            &self,
+            _proxy_name: &str,
+            host: &str,
+            port: u16,
+        ) -> anyhow::Result<fletch::common::stream::BoxedStream> {
+            self.tcp_dials
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let s = TcpStream::connect((host, port)).await?;
+            Ok(Box::new(s))
+        }
+        async fn dial_dns_udp(
+            &self,
+            _proxy: &str,
+            _host: &str,
+            _port: u16,
+        ) -> anyhow::Result<Arc<dyn fletch::proxy::PacketRelay>> {
+            self.udp_dials
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.udp_enabled {
+                anyhow::bail!("mock proxy UDP disabled");
+            }
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            Ok(Arc::new(MockUdpRelay { sock }))
+        }
+    }
+
+    // 4a. Detoured DoQ reuses pooled QUIC session without dialing a second proxy UDP relay
+    let dl_doq = Arc::new(MockDetourDialer {
+        udp_enabled: true,
+        udp_dials: std::sync::atomic::AtomicUsize::new(0),
+        tcp_dials: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cfg_det_doq = fletch::config::DnsConfig {
+        enable: true,
+        nameserver: vec![format!(
+            "quic://127.0.0.1:{}#PROXY&sni=localhost&skip-cert-verify=true",
+            doq_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_det_doq = DnsResolver::new(&cfg_det_doq, &Default::default(), geo.clone(), false);
+    let dl_doq_trait: Arc<dyn fletch::dns::DnsDetourDialer> = dl_doq.clone();
+    r_det_doq.set_detour_dialer(Arc::downgrade(&dl_doq_trait));
+    assert_eq!(
+        r_det_doq.resolve("d1.doq.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]
+    );
+    assert_eq!(
+        r_det_doq.resolve("d2.doq.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]
+    );
+    assert_eq!(
+        dl_doq.udp_dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "detoured DoQ cache hit must not dial extra proxy UDP relays"
+    );
+
+    // 4b. Detoured prefer-h3 tries H3 over proxy UDP first and reuses single relay
+    let dl_h3 = Arc::new(MockDetourDialer {
+        udp_enabled: true,
+        udp_dials: std::sync::atomic::AtomicUsize::new(0),
+        tcp_dials: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cfg_det_h3 = fletch::config::DnsConfig {
+        enable: true,
+        prefer_h3: true,
+        nameserver: vec![format!(
+            "https://127.0.0.1:{}/dns-query/dev42#PROXY&sni=www.example.com&skip-cert-verify=true",
+            doh3_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_det_h3 = DnsResolver::new(&cfg_det_h3, &Default::default(), geo.clone(), false);
+    let dl_h3_trait: Arc<dyn fletch::dns::DnsDetourDialer> = dl_h3.clone();
+    r_det_h3.set_detour_dialer(Arc::downgrade(&dl_h3_trait));
+    assert_eq!(
+        r_det_h3.resolve("d1.h3.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
+    );
+    assert_eq!(
+        r_det_h3.resolve("d2.h3.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
+    );
+    assert_eq!(dl_h3.udp_dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(dl_h3.tcp_dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 4c. When proxy UDP is disabled: prefer-h3 falls back to TCP DoH, while forced h3:// errors
+    let dl_no_udp = Arc::new(MockDetourDialer {
+        udp_enabled: false,
+        udp_dials: std::sync::atomic::AtomicUsize::new(0),
+        tcp_dials: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let dl_no_udp_trait: Arc<dyn fletch::dns::DnsDetourDialer> = dl_no_udp.clone();
+    let cfg_det_fb = fletch::config::DnsConfig {
+        enable: true,
+        prefer_h3: true,
+        nameserver: vec![format!(
+            "https://127.0.0.1:{}/dns-query#PROXY&sni=localhost&skip-cert-verify=true",
+            doh_tcp_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_det_fb = DnsResolver::new(&cfg_det_fb, &Default::default(), geo.clone(), false);
+    r_det_fb.set_detour_dialer(Arc::downgrade(&dl_no_udp_trait));
+    assert_eq!(
+        r_det_fb.resolve("fb.detour.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+    );
+    assert!(
+        dl_no_udp
+            .tcp_dials
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1
+    );
+
+    let cfg_force_h3 = fletch::config::DnsConfig {
+        enable: true,
+        nameserver: vec![format!(
+            "h3://127.0.0.1:{}/dns-query#PROXY&sni=localhost&skip-cert-verify=true",
+            doh_tcp_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_force_h3 = DnsResolver::new(&cfg_force_h3, &Default::default(), geo, false);
+    r_force_h3.set_detour_dialer(Arc::downgrade(&dl_no_udp_trait));
+    assert!(
+        r_force_h3.resolve("force-h3-fail.test").await.is_err(),
+        "forced h3://#PROXY must not silently downgrade to TCP DoH"
+    );
 }
 
 #[test]

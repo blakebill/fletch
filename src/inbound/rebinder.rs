@@ -30,7 +30,7 @@ type Slot<T> = (CancellationToken, Option<T>);
 type MixedSlot = (bool, String, bool, Vec<u16>);
 type TransparentSlot = (bool, String, bool, u16, u16);
 #[cfg(feature = "client")]
-type TunSlot = (TunConfig, bool, CancellationToken, tun::TunHandle);
+type TunSlot = (TunConfig, bool, u32, CancellationToken, tun::TunHandle);
 pub fn should_use_system_tcp(stack: &str) -> bool {
     #[cfg(feature = "client")]
     {
@@ -207,7 +207,7 @@ impl LiveInboundRebinder {
                 || (tproxy_port > 0 && (p.3 == tproxy_port || p.4 == tproxy_port))
         });
         swap_slot!(st, self.root, want, ov.then_some(25), 15, |s, tok, ph| {
-            bind_transparent_listeners(&t, s.0, &s.1, s.2, s.3, s.4, &tok, ph)
+            bind_transparent_listeners(&t, s.0, &s.1, s.2, (s.3, s.4), &tok, ph)
         })
     }
     async fn rebind_locked(
@@ -278,13 +278,18 @@ impl LiveInboundRebinder {
     #[cfg(feature = "client")]
     async fn open_tun(&self, t: &Arc<Tunnel>, c: TunConfig, v6: bool) -> Result<TunSlot> {
         let tok = self.root.child_token();
+        let auto_mark = if c.auto_route {
+            crate::dns::ROUTING_MARK.load(Relaxed)
+        } else {
+            0
+        };
         let h = tun::start_tun(c.clone(), v6, &self.workdir, t.clone(), tok.clone())
             .await
             .inspect_err(|_| tok.cancel())?;
         let mut actual = c;
         actual.stack = h.effective_stack().to_string();
         actual.mtu = t.get_tun_mtu();
-        Ok((actual, v6, tok, h))
+        Ok((actual, v6, auto_mark, tok, h))
     }
     async fn sync_dns_locked(&self, enable: bool, listen: &str) -> Result<()> {
         let Some(t) = self.tunnel.upgrade() else {
@@ -355,8 +360,13 @@ impl LiveInboundRebinder {
                     s.0.mtu = pend;
                 }
             }
+            let auto_mark = if c.auto_route {
+                crate::dns::ROUTING_MARK.load(Relaxed)
+            } else {
+                0
+            };
             if let Some(s) = st.as_mut() {
-                if c.enable && tun_same_cfg(&s.0, s.1, c, v6) {
+                if c.enable && s.2 == auto_mark && tun_same_cfg(&s.0, s.1, c, v6) {
                     s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
                     return Ok(());
                 }
@@ -365,7 +375,7 @@ impl LiveInboundRebinder {
             }
             let prev_mtu = t.get_tun_mtu();
             let prev = match st.take() {
-                Some((oc, o6, tok, h)) => {
+                Some((oc, o6, _, tok, h)) => {
                     tok.cancel();
                     h.close().await;
                     Some((oc, o6))
@@ -423,7 +433,7 @@ impl LiveInboundRebinder {
             s.1 = None;
         }
         #[cfg(feature = "client")]
-        if let Some((_, _, tok, h)) = self.tun.lock().await.take() {
+        if let Some((_, _, _, tok, h)) = self.tun.lock().await.take() {
             tok.cancel();
             h.close().await;
         }
@@ -449,6 +459,18 @@ impl InboundRebinder for LiveInboundRebinder {
     async fn rebind(&self, lan: bool, addr: String, v6: bool, ports: Vec<u16>) -> Result<()> {
         let _op = self.op_lock.lock().await;
         self.rebind_locked(lan, addr, v6, ports).await
+    }
+    async fn rebind_transparent(
+        &self,
+        lan: bool,
+        addr: String,
+        v6: bool,
+        redir_port: u16,
+        tproxy_port: u16,
+    ) -> Result<()> {
+        let _op = self.op_lock.lock().await;
+        self.rebind_transparent_locked(lan, addr, v6, redir_port, tproxy_port)
+            .await
     }
     async fn sync_runtime_services(&self, c: &RawConfig) -> Result<()> {
         let _op = self.op_lock.lock().await;

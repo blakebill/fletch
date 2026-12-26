@@ -162,7 +162,8 @@ impl Spec {
                 }
             }
             "tls" | "dot" => {
-                let (h, p) = split_hp(r, 853)?;
+                let hp = r.split('/').next().unwrap_or(r);
+                let (h, p) = split_hp(hp, 853)?;
                 UK::Tls {
                     sni: sni_override.unwrap_or_else(|| h.clone()),
                     host: h,
@@ -171,7 +172,8 @@ impl Spec {
                 }
             }
             "quic" | "doq" => {
-                let (h, p) = split_hp(r, 853)?;
+                let hp = r.split('/').next().unwrap_or(r);
+                let (h, p) = split_hp(hp, 853)?;
                 UK::Doq {
                     sni: sni_override.unwrap_or_else(|| h.clone()),
                     host: h,
@@ -180,11 +182,13 @@ impl Spec {
                 }
             }
             "tcp" => {
-                let (h, p) = split_hp(r, 53)?;
+                let hp = r.split('/').next().unwrap_or(r);
+                let (h, p) = split_hp(hp, 53)?;
                 UK::Tcp(h, p)
             }
             "udp" => {
-                let (h, p) = split_hp(r, 53)?;
+                let hp = r.split('/').next().unwrap_or(r);
+                let (h, p) = split_hp(hp, 53)?;
                 UK::Udp(h, p)
             }
             _ => return None,

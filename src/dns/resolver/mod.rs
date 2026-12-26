@@ -78,6 +78,7 @@ pub static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
 static EGRESS_IFACE_NAME: RwLock<String> = RwLock::new(String::new());
 pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static LINUX_TUN_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static EGRESS_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[inline]
 pub fn current_egress_generation() -> u64 {
@@ -103,8 +104,7 @@ pub fn set_linux_egress_options(mark: u32, iface: &str) {
         bump_egress_generation();
     }
 }
-#[cfg(target_os = "linux")]
-pub(super) fn current_egress_iface() -> Option<String> {
+pub fn current_egress_iface() -> Option<String> {
     let cur = EGRESS_IFACE_NAME.read();
     (!cur.is_empty()).then(|| cur.clone())
 }
@@ -205,22 +205,32 @@ struct PooledDoh {
     idle: Instant,
     g: DohGen,
 }
-pub(super) struct PooledDnsQuic {
+pub(super) struct DnsQuicSession {
     pub(super) ep: quinn::Endpoint,
     pub(super) conn: quinn::Connection,
     pub(super) _h3_ctrl: Option<quinn::SendStream>,
-    pub(super) exp: Instant,
-    pub(super) idle: Instant,
-    pub(super) g: DohGen,
     pub(super) relay_cancel: Option<tokio_util::sync::CancellationToken>,
 }
-impl Drop for PooledDnsQuic {
+impl Drop for DnsQuicSession {
     fn drop(&mut self) {
         if let Some(c) = self.relay_cancel.take() {
             c.cancel();
         }
         self.ep.close(0u32.into(), b"evict");
     }
+}
+pub(super) struct PooledDnsQuic {
+    pub(super) sess: Arc<DnsQuicSession>,
+    pub(super) exp: Instant,
+    pub(super) idle: Instant,
+    pub(super) g: DohGen,
+}
+#[derive(Clone, Copy)]
+pub(super) enum DnsTlsKind {
+    Dot,
+    Doh,
+    Doq,
+    Doh3,
 }
 #[derive(Clone)]
 struct FOut {
@@ -265,14 +275,7 @@ pub struct DnsResolver {
     doh_pool: Mutex<HashMap<String, PooledDoh>>,
     quic_pool: Mutex<HashMap<String, PooledDnsQuic>>,
     history: Mutex<History>,
-    tls_cfg: Arc<rustls::ClientConfig>,
-    tls_insecure: Arc<rustls::ClientConfig>,
-    doh_tls: Arc<rustls::ClientConfig>,
-    doh_insecure: Arc<rustls::ClientConfig>,
-    doq_tls: Arc<rustls::ClientConfig>,
-    doq_insecure: Arc<rustls::ClientConfig>,
-    doh3_tls: Arc<rustls::ClientConfig>,
-    doh3_insecure: Arc<rustls::ClientConfig>,
+    doh_tls_override: Option<Arc<rustls::ClientConfig>>,
 }
 impl DnsResolver {
     pub fn new(
@@ -290,28 +293,10 @@ impl DnsResolver {
         store: bool,
         doh_tls: Option<Arc<rustls::ClientConfig>>,
     ) -> Arc<Self> {
-        use crate::transport::tls::{
-            build_quic_rustls_client_config as mk_qtls, build_rustls_client_config as mk_tls,
-            TlsOptions,
-        };
         fn d<T: Default>() -> T {
             T::default()
         }
         crate::init_crypto_provider();
-        let mk = |alpn: Vec<String>, skip: bool| {
-            mk_tls(&TlsOptions {
-                sni: String::new(),
-                alpn,
-                skip_cert_verify: skip,
-            })
-        };
-        let mkq = |alpn: Vec<String>, skip: bool| {
-            mk_qtls(&TlsOptions {
-                sni: String::new(),
-                alpn,
-                skip_cert_verify: skip,
-            })
-        };
         let ring = (0..MAX_REC)
             .map(|_| Rec {
                 id: 0,
@@ -349,20 +334,50 @@ impl DnsResolver {
             inflight: d(),
             doh_pool: d(),
             quic_pool: d(),
-            tls_cfg: mk(vec![], false),
-            tls_insecure: mk(vec![], true),
-            doh_tls: doh_tls.unwrap_or_else(|| mk(vec!["h2".into(), "http/1.1".into()], false)),
-            doh_insecure: mk(vec!["h2".into(), "http/1.1".into()], true),
-            doq_tls: mkq(vec!["doq".into()], false),
-            doq_insecure: mkq(vec!["doq".into()], true),
-            doh3_tls: mkq(vec!["h3".into()], false),
-            doh3_insecure: mkq(vec!["h3".into()], true),
+            doh_tls_override: doh_tls,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             history: Mutex::new(History { ring, ..d() }),
         });
         *r.self_weak.write() = Arc::downgrade(&r);
         r.reload_from_config(cfg, hosts, store);
         r
+    }
+    pub(super) fn client_tls(
+        &self,
+        kind: DnsTlsKind,
+        skip_cert_verify: bool,
+    ) -> Arc<rustls::ClientConfig> {
+        use crate::transport::tls::{
+            build_quic_rustls_client_config as mk_qtls, build_rustls_client_config as mk_tls,
+            TlsOptions,
+        };
+        if matches!(kind, DnsTlsKind::Doh) && !skip_cert_verify {
+            if let Some(cfg) = &self.doh_tls_override {
+                return cfg.clone();
+            }
+        }
+        match kind {
+            DnsTlsKind::Dot => mk_tls(&TlsOptions {
+                sni: String::new(),
+                alpn: vec![],
+                skip_cert_verify,
+            }),
+            DnsTlsKind::Doh => mk_tls(&TlsOptions {
+                sni: String::new(),
+                alpn: vec!["h2".into(), "http/1.1".into()],
+                skip_cert_verify,
+            }),
+            DnsTlsKind::Doq => mk_qtls(&TlsOptions {
+                sni: String::new(),
+                alpn: vec!["doq".into()],
+                skip_cert_verify,
+            }),
+            DnsTlsKind::Doh3 => mk_qtls(&TlsOptions {
+                sni: String::new(),
+                alpn: vec!["h3".into()],
+                skip_cert_verify,
+            }),
+        }
     }
     #[inline]
     pub fn geodata(&self) -> &Arc<GeoDatabase> {
@@ -405,7 +420,8 @@ impl DnsResolver {
         self.inflight.lock().clear();
         self.health.lock().clear();
         self.doh_pool.lock().clear();
-        self.quic_pool.lock().clear();
+        let evicted_quic = std::mem::take(&mut *self.quic_pool.lock());
+        drop(evicted_quic);
     }
     pub fn reload_from_config(
         &self,
@@ -528,7 +544,8 @@ impl DnsResolver {
         self.inflight.lock().clear();
         self.health.lock().clear();
         self.doh_pool.lock().clear();
-        self.quic_pool.lock().clear();
+        let evicted_quic = std::mem::take(&mut *self.quic_pool.lock());
+        drop(evicted_quic);
     }
     fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {
         if srvs.len() <= 1 {

@@ -37,6 +37,21 @@ pub async fn read_quic_varint_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<u
     Ok(v)
 }
 
+pub async fn read_quic_varint_opt_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<u64>> {
+    let mut b0 = [0u8; 1];
+    match r.read_exact(&mut b0).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let f = b0[0];
+    let mut v = (f & 0x3f) as u64;
+    for _ in 1..(1usize << (f >> 6)) {
+        v = (v << 8) | r.read_u8().await? as u64;
+    }
+    Ok(Some(v))
+}
+
 pub fn put_qpack_int(bits: u8, mask: u8, mut v: usize, out: &mut BytesMut) {
     let mp = ((1u16 << bits) - 1) as usize;
     if v < mp {
@@ -276,8 +291,20 @@ fn static_qpack_pair(idx: usize) -> Option<(&'static str, &'static str)> {
         20 => Some((":method", "POST")),
         22 => Some((":scheme", "http")),
         23 => Some((":scheme", "https")),
+        24 => Some((":status", "103")),
         25 => Some((":status", "200")),
+        26 => Some((":status", "304")),
         27 => Some((":status", "404")),
+        28 => Some((":status", "503")),
+        63 => Some((":status", "100")),
+        64 => Some((":status", "204")),
+        65 => Some((":status", "206")),
+        66 => Some((":status", "302")),
+        67 => Some((":status", "400")),
+        68 => Some((":status", "403")),
+        69 => Some((":status", "421")),
+        70 => Some((":status", "425")),
+        71 => Some((":status", "500")),
         _ => None,
     }
 }

@@ -91,6 +91,16 @@ pub trait InboundRebinder: Send + Sync {
         ipv6: bool,
         ports: Vec<u16>,
     ) -> Result<()>;
+    async fn rebind_transparent(
+        &self,
+        _allow_lan: bool,
+        _bind_address: String,
+        _ipv6: bool,
+        _redir_port: u16,
+        _tproxy_port: u16,
+    ) -> Result<()> {
+        Ok(())
+    }
     async fn sync_runtime_services(&self, _cfg: &RawConfig) -> Result<()> {
         Ok(())
     }
@@ -413,6 +423,8 @@ pub struct Tunnel {
     pub tun_mtu: Arc<AtomicU32>,
     tun_stack: RwLock<String>,
     tun_iface: RwLock<Option<(u64, bool)>>,
+    #[cfg(target_os = "linux")]
+    linux_tun_dev: RwLock<Option<String>>,
     wakers: RwLock<Vec<Waker>>,
     local_ports: Arc<RwLock<HashSet<u16>>>,
     cfg_path: RwLock<Option<PathBuf>>,
@@ -558,6 +570,8 @@ impl Tunnel {
             tun_mtu: Arc::new(AtomicU32::new(mtu)),
             tun_stack: RwLock::new(stack),
             tun_iface: RwLock::default(),
+            #[cfg(target_os = "linux")]
+            linux_tun_dev: RwLock::default(),
             wakers: RwLock::default(),
             local_ports,
             cfg_path: RwLock::default(),
@@ -647,8 +661,16 @@ impl Tunnel {
     pub fn register_tun_interface(&self, luid: u64, v6: bool) {
         *self.tun_iface.write() = Some((luid, v6));
     }
+    #[cfg(target_os = "linux")]
+    pub fn register_linux_tun_device(&self, dev: &str) {
+        *self.linux_tun_dev.write() = Some(dev.to_string());
+    }
     pub fn unregister_tun_interface(&self) {
         *self.tun_iface.write() = None;
+        #[cfg(target_os = "linux")]
+        {
+            *self.linux_tun_dev.write() = None;
+        }
     }
     pub fn add_tun_stack_waker(&self, w: Waker) {
         self.wakers.write().push(w);
@@ -695,6 +717,15 @@ impl Tunnel {
         if let Some((luid, v6)) = *self.tun_iface.read() {
             crate::inbound::tun::win_route::update_interface_mtu(luid, mtu, v6);
         }
+        #[cfg(all(feature = "client", target_os = "linux"))]
+        if prev != mtu {
+            let dev = self.linux_tun_dev.read().clone();
+            if let Some(dev) = dev {
+                let _ = std::process::Command::new("ip")
+                    .args(["link", "set", "dev", &dev, "mtu", &mtu.to_string()])
+                    .status();
+            }
+        }
         if prev != mtu {
             for w in self.wakers.read().iter() {
                 let _ = w.send(());
@@ -707,16 +738,19 @@ impl Tunnel {
         let Some(rb) = self.rebinder.read().clone() else {
             return Ok(());
         };
-        let (lan, addr, v6, ps) = {
+        let (lan, addr, v6, ps, redir, tproxy) = {
             let c = self.config.read();
             (
                 c.allow_lan,
                 c.bind_address.clone(),
                 c.ipv6,
                 Self::listen_ports_from_config(&c),
+                c.redir_port,
+                c.tproxy_port,
             )
         };
-        rb.rebind(lan, addr, v6, ps).await
+        rb.rebind(lan, addr.clone(), v6, ps).await?;
+        rb.rebind_transparent(lan, addr, v6, redir, tproxy).await
     }
     pub async fn reload_config(&self, cfg: RawConfig) -> Result<()> {
         self.reload_config_with_providers(cfg, None).await
@@ -761,11 +795,17 @@ impl Tunnel {
             collect_local_ports(&cfg),
             self.local_ports.read().clone(),
         );
+        let prev_egress = (
+            crate::dns::ROUTING_MARK.load(Relaxed),
+            crate::dns::current_egress_iface().unwrap_or_default(),
+        );
+        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
         let rb = self.rebinder.read().clone();
         if let Some(rb) = rb {
             self.local_ports.write().extend(np.iter().copied());
             if let Err(err) = rb.sync_runtime_services(&cfg).await {
                 *self.local_ports.write() = pp;
+                crate::dns::set_linux_egress_options(prev_egress.0, &prev_egress.1);
                 return Err(err);
             }
         }
@@ -775,7 +815,6 @@ impl Tunnel {
             self.dns.set_rule_sets(staged_rp);
         }
         self.dns.commit_config_view(&cfg.dns, dns_view, store_fake);
-        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
         LogHub::global().set_level(log);
         let (mtu, stack, groups) = (
             cfg.tun.mtu,

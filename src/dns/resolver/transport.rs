@@ -7,6 +7,7 @@ use crate::proxy::PacketRelay;
 use crate::rules::RuleSetLookup;
 use crate::transport::h3::{
     encode_h3_data_frame, encode_h3_headers_frame, read_h3_headers_map, read_quic_varint_async,
+    read_quic_varint_opt_async,
 };
 use hickory_proto::op::{Message, ResponseCode::*};
 use hickory_proto::rr::RecordType as RT;
@@ -157,12 +158,8 @@ pub(super) async fn stream_one<
             skip_cert_verify,
             ..
         } => {
-            let tls_cfg = if *skip_cert_verify {
-                &r.tls_insecure
-            } else {
-                &r.tls_cfg
-            };
-            framed(tls_conn(tls_cfg, sni, dial().await?).await?, req, "DoT").await
+            let tls_cfg = r.client_tls(DnsTlsKind::Dot, *skip_cert_verify);
+            framed(tls_conn(&tls_cfg, sni, dial().await?).await?, req, "DoT").await
         }
         _ => framed(dial().await?, req, "TCP DNS").await,
     };
@@ -283,12 +280,8 @@ pub(super) async fn doh_pooled<
             p.remove(&key);
         }
     }
-    let tls_cfg = if skip_cert_verify {
-        &r.doh_insecure
-    } else {
-        &r.doh_tls
-    };
-    let tls = tls_conn(tls_cfg, bare, dial().await?).await?;
+    let tls_cfg = r.client_tls(DnsTlsKind::Doh, skip_cert_verify);
+    let tls = tls_conn(&tls_cfg, bare, dial().await?).await?;
     let (h2, io) = (
         tls.get_ref().1.alpn_protocol() == Some(b"h2"),
         TokioIo::new(tls),
@@ -329,9 +322,15 @@ pub(super) async fn doh_pooled<
     }
     Ok(resp)
 }
-enum QuicDialTarget {
+enum QuicTargetSpec<'a> {
     Direct(SocketAddr),
-    Detour(Arc<dyn PacketRelay>, TargetAddr),
+    Detour {
+        dl: &'a dyn DnsDetourDialer,
+        proxy: &'a str,
+        host: &'a str,
+        port: u16,
+        dial_timeout_ms: u64,
+    },
 }
 
 fn spawn_relay_udp_bridge(
@@ -381,32 +380,34 @@ async fn dial_dns_quic_conn(
     r: &DnsResolver,
     view_gen: u64,
     key: &str,
-    target: QuicDialTarget,
+    target: &QuicTargetSpec<'_>,
     sni: &str,
     skip_cert_verify: bool,
     is_h3: bool,
     timeout_ms: u64,
-) -> Result<(quinn::Connection, Option<PooledDnsQuic>)> {
+) -> Result<(Arc<DnsQuicSession>, bool)> {
     let (gen, now) = (r.current_doh_gen(), Instant::now());
     let use_pool = view_gen == gen.1;
     let fresh = |e: &PooledDnsQuic, n| {
-        e.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
+        e.sess.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
     };
     if use_pool {
         let mut pool = r.quic_pool.lock();
         if let Some(e) = pool.get_mut(key) {
             if fresh(e, now) {
                 e.idle = now + DOH_IDLE;
-                return Ok((e.conn.clone(), None));
+                return Ok((e.sess.clone(), true));
             }
         }
     }
-    let tls_cfg = match (is_h3, skip_cert_verify) {
-        (true, false) => r.doh3_tls.clone(),
-        (true, true) => r.doh3_insecure.clone(),
-        (false, false) => r.doq_tls.clone(),
-        (false, true) => r.doq_insecure.clone(),
-    };
+    let tls_cfg = r.client_tls(
+        if is_h3 {
+            DnsTlsKind::Doh3
+        } else {
+            DnsTlsKind::Doq
+        },
+        skip_cert_verify,
+    );
     let mut tr = TransportConfig::default();
     tr.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
     tr.keep_alive_interval(Some(Duration::from_secs(10)));
@@ -416,16 +417,60 @@ async fn dial_dns_quic_conn(
     qcfg.transport_config(Arc::new(tr));
 
     let (remote, relay_cancel) = match target {
-        QuicDialTarget::Direct(sa) => (sa, None),
-        QuicDialTarget::Detour(rel, tgt) => {
+        QuicTargetSpec::Direct(sa) => (*sa, None),
+        QuicTargetSpec::Detour {
+            dl,
+            proxy,
+            host,
+            port,
+            dial_timeout_ms,
+        } => {
+            let rel = timed(
+                *dial_timeout_ms,
+                if is_h3 {
+                    "detour DoH3 UDP"
+                } else {
+                    "detour DoQ UDP"
+                },
+                dl.dial_dns_udp(proxy, host, *port),
+            )
+            .await?;
+            let tgt = strip_b(host).parse().map_or_else(
+                |_| TargetAddr::Domain((*host).into(), *port),
+                |ip| TargetAddr::Ip(SocketAddr::new(ip, *port)),
+            );
             let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
             (addr, Some(cancel))
         }
     };
-    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+    let udp = match create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback()) {
+        Ok(u) => u,
+        Err(e) => {
+            if let Some(c) = relay_cancel {
+                c.cancel();
+            }
+            return Err(e);
+        }
+    };
     cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
-    let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
-    let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
+    let rt = match quinn::default_runtime() {
+        Some(rt) => rt,
+        None => {
+            if let Some(c) = relay_cancel {
+                c.cancel();
+            }
+            bail!("no quinn runtime");
+        }
+    };
+    let mut ep = match Endpoint::new(EndpointConfig::default(), None, udp, rt) {
+        Ok(ep) => ep,
+        Err(e) => {
+            if let Some(c) = relay_cancel {
+                c.cancel();
+            }
+            return Err(e.into());
+        }
+    };
     ep.set_default_client_config(qcfg);
     let clean_sni = strip_b(sni);
     let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
@@ -433,9 +478,16 @@ async fn dial_dns_quic_conn(
     } else {
         clean_sni
     };
-    let connecting = ep
-        .connect(remote, tls_name)
-        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))?;
+    let connecting = match ep.connect(remote, tls_name) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(c) = relay_cancel {
+                c.cancel();
+            }
+            ep.close(0u32.into(), b"fail");
+            return Err(anyhow!("DNS QUIC connect: {e}"));
+        }
+    };
     let conn = match timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting).await {
         Ok(c) => c,
         Err(e) => {
@@ -447,37 +499,58 @@ async fn dial_dns_quic_conn(
         }
     };
     let h3_ctrl = if is_h3 {
-        match conn.open_uni().await {
-            Ok(mut u) => u.write_all(&[0, 4, 0]).await.ok().map(|()| u),
-            Err(_) => None,
-        }
+        crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
     } else {
         None
     };
-    let entry = PooledDnsQuic {
+    let sess = Arc::new(DnsQuicSession {
         ep,
-        conn: conn.clone(),
+        conn,
         _h3_ctrl: h3_ctrl,
-        exp: Instant::now() + DOH_AGE,
-        idle: Instant::now() + DOH_IDLE,
-        g: gen,
         relay_cancel,
-    };
+    });
     if use_pool {
-        let (n, mut p) = (Instant::now(), r.quic_pool.lock());
-        let cur_gen = r.current_doh_gen();
-        if gen == cur_gen && view_gen == cur_gen.1 {
-            p.retain(|_, e| fresh(e, n));
-            if p.len() >= DOH_MAX && !p.contains_key(key) {
-                if let Some(ev) = p.iter().min_by_key(|x| x.1.idle).map(|x| x.0.clone()) {
-                    p.remove(&ev);
+        let mut to_drop = Vec::new();
+        {
+            let (n, mut p) = (Instant::now(), r.quic_pool.lock());
+            let cur_gen = r.current_doh_gen();
+            if gen == cur_gen && view_gen == cur_gen.1 {
+                let stale_keys: Vec<String> = p
+                    .iter()
+                    .filter(|(_, e)| !fresh(e, n))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale_keys {
+                    if let Some(old) = p.remove(&k) {
+                        to_drop.push(old);
+                    }
+                }
+                if let Some(existing) = p.get_mut(key) {
+                    // Another concurrent query populated a fresh session first; keep it intact.
+                    existing.idle = n + DOH_IDLE;
+                } else {
+                    if p.len() >= DOH_MAX {
+                        if let Some(ev) = p.iter().min_by_key(|x| x.1.idle).map(|x| x.0.clone()) {
+                            if let Some(old) = p.remove(&ev) {
+                                to_drop.push(old);
+                            }
+                        }
+                    }
+                    p.insert(
+                        key.to_string(),
+                        PooledDnsQuic {
+                            sess: sess.clone(),
+                            exp: n + DOH_AGE,
+                            idle: n + DOH_IDLE,
+                            g: gen,
+                        },
+                    );
                 }
             }
-            p.insert(key.to_string(), entry);
-            return Ok((conn, None));
         }
+        drop(to_drop);
     }
-    Ok((conn, Some(entry)))
+    Ok((sess, false))
 }
 
 async fn doq_exchange(conn: &quinn::Connection, req: &[u8]) -> Result<(Vec<u8>, Message)> {
@@ -547,9 +620,8 @@ async fn doh3_exchange(
     let mut body = Vec::new();
     timed(3000, "DoH3 body", async {
         loop {
-            let ft = match read_quic_varint_async(&mut recv).await {
-                Ok(v) => v,
-                Err(_) => break,
+            let Some(ft) = read_quic_varint_opt_async(&mut recv).await? else {
+                break;
             };
             let fl = read_quic_varint_async(&mut recv).await? as usize;
             if fl > 65536 || body.len().saturating_add(fl) > 65536 {
@@ -578,7 +650,7 @@ async fn quic_dns_pooled(
     r: &DnsResolver,
     view_gen: u64,
     key: String,
-    make_target: impl Fn() -> Result<QuicDialTarget>,
+    target: &QuicTargetSpec<'_>,
     sni: &str,
     port: u16,
     path: Option<&str>,
@@ -595,12 +667,11 @@ async fn quic_dns_pooled(
         (false, false) => format!("{bare}:{port}"),
     };
     for attempt in 0..2 {
-        let had_cached = r.quic_pool.lock().contains_key(&key);
-        let (conn, _ephemeral) = dial_dns_quic_conn(
+        let (sess, from_cache) = dial_dns_quic_conn(
             r,
             view_gen,
             &key,
-            make_target()?,
+            target,
             sni,
             skip_cert_verify,
             is_h3,
@@ -608,14 +679,22 @@ async fn quic_dns_pooled(
         )
         .await?;
         let res = match path {
-            Some(p) => doh3_exchange(&conn, &auth, p, req).await,
-            None => doq_exchange(&conn, req).await,
+            Some(p) => doh3_exchange(&sess.conn, &auth, p, req).await,
+            None => doq_exchange(&sess.conn, req).await,
         };
         match res {
             Ok(v) => return Ok(v),
             Err(e) => {
-                r.quic_pool.lock().remove(&key);
-                if attempt == 0 && had_cached {
+                let evicted = {
+                    let mut p = r.quic_pool.lock();
+                    if p.get(&key).is_some_and(|ent| Arc::ptr_eq(&ent.sess, &sess)) {
+                        p.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                drop(evicted);
+                if attempt == 0 && from_cache {
                     continue;
                 }
                 return Err(e);
@@ -654,17 +733,19 @@ pub(super) async fn wire_one(
                         skip_cert_verify,
                         ..
                     } => {
-                        let tgt = strip_b(h).parse().map_or_else(
-                            |_| TargetAddr::Domain(h.into(), p),
-                            |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
-                        );
-                        let rel = timed(3000, "detour DoQ UDP", dl.dial_dns_udp(&nm, h, p)).await?;
                         let key = format!("detour-doq:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
+                        let spec = QuicTargetSpec::Detour {
+                            dl: &*dl,
+                            proxy: &nm,
+                            host: h,
+                            port: p,
+                            dial_timeout_ms: 3000,
+                        };
                         return quic_dns_pooled(
                             r,
                             c.gen,
                             key,
-                            || Ok(QuicDialTarget::Detour(rel.clone(), tgt.clone())),
+                            &spec,
                             sni,
                             p,
                             None,
@@ -678,33 +759,34 @@ pub(super) async fn wire_one(
                         path,
                         sni,
                         skip_cert_verify,
-                        force_h3: true,
+                        prefer_h3: true,
+                        force_h3,
                         ..
                     } => {
-                        if let Ok(rel) =
-                            timed(2000, "detour DoH3 UDP", dl.dial_dns_udp(&nm, h, p)).await
-                        {
-                            let tgt = strip_b(h).parse().map_or_else(
-                                |_| TargetAddr::Domain(h.into(), p),
-                                |ip| TargetAddr::Ip(SocketAddr::new(ip, p)),
-                            );
-                            let key = format!("detour-h3:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
-                            if let Ok(v) = quic_dns_pooled(
-                                r,
-                                c.gen,
-                                key,
-                                || Ok(QuicDialTarget::Detour(rel.clone(), tgt.clone())),
-                                sni,
-                                p,
-                                Some(path),
-                                *skip_cert_verify,
-                                req,
-                                2500,
-                            )
-                            .await
-                            {
-                                return Ok(v);
-                            }
+                        let key = format!("detour-h3:{nm}|{h}:{p}|{sni}|{}", *skip_cert_verify);
+                        let to_ms = if *force_h3 { 3000 } else { 1500 };
+                        let spec = QuicTargetSpec::Detour {
+                            dl: &*dl,
+                            proxy: &nm,
+                            host: h,
+                            port: p,
+                            dial_timeout_ms: to_ms,
+                        };
+                        let h3_res = quic_dns_pooled(
+                            r,
+                            c.gen,
+                            key,
+                            &spec,
+                            sni,
+                            p,
+                            Some(path),
+                            *skip_cert_verify,
+                            req,
+                            to_ms,
+                        )
+                        .await;
+                        if *force_h3 || h3_res.is_ok() {
+                            return h3_res;
                         }
                     }
                     _ => {}
@@ -756,11 +838,12 @@ pub(super) async fn wire_one(
             ..
         } => {
             let key = format!("direct-doq|{sa}|{sni}|{}", *skip_cert_verify);
+            let spec = QuicTargetSpec::Direct(sa);
             return quic_dns_pooled(
                 r,
                 c.gen,
                 key,
-                || Ok(QuicDialTarget::Direct(sa)),
+                &spec,
                 sni,
                 p,
                 None,
@@ -779,11 +862,12 @@ pub(super) async fn wire_one(
             ..
         } => {
             let key = format!("direct-h3|{sa}|{sni}|{}", *skip_cert_verify);
+            let spec = QuicTargetSpec::Direct(sa);
             let h3_res = quic_dns_pooled(
                 r,
                 c.gen,
                 key,
-                || Ok(QuicDialTarget::Direct(sa)),
+                &spec,
                 sni,
                 p,
                 Some(path),
@@ -846,6 +930,7 @@ pub(super) async fn timed<T, E: Into<anyhow::Error>>(
 pub(super) async fn system_lookup(host: &str, ipv6: bool) -> Result<Vec<IpAddr>> {
     if TUN_IPV4_ACTIVE.load(Relaxed)
         || TUN_IPV6_ACTIVE.load(Relaxed)
+        || LINUX_TUN_ACTIVE.load(Relaxed)
         || EGRESS_IPV4_IF_INDEX.load(Relaxed) != 0
         || EGRESS_IPV6_IF_INDEX.load(Relaxed) != 0
     {
