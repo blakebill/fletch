@@ -1070,3 +1070,114 @@ rules:
 
     drop(geo);
 }
+
+#[test]
+fn smart_engine_lazy_prior_reconciliation_and_lru_eviction() {
+    let eng = SmartEngine::new(
+        &["m0".into(), "m1".into()],
+        SmartOptions::for_mode("balanced"),
+    );
+
+    // 1. Lazy prior reconciliation across unvisited target buckets & inspect_json sticky filtering
+    for bucket in ["unvisited-a.example", "unvisited-b.example"] {
+        for _ in 0..4 {
+            eng.record_for(bucket, SmartNetwork::Tcp, "m0", Outcome::Success, 10.0);
+            eng.record_for(bucket, SmartNetwork::Tcp, "m1", Outcome::Success, 200.0);
+        }
+        eng.remember_host_for(bucket, SmartNetwork::Tcp, "m0");
+    }
+    assert_eq!(
+        eng.inspect_json("Smart", "balanced", 8)["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Batch prior sync: m0 goes offline (seq=1) without visiting either target bucket
+    eng.sync_url_test_priors(&[("m0", 0, 1), ("m1", 50, 1)]);
+    assert!(
+        eng.inspect_json("Smart", "balanced", 8)["buckets"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "stale sticky bindings for offline member must be filtered in inspect_json"
+    );
+    assert_eq!(
+        eng.select_for("unvisited-a.example", SmartNetwork::Tcp)[0].tag,
+        "m1",
+        "unvisited bucket must lazily reconcile offline prior and switch to m1"
+    );
+
+    // Multiple offline -> recover -> offline -> recover transitions before visiting unvisited-b.example
+    eng.sync_url_test_priors(&[("m0", 12, 2)]);
+    assert!(
+        eng.inspect_json("Smart", "balanced", 8)["buckets"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "old sticky binding from prior offline_gen must remain filtered after recovery"
+    );
+    eng.sync_url_test_priors(&[("m0", 0, 3)]);
+    assert!(!eng.is_member_healthy("m0"));
+    eng.sync_url_test_priors(&[("m0", 12, 4)]);
+    assert!(eng.is_member_healthy("m0"));
+
+    assert_eq!(
+        eng.select_for("unvisited-b.example", SmartNetwork::Tcp)[0].tag,
+        "m0",
+        "unvisited bucket must lazily reconcile multiple transitions back to healthy m0"
+    );
+    eng.remember_host_for("unvisited-b.example", SmartNetwork::Tcp, "m0");
+    assert_eq!(
+        eng.inspect_json("Smart", "balanced", 8)["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. LRU eviction coupling: evicting oldest target bucket also evicts its host binding
+    let mut small_opts = SmartOptions::for_mode("balanced");
+    small_opts.max_targets = 2;
+    small_opts.max_hosts = 8;
+    let small = SmartEngine::new(&["m0".into(), "m1".into()], small_opts);
+    small.record_for(
+        "first.example",
+        SmartNetwork::Tcp,
+        "m0",
+        Outcome::Success,
+        10.0,
+    );
+    small.remember_host_for("first.example", SmartNetwork::Tcp, "m0");
+    small.record_for(
+        "second.example",
+        SmartNetwork::Tcp,
+        "m0",
+        Outcome::Success,
+        10.0,
+    );
+    small.remember_host_for("second.example", SmartNetwork::Tcp, "m0");
+    // Inserting a 3rd target evicts LRU target ("first.example") and removes its sticky host entry
+    small.record_for(
+        "third.example",
+        SmartNetwork::Tcp,
+        "m0",
+        Outcome::Success,
+        10.0,
+    );
+    small.remember_host_for("third.example", SmartNetwork::Tcp, "m0");
+
+    let buckets = small.inspect_json("Smart", "balanced", 8)["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["bucket"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        !buckets.contains(&"first.example".to_string()),
+        "evicted target bucket must also be removed from sticky hosts: {buckets:?}"
+    );
+    assert!(buckets.contains(&"second.example".to_string()));
+    assert!(buckets.contains(&"third.example".to_string()));
+}
