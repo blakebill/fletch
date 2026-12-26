@@ -1296,4 +1296,601 @@ async fn bench_v0140_hundred_x_hotpaths() {
     println!("============================================================================\n");
 }
 
+#[cfg(target_os = "linux")]
+fn process_cpu_us() -> u64 {
+    unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
+            let u = (ru.ru_utime.tv_sec as u64) * 1_000_000 + (ru.ru_utime.tv_usec as u64);
+            let s = (ru.ru_stime.tv_sec as u64) * 1_000_000 + (ru.ru_stime.tv_usec as u64);
+            return u + s;
+        }
+    }
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cpu_us() -> u64 {
+    0
+}
+
+struct HighConcOutbound {
+    bulk_bytes: usize,
+    idle_sd: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl fletch::proxy::OutboundHandler for HighConcOutbound {
+    fn name(&self) -> &str {
+        "high-conc"
+    }
+    fn proto_type(&self) -> &str {
+        "Direct"
+    }
+    fn support_udp(&self) -> bool {
+        false
+    }
+    async fn dial_tcp(&self, meta: &Metadata) -> anyhow::Result<fletch::proxy::DialedTcp> {
+        let port = meta.dst_port;
+        match port {
+            // Idle keep-alive connection: stays open until idle_sd is cancelled
+            8080 => {
+                let (client_side, server_side) = tokio::io::duplex(4 * 1024);
+                let sd = self.idle_sd.clone();
+                tokio::spawn(async move {
+                    let _keep = server_side;
+                    sd.cancelled().await;
+                });
+                Ok(fletch::proxy::DialedTcp::simple(
+                    Box::new(client_side),
+                    "high-conc-idle",
+                ))
+            }
+            // Bulk download stream
+            443 => {
+                let (client_side, mut server_side) = tokio::io::duplex(256 * 1024);
+                let mut rem = self.bulk_bytes;
+                tokio::spawn(async move {
+                    let chunk = [0x5Au8; 64 * 1024];
+                    while rem > 0 {
+                        let w = rem.min(chunk.len());
+                        if server_side.write_all(&chunk[..w]).await.is_err() {
+                            break;
+                        }
+                        rem -= w;
+                    }
+                    let _ = server_side.flush().await;
+                    let _ = server_side.shutdown().await;
+                });
+                Ok(fletch::proxy::DialedTcp::simple(
+                    Box::new(client_side),
+                    "high-conc-bulk",
+                ))
+            }
+            // Echo stream for RTT / p99 latency probes
+            444 => {
+                let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match server_side.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if server_side.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(fletch::proxy::DialedTcp::simple(
+                    Box::new(client_side),
+                    "high-conc-echo",
+                ))
+            }
+            // Short-lived SYN burst stream: replies 32 bytes and closes
+            _ => {
+                let (client_side, mut server_side) = tokio::io::duplex(4 * 1024);
+                tokio::spawn(async move {
+                    let _ = server_side.write_all(&[0x33u8; 32]).await;
+                    let _ = server_side.shutdown().await;
+                });
+                Ok(fletch::proxy::DialedTcp::simple(
+                    Box::new(client_side),
+                    "high-conc-short",
+                ))
+            }
+        }
+    }
+    async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<fletch::proxy::DialedUdp> {
+        anyhow::bail!("no udp")
+    }
+}
+
+#[tokio::test]
+async fn tun_high_concurrency_and_syn_burst_benchmark() {
+    use smoltcp::socket::tcp::State as TcpState;
+
+    fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);
+    println!("\n========== SmolShard High-Concurrency (512 Idle + 4 Active) & SYN Burst Benchmark ==========");
+
+    const IDLE_CONNS: usize = 512;
+    const ACTIVE_STREAMS: usize = 4;
+    const BYTES_PER_STREAM: usize = 2 * 1024 * 1024;
+    const ECHO_ROUNDS: usize = 200;
+    const SYN_BURST_TOTAL: usize = 256;
+    const SYN_BURST_CONC: usize = 16;
+    const MTU: u16 = 1500;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        r#"
+mixed-port: 0
+mode: rule
+log-level: silent
+dns:
+  enable: false
+tun:
+  enable: true
+  stack: gvisor
+  mtu: {MTU}
+  inet4-address:
+    - 198.18.0.1/30
+rules:
+  - MATCH,high-conc
+"#
+    );
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tun_cfg = cfg.tun.clone();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let idle_sd = shutdown.child_token();
+    tunnel.proxies.write().insert(
+        "high-conc".to_string(),
+        Arc::new(HighConcOutbound {
+            bulk_bytes: BYTES_PER_STREAM,
+            idle_sd: idle_sd.clone(),
+        }),
+    );
+
+    let rx_pool = Arc::new(PacketPool::new(1024));
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let tx_sink = TunTxSink::Channel(out_tx);
+    tokio::spawn(run_tcp_shard(
+        tun_cfg,
+        tunnel,
+        in_rx,
+        tx_sink,
+        rx_pool,
+        shutdown.clone(),
+    ));
+
+    let mut client_dev = MockTunDevice::new(MTU as usize);
+    let mut c_cfg = SmolConfig::new(HardwareAddress::Ip);
+    c_cfg.random_seed = 0x5120_0001;
+    let start = Instant::now();
+    let now_smol = || SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+    let mut client_iface = Interface::new(c_cfg, &mut client_dev, now_smol());
+    client_iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 30))
+            .unwrap();
+    });
+    client_iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 2))
+        .unwrap();
+
+    let mut client_sockets = SocketSet::new(Vec::new());
+
+    // 1. Open 512 idle connections on the single shard
+    let mut idle_handles = Vec::with_capacity(IDLE_CONNS);
+    for i in 0..IDLE_CONNS {
+        let mut s = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4 * 1024]),
+            TcpSocketBuffer::new(vec![0u8; 4 * 1024]),
+        );
+        s.set_nagle_enabled(false);
+        s.set_ack_delay(None);
+        s.connect(
+            client_iface.context(),
+            (IpAddress::v4(10, 254, 254, 9), 8080),
+            20000 + (i as u16),
+        )
+        .unwrap();
+        idle_handles.push(client_sockets.add(s));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        while let Some(p) = client_dev.tx.pop_front() {
+            let _ = in_tx.send(p).await;
+        }
+        let est = idle_handles
+            .iter()
+            .filter(|&&h| client_sockets.get::<TcpSocket>(h).state() == TcpState::Established)
+            .count();
+        if est == IDLE_CONNS {
+            break;
+        }
+        if let Ok(Some(p)) = tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await {
+            client_dev.rx.push_back(p);
+            while let Ok(more) = out_rx.try_recv() {
+                client_dev.rx.push_back(more);
+            }
+        }
+    }
+    let est_idle = idle_handles
+        .iter()
+        .filter(|&&h| client_sockets.get::<TcpSocket>(h).state() == TcpState::Established)
+        .count();
+    assert_eq!(
+        est_idle, IDLE_CONNS,
+        "all {IDLE_CONNS} idle sockets must be Established"
+    );
+
+    // 2. Active 4-stream bulk transfer while 512 idle sockets remain open
+    let mut active_handles = Vec::with_capacity(ACTIVE_STREAMS);
+    let mut recvd = [0usize; ACTIVE_STREAMS];
+    for i in 0..ACTIVE_STREAMS {
+        let mut s = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 256 * 1024]),
+            TcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+        );
+        s.set_nagle_enabled(false);
+        s.set_ack_delay(None);
+        s.connect(
+            client_iface.context(),
+            (IpAddress::v4(10, 254, 254, 9), 443),
+            44000 + (i as u16),
+        )
+        .unwrap();
+        active_handles.push(client_sockets.add(s));
+    }
+
+    let cpu_before = process_cpu_us();
+    let t_bulk = Instant::now();
+    let mut bulk_pkts = 0usize;
+    let deadline = t_bulk + Duration::from_secs(20);
+    while Instant::now() < deadline && recvd.iter().any(|&r| r < BYTES_PER_STREAM) {
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        for (i, &h) in active_handles.iter().enumerate() {
+            let s = client_sockets.get_mut::<TcpSocket>(h);
+            while s.can_recv() {
+                let n = s.recv(|d| (d.len(), d.len())).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                recvd[i] += n;
+            }
+        }
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        while let Some(p) = client_dev.tx.pop_front() {
+            bulk_pkts += 1;
+            let _ = in_tx.send(p).await;
+        }
+        if recvd.iter().all(|&r| r >= BYTES_PER_STREAM) {
+            break;
+        }
+        if let Ok(Some(p)) = tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await {
+            bulk_pkts += 1;
+            client_dev.rx.push_back(p);
+            while let Ok(more) = out_rx.try_recv() {
+                bulk_pkts += 1;
+                client_dev.rx.push_back(more);
+            }
+        }
+    }
+    let bulk_wall = t_bulk.elapsed();
+    let bulk_cpu_us = process_cpu_us().saturating_sub(cpu_before);
+    for (i, &r) in recvd.iter().enumerate() {
+        assert_eq!(r, BYTES_PER_STREAM, "active stream {i} incomplete");
+    }
+    for h in active_handles {
+        client_sockets.remove(h);
+    }
+    let total_bytes = ACTIVE_STREAMS * BYTES_PER_STREAM;
+    let bulk_mbs = (total_bytes as f64) / (1024.0 * 1024.0) / bulk_wall.as_secs_f64();
+    let cpu_us_per_pkt = (bulk_cpu_us as f64) / (bulk_pkts.max(1) as f64);
+    println!(
+        "[High-Conc 512 Idle + 4 Active Bulk] {:.1} MB/s ({:.0} Mbps) | wall={:?} | cpu={:.1}ms | pkts={} | cpu/pkt={:.2}us",
+        bulk_mbs,
+        bulk_mbs * 8.0,
+        bulk_wall,
+        bulk_cpu_us as f64 / 1000.0,
+        bulk_pkts,
+        cpu_us_per_pkt
+    );
+
+    // 3. Per-request RTT p99 latency on an active echo connection while 512 idle sockets stay open
+    let mut echo_sock = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+        TcpSocketBuffer::new(vec![0u8; 64 * 1024]),
+    );
+    echo_sock.set_nagle_enabled(false);
+    echo_sock.set_ack_delay(None);
+    echo_sock
+        .connect(
+            client_iface.context(),
+            (IpAddress::v4(10, 254, 254, 9), 444),
+            45000,
+        )
+        .unwrap();
+    let echo_h = client_sockets.add(echo_sock);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+        while let Some(p) = client_dev.tx.pop_front() {
+            let _ = in_tx.send(p).await;
+        }
+        if client_sockets.get::<TcpSocket>(echo_h).state() == TcpState::Established {
+            break;
+        }
+        if let Ok(Some(p)) = tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await {
+            client_dev.rx.push_back(p);
+            while let Ok(more) = out_rx.try_recv() {
+                client_dev.rx.push_back(more);
+            }
+        }
+    }
+    assert_eq!(
+        client_sockets.get::<TcpSocket>(echo_h).state(),
+        TcpState::Established
+    );
+
+    let mut echo_lats_us = Vec::with_capacity(ECHO_ROUNDS);
+    let echo_payload = [0xABu8; 64];
+    let cpu_echo_before = process_cpu_us();
+    for _ in 0..ECHO_ROUNDS {
+        let t0 = Instant::now();
+        client_sockets
+            .get_mut::<TcpSocket>(echo_h)
+            .send_slice(&echo_payload)
+            .unwrap();
+        let mut got = 0usize;
+        let round_dl = Instant::now() + Duration::from_secs(2);
+        while got < echo_payload.len() && Instant::now() < round_dl {
+            let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+            while let Some(p) = client_dev.tx.pop_front() {
+                let _ = in_tx.send(p).await;
+            }
+            let s = client_sockets.get_mut::<TcpSocket>(echo_h);
+            while s.can_recv() {
+                got += s.recv(|d| (d.len(), d.len())).unwrap_or(0);
+            }
+            if got >= echo_payload.len() {
+                break;
+            }
+            if let Ok(Some(p)) = tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await
+            {
+                client_dev.rx.push_back(p);
+                while let Ok(more) = out_rx.try_recv() {
+                    client_dev.rx.push_back(more);
+                }
+            }
+        }
+        assert_eq!(got, echo_payload.len(), "echo probe incomplete");
+        echo_lats_us.push(t0.elapsed().as_micros() as u64);
+    }
+    let echo_cpu_us = process_cpu_us().saturating_sub(cpu_echo_before);
+    client_sockets.remove(echo_h);
+    echo_lats_us.sort_unstable();
+    let echo_p50 = percentile_us(&echo_lats_us, 0.50);
+    let echo_p95 = percentile_us(&echo_lats_us, 0.95);
+    let echo_p99 = percentile_us(&echo_lats_us, 0.99);
+    println!(
+        "[High-Conc 512 Idle + Echo RTT] rounds={ECHO_ROUNDS} | P50={echo_p50:.3}ms P95={echo_p95:.3}ms P99={echo_p99:.3}ms | cpu={:.1}ms",
+        echo_cpu_us as f64 / 1000.0
+    );
+
+    // 4. Rapid SYN burst test (256 short-lived connections in waves of 16, with 512 idle sockets open)
+    let mut syn_lats_us = Vec::with_capacity(SYN_BURST_TOTAL);
+    let cpu_syn_before = process_cpu_us();
+    let t_syn = Instant::now();
+    let mut next_port = 50000u16;
+    let waves = SYN_BURST_TOTAL / SYN_BURST_CONC;
+    for _ in 0..waves {
+        let mut wave_handles = Vec::with_capacity(SYN_BURST_CONC);
+        let mut wave_starts = Vec::with_capacity(SYN_BURST_CONC);
+        let mut wave_done = [false; SYN_BURST_CONC];
+        let mut wave_bytes = [0usize; SYN_BURST_CONC];
+        for _ in 0..SYN_BURST_CONC {
+            let mut s = TcpSocket::new(
+                TcpSocketBuffer::new(vec![0u8; 4 * 1024]),
+                TcpSocketBuffer::new(vec![0u8; 4 * 1024]),
+            );
+            s.set_nagle_enabled(false);
+            s.set_ack_delay(None);
+            s.connect(
+                client_iface.context(),
+                (IpAddress::v4(10, 254, 254, 9), 445),
+                next_port,
+            )
+            .unwrap();
+            next_port = next_port.wrapping_add(1);
+            wave_handles.push(client_sockets.add(s));
+            wave_starts.push(Instant::now());
+        }
+        let wave_dl = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wave_dl && wave_done.iter().any(|&d| !d) {
+            let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+            for (i, &h) in wave_handles.iter().enumerate() {
+                if wave_done[i] {
+                    continue;
+                }
+                let s = client_sockets.get_mut::<TcpSocket>(h);
+                while s.can_recv() {
+                    wave_bytes[i] += s.recv(|d| (d.len(), d.len())).unwrap_or(0);
+                }
+                if wave_bytes[i] >= 32 {
+                    wave_done[i] = true;
+                    syn_lats_us.push(wave_starts[i].elapsed().as_micros() as u64);
+                    s.close();
+                }
+            }
+            let _ = client_iface.poll(now_smol(), &mut client_dev, &mut client_sockets);
+            while let Some(p) = client_dev.tx.pop_front() {
+                let _ = in_tx.send(p).await;
+            }
+            if wave_done.iter().all(|&d| d) {
+                break;
+            }
+            if let Ok(Some(p)) = tokio::time::timeout(Duration::from_millis(2), out_rx.recv()).await
+            {
+                client_dev.rx.push_back(p);
+                while let Ok(more) = out_rx.try_recv() {
+                    client_dev.rx.push_back(more);
+                }
+            }
+        }
+        assert!(
+            wave_done.iter().all(|&d| d),
+            "rapid SYN burst wave incomplete"
+        );
+        for h in wave_handles {
+            client_sockets.remove(h);
+        }
+    }
+    let syn_wall = t_syn.elapsed();
+    let syn_cpu_us = process_cpu_us().saturating_sub(cpu_syn_before);
+    syn_lats_us.sort_unstable();
+    let syn_p50 = percentile_us(&syn_lats_us, 0.50);
+    let syn_p95 = percentile_us(&syn_lats_us, 0.95);
+    let syn_p99 = percentile_us(&syn_lats_us, 0.99);
+    let syn_cps = (SYN_BURST_TOTAL as f64) / syn_wall.as_secs_f64();
+    println!(
+        "[High-Conc 512 Idle + Rapid SYN Burst] conns={SYN_BURST_TOTAL} | {:.0} conn/s | wall={:?} | cpu={:.1}ms | P50={syn_p50:.3}ms P95={syn_p95:.3}ms P99={syn_p99:.3}ms",
+        syn_cps,
+        syn_wall,
+        syn_cpu_us as f64 / 1000.0
+    );
+    println!("============================================================================================\n");
+
+    shutdown.cancel();
+}
+
 // ==================== 7. M2 Reproducible 4-Protocol + Impairment Benchmark Suite ====================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_engine_saturated_lru_and_prior_sync_benchmark() {
+    use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
+
+    const MEMBERS: usize = 64;
+    const TASKS: usize = 16;
+    const OPS_PER_TASK: usize = 1_000;
+    const PRIOR_ROUNDS: usize = 200;
+
+    let tags: Vec<String> = (0..MEMBERS).map(|i| format!("node-{i:02}")).collect();
+    let engine = Arc::new(SmartEngine::new(&tags, SmartOptions::for_mode("balanced")));
+
+    // Saturate caches: 4,096 hosts, 1,024 targets, 4,096 last_selected across 64 members
+    for i in 0..4_096usize {
+        let host = format!("seed-{i:04}.example.com");
+        let tag = &tags[i % MEMBERS];
+        engine.remember_host_for(&host, SmartNetwork::Tcp, tag);
+        engine.note_selection_decision(
+            "SmartBench",
+            &host,
+            &host,
+            SmartNetwork::Tcp,
+            tag,
+            None,
+            Some(25.0),
+        );
+    }
+    for i in 0..1_024usize {
+        let tgt = format!("bucket-{i:04}.example.com");
+        for (m, tag) in tags.iter().enumerate() {
+            engine.record_for(
+                &tgt,
+                SmartNetwork::Tcp,
+                tag,
+                Outcome::Success,
+                20.0 + (m as f64),
+            );
+        }
+    }
+
+    // 1. Saturated-cache concurrent write + selection under 16 tasks
+    let wall_start = Instant::now();
+    let mut joins = Vec::with_capacity(TASKS);
+    for tid in 0..TASKS {
+        let eng = engine.clone();
+        let tags_c = tags.clone();
+        joins.push(tokio::spawn(async move {
+            let mut lats_us = Vec::with_capacity(OPS_PER_TASK);
+            for op in 0..OPS_PER_TASK {
+                let id = tid * OPS_PER_TASK + op;
+                let bucket = format!("churn-{id:06}.example.com");
+                let tag = &tags_c[id % MEMBERS];
+                let t0 = Instant::now();
+                let cands = eng.select_for(&bucket, SmartNetwork::Tcp);
+                black_box(&cands);
+                eng.record_for(&bucket, SmartNetwork::Tcp, tag, Outcome::Success, 18.5);
+                eng.remember_host_for(&bucket, SmartNetwork::Tcp, tag);
+                eng.note_selection_decision(
+                    "SmartBench",
+                    &bucket,
+                    &bucket,
+                    SmartNetwork::Tcp,
+                    tag,
+                    None,
+                    Some(18.5),
+                );
+                lats_us.push(t0.elapsed().as_nanos() as u64);
+            }
+            lats_us
+        }));
+    }
+    let mut all_ns = Vec::with_capacity(TASKS * OPS_PER_TASK);
+    for j in joins {
+        all_ns.extend(j.await.unwrap());
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    all_ns.sort_unstable();
+    let pct_us = |p: f64| -> f64 {
+        let idx = ((all_ns.len() as f64) * p).min((all_ns.len() - 1) as f64) as usize;
+        all_ns[idx] as f64 / 1_000.0
+    };
+    let ops_per_sec = (TASKS * OPS_PER_TASK) as f64 / wall_secs;
+
+    // 2. Periodic 500ms prior sync bursts across 64 members & 1,024 target buckets
+    let mut sync_ns = Vec::with_capacity(PRIOR_ROUNDS);
+    let mut updates: Vec<(&str, u16, u64)> = Vec::with_capacity(MEMBERS);
+    for round in 0..PRIOR_ROUNDS {
+        let seq = (round + 1) as u64;
+        updates.clear();
+        for (idx, tag) in tags.iter().enumerate() {
+            let ms = if (round + idx) % 16 == 0 {
+                0
+            } else {
+                20 + ((idx * 3) as u16)
+            };
+            updates.push((tag.as_str(), ms, seq));
+        }
+        let t0 = Instant::now();
+        engine.sync_url_test_priors(&updates);
+        sync_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+    sync_ns.sort_unstable();
+    let sync_pct_us = |p: f64| -> f64 {
+        let idx = ((sync_ns.len() as f64) * p).min((sync_ns.len() - 1) as f64) as usize;
+        sync_ns[idx] as f64 / 1_000.0
+    };
+
+    println!("\n========== SMART ENGINE SATURATED LRU & PRIOR SYNC BENCHMARK ==========");
+    println!(
+        "[Saturated Write+Select (16 tasks x {OPS_PER_TASK} ops, 64 members, 4096 hosts, 1024 targets)]\n  Throughput : {ops_per_sec:.0} ops/s ({wall_secs:.3}s)\n  Latency    : P50={:.1}us P95={:.1}us P99={:.1}us",
+        pct_us(0.50),
+        pct_us(0.95),
+        pct_us(0.99),
+    );
+    println!(
+        "[500ms Prior Sync Burst ({PRIOR_ROUNDS} rounds x {MEMBERS} members, 1024 targets)]\n  Latency    : P50={:.1}us P95={:.1}us P99={:.1}us",
+        sync_pct_us(0.50),
+        sync_pct_us(0.95),
+        sync_pct_us(0.99),
+    );
+    println!("=======================================================================\n");
+}

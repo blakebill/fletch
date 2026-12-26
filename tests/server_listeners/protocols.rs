@@ -321,6 +321,337 @@ listeners:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadowsocks_udp_replay_protection_and_nat_roaming() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UdpSocket;
+
+    async fn start_counting_udp_echo() -> (SocketAddr, Arc<AtomicUsize>, CancellationToken) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = CancellationToken::new();
+        let (h, s) = (hits.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65535];
+            loop {
+                let (n, peer) = tokio::select! {
+                    _ = s.cancelled() => break,
+                    r = sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                h.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        (addr, hits, stop)
+    }
+
+    async fn capture_ss_udp_packets(
+        h: &ServerTestHarness,
+        cipher: &str,
+        pw: &str,
+        target: SocketAddr,
+        payloads: &[&[u8]],
+    ) -> Vec<Vec<u8>> {
+        let cap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cap_port = cap.local_addr().unwrap().port();
+        let ob = h.outbound(&format!(
+            "name: cap-{cap_port}\ntype: ss\nserver: 127.0.0.1\nport: {cap_port}\ncipher: {cipher}\npassword: \"{pw}\"\nudp: true\n"
+        ));
+        let tgt = TargetAddr::Ip(target);
+        let meta = Metadata::from_target(Network::Udp, "Test", None, tgt.clone());
+        let relay = ob.dial_udp(&meta).await.expect("dial_udp").conn;
+        let mut out = Vec::with_capacity(payloads.len());
+        let mut buf = [0u8; 65535];
+        for p in payloads {
+            relay.send_to(p, &tgt).await.expect("send_to capture");
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), cap.recv_from(&mut buf))
+                .await
+                .expect("capture recv timeout")
+                .expect("capture recv");
+            out.push(buf[..n].to_vec());
+        }
+        out
+    }
+
+    let (p_classic, p_classic_multi, p_2022, p_eih, p_xchacha, p_2022_short_ttl) = (
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+    );
+    let (psk16_srv, psk16_usr, psk32) = (
+        b64::STANDARD.encode([0x41u8; 16]),
+        b64::STANDARD.encode([0x52u8; 16]),
+        b64::STANDARD.encode([0x63u8; 32]),
+    );
+
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: ss-classic-single
+    type: ss
+    listen: 127.0.0.1
+    port: {p_classic}
+    cipher: aes-128-gcm
+    password: classic-single-pw
+  - name: ss-classic-multi
+    type: ss
+    listen: 127.0.0.1
+    port: {p_classic_multi}
+    cipher: aes-256-gcm
+    users:
+      - username: alice
+        password: classic-alice-pw
+      - username: bob
+        password: classic-bob-pw
+  - name: ss-2022-aes
+    type: ss
+    listen: 127.0.0.1
+    port: {p_2022}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{psk16_srv}"
+  - name: ss-2022-eih
+    type: ss
+    listen: 127.0.0.1
+    port: {p_eih}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{psk16_srv}"
+    users:
+      - username: alice
+        password: "{psk16_usr}"
+  - name: ss-2022-xchacha
+    type: ss
+    listen: 127.0.0.1
+    port: {p_xchacha}
+    cipher: 2022-blake3-chacha20-poly1305
+    password: "{psk32}"
+  - name: ss-2022-short-ttl
+    type: ss
+    listen: 127.0.0.1
+    port: {p_2022_short_ttl}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{psk16_srv}"
+    udp-idle-timeout: 1
+"#
+    ))
+    .await;
+
+    // 1. Classic AEAD UDP (single-key and multi-user): same-port and cross-port replays must be dropped.
+    for (port, cipher, pw) in [
+        (p_classic, "aes-128-gcm", "classic-single-pw"),
+        (p_classic_multi, "aes-256-gcm", "classic-bob-pw"),
+    ] {
+        let (sink_addr, hits, stop) = start_counting_udp_echo().await;
+        let pkts = capture_ss_udp_packets(
+            &h,
+            cipher,
+            pw,
+            sink_addr,
+            &[b"classic-pkt-1", b"classic-pkt-2"],
+        )
+        .await;
+        let srv: SocketAddr = ([127, 0, 0, 1], port).into();
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut rbuf = [0u8; 2048];
+
+        // Initial packet succeeds.
+        c1.send_to(&pkts[0], srv).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), c1.recv_from(&mut rbuf))
+            .await
+            .expect("classic initial echo timeout")
+            .unwrap();
+        assert!(n > 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Same-port replay must be dropped.
+        c1.send_to(&pkts[0], srv).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c1.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "classic {cipher} accepted same-port replay"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Cross-port replay must be dropped.
+        c2.send_to(&pkts[0], srv).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c2.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "classic {cipher} accepted cross-port replay"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Fresh packet with a new salt still succeeds.
+        c1.send_to(&pkts[1], srv).await.unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(2), c1.recv_from(&mut rbuf))
+            .await
+            .expect("classic fresh packet timeout")
+            .unwrap();
+        assert!(n2 > 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        stop.cancel();
+    }
+
+    // 2. SS-2022 UDP (AES-GCM, EIH multi-user, XChaCha20-Poly1305):
+    //    same-port & cross-port replays rejected, NAT port roaming with higher pid preserved.
+    for (port, cipher, pw) in [
+        (p_2022, "2022-blake3-aes-128-gcm", psk16_srv.clone()),
+        (
+            p_eih,
+            "2022-blake3-aes-128-gcm",
+            format!("{psk16_srv}:{psk16_usr}"),
+        ),
+        (p_xchacha, "2022-blake3-chacha20-poly1305", psk32.clone()),
+    ] {
+        let (sink_addr, hits, stop) = start_counting_udp_echo().await;
+        let pkts = capture_ss_udp_packets(
+            &h,
+            cipher,
+            &pw,
+            sink_addr,
+            &[
+                b"ss2022-pid0",
+                b"ss2022-pid1-roam",
+                b"ss2022-pid2-roam-back",
+            ],
+        )
+        .await;
+        let srv: SocketAddr = ([127, 0, 0, 1], port).into();
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut rbuf = [0u8; 2048];
+
+        // Initial packet (pid=0) from s1 reaches sink and returns encrypted response.
+        s1.send_to(&pkts[0], srv).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), s1.recv_from(&mut rbuf))
+            .await
+            .expect("ss2022 initial echo timeout")
+            .unwrap();
+        assert!(n > 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Same-port replay of pid=0 must be dropped.
+        s1.send_to(&pkts[0], srv).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), s1.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "ss2022 {cipher} accepted same-port replay"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Cross-port replay of pid=0 from s2 must be dropped (no fresh replay=(0,0) session).
+        s2.send_to(&pkts[0], srv).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), s2.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "ss2022 {cipher} accepted cross-port replay"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Legitimate NAT port roaming: fresh pid=1 from s2 succeeds and updates reply peer to s2.
+        s2.send_to(&pkts[1], srv).await.unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(2), s2.recv_from(&mut rbuf))
+            .await
+            .expect("ss2022 NAT roam echo timeout on new port")
+            .unwrap();
+        assert!(n2 > 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // s1 must not receive s2's roamed reply.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), s1.recv_from(&mut rbuf))
+                .await
+                .is_err()
+        );
+
+        // Replay of pid=1 from old port s1 must be dropped and must not hijack peer back to s1.
+        s1.send_to(&pkts[1], srv).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), s1.recv_from(&mut rbuf))
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Fresh pid=2 from s1 succeeds again.
+        s1.send_to(&pkts[2], srv).await.unwrap();
+        let (n3, _) = tokio::time::timeout(Duration::from_secs(2), s1.recv_from(&mut rbuf))
+            .await
+            .expect("ss2022 roam-back echo timeout")
+            .unwrap();
+        assert!(n3 > 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        stop.cancel();
+    }
+
+    // 3. Session-table eviction resistance & replay persistence after idle expiry.
+    {
+        let (sink_addr, hits, stop) = start_counting_udp_echo().await;
+        let pkts = capture_ss_udp_packets(
+            &h,
+            "2022-blake3-aes-128-gcm",
+            &psk16_srv,
+            sink_addr,
+            &[b"expire-pid0", b"expire-pid1"],
+        )
+        .await;
+        let srv: SocketAddr = ([127, 0, 0, 1], p_2022_short_ttl).into();
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut rbuf = [0u8; 2048];
+
+        s1.send_to(&pkts[0], srv).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), s1.recv_from(&mut rbuf))
+            .await
+            .expect("short-ttl initial echo")
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Flood replays from 32 distinct source ports: none may reach sink or create sessions.
+        for _ in 0..32 {
+            let spoof = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            spoof.send_to(&pkts[0], srv).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Wait past udp-idle-timeout (1s) + sweep interval (0.5s) so the session is idle-evicted.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+
+        // Replaying pid=0 after session eviction must STILL be rejected by the 65s replay cache.
+        let s_after = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s_after.send_to(&pkts[0], srv).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), s_after.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "ss2022 accepted replay after session idle-expiry"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Sending a fresh pid=1 recreates the session and succeeds.
+        s_after.send_to(&pkts[1], srv).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), s_after.recv_from(&mut rbuf))
+            .await
+            .expect("fresh pid after idle-expiry timeout")
+            .unwrap();
+        assert!(n > 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        stop.cancel();
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trojan_server_tls_ws_grpc_udp_and_fallback() {
     let (tcp_echo, udp_echo) = (start_tcp_echo_server().await, start_udp_echo_server().await);
 

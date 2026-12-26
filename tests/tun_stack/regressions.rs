@@ -3425,3 +3425,98 @@ tun:
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_smol_shard_dirty_queue_no_idle_scan_and_reap() {
+    use fletch::inbound::tun::stack::verify_smol_shard_dirty_queue_and_reap;
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct DirtyTestOutbound {
+        sd: CancellationToken,
+    }
+    #[async_trait::async_trait]
+    impl OutboundHandler for DirtyTestOutbound {
+        fn name(&self) -> &str {
+            "dirty-test"
+        }
+        fn proto_type(&self) -> &str {
+            "Direct"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            match meta.dst_port {
+                8080 => {
+                    let (client, server) = tokio::io::duplex(4096);
+                    let sd = self.sd.clone();
+                    tokio::spawn(async move {
+                        let _keep = server;
+                        sd.cancelled().await;
+                    });
+                    Ok(DialedTcp::simple(Box::new(client), "dirty-idle"))
+                }
+                444 => {
+                    let (client, mut server) = tokio::io::duplex(16384);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match server.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if server.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    Ok(DialedTcp::simple(Box::new(client), "dirty-echo"))
+                }
+                _ => {
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let _ = server.write_all(b"bye").await;
+                        let _ = server.shutdown().await;
+                    });
+                    Ok(DialedTcp::simple(Box::new(client), "dirty-close"))
+                }
+            }
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+            anyhow::bail!("no udp")
+        }
+    }
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+dns:
+  enable: false
+tun:
+  enable: true
+  stack: gvisor
+  mtu: 1500
+  inet4-address:
+    - 198.18.0.1/30
+rules:
+  - MATCH,dirty-test
+"#,
+    )
+    .unwrap();
+    let tun_cfg = cfg.tun.clone();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let sd = CancellationToken::new();
+    tunnel.proxies.write().insert(
+        "dirty-test".to_string(),
+        Arc::new(DirtyTestOutbound { sd: sd.clone() }),
+    );
+    tunnel.sync_all_groups();
+
+    verify_smol_shard_dirty_queue_and_reap(tun_cfg, tunnel).await;
+    sd.cancel();
+}

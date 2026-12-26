@@ -45,6 +45,7 @@ struct SsServerAuth {
     udp_ecb: Option<AesEcb>,
     udp_xchacha: Option<XChaCha20Poly1305>,
     salt_replay: Mutex<LruCache<Vec<u8>, u64>>,
+    udp_salt_replay: Option<Mutex<LruCache<Vec<u8>, ()>>>,
 }
 
 impl SsServerAuth {
@@ -94,6 +95,8 @@ impl SsServerAuth {
             None
         };
         let replay_cap = if kind.is_2022() { 16_384 } else { 65_536 };
+        let udp_salt_replay = (!kind.is_2022())
+            .then(|| Mutex::new(LruCache::new(NonZeroUsize::new(65_536).unwrap())));
         Ok(Self {
             kind,
             server_key,
@@ -102,6 +105,7 @@ impl SsServerAuth {
             udp_ecb,
             udp_xchacha,
             salt_replay: Mutex::new(LruCache::new(NonZeroUsize::new(replay_cap).unwrap())),
+            udp_salt_replay,
         })
     }
 
@@ -126,6 +130,21 @@ impl SsServerAuth {
             }
         }
         cache.put(salt.to_vec(), now);
+        true
+    }
+
+    /// Record an authenticated Classic AEAD UDP packet salt in a dedicated UDP replay cache
+    /// so high UDP packet rates cannot evict TCP salts.
+    /// Must only be invoked AFTER AEAD tag verification succeeds.
+    fn record_udp_salt(&self, salt: &[u8]) -> bool {
+        let Some(cache) = &self.udp_salt_replay else {
+            return true;
+        };
+        let mut cache = cache.lock();
+        if cache.get(salt).is_some() {
+            return false;
+        }
+        cache.put(salt.to_vec(), ());
         true
     }
 }
@@ -381,6 +400,80 @@ enum SsUdpSessCrypto {
 }
 
 const MAX_SS_UDP_SESSIONS: usize = 2048;
+const SS2022_UDP_REPLAY_CAP: usize = 16_384;
+// SS-2022 UDP packets carry an authenticated +/-30s timestamp (60s total acceptance span).
+// Retain replay windows for at least 65s independent of session eviction or idle expiry.
+const SS2022_UDP_REPLAY_TTL_SECS: u64 = 65;
+
+#[inline]
+fn ss_key_id(key: &Arc<SsAeadKey>) -> usize {
+    Arc::as_ptr(key) as usize
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SsUdpSessionKey {
+    Classic(SocketAddr),
+    Ss2022 { key_id: usize, csid: u64 },
+}
+
+struct Ss2022ReplayEntry {
+    window: (u64, u64),
+    last_seen: u64,
+}
+
+struct Ss2022ReplayCache {
+    cache: LruCache<(usize, u64), Ss2022ReplayEntry>,
+    ttl_secs: u64,
+}
+
+impl Ss2022ReplayCache {
+    fn new(cap: usize, ttl_secs: u64) -> Self {
+        Self {
+            cache: LruCache::new(NonZeroUsize::new(cap.max(1)).unwrap()),
+            ttl_secs,
+        }
+    }
+
+    fn check_at(&mut self, key_id: usize, csid: u64, pid: u64, now: u64) -> bool {
+        let rkey = (key_id, csid);
+        if let Some(entry) = self.cache.peek_mut(&rkey) {
+            if now.saturating_sub(entry.last_seen) > self.ttl_secs {
+                entry.window = (0, 0);
+            }
+            if !check_udp_replay_window(&mut entry.window, pid) {
+                return false;
+            }
+            entry.last_seen = now;
+            self.cache.promote(&rkey);
+            return true;
+        }
+        let mut window = (0, 0);
+        let ok = check_udp_replay_window(&mut window, pid);
+        debug_assert!(ok);
+        self.cache.put(
+            rkey,
+            Ss2022ReplayEntry {
+                window,
+                last_seen: now,
+            },
+        );
+        true
+    }
+
+    fn check(&mut self, key_id: usize, csid: u64, pid: u64) -> bool {
+        self.check_at(key_id, csid, pid, unix_secs())
+    }
+
+    fn sweep_expired(&mut self, now: u64) {
+        while let Some((_, entry)) = self.cache.peek_lru() {
+            if now.saturating_sub(entry.last_seen) > self.ttl_secs {
+                self.cache.pop_lru();
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 type DecryptedSsUdpReq = (
     Option<String>,
@@ -392,12 +485,12 @@ type DecryptedSsUdpReq = (
 );
 
 struct SsUdpSession {
-    disp: ServerUdpDispatcher<(SocketAddr, u64)>,
+    disp: ServerUdpDispatcher<SsUdpSessionKey>,
+    peer: SocketAddr,
     key: Arc<SsAeadKey>,
     crypto: SsUdpSessCrypto,
     srv_sid: u64,
     srv_pid: u64,
-    replay: (u64, u64),
 }
 
 fn parse_ss2022_udp_req_body(body: &[u8]) -> Result<(TargetAddr, Vec<u8>)> {
@@ -469,8 +562,7 @@ fn encrypt_ss_udp_resp(
 
 fn decrypt_ss_udp_req(
     auth: &SsServerAuth,
-    sessions: &HashMap<(SocketAddr, u64), SsUdpSession>,
-    peer: SocketAddr,
+    sessions: &HashMap<SsUdpSessionKey, SsUdpSession>,
     pkt: &mut [u8],
 ) -> Result<DecryptedSsUdpReq> {
     match auth.kind {
@@ -484,6 +576,9 @@ fn decrypt_ss_udp_req(
                 let (uname, key) = auth.candidate_keys().next().unwrap();
                 let (salt, body) = pkt.split_at_mut(sl);
                 let p = key.aead(salt)?.open_in_place([0u8; 12], &[], body)?;
+                if !auth.record_udp_salt(salt) {
+                    bail!("replayed Shadowsocks UDP salt");
+                }
                 let (addr, c) = TargetAddr::parse_socks5_slice(p)?;
                 return Ok((
                     uname.map(str::to_string),
@@ -498,6 +593,9 @@ fn decrypt_ss_udp_req(
             for (uname, key) in auth.candidate_keys() {
                 let mut body = pkt[sl..].to_vec();
                 if let Ok(p) = key.aead(salt)?.open_in_place([0u8; 12], &[], &mut body) {
+                    if !auth.record_udp_salt(salt) {
+                        bail!("replayed Shadowsocks UDP salt");
+                    }
                     let (addr, c) = TargetAddr::parse_socks5_slice(p)?;
                     return Ok((
                         uname.map(str::to_string),
@@ -572,8 +670,12 @@ fn decrypt_ss_udp_req(
                 (None, srv.clone(), 16)
             };
             let nonce: [u8; 12] = arr(&hdr[4..]);
+            let skey = SsUdpSessionKey::Ss2022 {
+                key_id: ss_key_id(&key),
+                csid,
+            };
             let body = if let Some(SsUdpSessCrypto::Aes2022(st)) = sessions
-                .get(&(peer, csid))
+                .get(&skey)
                 .filter(|s| Arc::ptr_eq(&s.key, &key))
                 .map(|s| &s.crypto)
             {
@@ -612,8 +714,16 @@ pub async fn start_shadowsocks_listener(
     if let Some(udp) = udp_sock {
         tokio::spawn(async move {
             let (resp_tx, mut resp_rx) =
-                mpsc::channel::<((SocketAddr, u64), Vec<u8>, TargetAddr)>(256);
-            let mut sessions: HashMap<(SocketAddr, u64), SsUdpSession> = HashMap::new();
+                mpsc::channel::<(SsUdpSessionKey, Vec<u8>, TargetAddr)>(256);
+            let mut sessions: HashMap<SsUdpSessionKey, SsUdpSession> = HashMap::new();
+            let mut ss2022_replay = Ss2022ReplayCache::new(
+                if auth.kind.is_2022() {
+                    SS2022_UDP_REPLAY_CAP
+                } else {
+                    1
+                },
+                SS2022_UDP_REPLAY_TTL_SECS,
+            );
             let mut buf = vec![0u8; 65535];
             let mut sweep = tokio::time::interval(cfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -626,24 +736,39 @@ pub async fn start_shadowsocks_listener(
                             s.disp.sweep_dead();
                             !s.disp.is_idle_expired()
                         });
+                        if auth.kind.is_2022() {
+                            ss2022_replay.sweep_expired(unix_secs());
+                        }
                     }
-                    Some(((peer, csid), data, src)) = resp_rx.recv() => {
-                        if let Some(s) = sessions.get_mut(&(peer, csid)) {
+                    Some((skey, data, src)) = resp_rx.recv() => {
+                        if let Some(s) = sessions.get_mut(&skey) {
                             let p = s.srv_pid;
                             s.srv_pid = s.srv_pid.wrapping_add(1);
+                            let csid = match skey {
+                                SsUdpSessionKey::Classic(_) => 0,
+                                SsUdpSessionKey::Ss2022 { csid, .. } => csid,
+                            };
                             if let Ok(enc) = encrypt_ss_udp_resp(&auth, s, p, csid, &src, &data) {
-                                let _ = udp.send_to(&enc, peer).await;
+                                let _ = udp.send_to(&enc, s.peer).await;
                             }
                         }
                     }
                     r = udp.recv_from(&mut buf) => {
                         let Ok((n, peer)) = r else { continue };
                         let Ok((user, key, csid, pid, target, payload)) =
-                            decrypt_ss_udp_req(&auth, &sessions, peer, &mut buf[..n])
+                            decrypt_ss_udp_req(&auth, &sessions, &mut buf[..n])
                         else {
                             continue;
                         };
-                        let skey = (peer, csid);
+                        let skey = if auth.kind.is_2022() {
+                            let key_id = ss_key_id(&key);
+                            if !ss2022_replay.check(key_id, csid, pid) {
+                                continue;
+                            }
+                            SsUdpSessionKey::Ss2022 { key_id, csid }
+                        } else {
+                            SsUdpSessionKey::Classic(peer)
+                        };
                         if !sessions.contains_key(&skey) && sessions.len() >= MAX_SS_UDP_SESSIONS {
                             sessions.retain(|_, s| {
                                 s.disp.sweep_dead();
@@ -660,7 +785,13 @@ pub async fn start_shadowsocks_listener(
                             }
                         }
                         let entry = match sessions.entry(skey) {
-                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Occupied(e) => {
+                                let sess = e.into_mut();
+                                // Update reply target only after AEAD and replay checks pass,
+                                // preserving legitimate SS-2022 NAT rebinding.
+                                sess.peer = peer;
+                                sess
+                            }
                             std::collections::hash_map::Entry::Vacant(v) => {
                                 let srv_sid: u64 = loop {
                                     let s: u64 = rand::random();
@@ -697,17 +828,14 @@ pub async fn start_shadowsocks_listener(
                                         resp_tx.clone(),
                                         cancel.child_token(),
                                     ),
+                                    peer,
                                     key,
                                     crypto,
                                     srv_sid,
                                     srv_pid: 0,
-                                    replay: (0, 0),
                                 })
                             }
                         };
-                        if auth.kind.is_2022() && !check_udp_replay_window(&mut entry.replay, pid) {
-                            continue;
-                        }
                         entry.disp.touch();
                         let _ = entry.disp.send(target, &payload).await;
                     }
@@ -717,4 +845,54 @@ pub async fn start_shadowsocks_listener(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_listener_cfg(cipher: &str, password: &str) -> ListenerConfig {
+        serde_yaml::from_str(&format!(
+            "name: test-ss\ntype: ss\nlisten: 127.0.0.1\nport: 1080\ncipher: {cipher}\npassword: \"{password}\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn classic_udp_salt_replay_rejects_duplicates_and_isolates_tcp_cache() {
+        let auth =
+            SsServerAuth::from_listener(&test_listener_cfg("aes-128-gcm", "secret-pw")).unwrap();
+        let salt = [0x42u8; 16];
+        assert!(auth.record_udp_salt(&salt));
+        assert!(!auth.record_udp_salt(&salt));
+        // Recording a UDP salt must not pollute or collide with the TCP salt cache.
+        assert!(auth.record_salt(&salt));
+        assert!(!auth.record_salt(&salt));
+    }
+
+    #[test]
+    fn ss2022_replay_cache_decouples_from_peer_and_respects_ttl_and_key_id() {
+        let mut cache = Ss2022ReplayCache::new(64, SS2022_UDP_REPLAY_TTL_SECS);
+        let (key_a, key_b) = (1usize, 2usize);
+        let csid = 0xdead_beef_cafe_0001u64;
+
+        // First packet accepted; duplicate rejected.
+        assert!(cache.check_at(key_a, csid, 0, 1000));
+        assert!(!cache.check_at(key_a, csid, 0, 1000));
+        assert!(!cache.check_at(key_a, csid, 0, 1060));
+
+        // Same csid under a different EIH user key is isolated.
+        assert!(cache.check_at(key_b, csid, 0, 1005));
+        assert!(!cache.check_at(key_b, csid, 0, 1005));
+
+        // Higher pid accepted and advances window.
+        assert!(cache.check_at(key_a, csid, 5, 1010));
+        assert!(!cache.check_at(key_a, csid, 5, 1010));
+        assert!(cache.check_at(key_a, csid, 3, 1010));
+        assert!(!cache.check_at(key_a, csid, 3, 1010));
+
+        // After TTL (> 65s) expires, sweep removes old entries and a fresh window starts.
+        cache.sweep_expired(1010 + SS2022_UDP_REPLAY_TTL_SECS + 1);
+        assert!(cache.check_at(key_a, csid, 0, 1010 + SS2022_UDP_REPLAY_TTL_SECS + 1));
+    }
 }

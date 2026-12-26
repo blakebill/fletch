@@ -485,21 +485,54 @@ fn load_mmdb(p: &Path) -> Option<Mmdb> {
         })
         .flatten()
 }
+fn is_non_global_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 0
+        || v4.is_private()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || v4.is_documentation()
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || v4.is_multicast()
+        || o[0] >= 240
+}
 pub fn is_private_ip(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
-        }
+        IpAddr::V4(v4) => is_non_global_v4(v4),
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            let s = v6.segments();
+            match s {
+                // ::/96 (covers ::/128, ::1/128, and deprecated IPv4-compatible ::a.b.c.d)
+                [0, 0, 0, 0, 0, 0, _, _] => true,
+                // ::ffff:0:0:0/96 (SIIT IPv4-translated)
+                [0, 0, 0, 0, 0xffff, 0, _, _] => true,
+                // 64:ff9b::/96 (well-known NAT64): inspect embedded IPv4 in last 32 bits
+                [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+                    is_non_global_v4(Ipv4Addr::from(((hi as u32) << 16) | (lo as u32)))
+                }
+                // 64:ff9b:1::/48 (local-use NAT64)
+                [0x0064, 0xff9b, 0x0001, ..] => true,
+                // 100::/64 (Discard-Only)
+                [0x0100, 0, 0, 0, ..] => true,
+                // 2001::/32 (Teredo)
+                [0x2001, 0, ..] => true,
+                // 2001:2::/48 (Benchmarking)
+                [0x2001, 0x0002, 0, ..] => true,
+                // 2001:db8::/32 (Documentation)
+                [0x2001, 0x0db8, ..] => true,
+                // 2002::/16 (6to4): inspect embedded IPv4 in segments 1 and 2
+                [0x2002, hi, lo, ..] => {
+                    is_non_global_v4(Ipv4Addr::from(((hi as u32) << 16) | (lo as u32)))
+                }
+                _ => {
+                    v6.is_multicast()
+                        || (s[0] & 0xfe00) == 0xfc00
+                        || (s[0] & 0xffc0) == 0xfe80
+                        || (s[0] & 0xffc0) == 0xfec0
+                }
+            }
         }
     }
 }
