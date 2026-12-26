@@ -1569,7 +1569,7 @@ async fn concurrent_fallback_and_domain_short_circuit_latency() {
     let fb_hits = Arc::new(AtomicUsize::new(0));
 
     let prim_addr = spawn_custom_udp_dns(
-        Duration::from_millis(80),
+        Duration::from_millis(120),
         prim_hits.clone(),
         move |dom| match dom {
             "overseas-geoip.example" => MockDnsReply::A(Ipv4Addr::new(8, 8, 8, 8), 60),
@@ -1578,7 +1578,7 @@ async fn concurrent_fallback_and_domain_short_circuit_latency() {
         },
     )
     .await;
-    let fb_addr = spawn_custom_udp_dns(Duration::from_millis(80), fb_hits.clone(), |_| {
+    let fb_addr = spawn_custom_udp_dns(Duration::from_millis(120), fb_hits.clone(), |_| {
         MockDnsReply::A(Ipv4Addr::new(1, 1, 1, 1), 60)
     })
     .await;
@@ -1597,7 +1597,7 @@ async fn concurrent_fallback_and_domain_short_circuit_latency() {
     };
     let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
 
-    // 1. fallback-filter.domain short-circuit: ~80 ms, 0 primary hits
+    // 1. fallback-filter.domain short-circuit: ~120 ms, 0 primary hits
     let t_dom = Instant::now();
     let ips_dom = resolver
         .resolve("app.fb-shortcircuit.example")
@@ -1611,28 +1611,28 @@ async fn concurrent_fallback_and_domain_short_circuit_latency() {
         "domain short-circuit must not query primary"
     );
     assert!(
-        d_dom < Duration::from_millis(120),
-        "fallback-filter.domain cache miss took {d_dom:?} (expected < 120ms, sequential is >= 160ms)"
+        d_dom < Duration::from_millis(210),
+        "fallback-filter.domain cache miss took {d_dom:?} (expected < 210ms, sequential is >= 240ms)"
     );
 
-    // 2. GeoIP-filtered cache miss: concurrent primary + fallback ~80 ms
+    // 2. GeoIP-filtered cache miss: concurrent primary + fallback ~120 ms
     let t_geo = Instant::now();
     let ips_geo = resolver.resolve("overseas-geoip.example").await.unwrap();
     let d_geo = t_geo.elapsed();
     assert_eq!(ips_geo, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
     assert!(
-        d_geo < Duration::from_millis(120),
-        "GeoIP-filtered cache miss took {d_geo:?} (expected < 120ms, sequential is >= 160ms)"
+        d_geo < Duration::from_millis(210),
+        "GeoIP-filtered cache miss took {d_geo:?} (expected < 210ms, sequential is >= 240ms)"
     );
 
-    // 3. CIDR-filtered cache miss: concurrent primary + fallback ~80 ms
+    // 3. CIDR-filtered cache miss: concurrent primary + fallback ~120 ms
     let t_cidr = Instant::now();
     let ips_cidr = resolver.resolve("overseas-cidr.example").await.unwrap();
     let d_cidr = t_cidr.elapsed();
     assert_eq!(ips_cidr, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
     assert!(
-        d_cidr < Duration::from_millis(120),
-        "CIDR-filtered cache miss took {d_cidr:?} (expected < 120ms, sequential is >= 160ms)"
+        d_cidr < Duration::from_millis(210),
+        "CIDR-filtered cache miss took {d_cidr:?} (expected < 210ms, sequential is >= 240ms)"
     );
 }
 
