@@ -6,6 +6,7 @@ This guide mirrors `.github/workflows/ci.yml` so developers and coding agents ca
 
 - Run every command in strict mode and never mask non-zero exit codes (do not append `|| true` to verification commands unless explicitly shown below for optional host tuning).
 - Do not weaken, skip, or remove existing checks in `.github/workflows/ci.yml`.
+- Do not suppress warnings with crate-wide `#![allow(...)]` attributes.
 - Do not bypass hooks with `--no-verify`.
 - Never commit `assets/wintun_amd64.dll` or `assets/wintun_arm64.dll` into the repository.
 
@@ -30,16 +31,17 @@ pre-commit run --all-files
 pre-commit run --hook-stage pre-push --all-files
 ```
 
-- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash -n`, `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy`.
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash -n`, `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
 - **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
 
 ## Static Checks & Lints
 
-Mirrors `test-linux` (`Validate shell scripts` and `Format and Clippy static checks` in `.github/workflows/ci.yml`):
+Mirrors `test-linux` (`Validate shell scripts` and `Format and Clippy static checks`) and `test-windows` (`Clippy static checks`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
 
 ```bash
-# 1. Validate shell script syntax
+# 1. Validate shell script syntax and ShellCheck rules
 bash -n scripts/install.sh scripts/package-deb.sh
+shellcheck scripts/install.sh scripts/package-deb.sh
 
 # 2. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
 test -f LICENSE
@@ -50,14 +52,20 @@ test ! -e assets/wintun_arm64.dll
 # 3. Check Rust formatting (enforces Unix LF line endings)
 cargo fmt --check -- --config newline_style=Unix
 
-# 4. Run Clippy static checks (matches CI target; omit --target to check host target)
-cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D clippy::correctness -D clippy::suspicious
+# 4. Run strict Clippy static checks on Linux (omit --target to check host target)
+cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+```
+
+Windows (`x86_64-pc-windows-msvc`):
+
+```powershell
+cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
 Cross-platform host-target equivalent (Linux or Windows):
 
 ```bash
-cargo clippy --profile ci-test --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+cargo clippy --profile ci-test --locked --all-targets -- -D warnings
 ```
 
 ## Feature-Gate Checks

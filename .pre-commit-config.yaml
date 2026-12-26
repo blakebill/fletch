@@ -45,8 +45,8 @@ repos:
         stages: [pre-commit]
 
       - id: cargo-clippy
-        name: cargo clippy (ci-test, correctness & suspicious)
-        entry: cargo clippy --profile ci-test --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+        name: cargo clippy (ci-test, -D warnings)
+        entry: cargo clippy --profile ci-test --locked --all-targets -- -D warnings
         language: system
         pass_filenames: false
         files: (\.rs$|^Cargo\.(toml|lock)$)
