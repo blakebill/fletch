@@ -2063,3 +2063,154 @@ async fn smart_engine_saturated_lru_and_prior_sync_benchmark() {
     );
     println!("=======================================================================\n");
 }
+
+#[test]
+fn controller_polling_cache_and_connections_benchmark() {
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Build config with 5,000 rules and 200 proxies
+    let mut yaml = String::with_capacity(512 * 1024);
+    yaml.push_str("mode: rule\nlog-level: silent\nproxies:\n");
+    for i in 0..200 {
+        yaml.push_str(&format!(
+            "  - name: NODE_{i:03}\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n",
+            20000 + i
+        ));
+    }
+    yaml.push_str("proxy-groups:\n  - name: PROXY_G\n    type: select\n    proxies:\n");
+    for i in 0..200 {
+        yaml.push_str(&format!("      - NODE_{i:03}\n"));
+    }
+    yaml.push_str("rules:\n");
+    for i in 0..2500 {
+        yaml.push_str(&format!("  - DOMAIN,node-{i}.edge.example.com,PROXY_G\n"));
+        yaml.push_str(&format!(
+            "  - DOMAIN-SUFFIX,service-{i}.global.net,DIRECT\n"
+        ));
+    }
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+    // Register 500 active connections
+    for i in 0..500u16 {
+        let mut meta = Metadata::from_target(
+            Network::Tcp,
+            "Mixed",
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30000 + i)),
+            TargetAddr::Domain(format!("conn-{i}.api.example.com"), 443),
+        );
+        meta.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, (i % 250) as u8)));
+        meta.process_name = Some("browser".into());
+        meta.process_path = Some("/usr/bin/browser".into());
+        let c = tunnel.connections.register_with_gen(
+            &meta,
+            "DOMAIN-SUFFIX".into(),
+            "example.com".into(),
+            vec!["PROXY_G".into(), "NODE_001".into()],
+            1,
+        );
+        c.stats.upload.fetch_add(1024, Ordering::Relaxed);
+        c.stats.download.fetch_add(4096, Ordering::Relaxed);
+    }
+
+    fn bench_loop<T>(iters: usize, mut f: impl FnMut() -> T) -> (f64, f64, f64) {
+        let (a0, b0) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(f());
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+        let (a1, b1) = alloc_stats();
+        let allocs_per_iter = (a1.saturating_sub(a0)) as f64 / iters as f64;
+        let bytes_per_iter = (b1.saturating_sub(b0)) as f64 / iters as f64;
+        (elapsed_us, allocs_per_iter, bytes_per_iter)
+    }
+
+    // Warm up caches once
+    let r_cached = tunnel.rules_json_bytes();
+    let p_cached = tunnel.proxies_json_bytes();
+    assert_eq!(r_cached.as_ptr(), tunnel.rules_json_bytes().as_ptr());
+    assert_eq!(p_cached.as_ptr(), tunnel.proxies_json_bytes().as_ptr());
+
+    // 1. /rules: Legacy uncached vs Cached Bytes
+    let (rules_old_us, rules_old_allocs, rules_old_bytes) = bench_loop(50, || {
+        serde_json::to_vec(&serde_json::json!({ "rules": tunnel.rules_summary() })).unwrap()
+    });
+    let (rules_new_us, rules_new_allocs, rules_new_bytes) =
+        bench_loop(5_000, || tunnel.rules_json_bytes());
+
+    // 2. /proxies: Legacy uncached vs Cached Bytes
+    let (proxies_old_us, proxies_old_allocs, proxies_old_bytes) = bench_loop(100, || {
+        serde_json::to_vec(&serde_json::json!({ "proxies": tunnel.all_proxies_json() })).unwrap()
+    });
+    let (proxies_new_us, proxies_new_allocs, proxies_new_bytes) =
+        bench_loop(5_000, || tunnel.proxies_json_bytes());
+
+    // 3. /connections: Legacy snapshot vs Compact full, Paginated (limit=50), and Summary (summary=1)
+    let (conns_old_us, conns_old_allocs, conns_old_bytes) = bench_loop(100, || {
+        serde_json::to_vec(&tunnel.connections.snapshot()).unwrap()
+    });
+    let (conns_new_us, conns_new_allocs, conns_new_bytes) = bench_loop(200, || {
+        tunnel.connections.snapshot_json_bytes(false, 0, None)
+    });
+    let (conns_page_us, conns_page_allocs, conns_page_bytes) = bench_loop(500, || {
+        tunnel.connections.snapshot_json_bytes(false, 0, Some(50))
+    });
+    let (conns_sum_us, conns_sum_allocs, conns_sum_bytes) = bench_loop(5_000, || {
+        tunnel.connections.snapshot_json_bytes(true, 0, None)
+    });
+
+    println!(
+        "\n========== CONTROLLER POLLING BENCHMARK (5000 rules, 200 proxies, 500 conns) =========="
+    );
+    println!(
+        "GET /rules       legacy : {rules_old_us:8.1} us/poll | {rules_old_allocs:8.1} allocs | {rules_old_bytes:10.0} B"
+    );
+    println!(
+        "GET /rules       cached : {rules_new_us:8.3} us/poll | {rules_new_allocs:8.1} allocs | {rules_new_bytes:10.0} B  ({:.0}x faster)",
+        rules_old_us / rules_new_us.max(0.001)
+    );
+    println!(
+        "GET /proxies     legacy : {proxies_old_us:8.1} us/poll | {proxies_old_allocs:8.1} allocs | {proxies_old_bytes:10.0} B"
+    );
+    println!(
+        "GET /proxies     cached : {proxies_new_us:8.3} us/poll | {proxies_new_allocs:8.1} allocs | {proxies_new_bytes:10.0} B  ({:.0}x faster)",
+        proxies_old_us / proxies_new_us.max(0.001)
+    );
+    println!(
+        "GET /connections legacy : {conns_old_us:8.1} us/poll | {conns_old_allocs:8.1} allocs | {conns_old_bytes:10.0} B"
+    );
+    println!(
+        "GET /connections compact: {conns_new_us:8.1} us/poll | {conns_new_allocs:8.1} allocs | {conns_new_bytes:10.0} B  ({:.1}x faster)",
+        conns_old_us / conns_new_us.max(0.001)
+    );
+    println!(
+        "GET /connections limit50: {conns_page_us:8.1} us/poll | {conns_page_allocs:8.1} allocs | {conns_page_bytes:10.0} B  ({:.1}x faster)",
+        conns_old_us / conns_page_us.max(0.001)
+    );
+    println!(
+        "GET /connections summary: {conns_sum_us:8.3} us/poll | {conns_sum_allocs:8.1} allocs | {conns_sum_bytes:10.0} B  ({:.0}x faster)",
+        conns_old_us / conns_sum_us.max(0.001)
+    );
+    println!(
+        "======================================================================================\n"
+    );
+
+    assert_eq!(
+        rules_new_allocs, 0.0,
+        "cached /rules poll must do 0 allocations"
+    );
+    assert_eq!(
+        proxies_new_allocs, 0.0,
+        "cached /proxies poll must do 0 allocations"
+    );
+    assert!(
+        conns_new_allocs < conns_old_allocs * 0.1,
+        "compact /connections must cut allocations by >90% (old={conns_old_allocs}, new={conns_new_allocs})"
+    );
+    assert!(rules_new_us < rules_old_us);
+    assert!(proxies_new_us < proxies_old_us);
+    assert!(conns_new_us < conns_old_us);
+    assert!(conns_sum_us < conns_new_us);
+}

@@ -118,7 +118,17 @@ impl SmartGroup {
     }
     #[doc(hidden)]
     pub fn set_raw_selected_for_test(&self, tag: &str) {
-        *self.sel.write() = tag.into();
+        self.set_sel(tag);
+    }
+    fn set_sel(&self, tag: &str) {
+        if *self.sel.read() != tag {
+            let mut s = self.sel.write();
+            if *s != tag {
+                *s = tag.into();
+                drop(s);
+                crate::proxy::bump_proxy_state_version();
+            }
+        }
     }
     #[inline]
     fn bucket_and_host(&self, m: &Metadata) -> (String, String) {
@@ -287,7 +297,10 @@ impl SmartGroup {
     }
     fn update_sel(&self, tag: &str, bucket: &str, rtt: f64) {
         let mut s = self.sel.write();
-        if !s.is_empty() && *s != tag {
+        if *s == tag {
+            return;
+        }
+        if !s.is_empty() {
             crate::klog_info!(
                 "[Smart] '{}' '{}'->'{tag}' {bucket} ({rtt:.0}ms)",
                 self.base.name,
@@ -295,6 +308,8 @@ impl SmartGroup {
             );
         }
         *s = tag.into();
+        drop(s);
+        crate::proxy::bump_proxy_state_version();
     }
     #[allow(clippy::too_many_arguments)]
     fn eval_tcp_attempt(
@@ -553,7 +568,7 @@ impl OutboundHandler for SmartGroup {
                 && res.tag_index.contains_key(&prev_sel)
                 && eng.has_active_selection(&prev_sel)
             {
-                *self.sel.write() = prev_sel;
+                self.set_sel(&prev_sel);
             }
         }
         self.engine.store(eng);
@@ -597,7 +612,7 @@ impl OutboundHandler for SmartGroup {
         let eng = self.engine.load_full();
         let (bucket, raw_host) = self.bucket_and_host(m);
         if ok {
-            *self.sel.write() = tag.into();
+            self.set_sel(tag);
             self.record_success_decision(
                 &eng,
                 Tcp,
@@ -649,6 +664,7 @@ impl OutboundHandler for SmartGroup {
                 Some("manual_unpin"),
                 None,
             );
+            crate::proxy::bump_proxy_state_version();
             return Ok(());
         }
         if !self.ensure_synced(false).tag_index.contains_key(trimmed) {
@@ -665,6 +681,7 @@ impl OutboundHandler for SmartGroup {
             Some("manual_pin"),
             None,
         );
+        crate::proxy::bump_proxy_state_version();
         Ok(())
     }
     fn current_selected(&self) -> Option<String> {
@@ -819,7 +836,7 @@ impl OutboundHandler for SmartGroup {
                     "[Smart] '{}' fallback soft-failed '{tag}' {bucket} ({rtt:.0}ms)",
                     self.base.name
                 );
-                *self.sel.write() = tag.clone();
+                self.set_sel(&tag);
                 return Ok(self.finish_tcp(
                     eng,
                     d,
@@ -864,7 +881,7 @@ impl OutboundHandler for SmartGroup {
                     }
                     Ok(mut d) => {
                         d.chain.push(self.base.name.clone());
-                        *self.sel.write() = tag.into();
+                        self.set_sel(tag);
                         self.record_success_decision(
                             &eng,
                             Udp,

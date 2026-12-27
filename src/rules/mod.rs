@@ -4,10 +4,16 @@ use crate::dns::fakeip::wildcard_domain_match;
 use crate::geodata::{fgd::normalize_ip, CachedGeoIpBinding, CachedGeoSiteBinding, GeoDatabase};
 use crate::sniffer::PortRange;
 use anyhow::{anyhow, bail, Result};
+use bytes::Bytes;
 use ipnet::IpNet;
 use regex::Regex;
 use serde::Serialize;
-use std::{cell::Cell, collections::HashMap, net::IpAddr, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+};
 #[inline]
 fn matches_suffix(h: &str, s: &str) -> bool {
     let (hl, sl) = (h.len(), s.len());
@@ -913,6 +919,7 @@ pub struct RuleEngine {
     max_nr_ip: usize,
     others: Vec<u32>,
     geo: Arc<GeoDatabase>,
+    rules_json_cache: OnceLock<Bytes>,
 }
 impl RuleEngine {
     pub fn compile(raw_rules: &[String], geo: Arc<GeoDatabase>) -> Self {
@@ -1012,6 +1019,7 @@ impl RuleEngine {
             others,
             rules,
             geo,
+            rules_json_cache: OnceLock::new(),
         }
     }
     pub fn rule_count(&self) -> usize {
@@ -1026,6 +1034,53 @@ impl RuleEngine {
                 proxy: r.target.clone(),
             })
             .collect()
+    }
+    pub fn rules_json_bytes(&self) -> Bytes {
+        #[derive(Serialize)]
+        struct RuleSummaryRef<'a> {
+            #[serde(rename = "type")]
+            rule_type: &'a str,
+            payload: &'a str,
+            proxy: &'a str,
+        }
+        struct RulesSliceRef<'a>(&'a [CompiledRule]);
+        impl Serialize for RulesSliceRef<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for r in self.0 {
+                    seq.serialize_element(&RuleSummaryRef {
+                        rule_type: &r.rule_type,
+                        payload: &r.payload,
+                        proxy: &r.target,
+                    })?;
+                }
+                seq.end()
+            }
+        }
+        #[derive(Serialize)]
+        struct RulesResponseRef<'a> {
+            rules: RulesSliceRef<'a>,
+        }
+        self.rules_json_cache
+            .get_or_init(|| {
+                let mut buf = Vec::with_capacity(16 + self.rules.len() * 64);
+                let _ = serde_json::to_writer(
+                    &mut buf,
+                    &RulesResponseRef {
+                        rules: RulesSliceRef(&self.rules),
+                    },
+                );
+                if buf.is_empty() {
+                    Bytes::from_static(b"{\"rules\":[]}")
+                } else {
+                    Bytes::from(buf)
+                }
+            })
+            .clone()
     }
     pub fn any_rule_needs_ip(&self) -> bool {
         self.first_idx_res < usize::MAX

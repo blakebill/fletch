@@ -537,12 +537,20 @@ impl SmartEngine {
         s.preferred.map(|i| s.tags[i].clone()).unwrap_or_default()
     }
     pub fn set_preferred(&self, tag: &str) {
-        let s = &mut *self.inner.lock();
-        s.preferred = if tag.is_empty() {
-            None
-        } else {
-            s.tag_idx.get(tag).copied().or(s.preferred)
+        let changed = {
+            let s = &mut *self.inner.lock();
+            let next = if tag.is_empty() {
+                None
+            } else {
+                s.tag_idx.get(tag).copied().or(s.preferred)
+            };
+            let changed = s.preferred != next;
+            s.preferred = next;
+            changed
         };
+        if changed {
+            crate::proxy::bump_proxy_state_version();
+        }
     }
     pub fn is_member_healthy(&self, tag: &str) -> bool {
         let s = self.inner.lock();
@@ -570,17 +578,28 @@ impl SmartEngine {
         self.set_url_test_prior_seq(tag, ms, 0);
     }
     pub fn set_url_test_prior_seq(&self, tag: &str, ms: u16, seq: u64) {
-        let s = &mut *self.inner.lock();
-        s.apply_url_test_prior_seq(tag, ms, seq, Instant::now());
+        let updated = self
+            .inner
+            .lock()
+            .apply_url_test_prior_seq(tag, ms, seq, Instant::now());
+        if updated {
+            crate::proxy::bump_proxy_state_version();
+        }
     }
     pub fn sync_url_test_priors(&self, updates: &[(&str, u16, u64)]) {
         if updates.is_empty() {
             return;
         }
-        let s = &mut *self.inner.lock();
-        let now = Instant::now();
-        for &(tag, ms, seq) in updates {
-            s.apply_url_test_prior_seq(tag, ms, seq, now);
+        let mut updated = false;
+        {
+            let s = &mut *self.inner.lock();
+            let now = Instant::now();
+            for &(tag, ms, seq) in updates {
+                updated |= s.apply_url_test_prior_seq(tag, ms, seq, now);
+            }
+        }
+        if updated {
+            crate::proxy::bump_proxy_state_version();
         }
     }
     pub fn soft_fail_threshold_ms(&self, tag: &str) -> f64 {
@@ -915,15 +934,15 @@ impl EngineInner {
             Duration::from_millis(260)
         }
     }
-    fn apply_url_test_prior_seq(&mut self, tag: &str, ms: u16, seq: u64, now: Instant) {
+    fn apply_url_test_prior_seq(&mut self, tag: &str, ms: u16, seq: u64, now: Instant) -> bool {
         let Some(&i) = self.tag_idx.get(tag) else {
-            return;
+            return false;
         };
         if seq != 0
             && self.stats[0][i].last_url_test_seq == seq
             && self.stats[1][i].last_url_test_seq == seq
         {
-            return;
+            return false;
         }
         let fail_pen = self.opts.penalty_base * 4.0;
         for v in &mut self.stats {
@@ -945,6 +964,7 @@ impl EngineInner {
             ep.recover_gen = ep.prior_gen;
             ep.last_recover = Some(now);
         }
+        true
     }
     fn commit_outcome_inner(
         &mut self,
@@ -994,9 +1014,22 @@ impl EngineInner {
                 }
             }
         }
+        let prev_healthy = self
+            .tag_idx
+            .get(tag)
+            .and_then(|&idx| self.stats[net as usize].get(idx))
+            .map(|m| m.alive && m.consecutive_fails == 0);
         self.update(tgt, net, tag, now, |m, now, o| {
             m.record(out, nonneg(rtt), now, o)
         });
+        let now_healthy = self
+            .tag_idx
+            .get(tag)
+            .and_then(|&idx| self.stats[net as usize].get(idx))
+            .map(|m| m.alive && m.consecutive_fails == 0);
+        if out != Outcome::Success || prev_healthy != now_healthy {
+            crate::proxy::bump_proxy_state_version();
+        }
     }
     fn record_first_byte_inner(
         &mut self,
