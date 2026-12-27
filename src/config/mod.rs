@@ -433,24 +433,25 @@ fn de_string_lenient<'de, D: Deserializer<'de>>(d: D) -> DeRes<String, D::Error>
         },
     }
 }
+fn yaml_seq_scalars(vs: Vec<Value>) -> Vec<String> {
+    let mut out = Vec::with_capacity(vs.len());
+    for v in vs {
+        if v.is_null() {
+            continue;
+        }
+        match yaml_scalar(v.clone()) {
+            Some(s) => out.push(s),
+            None => validation::record_deser_warning(format!(
+                "ignoring non-scalar list item {}",
+                validation::format_yaml_value(&v)
+            )),
+        }
+    }
+    out
+}
 fn de_string_vec_lenient<'de, D: Deserializer<'de>>(d: D) -> DeRes<Vec<String>, D::Error> {
     Ok(match Option::<Value>::deserialize(d)? {
-        Some(Value::Sequence(vs)) => {
-            let mut out = Vec::with_capacity(vs.len());
-            for v in vs {
-                if v.is_null() {
-                    continue;
-                }
-                match yaml_scalar(v.clone()) {
-                    Some(s) => out.push(s),
-                    None => validation::record_deser_warning(format!(
-                        "ignoring non-scalar list item {}",
-                        validation::format_yaml_value(&v)
-                    )),
-                }
-            }
-            out
-        }
+        Some(Value::Sequence(vs)) => yaml_seq_scalars(vs),
         Some(Value::Null) | None => Vec::new(),
         Some(v) => match yaml_scalar(v.clone()) {
             Some(s) => vec![s],
@@ -469,22 +470,7 @@ fn de_opt_string_vec_lenient<'de, D: Deserializer<'de>>(
 ) -> DeRes<Option<Vec<String>>, D::Error> {
     Ok(match Option::<Value>::deserialize(d)? {
         None | Some(Value::Null) => None,
-        Some(Value::Sequence(vs)) => {
-            let mut out = Vec::with_capacity(vs.len());
-            for v in vs {
-                if v.is_null() {
-                    continue;
-                }
-                match yaml_scalar(v.clone()) {
-                    Some(s) => out.push(s),
-                    None => validation::record_deser_warning(format!(
-                        "ignoring non-scalar list item {}",
-                        validation::format_yaml_value(&v)
-                    )),
-                }
-            }
-            Some(out)
-        }
+        Some(Value::Sequence(vs)) => Some(yaml_seq_scalars(vs)),
         Some(v) => match yaml_scalar(v.clone()) {
             Some(s) => (!s.trim().is_empty()).then_some(vec![s]),
             None => {

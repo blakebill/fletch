@@ -480,23 +480,6 @@ struct PatchBody {
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
-fn validate_bind_address(raw: &str) -> std::result::Result<(), String> {
-    let t = raw.trim();
-    if t.is_empty() || t == "*" {
-        return Ok(());
-    }
-    let bare = t
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(t);
-    if bare.parse::<IpAddr>().is_ok() {
-        Ok(())
-    } else {
-        Err(format!(
-            "invalid bind-address '{raw}' (expected '', '*', or an IPv4/IPv6 address)"
-        ))
-    }
-}
 async fn patch_configs(State(s): S, raw: Bytes) -> Response {
     let b: PatchBody = match serde_json::from_slice(&raw) {
         Ok(v) => v,
@@ -541,8 +524,13 @@ async fn patch_configs(State(s): S, raw: Bytes) -> Response {
         Err(e) => return json_err(SC::BAD_REQUEST, e),
     };
     if let Some(addr) = b.bind_address.as_deref() {
-        if let Err(e) = validate_bind_address(addr) {
-            return json_err(SC::BAD_REQUEST, e);
+        if crate::config::parse_bind_ip_address(addr).is_err() {
+            return json_err(
+                SC::BAD_REQUEST,
+                format!(
+                    "invalid bind-address '{addr}' (expected '', '*', or an IPv4/IPv6 address)"
+                ),
+            );
         }
     }
     let validated_stack = match b

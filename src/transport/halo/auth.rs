@@ -263,16 +263,30 @@ pub fn encode_0rtt_auth_token_v2_at(
     ))
 }
 
-pub fn encode_0rtt_auth_token(master_key: &[u8; 32], sni_bind: &[u8; 32]) -> String {
+#[inline]
+fn rand_nonce() -> [u8; 8] {
     let mut nonce = [0u8; 8];
     rand_bytes(&mut nonce);
-    encode_0rtt_auth_token_at(master_key, sni_bind, unix_secs(), nonce)
+    nonce
+}
+
+#[inline]
+fn pack_bearer_b64<const N: usize, const OUT: usize>(raw: &[u8; N]) -> [u8; OUT] {
+    let mut out = [0u8; OUT];
+    out[..7].copy_from_slice(b"Bearer ");
+    let n = b64::URL_SAFE_NO_PAD
+        .encode_slice(raw, &mut out[7..])
+        .expect("bearer base64url fits");
+    debug_assert_eq!(n + 7, OUT);
+    out
+}
+
+pub fn encode_0rtt_auth_token(master_key: &[u8; 32], sni_bind: &[u8; 32]) -> String {
+    encode_0rtt_auth_token_at(master_key, sni_bind, unix_secs(), rand_nonce())
 }
 
 pub fn encode_0rtt_auth_token_v2(master_key: &[u8; 32], sni_bind: &[u8; 32]) -> String {
-    let mut nonce = [0u8; 8];
-    rand_bytes(&mut nonce);
-    encode_0rtt_auth_token_v2_at(master_key, sni_bind, unix_secs(), nonce)
+    encode_0rtt_auth_token_v2_at(master_key, sni_bind, unix_secs(), rand_nonce())
 }
 
 pub fn encode_bearer_token_stack(
@@ -280,16 +294,8 @@ pub fn encode_bearer_token_stack(
     conn_ekm: &[u8; 32],
     cdn_mode: bool,
 ) -> [u8; 73] {
-    let mut nonce = [0u8; 8];
-    rand_bytes(&mut nonce);
-    let raw = encode_auth_token_raw(master_key, conn_ekm, cdn_mode, unix_secs(), nonce);
-    let mut out = [0u8; 73];
-    out[..7].copy_from_slice(b"Bearer ");
-    let n = b64::URL_SAFE_NO_PAD
-        .encode_slice(raw, &mut out[7..])
-        .expect("49B base64url == 66B");
-    debug_assert_eq!(n, 66);
-    out
+    let raw = encode_auth_token_raw(master_key, conn_ekm, cdn_mode, unix_secs(), rand_nonce());
+    pack_bearer_b64(&raw)
 }
 
 pub fn encode_bearer_token_v2_stack(
@@ -297,28 +303,16 @@ pub fn encode_bearer_token_v2_stack(
     conn_ekm: &[u8; 32],
     cdn_mode: bool,
 ) -> [u8; 83] {
-    let mut nonce = [0u8; 8];
-    rand_bytes(&mut nonce);
-    let raw = encode_auth_token_v2_raw(master_key, conn_ekm, cdn_mode, unix_secs(), nonce);
-    let mut out = [0u8; 83];
-    out[..7].copy_from_slice(b"Bearer ");
-    let n = b64::URL_SAFE_NO_PAD
-        .encode_slice(raw, &mut out[7..])
-        .expect("57B base64url == 76B");
-    debug_assert_eq!(n, 76);
-    out
+    let raw = encode_auth_token_v2_raw(master_key, conn_ekm, cdn_mode, unix_secs(), rand_nonce());
+    pack_bearer_b64(&raw)
 }
 
 pub fn encode_auth_token(master_key: &[u8; 32], conn_ekm: &[u8; 32], cdn_mode: bool) -> String {
-    let mut nonce = [0u8; 8];
-    rand_bytes(&mut nonce);
-    encode_auth_token_at(master_key, conn_ekm, cdn_mode, unix_secs(), nonce)
+    encode_auth_token_at(master_key, conn_ekm, cdn_mode, unix_secs(), rand_nonce())
 }
 
 pub fn encode_auth_token_v2(master_key: &[u8; 32], conn_ekm: &[u8; 32], cdn_mode: bool) -> String {
-    let mut nonce = [0u8; 8];
-    rand_bytes(&mut nonce);
-    encode_auth_token_v2_at(master_key, conn_ekm, cdn_mode, unix_secs(), nonce)
+    encode_auth_token_v2_at(master_key, conn_ekm, cdn_mode, unix_secs(), rand_nonce())
 }
 
 pub fn extract_bearer_or_cookie_token<'a>(
@@ -565,6 +559,13 @@ impl HaloServerAuth {
         res
     }
 
+    #[inline]
+    fn key_matches(&self, idx: usize, msg: &[u8], got_mac: blake3::Hash) -> bool {
+        self.users
+            .get(idx)
+            .is_some_and(|(_, key, _)| blake3::keyed_hash(key, msg) == got_mac)
+    }
+
     fn verify_inner(
         &self,
         token: &str,
@@ -587,57 +588,45 @@ impl HaloServerAuth {
             tel.auth_fail_malformed.fetch_add(1, Relaxed);
             return None;
         };
-        let expected_len = if is_v2 { 57 } else { 49 };
-        if n != expected_len {
+        if n != if is_v2 { 57 } else { 49 } {
             tel.auth_fail_malformed.fetch_add(1, Relaxed);
             return None;
         }
         let mode = raw[0];
-        let allow_cached_fast_path = matches!(
-            (&policy, mode),
+        let base_mode = match (is_v2, mode) {
+            (false, AUTH_MODE_EKM) | (true, AUTH_MODE_EKM_V2) => AUTH_MODE_EKM,
+            (false, AUTH_MODE_CDN) | (true, AUTH_MODE_CDN_V2) => AUTH_MODE_CDN,
+            (false, AUTH_MODE_0RTT) | (true, AUTH_MODE_0RTT_V2) => AUTH_MODE_0RTT,
+            _ => {
+                tel.auth_fail_malformed.fetch_add(1, Relaxed);
+                return None;
+            }
+        };
+        let cached_hint = match (&policy, base_mode) {
             (
                 AuthBindPolicy::Http {
-                    allow_cdn: false,
-                    ..
+                    allow_cdn: false, ..
                 },
-                AUTH_MODE_EKM | AUTH_MODE_EKM_V2
-            )
-        );
-        let bind_key: &[u8; 32] = match (is_v2, policy, mode) {
-            (false, AuthBindPolicy::Http { conn_ekm, .. }, AUTH_MODE_EKM)
-            | (true, AuthBindPolicy::Http { conn_ekm, .. }, AUTH_MODE_EKM_V2) => conn_ekm,
+                AUTH_MODE_EKM,
+            ) => cached_user_idx,
+            _ => None,
+        };
+        let bind_key: &[u8; 32] = match (policy, base_mode) {
+            (AuthBindPolicy::Http { conn_ekm, .. }, AUTH_MODE_EKM) => conn_ekm,
             (
-                false,
                 AuthBindPolicy::Http {
                     allow_cdn: true, ..
                 },
                 AUTH_MODE_CDN,
-            )
-            | (
-                true,
-                AuthBindPolicy::Http {
-                    allow_cdn: true, ..
-                },
-                AUTH_MODE_CDN_V2,
             ) => &[0u8; 32],
             (
-                false,
                 AuthBindPolicy::Quic {
                     conn_ekm: Some(ekm),
                     ..
                 },
                 AUTH_MODE_EKM,
-            )
-            | (
-                true,
-                AuthBindPolicy::Quic {
-                    conn_ekm: Some(ekm),
-                    ..
-                },
-                AUTH_MODE_EKM_V2,
             ) => ekm,
-            (false, AuthBindPolicy::Quic { sni_bind, .. }, AUTH_MODE_0RTT)
-            | (true, AuthBindPolicy::Quic { sni_bind, .. }, AUTH_MODE_0RTT_V2) => sni_bind,
+            (AuthBindPolicy::Quic { sni_bind, .. }, AUTH_MODE_0RTT) => sni_bind,
             _ => {
                 tel.auth_fail_malformed.fetch_add(1, Relaxed);
                 return None;
@@ -651,20 +640,11 @@ impl HaloServerAuth {
             let got_mac = blake3::Hash::from_bytes(arr(&raw[25..57]));
             let msg = build_auth_msg_v2(mode, &key_hint, bind_key, &ts_be, &nonce);
 
-            let mut matched_idx: Option<usize> = None;
-            if allow_cached_fast_path {
-                if let Some(c_idx) = cached_user_idx {
-                    if let Some((_, key, _)) = self.users.get(c_idx) {
-                        if blake3::keyed_hash(key, &msg) == got_mac {
-                            matched_idx = Some(c_idx);
-                        }
-                    }
-                }
-            }
+            let mut matched_idx = cached_hint.filter(|&c| self.key_matches(c, &msg, got_mac));
             if matched_idx.is_none() {
                 if let Some(bucket) = self.hint_index.get(&key_hint) {
                     for &idx in bucket {
-                        if blake3::keyed_hash(&self.users[idx].1, &msg) == got_mac {
+                        if Some(idx) != cached_hint && self.key_matches(idx, &msg, got_mac) {
                             matched_idx = Some(idx);
                         }
                     }
@@ -679,19 +659,10 @@ impl HaloServerAuth {
             let got_mac = blake3::Hash::from_bytes(arr(&raw[17..49]));
             let msg = build_auth_msg(mode, bind_key, &ts_be, &nonce);
 
-            let mut matched_idx: Option<usize> = None;
-            if allow_cached_fast_path {
-                if let Some(c_idx) = cached_user_idx {
-                    if let Some((_, key, _)) = self.users.get(c_idx) {
-                        if blake3::keyed_hash(key, &msg) == got_mac {
-                            matched_idx = Some(c_idx);
-                        }
-                    }
-                }
-            }
+            let mut matched_idx = cached_hint.filter(|&c| self.key_matches(c, &msg, got_mac));
             if matched_idx.is_none() {
-                for (idx, (_, key, _)) in self.users.iter().enumerate() {
-                    if blake3::keyed_hash(key, &msg) == got_mac {
+                for idx in 0..self.users.len() {
+                    if Some(idx) != cached_hint && self.key_matches(idx, &msg, got_mac) {
                         matched_idx = Some(idx);
                     }
                 }
@@ -722,11 +693,11 @@ impl HaloServerAuth {
                 return None;
             }
         }
-        match mode {
-            AUTH_MODE_EKM | AUTH_MODE_EKM_V2 => {
+        match base_mode {
+            AUTH_MODE_EKM => {
                 tel.auth_ok_ekm.fetch_add(1, Relaxed);
             }
-            AUTH_MODE_CDN | AUTH_MODE_CDN_V2 => {
+            AUTH_MODE_CDN => {
                 tel.auth_ok_cdn.fetch_add(1, Relaxed);
             }
             _ => {}

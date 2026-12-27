@@ -232,13 +232,13 @@ pub fn parse_listen_socket_addr(raw: &str) -> Result<SocketAddr> {
 /// literal (with optional `[...]` brackets), and `Err(...)` for invalid values (no `0.0.0.0` fallback).
 pub fn parse_bind_ip_address(raw: &str) -> Result<Option<IpAddr>> {
     let t = raw.trim();
+    if t.is_empty() || t == "*" {
+        return Ok(None);
+    }
     let bare = t
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(t);
-    if bare.is_empty() || bare == "*" {
-        return Ok(None);
-    }
     bare.parse::<IpAddr>()
         .map(Some)
         .map_err(|e| anyhow!("invalid bind IP address '{raw}': {e}"))
@@ -332,11 +332,20 @@ pub(crate) fn record_deser_warning(msg: impl Into<String>) {
     });
 }
 
-struct DeserGuard;
+struct DeserGuard {
+    prev: Option<DeserContext>,
+}
+impl DeserGuard {
+    fn enter() -> Self {
+        let prev = DESER_CTX.with(|cell| cell.borrow_mut().replace(DeserContext::new()));
+        Self { prev }
+    }
+}
 impl Drop for DeserGuard {
     fn drop(&mut self) {
+        let prev = self.prev.take();
         DESER_CTX.with(|cell| {
-            *cell.borrow_mut() = None;
+            *cell.borrow_mut() = prev;
         });
     }
 }
@@ -372,196 +381,87 @@ fn take_ctx_state() -> (Option<String>, Vec<Diagnostic>) {
 /// carry full field path context without requiring external crates.
 struct PathTrackingDeserializer<D>(D);
 
+macro_rules! forward_path_de {
+    (0: $($m:ident),* $(,)?) => {
+        $(
+            fn $m<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+                self.0.$m(PathVisitor(visitor))
+            }
+        )*
+    };
+    (1: $(($m:ident, $a:ident : $t:ty)),* $(,)?) => {
+        $(
+            fn $m<V: Visitor<'de>>(
+                self,
+                $a: $t,
+                visitor: V,
+            ) -> std::result::Result<V::Value, Self::Error> {
+                self.0.$m($a, PathVisitor(visitor))
+            }
+        )*
+    };
+    (2: $(($m:ident, $a1:ident : $t1:ty, $a2:ident : $t2:ty)),* $(,)?) => {
+        $(
+            fn $m<V: Visitor<'de>>(
+                self,
+                $a1: $t1,
+                $a2: $t2,
+                visitor: V,
+            ) -> std::result::Result<V::Value, Self::Error> {
+                self.0.$m($a1, $a2, PathVisitor(visitor))
+            }
+        )*
+    };
+}
+
+macro_rules! forward_path_visit {
+    ($(($m:ident, $t:ty)),* $(,)?) => {
+        $(
+            fn $m<E: de::Error>(self, v: $t) -> std::result::Result<Self::Value, E> {
+                self.0.$m(v)
+            }
+        )*
+    };
+}
+
 impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathTrackingDeserializer<D> {
     type Error = D::Error;
 
-    fn deserialize_any<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_any(PathVisitor(visitor))
-    }
-    fn deserialize_bool<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_bool(PathVisitor(visitor))
-    }
-    fn deserialize_i8<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_i8(PathVisitor(visitor))
-    }
-    fn deserialize_i16<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_i16(PathVisitor(visitor))
-    }
-    fn deserialize_i32<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_i32(PathVisitor(visitor))
-    }
-    fn deserialize_i64<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_i64(PathVisitor(visitor))
-    }
-    fn deserialize_u8<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_u8(PathVisitor(visitor))
-    }
-    fn deserialize_u16<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_u16(PathVisitor(visitor))
-    }
-    fn deserialize_u32<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_u32(PathVisitor(visitor))
-    }
-    fn deserialize_u64<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_u64(PathVisitor(visitor))
-    }
-    fn deserialize_f32<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_f32(PathVisitor(visitor))
-    }
-    fn deserialize_f64<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_f64(PathVisitor(visitor))
-    }
-    fn deserialize_char<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_char(PathVisitor(visitor))
-    }
-    fn deserialize_str<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_str(PathVisitor(visitor))
-    }
-    fn deserialize_string<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_string(PathVisitor(visitor))
-    }
-    fn deserialize_bytes<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_bytes(PathVisitor(visitor))
-    }
-    fn deserialize_byte_buf<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_byte_buf(PathVisitor(visitor))
-    }
-    fn deserialize_option<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_option(PathVisitor(visitor))
-    }
-    fn deserialize_unit<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_unit(PathVisitor(visitor))
-    }
-    fn deserialize_unit_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_unit_struct(name, PathVisitor(visitor))
-    }
-    fn deserialize_newtype_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0
-            .deserialize_newtype_struct(name, PathVisitor(visitor))
-    }
-    fn deserialize_seq<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_seq(PathVisitor(visitor))
-    }
-    fn deserialize_tuple<V: Visitor<'de>>(
-        self,
-        len: usize,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_tuple(len, PathVisitor(visitor))
-    }
-    fn deserialize_tuple_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        len: usize,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0
-            .deserialize_tuple_struct(name, len, PathVisitor(visitor))
-    }
-    fn deserialize_map<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_map(PathVisitor(visitor))
-    }
-    fn deserialize_struct<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        fields: &'static [&'static str],
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0
-            .deserialize_struct(name, fields, PathVisitor(visitor))
-    }
-    fn deserialize_enum<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        variants: &'static [&'static str],
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0
-            .deserialize_enum(name, variants, PathVisitor(visitor))
-    }
-    fn deserialize_identifier<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_identifier(PathVisitor(visitor))
-    }
-    fn deserialize_ignored_any<V: Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> std::result::Result<V::Value, Self::Error> {
-        self.0.deserialize_ignored_any(PathVisitor(visitor))
-    }
+    forward_path_de!(0:
+        deserialize_any,
+        deserialize_bool,
+        deserialize_i8,
+        deserialize_i16,
+        deserialize_i32,
+        deserialize_i64,
+        deserialize_u8,
+        deserialize_u16,
+        deserialize_u32,
+        deserialize_u64,
+        deserialize_f32,
+        deserialize_f64,
+        deserialize_char,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_option,
+        deserialize_unit,
+        deserialize_seq,
+        deserialize_map,
+        deserialize_identifier,
+        deserialize_ignored_any,
+    );
+    forward_path_de!(1:
+        (deserialize_unit_struct, name: &'static str),
+        (deserialize_newtype_struct, name: &'static str),
+        (deserialize_tuple, len: usize),
+    );
+    forward_path_de!(2:
+        (deserialize_tuple_struct, name: &'static str, len: usize),
+        (deserialize_struct, name: &'static str, fields: &'static [&'static str]),
+        (deserialize_enum, name: &'static str, variants: &'static [&'static str]),
+    );
 }
 
 struct PathSeed<T>(T);
@@ -685,63 +585,26 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for PathVisitor<V> {
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.expecting(formatter)
     }
-    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
-        self.0.visit_bool(v)
-    }
-    fn visit_i8<E: de::Error>(self, v: i8) -> std::result::Result<Self::Value, E> {
-        self.0.visit_i8(v)
-    }
-    fn visit_i16<E: de::Error>(self, v: i16) -> std::result::Result<Self::Value, E> {
-        self.0.visit_i16(v)
-    }
-    fn visit_i32<E: de::Error>(self, v: i32) -> std::result::Result<Self::Value, E> {
-        self.0.visit_i32(v)
-    }
-    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-        self.0.visit_i64(v)
-    }
-    fn visit_u8<E: de::Error>(self, v: u8) -> std::result::Result<Self::Value, E> {
-        self.0.visit_u8(v)
-    }
-    fn visit_u16<E: de::Error>(self, v: u16) -> std::result::Result<Self::Value, E> {
-        self.0.visit_u16(v)
-    }
-    fn visit_u32<E: de::Error>(self, v: u32) -> std::result::Result<Self::Value, E> {
-        self.0.visit_u32(v)
-    }
-    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-        self.0.visit_u64(v)
-    }
-    fn visit_f32<E: de::Error>(self, v: f32) -> std::result::Result<Self::Value, E> {
-        self.0.visit_f32(v)
-    }
-    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
-        self.0.visit_f64(v)
-    }
-    fn visit_char<E: de::Error>(self, v: char) -> std::result::Result<Self::Value, E> {
-        self.0.visit_char(v)
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-        self.0.visit_str(v)
-    }
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
-        self.0.visit_borrowed_str(v)
-    }
-    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
-        self.0.visit_string(v)
-    }
-    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
-        self.0.visit_bytes(v)
-    }
-    fn visit_borrowed_bytes<E: de::Error>(
-        self,
-        v: &'de [u8],
-    ) -> std::result::Result<Self::Value, E> {
-        self.0.visit_borrowed_bytes(v)
-    }
-    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> std::result::Result<Self::Value, E> {
-        self.0.visit_byte_buf(v)
-    }
+    forward_path_visit!(
+        (visit_bool, bool),
+        (visit_i8, i8),
+        (visit_i16, i16),
+        (visit_i32, i32),
+        (visit_i64, i64),
+        (visit_u8, u8),
+        (visit_u16, u16),
+        (visit_u32, u32),
+        (visit_u64, u64),
+        (visit_f32, f32),
+        (visit_f64, f64),
+        (visit_char, char),
+        (visit_str, &str),
+        (visit_borrowed_str, &'de str),
+        (visit_string, String),
+        (visit_bytes, &[u8]),
+        (visit_borrowed_bytes, &'de [u8]),
+        (visit_byte_buf, Vec<u8>),
+    );
     fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
         self.0.visit_none()
     }
@@ -907,6 +770,7 @@ fn scan_proxy_lenient_fields(val: &Value, report: &mut ValidationReport) {
     const OPT_BOOL_KEYS: &[&str] = &["tls", "skip-cert-verify", "udp", "disable-reuse"];
     const OPT_U16_KEYS: &[&str] = &["alterId", "alter-id"];
     const OPT_STR_KEYS: &[&str] = &[
+        "ip-version",
         "password",
         "username",
         "obfs-password",
@@ -915,57 +779,39 @@ fn scan_proxy_lenient_fields(val: &Value, report: &mut ValidationReport) {
         "dialer-proxy",
         "underlying-proxy",
     ];
+    let check_keys = |report: &mut ValidationReport,
+                      map: &serde_yaml::Mapping,
+                      i: usize,
+                      keys: &[&str],
+                      kind: &str,
+                      valid: fn(Value) -> bool| {
+        for &k in keys {
+            if let Some(v) = map.get(Value::String(k.into())) {
+                if !v.is_null() && !valid(v.clone()) {
+                    report.push_warning(
+                        Some(format!("proxies[{i}].{k}")),
+                        format!("ignoring invalid {kind} value {}", format_yaml_value(v)),
+                    );
+                }
+            }
+        }
+    };
     for (i, item) in proxies.iter().enumerate() {
         let Some(map) = item.as_mapping() else {
             continue;
         };
-        for &k in OPT_BOOL_KEYS {
-            if let Some(v) = map.get(Value::String(k.into())) {
-                if !v.is_null() && yaml_bool(v.clone()).is_none() {
-                    report.push_warning(
-                        Some(format!("proxies[{i}].{k}")),
-                        format!(
-                            "ignoring invalid optional boolean value {}",
-                            format_yaml_value(v)
-                        ),
-                    );
-                }
-            }
-        }
-        for &k in OPT_U16_KEYS {
-            if let Some(v) = map.get(Value::String(k.into())) {
-                if !v.is_null() && yaml_u16(v.clone()).is_none() {
-                    report.push_warning(
-                        Some(format!("proxies[{i}].{k}")),
-                        format!(
-                            "ignoring invalid optional u16 value {}",
-                            format_yaml_value(v)
-                        ),
-                    );
-                }
-            }
-        }
-        for &k in OPT_STR_KEYS {
-            if let Some(v) = map.get(Value::String(k.into())) {
-                if !v.is_null() && yaml_scalar(v.clone()).is_none() {
-                    report.push_warning(
-                        Some(format!("proxies[{i}].{k}")),
-                        format!(
-                            "ignoring invalid optional string value {}",
-                            format_yaml_value(v)
-                        ),
-                    );
-                }
-            }
-        }
-        if let Some(v) = map.get(Value::String("name".into())) {
-            if !v.is_null() && yaml_scalar(v.clone()).is_none() {
-                report.push_warning(
-                    Some(format!("proxies[{i}].name")),
-                    format!("ignoring invalid string value {}", format_yaml_value(v)),
-                );
-            }
-        }
+        check_keys(report, map, i, OPT_BOOL_KEYS, "optional boolean", |v| {
+            yaml_bool(v).is_some()
+        });
+        check_keys(report, map, i, OPT_U16_KEYS, "optional u16", |v| {
+            yaml_u16(v).is_some()
+        });
+        check_keys(report, map, i, OPT_STR_KEYS, "optional string", |v| {
+            yaml_scalar(v).is_some()
+        });
+        check_keys(report, map, i, &["name"], "string", |v| {
+            yaml_scalar(v).is_some()
+        });
         if let Some(v) = map.get(Value::String("alpn".into())) {
             match v {
                 Value::Null => {}
@@ -1031,10 +877,7 @@ pub(crate) fn deserialize_raw_config_with_diagnostics(
     report: &mut ValidationReport,
 ) -> std::result::Result<RawConfig, ()> {
     scan_proxy_lenient_fields(&val, report);
-    DESER_CTX.with(|cell| {
-        *cell.borrow_mut() = Some(DeserContext::new());
-    });
-    let _guard = DeserGuard;
+    let _guard = DeserGuard::enter();
     let val_clone_for_refine = val.clone();
     let res = serde::Deserialize::deserialize(PathTrackingDeserializer(val));
     let (last_path, warnings) = take_ctx_state();

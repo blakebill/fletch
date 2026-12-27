@@ -84,14 +84,7 @@ impl TunnelMode {
     }
 
     pub fn parse(s: &str) -> Self {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("global") {
-            Self::Global
-        } else if t.eq_ignore_ascii_case("direct") {
-            Self::Direct
-        } else {
-            Self::Rule
-        }
+        Self::try_parse(s).unwrap_or(Self::Rule)
     }
 
     pub fn as_str(&self) -> &'static str {

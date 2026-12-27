@@ -3692,6 +3692,8 @@ fn dry_run_addresses_reject_invalid_and_normalize_colon_port() {
     assert!(parse_listen_socket_addr("localhost:9090").is_err());
     assert!(parse_bind_ip_address("localhost").is_err());
     assert!(parse_bind_ip_address("127.0.0.999").is_err());
+    assert!(parse_bind_ip_address("[]").is_err());
+    assert!(parse_bind_ip_address("[*]").is_err());
     assert!(parse_bind_ip_address("*").unwrap().is_none());
     assert!(parse_bind_ip_address("[::1]").unwrap().is_some());
 

@@ -60,14 +60,7 @@ impl LogLevel {
         }
     }
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "silent" | "off" => Self::Silent,
-            "error" | "fatal" => Self::Error,
-            "warn" | "warning" => Self::Warning,
-            "debug" => Self::Debug,
-            "trace" => Self::Trace,
-            _ => Self::Info,
-        }
+        Self::try_parse(s).unwrap_or(Self::Info)
     }
     pub fn as_str(&self) -> &'static str {
         ["silent", "error", "warning", "info", "debug", "trace"][*self as usize]

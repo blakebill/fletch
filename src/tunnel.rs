@@ -559,7 +559,7 @@ pub(crate) fn normalize_stack_name(raw: &str) -> String {
     if t.is_empty() {
         "gvisor".into()
     } else {
-        t.to_ascii_lowercase()
+        try_normalize_stack_name(t).unwrap_or_else(|_| t.to_ascii_lowercase())
     }
 }
 pub(crate) fn try_normalize_stack_name(raw: &str) -> std::result::Result<String, String> {

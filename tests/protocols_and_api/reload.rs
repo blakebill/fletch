@@ -1,5 +1,13 @@
 use super::*;
 
+macro_rules! arm_notify {
+    ($n:expr, $fut:ident) => {
+        let $fut = ($n).notified();
+        tokio::pin!($fut);
+        $fut.as_mut().enable();
+    };
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn regression_v0172_network_n1_n2_n3_n4_n8_n11() {
     use fletch::proxy::group::DynamicProviderLookup;
@@ -1189,6 +1197,7 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
 
     // ---- (a1) Deterministic DNS barrier pause across A -> B reload ----
     dns_hold.store(true, Ordering::Release);
+    arm_notify!(dns_arrived, dns_arrived_fut);
     let mut paused_tasks = Vec::new();
     for _ in 0..8 {
         let t = tun.clone();
@@ -1207,7 +1216,7 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
             (dec.generation, dec.handler.name().to_string(), d.chain, tag)
         }));
     }
-    tokio::time::timeout(Duration::from_secs(2), dns_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(2), dns_arrived_fut)
         .await
         .expect("K3(a1): parked requests must reach DNS barrier");
 
@@ -3027,11 +3036,12 @@ async fn regression_v0190_doh_pool_generation_no_stale_reinsert_across_reload() 
         DnsResolver::new_with_doh_tls(&cfg, &HashMap::new(), geo, false, Some(client_tls));
 
     // Query #1 starts and pauses inside DoH H2 server on connection #1
+    arm_notify!(first_arrived, first_arrived_fut);
     let q1 = tokio::spawn({
         let r = resolver.clone();
         async move { r.resolve("doh-q1.v0190.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(3), first_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(3), first_arrived_fut)
         .await
         .expect("DoH query #1 must arrive at local H2 server");
 
@@ -6079,6 +6089,7 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
     );
 
     // 1a. Concurrent burst of 8 distinct domains with IPv6 enabled (16 A+AAAA queries) -> 1 handshake
+    arm_notify!(tcp_arrived, burst_arrived);
     let mut handles = Vec::new();
     for i in 0..8 {
         let r = resolver.clone();
@@ -6086,7 +6097,7 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
             r.resolve(&format!("burst-{i}.doh.coalesce.test")).await
         }));
     }
-    tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(3), burst_arrived)
         .await
         .expect("leader DoH dial must reach server");
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -6113,11 +6124,12 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
     resolver.flush_cache();
     let before_cancel = accepted.load(Ordering::SeqCst);
     hold_tls.store(true, Ordering::Release);
+    arm_notify!(tcp_arrived, cancel_arrived);
     let leader = tokio::spawn({
         let r = resolver.clone();
         async move { r.resolve("cancel-leader.doh.coalesce.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(3), cancel_arrived)
         .await
         .expect("cancel leader must reach server");
     let follower = tokio::spawn({
@@ -6152,13 +6164,16 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
     resolver.flush_cache();
     let before_reload = accepted.load(Ordering::SeqCst);
     hold_tls.store(true, Ordering::Release);
+    arm_notify!(tcp_arrived, reload_arrived);
     let old_gen_q = tokio::spawn({
         let r = resolver.clone();
         async move { r.resolve("gen1.doh.coalesce.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(3), reload_arrived)
         .await
         .expect("gen1 DoH dial must reach server");
+    // Let the sibling AAAA branch in old_gen_q's join! queue behind the gen1 leader before reload.
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
     // Reload resolver while gen1 dial is still blocked in TLS handshake
     resolver.reload_from_config(&cfg, &HashMap::new(), false);
@@ -6276,6 +6291,7 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
     };
     let h1_resolver =
         DnsResolver::new_with_doh_tls(&h1_cfg, &HashMap::new(), geo, false, Some(client_tls));
+    arm_notify!(h1_arrived, h1_arrived_fut);
     let mut h1_handles = Vec::new();
     for i in 0..3 {
         let r = h1_resolver.clone();
@@ -6283,7 +6299,7 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
             r.resolve(&format!("h1-{i}.doh.coalesce.test")).await
         }));
     }
-    tokio::time::timeout(Duration::from_secs(3), h1_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(3), h1_arrived_fut)
         .await
         .expect("HTTP/1.1 leader must reach server");
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -6611,6 +6627,7 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
 
     // 3a. Gated burst of 6 distinct domains (12 A+AAAA queries) -> 1 detour UDP dial & 1 QUIC conn
     let conns_before_det = doq_conns.load(Ordering::SeqCst);
+    arm_notify!(dialer.entered, det_burst_entered);
     let mut det_handles = Vec::new();
     for i in 0..6 {
         let r = r_det.clone();
@@ -6618,7 +6635,7 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
             r.resolve(&format!("det-burst-{i}.doq.coalesce.test")).await
         }));
     }
-    tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+    tokio::time::timeout(Duration::from_secs(3), det_burst_entered)
         .await
         .expect("detour DoQ leader must enter dial_dns_udp");
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -6643,11 +6660,12 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
     let dials_before_cancel = dialer.udp_dials.load(Ordering::SeqCst);
     let conns_before_cancel = doq_conns.load(Ordering::SeqCst);
     dialer.hold.store(true, Ordering::Release);
+    arm_notify!(dialer.entered, det_cancel_entered);
     let q_leader = tokio::spawn({
         let r = r_det.clone();
         async move { r.resolve("det-cancel-leader.doq.coalesce.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+    tokio::time::timeout(Duration::from_secs(3), det_cancel_entered)
         .await
         .expect("QUIC cancel leader must enter dial_dns_udp");
     let q_follower = tokio::spawn({
@@ -6688,13 +6706,15 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
     let dials_before_reload = dialer.udp_dials.load(Ordering::SeqCst);
     let conns_before_reload = doq_conns.load(Ordering::SeqCst);
     dialer.hold.store(true, Ordering::Release);
+    arm_notify!(dialer.entered, det_reload_entered);
     let q_gen1 = tokio::spawn({
         let r = r_det.clone();
         async move { r.resolve("det-gen1.doq.coalesce.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+    tokio::time::timeout(Duration::from_secs(3), det_reload_entered)
         .await
         .expect("gen1 QUIC leader must enter dial_dns_udp");
+    tokio::time::sleep(Duration::from_millis(40)).await;
     r_det.reload_from_config(&cfg_det, &HashMap::new(), false);
     dialer.hold.store(false, Ordering::Release);
 
@@ -7155,6 +7175,7 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
 
         // 1. Concurrent dual-stack burst (8 domains = 16 A+AAAA queries) with out-of-order responses
         //    must coalesce onto 1 accepted connection.
+        arm_notify!(tcp_arrived, burst_arrived);
         let mut handles = Vec::new();
         for i in 0..8 {
             let r = resolver.clone();
@@ -7162,7 +7183,7 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
                 r.resolve(&format!("burst-{i}.{mode}.pool.test")).await
             }));
         }
-        tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+        tokio::time::timeout(Duration::from_secs(3), burst_arrived)
             .await
             .expect("leader dial must reach server");
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -7204,7 +7225,7 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
 
         // 3. Server-side idle close triggers transparent single retry on a fresh dial
         let before_close = accepted.load(Ordering::SeqCst);
-        force_close.notify_waiters();
+        force_close.notify_one();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
             resolver
@@ -7274,11 +7295,12 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
             resolver.flush_cache();
             let before_cancel = accepted.load(Ordering::SeqCst);
             hold_gate.store(true, Ordering::Release);
+            arm_notify!(tcp_arrived, dot_cancel_arrived);
             let leader = tokio::spawn({
                 let r = resolver.clone();
                 async move { r.resolve(&format!("cancel-leader.{mode}.pool.test")).await }
             });
-            tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+            tokio::time::timeout(Duration::from_secs(3), dot_cancel_arrived)
                 .await
                 .expect("cancel leader must reach server");
             let follower = tokio::spawn({
@@ -7315,13 +7337,15 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
             resolver.flush_cache();
             let before_reload = accepted.load(Ordering::SeqCst);
             hold_gate.store(true, Ordering::Release);
+            arm_notify!(tcp_arrived, dot_reload_arrived);
             let old_gen_q = tokio::spawn({
                 let r = resolver.clone();
                 async move { r.resolve(&format!("gen1.{mode}.pool.test")).await }
             });
-            tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+            tokio::time::timeout(Duration::from_secs(3), dot_reload_arrived)
                 .await
                 .expect("gen1 dial must reach server");
+            tokio::time::sleep(Duration::from_millis(40)).await;
 
             resolver.reload_from_config(&cfg, &HashMap::new(), false);
             hold_gate.store(false, Ordering::Release);
@@ -7409,11 +7433,12 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
             r_det.set_detour_dialer(Arc::downgrade(&dialer_dyn));
 
             // 7a. Leader cancellation mid-TCP-dial wakes follower cleanly
+            arm_notify!(dialer.entered, tcp_cancel_entered);
             let leader = tokio::spawn({
                 let r = r_det.clone();
                 async move { r.resolve("cancel-leader.det-tcp.pool.test").await }
             });
-            tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+            tokio::time::timeout(Duration::from_secs(3), tcp_cancel_entered)
                 .await
                 .expect("detour TCP cancel leader must enter dial_dns_tcp");
             let follower = tokio::spawn({
@@ -7448,13 +7473,15 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
             r_det.flush_cache();
             let before_reload_dials = dialer.tcp_dials.load(Ordering::SeqCst);
             dialer.hold.store(true, Ordering::Release);
+            arm_notify!(dialer.entered, tcp_reload_entered);
             let old_gen_q = tokio::spawn({
                 let r = r_det.clone();
                 async move { r.resolve("gen1.det-tcp.pool.test").await }
             });
-            tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+            tokio::time::timeout(Duration::from_secs(3), tcp_reload_entered)
                 .await
                 .expect("gen1 TCP detour dial must enter dial_dns_tcp");
+            tokio::time::sleep(Duration::from_millis(40)).await;
 
             r_det.reload_from_config(&det_cfg, &HashMap::new(), false);
             dialer.hold.store(false, Ordering::Release);

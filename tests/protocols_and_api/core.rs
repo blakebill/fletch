@@ -6384,7 +6384,8 @@ async fn test_controller_api_strict_validation_and_error_mapping() {
         "payload": "mixed-port: 0\nmode: rule\nproxies:\n  - name: BrokenProxy\n    type: unsupported-proto\n    server: 127.0.0.1\n    port: 443\nrules:\n  - MATCH,DIRECT\n"
     })
     .to_string();
-    let (st, _, bad_body) = http_req_full(addr, "PUT", "/configs", Some(&yaml_with_bad_proxy)).await;
+    let (st, _, bad_body) =
+        http_req_full(addr, "PUT", "/configs", Some(&yaml_with_bad_proxy)).await;
     assert_eq!(st, 400);
     assert!(parse_err_message(&bad_body).contains("unsupported-proto"));
 
