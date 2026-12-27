@@ -836,19 +836,16 @@ impl HaloDial {
                         let plen = deliv_body.len();
                         let prev = qb.fetch_add(plen, Relaxed);
                         if prev.saturating_add(plen) <= MAX_CLIENT_UDP_QUEUED_BYTES {
-                            tel.udp_queued_bytes.fetch_add(plen as u64, Relaxed);
-                            if tx
-                                .try_send(DeliveredQuicUdp {
+                            if let Ok(permit) = tx.try_reserve() {
+                                tel.udp_queued_bytes.fetch_add(plen as u64, Relaxed);
+                                tel.udp_dgrams_delivered.fetch_add(1, Relaxed);
+                                permit.send(DeliveredQuicUdp {
                                     aid,
                                     addr: deliv_addr,
                                     payload: deliv_body,
-                                })
-                                .is_ok()
-                            {
-                                tel.udp_dgrams_delivered.fetch_add(1, Relaxed);
+                                });
                             } else {
                                 qb.fetch_sub(plen, Relaxed);
-                                tel.udp_queued_bytes.fetch_sub(plen as u64, Relaxed);
                                 tel.udp_queue_drops.fetch_add(1, Relaxed);
                             }
                         } else {
