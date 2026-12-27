@@ -330,6 +330,14 @@ impl Drop for CancelOnDrop {
         }
     }
 }
+struct CloseEndpointOnDrop(Option<Endpoint>);
+impl Drop for CloseEndpointOnDrop {
+    fn drop(&mut self) {
+        if let Some(ep) = self.0.take() {
+            ep.close(0u32.into(), b"fail");
+        }
+    }
+}
 
 fn dns_target_addr(host: &str, port: u16) -> TargetAddr {
     strip_b(host).parse().map_or_else(
@@ -462,26 +470,27 @@ async fn dial_dns_quic_conn(
     let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
     ep.set_default_client_config(qcfg);
+    let mut ep_guard = CloseEndpointOnDrop(Some(ep));
     let clean_sni = strip_b(sni);
     let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
         "localhost"
     } else {
         clean_sni
     };
-    let connecting = ep
+    let connecting = ep_guard
+        .0
+        .as_ref()
+        .unwrap()
         .connect(remote, tls_name)
-        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))
-        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
-    let conn = timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting)
-        .await
-        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
+        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))?;
+    let conn = timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting).await?;
     let h3_ctrl = if is_h3 {
         crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
     } else {
         None
     };
     let sess = Arc::new(DnsQuicSession {
-        ep,
+        ep: ep_guard.0.take().unwrap(),
         conn,
         _h3_ctrl: h3_ctrl,
         relay_cancel: cancel_guard.0.take(),
@@ -730,6 +739,109 @@ async fn try_quic_wire_one(
     (force_quic || res.is_ok()).then_some(res)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn race_prefer_h3_doh<Fut>(
+    r: &DnsResolver,
+    view_gen: u64,
+    h3_key: String,
+    target: QuicTargetSpec<'_>,
+    sni: &str,
+    port: u16,
+    path: &str,
+    skip_cert_verify: bool,
+    req: &[u8],
+    tcp_fut: Fut,
+) -> Result<(Vec<u8>, Message)>
+where
+    Fut: Future<Output = Result<(Vec<u8>, Message)>>,
+{
+    let gen = r.current_doh_gen();
+    if r.h3_in_cooldown(&h3_key, gen) {
+        return tcp_fut.await;
+    }
+    if r.has_fresh_quic_session(&h3_key, view_gen, gen) {
+        match quic_dns_pooled(
+            r,
+            view_gen,
+            h3_key.clone(),
+            &target,
+            sni,
+            port,
+            Some(path),
+            skip_cert_verify,
+            req,
+            1500,
+        )
+        .await
+        {
+            Ok(v) => {
+                r.clear_h3_cooldown(&h3_key);
+                return Ok(v);
+            }
+            Err(_) => {
+                r.record_h3_failure(&h3_key, gen);
+                return tcp_fut.await;
+            }
+        }
+    }
+    let mut h3_fut = std::pin::pin!(quic_dns_pooled(
+        r,
+        view_gen,
+        h3_key.clone(),
+        &target,
+        sni,
+        port,
+        Some(path),
+        skip_cert_verify,
+        req,
+        1500,
+    ));
+    tokio::select! {
+        h3_res = &mut h3_fut => {
+            return match h3_res {
+                Ok(v) => {
+                    r.clear_h3_cooldown(&h3_key);
+                    Ok(v)
+                }
+                Err(_) => {
+                    r.record_h3_failure(&h3_key, gen);
+                    tcp_fut.await
+                }
+            };
+        }
+        _ = tokio::time::sleep(H3_FALLBACK_STAGGER) => {}
+    }
+    let mut tcp_fut = std::pin::pin!(tcp_fut);
+    tokio::select! {
+        h3_res = &mut h3_fut => match h3_res {
+            Ok(v) => {
+                r.clear_h3_cooldown(&h3_key);
+                Ok(v)
+            }
+            Err(_) => {
+                r.record_h3_failure(&h3_key, gen);
+                tcp_fut.await
+            }
+        },
+        tcp_res = &mut tcp_fut => match tcp_res {
+            Ok(v) => {
+                r.record_h3_failure(&h3_key, gen);
+                Ok(v)
+            }
+            Err(tcp_err) => match h3_fut.await {
+                Ok(v) => {
+                    r.clear_h3_cooldown(&h3_key);
+                    Ok(v)
+                }
+                Err(_) => {
+                    r.record_h3_failure(&h3_key, gen);
+                    Err(tcp_err)
+                }
+            },
+        },
+    }
+}
+
 pub(super) async fn wire_one(
     r: &DnsResolver,
     c: &Cfg,
@@ -753,6 +865,43 @@ pub(super) async fn wire_one(
     if let (Some(nm), Some(dl)) = (det, dl) {
         return IN_DNS_DETOUR
             .scope(true, async move {
+                if let UK::Doh {
+                    path,
+                    sni,
+                    skip_cert_verify,
+                    prefer_h3: true,
+                    force_h3: false,
+                    ..
+                } = &srv.kind
+                {
+                    return race_prefer_h3_doh(
+                        r,
+                        c.gen,
+                        format!("h3:detour:{nm}|{h}:{p}|{sni}|{skip_cert_verify}"),
+                        QuicTargetSpec::Detour {
+                            dl: &*dl,
+                            proxy: &nm,
+                            host: h,
+                            port: p,
+                            dial_timeout_ms: 1500,
+                        },
+                        sni,
+                        p,
+                        path,
+                        *skip_cert_verify,
+                        req,
+                        stream_one(
+                            r,
+                            c.gen,
+                            srv,
+                            req,
+                            || format!("detour:{nm}|{h}:{p}|{}", srv.raw),
+                            None,
+                            || timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p)),
+                        ),
+                    )
+                    .await;
+                }
                 let quic_to = match &srv.kind {
                     UK::Doh {
                         force_h3: false, ..
@@ -815,6 +964,37 @@ pub(super) async fn wire_one(
         .await?,
         p,
     );
+    if let UK::Doh {
+        path,
+        sni,
+        skip_cert_verify,
+        prefer_h3: true,
+        force_h3: false,
+        ..
+    } = &srv.kind
+    {
+        return race_prefer_h3_doh(
+            r,
+            c.gen,
+            format!("h3:direct|{sa}|{sni}|{skip_cert_verify}"),
+            QuicTargetSpec::Direct(sa),
+            sni,
+            p,
+            path,
+            *skip_cert_verify,
+            req,
+            stream_one(
+                r,
+                c.gen,
+                srv,
+                req,
+                || format!("direct|{sa}|{}", srv.raw),
+                None,
+                || dial_physical_tcp(sa, Duration::from_millis(2500)),
+            ),
+        )
+        .await;
+    }
     if let Some(res) = try_quic_wire_one(
         r,
         c.gen,

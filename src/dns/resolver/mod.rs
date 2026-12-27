@@ -115,6 +115,9 @@ const DOH_CT: &str = "application/dns-message";
 const RACE_STAG: Duration = Duration::from_millis(180);
 const DOH_AGE: Duration = Duration::from_secs(90);
 const DOH_IDLE: Duration = Duration::from_secs(30);
+const H3_COOLDOWN_BASE: Duration = Duration::from_secs(30);
+const H3_COOLDOWN_MAX: Duration = Duration::from_secs(300);
+const H3_FALLBACK_STAGGER: Duration = Duration::from_millis(180);
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsQueryRecord {
@@ -225,6 +228,11 @@ pub(super) struct PooledDnsQuic {
     pub(super) idle: Instant,
     pub(super) g: DohGen,
 }
+pub(super) struct H3Cooldown {
+    pub(super) fails: u32,
+    pub(super) until: Instant,
+    pub(super) g: DohGen,
+}
 #[derive(Clone, Copy)]
 pub(super) enum DnsTlsKind {
     Dot,
@@ -274,6 +282,7 @@ pub struct DnsResolver {
     health: Mutex<HashMap<String, UpHealth>>,
     doh_pool: Mutex<HashMap<String, PooledDoh>>,
     quic_pool: Mutex<HashMap<String, PooledDnsQuic>>,
+    h3_cooldown: Mutex<HashMap<String, H3Cooldown>>,
     history: Mutex<History>,
     doh_tls_override: Option<Arc<rustls::ClientConfig>>,
 }
@@ -334,6 +343,7 @@ impl DnsResolver {
             inflight: d(),
             doh_pool: d(),
             quic_pool: d(),
+            h3_cooldown: d(),
             doh_tls_override: doh_tls,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             history: Mutex::new(History { ring, ..d() }),
@@ -421,6 +431,7 @@ impl DnsResolver {
         self.health.lock().clear();
         self.doh_pool.lock().clear();
         let evicted_quic = std::mem::take(&mut *self.quic_pool.lock());
+        self.h3_cooldown.lock().clear();
         drop(evicted_quic);
     }
     pub fn reload_from_config(
@@ -440,6 +451,62 @@ impl DnsResolver {
             self.cfg.load().gen,
             self.cache_epoch.load(Acquire),
         )
+    }
+    pub(super) fn has_fresh_quic_session(&self, key: &str, view_gen: u64, gen: DohGen) -> bool {
+        if view_gen != gen.1 {
+            return false;
+        }
+        let (now, pool) = (Instant::now(), self.quic_pool.lock());
+        pool.get(key).is_some_and(|e| {
+            e.sess.conn.close_reason().is_none() && e.g == gen && now <= e.exp && now <= e.idle
+        })
+    }
+    pub(super) fn h3_in_cooldown(&self, key: &str, gen: DohGen) -> bool {
+        let (now, mut map) = (Instant::now(), self.h3_cooldown.lock());
+        match map.get(key) {
+            Some(e) if e.g == gen => now < e.until,
+            Some(_) => {
+                map.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+    pub(super) fn record_h3_failure(&self, key: &str, gen: DohGen) {
+        if gen != self.current_doh_gen() {
+            return;
+        }
+        let (now, mut map) = (Instant::now(), self.h3_cooldown.lock());
+        map.retain(|_, e| e.g == gen);
+        if let Some(e) = map.get_mut(key) {
+            if now < e.until {
+                return;
+            }
+            e.fails = e.fails.saturating_add(1);
+            let secs = (H3_COOLDOWN_BASE.as_secs() << e.fails.saturating_sub(1).min(4))
+                .min(H3_COOLDOWN_MAX.as_secs());
+            e.until = now + Duration::from_secs(secs);
+            return;
+        }
+        if map.len() >= DOH_MAX {
+            map.retain(|_, e| e.until > now);
+            if map.len() >= DOH_MAX {
+                if let Some(ev) = map.iter().min_by_key(|x| x.1.until).map(|x| x.0.clone()) {
+                    map.remove(&ev);
+                }
+            }
+        }
+        map.insert(
+            key.to_string(),
+            H3Cooldown {
+                fails: 1,
+                until: now + H3_COOLDOWN_BASE,
+                g: gen,
+            },
+        );
+    }
+    pub(super) fn clear_h3_cooldown(&self, key: &str) {
+        self.h3_cooldown.lock().remove(key);
     }
     #[inline]
     pub fn cache_epoch(&self) -> u64 {
@@ -545,6 +612,7 @@ impl DnsResolver {
         self.health.lock().clear();
         self.doh_pool.lock().clear();
         let evicted_quic = std::mem::take(&mut *self.quic_pool.lock());
+        self.h3_cooldown.lock().clear();
         drop(evicted_quic);
     }
     fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {
