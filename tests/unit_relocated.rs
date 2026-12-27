@@ -1905,6 +1905,306 @@ async fn fast_domestic_primary_cancels_slow_fallback_without_health_penalty() {
     assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
 }
 
+async fn spawn_blackhole_udp_dns() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while sock.recv_from(&mut buf).await.is_ok() {}
+    });
+    addr
+}
+
+#[tokio::test]
+async fn dns_bootstrap_race_group_failover_latency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_addr = spawn_custom_udp_dns(Duration::ZERO, upstream_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 10), 60)
+    })
+    .await;
+
+    let blackhole_addr = spawn_blackhole_udp_dns().await;
+    let boot_hits = Arc::new(AtomicUsize::new(0));
+    let healthy_boot_addr = spawn_custom_udp_dns(Duration::ZERO, boot_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![
+            format!("udp://{blackhole_addr}"),
+            format!("udp://{healthy_boot_addr}"),
+        ],
+        nameserver: vec![format!(
+            "udp://upstream.boot-race.invalid:{}",
+            upstream_addr.port()
+        )],
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    let t0 = Instant::now();
+    let ips = resolver.resolve("app.boot-race.invalid").await.unwrap();
+    let elapsed = t0.elapsed();
+
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]);
+    assert_eq!(boot_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+    eprintln!("bootstrap failover elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "bootstrap failover with dead primary took {elapsed:?} (expected < 300ms via race_group)"
+    );
+}
+
+#[tokio::test]
+async fn dns_bootstrap_inflight_coalescing_deduplicates_concurrent_misses() {
+    const CONCURRENCY: usize = 32;
+
+    for (ipv6, expected_boot_queries) in [(false, 1usize), (true, 2usize)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream_addr = spawn_custom_udp_dns(Duration::ZERO, upstream_hits.clone(), |_| {
+            MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 20), 60)
+        })
+        .await;
+
+        let boot_hits = Arc::new(AtomicUsize::new(0));
+        let boot_addr = spawn_custom_udp_dns(Duration::from_millis(80), boot_hits.clone(), |_| {
+            MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+        })
+        .await;
+
+        let cfg = DnsConfig {
+            enable: true,
+            ipv6,
+            default_nameserver: vec![format!("udp://{boot_addr}")],
+            nameserver: vec![format!(
+                "udp://upstream.coalesce.invalid:{}",
+                upstream_addr.port()
+            )],
+            ..Default::default()
+        };
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+        // Distinct query domains bypass resolve_scope coalescing so all callers enter bootstrap concurrently.
+        let mut handles = Vec::with_capacity(CONCURRENCY);
+        for i in 0..CONCURRENCY {
+            let r = resolver.clone();
+            handles.push(tokio::spawn(async move {
+                r.resolve(&format!("q{i}.coalesce.invalid")).await
+            }));
+        }
+
+        for h in handles {
+            let ips = h.await.unwrap().unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))]);
+        }
+
+        assert_eq!(
+            boot_hits.load(Ordering::SeqCst),
+            expected_boot_queries,
+            "ipv6={ipv6}: expected {expected_boot_queries} coalesced bootstrap query/queries for {CONCURRENCY} concurrent misses"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dns_bootstrap_leader_cancellation_recovers_waiters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_addr = spawn_custom_udp_dns(Duration::ZERO, upstream_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 30), 60)
+    })
+    .await;
+
+    let boot_hits = Arc::new(AtomicUsize::new(0));
+    let first_hit = Arc::new(tokio::sync::Notify::new());
+    let first_hit_srv = first_hit.clone();
+    let boot_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let boot_addr = boot_sock.local_addr().unwrap();
+    let boot_hits_srv = boot_hits.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = boot_sock.recv_from(&mut buf).await {
+            let req_bytes = buf[..n].to_vec();
+            let sock_c = boot_sock.clone();
+            let hit_num = boot_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit_num == 1 {
+                first_hit_srv.notify_waiters();
+            }
+            tokio::spawn(async move {
+                // Delay the first (leader) request so waiters attach before the leader is dropped.
+                if hit_num == 1 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let Ok(req) = Message::from_vec(&req_bytes) else {
+                    return;
+                };
+                let Some(q) = req.queries().first().cloned() else {
+                    return;
+                };
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_op_code(OpCode::Query);
+                resp.set_recursion_desired(true);
+                resp.set_recursion_available(true);
+                resp.add_query(q.clone());
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                ));
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = sock_c.send_to(&wire, peer).await;
+                }
+            });
+        }
+    });
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![format!("udp://{boot_addr}")],
+        nameserver: vec![format!(
+            "udp://upstream.cancel.invalid:{}",
+            upstream_addr.port()
+        )],
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    // Spawn leader and wait until its bootstrap query reaches the mock server.
+    let leader_r = resolver.clone();
+    let leader = tokio::spawn(async move { leader_r.resolve("leader.cancel.invalid").await });
+    tokio::time::timeout(Duration::from_secs(2), first_hit.notified())
+        .await
+        .expect("leader did not reach mock bootstrap server");
+
+    // Spawn waiters targeting distinct domains so they attach to the leader's bootstrap inflight slot.
+    let mut waiters = Vec::new();
+    for i in 0..8 {
+        let r = resolver.clone();
+        waiters.push(tokio::spawn(async move {
+            r.resolve(&format!("waiter-{i}.cancel.invalid")).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Cancel the leader mid-flight; waiters must recover via Fg::drop and complete without hanging.
+    leader.abort();
+    let _ = leader.await;
+
+    for w in waiters {
+        let ips = tokio::time::timeout(Duration::from_secs(2), w)
+            .await
+            .expect("waiter hung after leader cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30))]);
+    }
+    assert_eq!(
+        boot_hits.load(Ordering::SeqCst),
+        2,
+        "expected 1 cancelled leader query + 1 coalesced recovered leader query"
+    );
+}
+
+#[tokio::test]
+async fn dns_bootstrap_nested_recursion_and_depth_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let p0_hits = Arc::new(AtomicUsize::new(0));
+    let p0 = spawn_custom_udp_dns(Duration::ZERO, p0_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 42), 60)
+    })
+    .await;
+
+    let p1_hits = Arc::new(AtomicUsize::new(0));
+    let p1 = spawn_custom_udp_dns(Duration::ZERO, p1_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    let p2_hits = Arc::new(AtomicUsize::new(0));
+    let p2 = spawn_custom_udp_dns(Duration::ZERO, p2_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    let proot_hits = Arc::new(AtomicUsize::new(0));
+    let proot = spawn_custom_udp_dns(Duration::ZERO, proot_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    // Depth chain 0 -> 1 -> 2:
+    // app.depth.invalid -> hop0 (depth 0) -> hop1 (depth 1) -> hop2 (depth 2) -> proot (IP literal)
+    let mut pol = HashMap::new();
+    pol.insert(
+        "hop0.depth.invalid".to_string(),
+        StringOrVec::One(format!("udp://hop1.depth.invalid:{}", p1.port())),
+    );
+    pol.insert(
+        "hop1.depth.invalid".to_string(),
+        StringOrVec::One(format!("udp://hop2.depth.invalid:{}", p2.port())),
+    );
+    let cfg_ok = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![format!("udp://{proot}")],
+        nameserver: vec![format!("udp://hop0.depth.invalid:{}", p0.port())],
+        nameserver_policy: pol.clone(),
+        ..Default::default()
+    };
+    let resolver_ok = DnsResolver::new(&cfg_ok, &HashMap::new(), geo.clone(), false);
+    let ips = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver_ok.resolve("app.depth.invalid"),
+    )
+    .await
+    .expect("nested bootstrap depth 0->1->2 deadlocked")
+    .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
+    assert_eq!(proot_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(p2_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(p1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(p0_hits.load(Ordering::SeqCst), 1);
+
+    // Depth > 2 must be rejected cleanly without deadlocking:
+    // Making default-nameserver itself a hostname triggers depth 3 (> 2).
+    let cfg_too_deep = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![format!("udp://hop3.depth.invalid:{}", proot.port())],
+        nameserver: vec![format!("udp://hop0.depth.invalid:{}", p0.port())],
+        nameserver_policy: pol,
+        ..Default::default()
+    };
+    let resolver_too_deep = DnsResolver::new(&cfg_too_deep, &HashMap::new(), geo, false);
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver_too_deep.resolve("app.depth.invalid"),
+    )
+    .await
+    .expect("depth > 2 check deadlocked");
+    assert!(
+        res.is_err(),
+        "bootstrap chain exceeding depth 2 must fail, got {res:?}"
+    );
+}
+
 #[test]
 fn private_ip_and_egress_filter_cover_iana_special_use_and_ipv6_transition_ranges() {
     use fletch::geodata::is_private_ip;
