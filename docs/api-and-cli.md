@@ -36,12 +36,17 @@ external-ui: ui
 | `GET /` | Liveness banner (auth-exempt) | `200` `{"hello":"fletch"}` |
 | `GET /version` | Kernel version & Clash Meta compatibility marker | `200` `{"fletch":true,"meta":true,"version":"0.22.0"}` |
 | `GET /configs` | Current runtime config (`port`, `socks-port`, `mixed-port`, `allow-lan`, `bind-address`, `mode`, `log-level`, `ipv6`, `tun.{enable,device,stack,mtu}`) | `200` JSON |
-| `PATCH /configs` | Incremental runtime update without full reload | `204` on success, `500` on rebind/TUN error (auto-rolled back) |
-| `PUT /configs` | Atomic full YAML hot-reload & provider staging | `204` on success, `400` on parse/validation error, `500` on service error |
+| `PATCH /configs` | Incremental runtime update without full reload | `204` on success, `400` `{"message":"..."}` on invalid JSON/values/unknown keys, `403` in service mode for privileged fields, `500` on rebind/TUN error (auto-rolled back) |
+| `PUT /configs` | Atomic full YAML hot-reload & provider staging | `204` on success (with `X-Fletch-Config-Generation` and `X-Fletch-Reload-Warnings` headers), `400` `{"message":"..."}` on invalid body, parse/validation error, or empty body without a tracked config path, `403` in service mode, `500` on service error |
 
 #### `PATCH /configs` Fields
 
-All fields are optional (kebab-case):
+All fields are optional (kebab-case). Every field is validated before mutating runtime state; unknown keys (top-level or nested under `tun`) or invalid values fail the entire request with `400 Bad Request` and `{"message":"..."}`, leaving active configuration and listeners unchanged:
+
+- `mode`: `"rule"`, `"global"`, or `"direct"` (case-insensitive)
+- `log-level`: `"silent"`, `"off"`, `"error"`, `"fatal"`, `"warn"`, `"warning"`, `"info"`, `"debug"`, or `"trace"` (case-insensitive)
+- `bind-address`: `""`, `"*"`, or a valid IPv4/IPv6 address literal (no wildcard fallback on invalid input)
+- `tun.stack`: `"gvisor"`, `"system"`, or `"mixed"` (case-insensitive)
 
 ```json
 {
@@ -70,9 +75,9 @@ Accepts an optional JSON body:
 
 - `{"payload": "<raw YAML>"}`: Parses, validates, and applies YAML directly from memory.
 - `{"path": "/path/to/config.yaml"}`: Loads and validates YAML from disk and updates the saved config path.
-- Empty body `{}` (or zero-byte body): Reloads the currently tracked config file path from disk.
+- Empty body `{}` (or zero-byte body): Reloads the currently tracked config file path from disk, or returns `400 Bad Request` with `{"message":"..."}` if no config file path is tracked.
 
-On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments `configGeneration` (visible in `/fletch/info`, `/connections`, and `/halo/health`), transfers live Smart Selection v2 state (`Arc<SmartEngine>`) to same-name `Smart` groups without cold-start loss, and commits atomically via `ArcSwap`.
+On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments `configGeneration` (visible in `/fletch/info`, `/connections`, `/halo/health`, and the `X-Fletch-Config-Generation` response header), reports the count of skipped malformed proxies in `X-Fletch-Reload-Warnings`, transfers live Smart Selection v2 state (`Arc<SmartEngine>`) to same-name `Smart` groups without cold-start loss, and commits atomically via `ArcSwap`.
 
 ---
 
@@ -81,10 +86,10 @@ On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments 
 | Method & Path | Query / Body | Description |
 | :--- | :--- | :--- |
 | `GET /proxies` | — | Map of all static proxies, policy groups, built-ins (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`, `COMPATIBLE`, `GLOBAL`), and provider proxies (`{"proxies":{...}}`) |
-| `GET /proxies/{name}` | — | Single `ProxyInfoJson` (`name`, `type`, `udp`, `alive`, `history`, `now`, `all`, `hidden`, `icon`); `404` if missing |
-| `PUT /proxies/{name}` | `{"name":"<member>"}` | Selects `<member>` on a `Selector` group, or sets a manual soft-pin (`preferred`) on a **Smart Selection v2** group (`204`, `400` if invalid/non-selectable, `404` if missing) |
-| `GET /proxies/{name}/delay` | `?url=<URL>&timeout=<ms>` | Probes TCP/HTTP latency through `{name}` (defaults: `url=http://www.gstatic.com/generate_204`, `timeout=5000`). Concurrent requests for the same `(proxy, url)` coalesce via singleflight. Returns `200` `{"delay": 42}` or `504` on timeout/error |
-| `GET /group/{name}/delay` | `?url=<URL>&timeout=<ms>` | Concurrently probes all members of group `{name}` (concurrency cap `16`) and returns `200` `{"node-a": 31, "node-b": 64}` (`400` if not a group, `504` if all members fail) |
+| `GET /proxies/{name}` | — | Single `ProxyInfoJson` (`name`, `type`, `udp`, `alive`, `history`, `now`, `all`, `hidden`, `icon`); `404` `{"message":"..."}` if missing |
+| `PUT /proxies/{name}` | `{"name":"<member>"}` | Selects `<member>` on a `Selector` group, or sets a manual soft-pin (`preferred`) on a **Smart Selection v2** group (`204`, `400` `{"message":"..."}` if invalid/non-selectable, `404` `{"message":"..."}` if missing) |
+| `GET /proxies/{name}/delay` | `?url=<URL>&timeout=<ms>` | Probes TCP/HTTP latency through `{name}` (defaults: `url=http://www.gstatic.com/generate_204`, `timeout=5000`). Concurrent requests for the same `(proxy, url)` coalesce via singleflight. Returns `200` `{"delay": 42}`, `404` `{"message":"..."}` if proxy is unknown, `400` `{"message":"..."}` if test URL is invalid / uses an unsupported scheme / lacks a host, or `504` `{"message":"..."}` on dial/timeout/probe failure |
+| `GET /group/{name}/delay` | `?url=<URL>&timeout=<ms>` | Concurrently probes all members of group `{name}` (concurrency cap `16`) and returns `200` `{"node-a": 31, "node-b": 64}` (`404` if missing, `400` if not a group, `504` if all members fail) |
 
 ---
 
@@ -94,13 +99,13 @@ On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments 
 | :--- | :--- | :--- |
 | `GET /rules` | — | `200` `{"rules":[{"type":"...","payload":"...","proxy":"..."}]}` |
 | `GET /providers/proxies` | — | `200` `{"providers":{...}}` proxy provider metadata & member lists |
-| `PUT /providers/proxies/{name}` | — | Triggers immediate HTTP refresh of proxy provider `{name}` (`204`, `502` on upstream error, `404` if unknown) |
+| `PUT /providers/proxies/{name}` | — | Triggers immediate HTTP refresh of proxy provider `{name}` (`204`, `502` `{"message":"..."}` on upstream error, `404` `{"message":"..."}` if unknown or providers are unavailable) |
 | `GET /providers/rules` | — | `200` `{"providers":{...}}` rule provider metadata & rule counts |
-| `PUT /providers/rules/{name}` | — | Triggers immediate HTTP refresh of rule provider `{name}` (`204`, `502`, `404`) |
+| `PUT /providers/rules/{name}` | — | Triggers immediate HTTP refresh of rule provider `{name}` (`204`, `502` `{"message":"..."}` on upstream error, `404` `{"message":"..."}` if unknown or providers are unavailable) |
 | `GET /connections` | Optional `?summary=1`, `?limit=<N>&offset=<M>` (`400` on invalid values) | `200` `{"uploadTotal":...,"downloadTotal":...,"activeConnections":...,"connections":[...]}` where each connection includes `id`, `start`, `upload`, `download`, `rule`, `rulePayload`, `chains`, `configGeneration`, and `metadata` (`host`, `destinationIP`, `destinationPort`, `network`, `type`, `sourceIP`, `sourcePort`, `process`, `processPath`). When `summary=1`, returns totals and `activeConnections` with `"connections":[]` |
 | `GET /fletch/connections/summary` | Read-only (`Cache-Control: no-store`) | `200` `{"uploadTotal":...,"downloadTotal":...,"activeConnections":...}` compact traffic and active connection count summary |
 | `DELETE /connections` | — | Cancels and closes all active connections (`204`) |
-| `DELETE /connections/{id}` | — | Cancels and closes a single connection by numeric ID (`204`) |
+| `DELETE /connections/{id}` | — | Cancels and closes a single active connection by numeric ID (`204` on close, `400` `{"message":"..."}` for non-numeric IDs, `404` `{"message":"..."}` when no active connection matches) |
 | `GET /traffic` | WebSocket or HTTP NDJSON (`no-store`) | Streams 1-second traffic deltas: `{"up":1024,"down":65536}` |
 | `GET /logs` | WebSocket or HTTP NDJSON; `?level=silent\|error\|warning\|info\|debug` | Streams structured log events filtered at or above `level` |
 
