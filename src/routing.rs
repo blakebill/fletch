@@ -68,6 +68,21 @@ pub enum TunnelMode {
 }
 
 impl TunnelMode {
+    pub fn try_parse(s: &str) -> std::result::Result<Self, String> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("rule") {
+            Ok(Self::Rule)
+        } else if t.eq_ignore_ascii_case("global") {
+            Ok(Self::Global)
+        } else if t.eq_ignore_ascii_case("direct") {
+            Ok(Self::Direct)
+        } else {
+            Err(format!(
+                "invalid mode '{t}' (expected 'rule', 'global', or 'direct')"
+            ))
+        }
+    }
+
     pub fn parse(s: &str) -> Self {
         let t = s.trim();
         if t.eq_ignore_ascii_case("global") {
@@ -580,14 +595,16 @@ pub struct RoutingSnapshot {
     pub dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
     pub find_process: bool,
     pub unified_delay: bool,
+    pub skipped_proxies: usize,
     pub(crate) dns_cfg: Arc<crate::dns::DnsConfigView>,
     pub(crate) local_ports: Arc<RwLock<HashSet<u16>>>,
     pub(crate) dynamic_provider_slot: Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
 }
 
-pub type ProxyRegistryPair = (
+pub type ProxyRegistryBuild = (
     Arc<RwLock<ProxyRegistry>>,
     Arc<RwLock<Option<Arc<dyn DynamicProviderLookup>>>>,
+    usize,
 );
 
 pub(crate) fn build_proxy_registry_with_dns_view(
@@ -597,7 +614,7 @@ pub(crate) fn build_proxy_registry_with_dns_view(
     local_ports: Arc<RwLock<HashSet<u16>>>,
     dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
     rule_providers: Option<Arc<dyn RuleSetLookup>>,
-) -> ProxyRegistryPair {
+) -> ProxyRegistryBuild {
     let registry = Arc::new(RwLock::new(HashMap::with_capacity(
         6 + cfg.proxies.len() + cfg.proxy_groups.len(),
     )));
@@ -630,6 +647,7 @@ pub(crate) fn build_proxy_registry_with_dns_view(
         staged.insert(k.into(), v);
     }
     let mut static_names = Vec::new();
+    let mut skipped_proxies = 0usize;
     for p in &cfg.proxies {
         match build_outbound_with_context(
             p,
@@ -656,7 +674,10 @@ pub(crate) fn build_proxy_registry_with_dns_view(
                 static_names.push(p.name.clone());
                 staged.insert(p.name.clone(), h);
             }
-            Err(e) => crate::klog_warn!("skipping proxy '{}': {e:#}", p.name),
+            Err(e) => {
+                skipped_proxies += 1;
+                crate::klog_warn!("skipping proxy '{}': {e:#}", p.name);
+            }
         }
     }
     let cre = |o: &Option<String>| {
@@ -782,7 +803,7 @@ pub(crate) fn build_proxy_registry_with_dns_view(
     for h in handlers {
         h.sync_dynamic_members();
     }
-    (registry, dyn_slot)
+    (registry, dyn_slot, skipped_proxies)
 }
 
 impl RoutingSnapshot {
@@ -822,7 +843,7 @@ impl RoutingSnapshot {
         let sniffer = Arc::new(Sniffer::from_config(&cfg.sniffer));
         let rules = Arc::new(RuleEngine::compile(&cfg.rules, geo));
         let geo_deps = crate::geodata::GeoDependencyCounts::from_parts(rules.geo_deps(), &cfg.dns);
-        let (proxies, dynamic_provider_slot) = build_proxy_registry_with_dns_view(
+        let (proxies, dynamic_provider_slot, skipped_proxies) = build_proxy_registry_with_dns_view(
             cfg,
             dns,
             dns_cfg.clone(),
@@ -841,6 +862,7 @@ impl RoutingSnapshot {
             dynamic_providers,
             find_process: !cfg.find_process_mode.eq_ignore_ascii_case("off"),
             unified_delay: cfg.unified_delay,
+            skipped_proxies,
             dns_cfg,
             local_ports,
             dynamic_provider_slot,

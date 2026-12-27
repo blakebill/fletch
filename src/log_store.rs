@@ -45,6 +45,20 @@ pub enum LogLevel {
     Trace = 5,
 }
 impl LogLevel {
+    pub fn try_parse(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        match t.to_ascii_lowercase().as_str() {
+            "silent" | "off" => Ok(Self::Silent),
+            "error" | "fatal" => Ok(Self::Error),
+            "warn" | "warning" => Ok(Self::Warning),
+            "info" => Ok(Self::Info),
+            "debug" => Ok(Self::Debug),
+            "trace" => Ok(Self::Trace),
+            _ => Err(format!(
+                "invalid log-level '{t}' (expected one of: silent, off, error, fatal, warn, warning, info, debug, trace)"
+            )),
+        }
+    }
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "silent" | "off" => Self::Silent,

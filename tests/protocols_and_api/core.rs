@@ -6241,4 +6241,282 @@ rules:
     sd.cancel();
 }
 
+#[tokio::test]
+async fn test_controller_api_strict_validation_and_error_mapping() {
+    use fletch::hub::{start_controller, ProviderControllerHook};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_req_full(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, std::collections::HashMap<String, String>, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ),
+        };
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mut headers = std::collections::HashMap::new();
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (status, headers, resp_body.to_string())
+    }
+
+    fn parse_err_message(body: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(body)
+            .unwrap_or_else(|e| panic!("expected JSON body, got {body:?}: {e}"));
+        v["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected string 'message' in {v}"))
+            .to_string()
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let prev_global_log = fletch::log_store::LogHub::global().level();
+    fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Info);
+    let cfg = parse_and_validate_yaml(
+        "mixed-port: 0\nmode: rule\nlog-level: info\nallow-lan: false\nbind-address: 127.0.0.1\ntun:\n  stack: gvisor\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let sd = CancellationToken::new();
+    let addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tunnel.clone(),
+        None,
+        sd.clone(),
+    )
+    .await
+    .unwrap();
+
+    // 1. PATCH /configs rejects invalid mode, log-level, bind-address, tun.stack, and unknown keys
+    for (payload, expected_substr) in [
+        (r#"{"mode":"bogus"}"#, "mode"),
+        (r#"{"log-level":"verbose"}"#, "log-level"),
+        (
+            r#"{"allow-lan":true,"bind-address":"not-an-ip"}"#,
+            "bind-address",
+        ),
+        (r#"{"allow-lan":true,"bind-address":"[]"}"#, "bind-address"),
+        (
+            r#"{"allow-lan":true,"bind-address":"127.0.0.1:7890"}"#,
+            "bind-address",
+        ),
+        (r#"{"tun":{"stack":"bogus"}}"#, "tun.stack"),
+        (r#"{"tun":{"stack":""}}"#, "tun.stack"),
+        (r#"{"mode":"global","unknown-top":123}"#, "unknown-top"),
+        (
+            r#"{"tun":{"stack":"system","unknown-nested":true}}"#,
+            "tun.unknown-nested",
+        ),
+    ] {
+        let (st, _, body) = http_req_full(addr, "PATCH", "/configs", Some(payload)).await;
+        assert_eq!(
+            st, 400,
+            "expected 400 for PATCH {payload}, got {st} ({body})"
+        );
+        let msg = parse_err_message(&body);
+        assert!(
+            msg.contains(expected_substr),
+            "expected error message for {payload} to mention '{expected_substr}', got: {msg}"
+        );
+    }
+
+    // Active configuration must remain completely untouched after all failed PATCH calls
+    let (st, _, cfg_body) = http_req_full(addr, "GET", "/configs", None).await;
+    assert_eq!(st, 200);
+    let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
+    assert_eq!(cfg_json["mode"], "rule");
+    assert_eq!(cfg_json["log-level"], "info");
+    assert_eq!(cfg_json["allow-lan"], false);
+    assert_eq!(cfg_json["bind-address"], "127.0.0.1");
+    assert_eq!(cfg_json["tun"]["stack"], "gvisor");
+
+    // Valid PATCH /configs updates succeed with 204
+    let (st, _, _) = http_req_full(
+        addr,
+        "PATCH",
+        "/configs",
+        Some(r#"{"mode":"direct","log-level":"warn","bind-address":"[::1]","tun":{"stack":"mixed"}}"#),
+    )
+    .await;
+    assert_eq!(st, 204);
+    let (_, _, cfg_body2) = http_req_full(addr, "GET", "/configs", None).await;
+    let cfg_json2: serde_json::Value = serde_json::from_str(&cfg_body2).unwrap();
+    assert_eq!(cfg_json2["mode"], "direct");
+    assert_eq!(cfg_json2["log-level"], "warning");
+    assert_eq!(cfg_json2["bind-address"], "[::1]");
+    assert_eq!(cfg_json2["tun"]["stack"], "mixed");
+
+    // 2. PUT /configs returns 400 with JSON message on empty body when no config path is tracked
+    let (st, _, body) = http_req_full(addr, "PUT", "/configs", None).await;
+    assert_eq!(st, 400);
+    assert!(!parse_err_message(&body).is_empty());
+    let (st, _, body) = http_req_full(addr, "PUT", "/configs", Some("{}")).await;
+    assert_eq!(st, 400);
+    assert!(!parse_err_message(&body).is_empty());
+
+    // 3. PUT /configs returns 204 with X-Fletch-Config-Generation and X-Fletch-Reload-Warnings
+    let yaml_with_bad_proxy = serde_json::json!({
+        "payload": "mixed-port: 0\nmode: rule\nproxies:\n  - name: BrokenProxy\n    type: unsupported-proto\n    server: 127.0.0.1\n    port: 443\nrules:\n  - MATCH,DIRECT\n"
+    })
+    .to_string();
+    let (st, hdrs, _) = http_req_full(addr, "PUT", "/configs", Some(&yaml_with_bad_proxy)).await;
+    assert_eq!(st, 204);
+    let gen1: u64 = hdrs
+        .get("x-fletch-config-generation")
+        .expect("missing X-Fletch-Config-Generation header")
+        .parse()
+        .unwrap();
+    assert!(gen1 >= 2);
+    assert_eq!(
+        hdrs.get("x-fletch-reload-warnings").map(String::as_str),
+        Some("1")
+    );
+
+    let yaml_clean = serde_json::json!({
+        "payload": "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n"
+    })
+    .to_string();
+    let (st, hdrs2, _) = http_req_full(addr, "PUT", "/configs", Some(&yaml_clean)).await;
+    assert_eq!(st, 204);
+    let gen2: u64 = hdrs2
+        .get("x-fletch-config-generation")
+        .expect("missing X-Fletch-Config-Generation header")
+        .parse()
+        .unwrap();
+    assert_eq!(gen2, gen1 + 1);
+    assert_eq!(
+        hdrs2.get("x-fletch-reload-warnings").map(String::as_str),
+        Some("0")
+    );
+
+    // 4. GET /proxies/{name}/delay maps missing proxy -> 404, invalid URL -> 400, probe failure -> 504
+    let (st, _, body) = http_req_full(
+        addr,
+        "GET",
+        "/proxies/NoSuchProxy/delay?url=http://127.0.0.1:1/generate_204&timeout=500",
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+    assert!(parse_err_message(&body).contains("NoSuchProxy"));
+
+    for bad_url in [
+        "/proxies/DIRECT/delay?url=not-a-valid-url&timeout=500",
+        "/proxies/DIRECT/delay?url=ftp://example.com/file&timeout=500",
+        "/proxies/DIRECT/delay?url=http://&timeout=500",
+        "/proxies/DIRECT/delay?url=http://:80/&timeout=500",
+    ] {
+        let (st, _, body) = http_req_full(addr, "GET", bad_url, None).await;
+        assert_eq!(st, 400, "expected 400 for {bad_url}, got {st} ({body})");
+        assert!(!parse_err_message(&body).is_empty());
+    }
+
+    let (st, _, body) = http_req_full(
+        addr,
+        "GET",
+        "/proxies/DIRECT/delay?url=http://127.0.0.1:1/generate_204&timeout=500",
+        None,
+    )
+    .await;
+    assert_eq!(st, 504);
+    assert!(!parse_err_message(&body).is_empty());
+
+    // 5. PUT /providers/*/{name} returns 404 with non-empty JSON message (without & with provider hook)
+    for path in ["/providers/proxies/missing", "/providers/rules/missing"] {
+        let (st, _, body) = http_req_full(addr, "PUT", path, None).await;
+        assert_eq!(st, 404, "expected 404 for {path}");
+        assert!(parse_err_message(&body).contains("missing"));
+    }
+
+    struct EmptyHook;
+    #[async_trait::async_trait]
+    impl ProviderControllerHook for EmptyHook {
+        fn proxy_providers_json(&self) -> serde_json::Value {
+            serde_json::json!({ "providers": {} })
+        }
+        fn rule_providers_json(&self) -> serde_json::Value {
+            serde_json::json!({ "providers": {} })
+        }
+        async fn refresh_proxy_provider(&self, _name: &str) -> Option<anyhow::Result<usize>> {
+            None
+        }
+        async fn refresh_rule_provider(&self, _name: &str) -> Option<anyhow::Result<usize>> {
+            None
+        }
+    }
+    let sd_hook = CancellationToken::new();
+    let addr_hook = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tunnel.clone(),
+        Some(Arc::new(EmptyHook)),
+        sd_hook.clone(),
+    )
+    .await
+    .unwrap();
+    for path in ["/providers/proxies/ghost", "/providers/rules/ghost"] {
+        let (st, _, body) = http_req_full(addr_hook, "PUT", path, None).await;
+        assert_eq!(st, 404, "expected 404 for {path} with provider hook");
+        assert!(parse_err_message(&body).contains("ghost"));
+    }
+    sd_hook.cancel();
+
+    // 6. DELETE /connections/{id} returns 400 for non-numeric, 404 for unknown numeric, 204 for active
+    for bad_id in ["/connections/not-a-number", "/connections/-5"] {
+        let (st, _, body) = http_req_full(addr, "DELETE", bad_id, None).await;
+        assert_eq!(st, 400, "expected 400 for {bad_id}");
+        assert!(!parse_err_message(&body).is_empty());
+    }
+    let (st, _, body) = http_req_full(addr, "DELETE", "/connections/999999", None).await;
+    assert_eq!(st, 404);
+    assert!(parse_err_message(&body).contains("999999"));
+
+    let mut meta = Metadata::from_target(
+        Network::Tcp,
+        "Mixed",
+        Some("127.0.0.1:50000".parse().unwrap()),
+        TargetAddr::Domain("example.com".into(), 443),
+    );
+    meta.dst_ip = Some("93.184.216.34".parse().unwrap());
+    let active =
+        tunnel
+            .connections
+            .register(&meta, "MATCH".into(), String::new(), vec!["DIRECT".into()]);
+    let active_path = format!("/connections/{}", active.id);
+    let (st, _, _) = http_req_full(addr, "DELETE", &active_path, None).await;
+    assert_eq!(st, 204);
+    assert!(active.stats.cancel.is_cancelled());
+    let (st, _, body) = http_req_full(addr, "DELETE", &active_path, None).await;
+    assert_eq!(st, 404);
+    assert!(!parse_err_message(&body).is_empty());
+
+    fletch::log_store::LogHub::global().set_level(prev_global_log);
+    sd.cancel();
+}
+
 // ==================== VLESS REALITY + uTLS + XTLS-Vision + XUDP Tests ====================
