@@ -2214,3 +2214,110 @@ fn controller_polling_cache_and_connections_benchmark() {
     assert!(conns_new_us < conns_old_us);
     assert!(conns_sum_us < conns_new_us);
 }
+
+#[test]
+fn bench_nameserver_policy_lookup() {
+    use fletch::config::{DnsConfig, StringOrVec};
+    use std::collections::HashMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    println!("\n========== DNS NAMESERVER-POLICY LOOKUP BENCHMARK ==========");
+    println!(
+        "{:>6} | {:>12} | {:>12} | {:>12} | {:>12}",
+        "Rules", "Exact (ns)", "Suffix (ns)", "Glob (ns)", "Miss (ns)"
+    );
+    println!("{}", "-".repeat(66));
+
+    for &n in &[10usize, 100, 1000] {
+        let mut cfg = DnsConfig {
+            enable: true,
+            ..DnsConfig::default()
+        };
+        let n_glob = (n / 20).max(1);
+        let n_rem = n - n_glob;
+        let n_exact = n_rem / 2;
+        let n_plus = n_rem / 4;
+        let n_dot_star = n_rem - n_exact - n_plus;
+
+        for i in 0..n_exact {
+            cfg.nameserver_policy.insert(
+                format!("exact-{i}.svc.example.com"),
+                StringOrVec::One(format!("udp://10.0.{}.{}:53", i / 250, i % 250 + 1)),
+            );
+        }
+        for i in 0..n_plus {
+            cfg.nameserver_policy.insert(
+                format!("+.suffix-{i}.example.net"),
+                StringOrVec::One(format!("udp://10.1.{}.{}:53", i / 250, i % 250 + 1)),
+            );
+        }
+        for i in 0..n_dot_star {
+            let pat = if i % 2 == 0 {
+                format!(".dot-{i}.example.org")
+            } else {
+                format!("*.star-{i}.example.io")
+            };
+            cfg.nameserver_policy.insert(
+                pat,
+                StringOrVec::One(format!("udp://10.2.{}.{}:53", i / 250, i % 250 + 1)),
+            );
+        }
+        for i in 0..n_glob {
+            cfg.nameserver_policy.insert(
+                format!("api-*.glob-{i}.example.dev"),
+                StringOrVec::One(format!("udp://10.3.{}.{}:53", i / 250, i % 250 + 1)),
+            );
+        }
+
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo.clone(), false);
+
+        let exact_dom = format!("exact-{}.svc.example.com", n_exact - 1);
+        let suffix_dom = format!("a.b.suffix-{}.example.net", n_plus - 1);
+        let glob_dom = format!("api-v2.glob-{}.example.dev", n_glob - 1);
+        let miss_dom = "unmatched.deep.subdomain.nowhere.invalid";
+
+        assert!(resolver
+            .match_nameserver_policy_with(&exact_dom, true, |s| s.len())
+            .is_some());
+        assert!(resolver
+            .match_nameserver_policy_with(&suffix_dom, true, |s| s.len())
+            .is_some());
+        assert!(resolver
+            .match_nameserver_policy_with(&glob_dom, true, |s| s.len())
+            .is_some());
+        assert!(resolver
+            .match_nameserver_policy_with(miss_dom, true, |s| s.len())
+            .is_none());
+
+        let measure = |dom: &str, iters: usize| -> f64 {
+            for _ in 0..100 {
+                let r = resolver.match_nameserver_policy_with(black_box(dom), true, |s| s.len());
+                black_box(r);
+            }
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let r =
+                        resolver.match_nameserver_policy_with(black_box(dom), true, |s| s.len());
+                    black_box(r);
+                }
+                best = best.min(t0.elapsed().as_nanos() as f64 / iters as f64);
+            }
+            best
+        };
+
+        let iters = if n >= 1000 { 5_000 } else { 20_000 };
+        let exact_ns = measure(&exact_dom, iters);
+        let suffix_ns = measure(&suffix_dom, iters);
+        let glob_ns = measure(&glob_dom, iters);
+        let miss_ns = measure(miss_dom, iters);
+
+        println!(
+            "{n:>6} | {exact_ns:>12.1} | {suffix_ns:>12.1} | {glob_ns:>12.1} | {miss_ns:>12.1}"
+        );
+    }
+    println!("============================================================\n");
+}

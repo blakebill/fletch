@@ -2,7 +2,7 @@ mod config_view;
 mod transport;
 mod wire;
 
-use crate::common::{stream::BoxedStream, Metadata, Network, TargetAddr};
+use crate::common::{stream::BoxedStream, wc_bytes, Metadata, Network, TargetAddr};
 use crate::{
     config::{DnsConfig, StringOrVec},
     geodata::GeoDatabase,
@@ -971,23 +971,48 @@ impl DnsResolver {
             .1
             .map(<[IpAddr]>::to_vec)
     }
+    #[doc(hidden)]
+    pub fn match_nameserver_policy_with<R>(
+        &self,
+        domain: &str,
+        allow_geo: bool,
+        f: impl FnOnce(&[DnsServerSpec]) -> R,
+    ) -> Option<R> {
+        let cfg = self.cfg.load();
+        self.match_pol(&cfg.pol, domain, allow_geo, None).map(f)
+    }
     fn match_pol<'a>(
         &self,
-        list: &'a [Pol],
+        index: &'a PolicyIndex,
         d: &str,
         geo: bool,
         rs_override: Option<&dyn RuleSetLookup>,
     ) -> Option<&'a [Spec]> {
-        let mut rs_loaded: Option<Option<Arc<dyn RuleSetLookup>>> = None;
-        let mut meta_cached: Option<Metadata> = None;
-        list.iter()
-            .find(|p| {
-                p.ms.iter().any(|m| match m {
-                    Mat::Geo(g, b) => geo && self.geo.match_geosite_bound(g, d, b),
-                    Mat::Rule(r) => {
-                        if !geo {
-                            return false;
-                        }
+        let hl = HostLower::from_raw(d);
+        let db = hl.as_str().as_bytes();
+        let mut best = u32::MAX;
+        if !db.is_empty() {
+            best = index.table.lookup(db);
+            for (pol_idx, pat, catch_all) in &index.globs {
+                if *pol_idx >= best {
+                    break;
+                }
+                if (geo || !*catch_all) && wc_bytes(pat, db) {
+                    best = *pol_idx;
+                    break;
+                }
+            }
+        }
+        if geo && !index.dynamic.is_empty() {
+            let mut rs_loaded: Option<Option<Arc<dyn RuleSetLookup>>> = None;
+            let mut meta_cached: Option<Metadata> = None;
+            for (pol_idx, dm) in &index.dynamic {
+                if *pol_idx >= best {
+                    break;
+                }
+                let matched = match dm {
+                    DynMat::Geo(g, b) => self.geo.match_geosite_bound(g, d, b),
+                    DynMat::Rule(r) => {
                         let meta = meta_cached.get_or_insert_with(|| {
                             Metadata::from_target(
                                 Network::Tcp,
@@ -1007,17 +1032,18 @@ impl DnsResolver {
                                 })
                         }
                     }
-                    Mat::Dom(x) => {
-                        (geo || !matches!(x.as_str(), "*" | "+.*" | ".*"))
-                            && wildcard_domain_match(x, d)
-                    }
-                })
-            })
-            .map(|p| p.servers.as_slice())
+                };
+                if matched {
+                    best = *pol_idx;
+                    break;
+                }
+            }
+        }
+        (best < u32::MAX).then(|| index.servers[best as usize].as_slice())
     }
     fn pol_alias<'a>(
         &self,
-        l: &'a [Pol],
+        l: &'a PolicyIndex,
         h: &str,
         a: &str,
         geo: bool,

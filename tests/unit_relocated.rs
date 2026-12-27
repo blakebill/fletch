@@ -2779,3 +2779,285 @@ async fn process_snapshot_cache_panic_in_refresh_releases_in_flight_guard() {
     assert_eq!(recovered.pid, 7777);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn nameserver_policy_index_precedence_exact_plus_dot_star_and_globs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        ..Default::default()
+    };
+    cfg.nameserver_policy.insert(
+        "api.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.1:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "+.sub.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.2:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "+.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.3:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        ".dotonly.example".to_string(),
+        StringOrVec::One("udp://10.0.0.4:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "*.staronly.example".to_string(),
+        StringOrVec::One("udp://10.0.0.5:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "api-*.svc.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.6:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "+.edge-*.cdn.example".to_string(),
+        StringOrVec::One("udp://10.0.0.7:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "*.*.two.example".to_string(),
+        StringOrVec::One("udp://10.0.0.8:53".to_string()),
+    );
+
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+    let pick =
+        |dom: &str| resolver.match_nameserver_policy_with(dom, true, |srvs| srvs[0].raw.clone());
+
+    // Exact beats +. / *. / complex globs, case-insensitive and trailing-dot normalized
+    assert_eq!(
+        pick("api.example.com").as_deref(),
+        Some("udp://10.0.0.1:53")
+    );
+    assert_eq!(
+        pick("API.Example.COM.").as_deref(),
+        Some("udp://10.0.0.1:53")
+    );
+
+    // Longer +. suffix beats shorter +. suffix
+    assert_eq!(
+        pick("sub.example.com").as_deref(),
+        Some("udp://10.0.0.2:53")
+    );
+    assert_eq!(
+        pick("deep.sub.example.com").as_deref(),
+        Some("udp://10.0.0.2:53")
+    );
+
+    // +. matches both apex and arbitrary subdomains
+    assert_eq!(pick("example.com").as_deref(), Some("udp://10.0.0.3:53"));
+    assert_eq!(
+        pick("other.example.com").as_deref(),
+        Some("udp://10.0.0.3:53")
+    );
+    assert_eq!(
+        pick("a.b.other.example.com").as_deref(),
+        Some("udp://10.0.0.3:53")
+    );
+
+    // . matches subdomains only, never apex
+    assert_eq!(pick("dotonly.example"), None);
+    assert_eq!(
+        pick("a.dotonly.example").as_deref(),
+        Some("udp://10.0.0.4:53")
+    );
+    assert_eq!(
+        pick("a.b.dotonly.example").as_deref(),
+        Some("udp://10.0.0.4:53")
+    );
+
+    // *. matches single-label subdomains only
+    assert_eq!(pick("staronly.example"), None);
+    assert_eq!(
+        pick("one.staronly.example").as_deref(),
+        Some("udp://10.0.0.5:53")
+    );
+    assert_eq!(pick("one.two.staronly.example"), None);
+
+    // Longer complex glob beats shorter +.example.com
+    assert_eq!(
+        pick("api-v2.svc.example.com").as_deref(),
+        Some("udp://10.0.0.6:53")
+    );
+    // +. glob matches both apex-glob and sub-glob
+    assert_eq!(
+        pick("edge-1.cdn.example").as_deref(),
+        Some("udp://10.0.0.7:53")
+    );
+    assert_eq!(
+        pick("a.edge-1.cdn.example").as_deref(),
+        Some("udp://10.0.0.7:53")
+    );
+    // Multi-star glob matches exact 2-label prefix only
+    assert_eq!(pick("a.two.example"), None);
+    assert_eq!(
+        pick("a.b.two.example").as_deref(),
+        Some("udp://10.0.0.8:53")
+    );
+    assert_eq!(pick("a.b.c.two.example"), None);
+}
+
+#[test]
+fn nameserver_policy_index_comma_separated_mixed_and_duplicate_patterns() {
+    struct MockRuleSetLookup {
+        calls: AtomicUsize,
+        match_empty: bool,
+    }
+    impl fletch::rules::RuleSetLookup for MockRuleSetLookup {
+        fn matches_rule_set(&self, name: &str, meta: &fletch::common::Metadata) -> bool {
+            self.matches_rule_set_pre_dns(name, meta) == Some(true)
+        }
+        fn matches_rule_set_pre_dns(
+            &self,
+            name: &str,
+            meta: &fletch::common::Metadata,
+        ) -> Option<bool> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let host = meta.dst_host.as_str();
+            Some(
+                name == "custom"
+                    && (host == "ruleset-hit.example" || (self.match_empty && host.is_empty())),
+            )
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        ..Default::default()
+    };
+    // Tier 0 (because of exact-anchor.example): shares priority across exact, +.shared.example, and rule-set:custom
+    cfg.nameserver_policy.insert(
+        "exact-anchor.example, +.shared.example, rule-set:custom".to_string(),
+        StringOrVec::One("udp://10.1.0.1:53".to_string()),
+    );
+    // Duplicate pattern +.shared.example at lower priority (tier 1)
+    cfg.nameserver_policy.insert(
+        "+.shared.example".to_string(),
+        StringOrVec::One("udp://10.1.0.2:53".to_string()),
+    );
+    // Standalone rule-set:custom at lower priority (tier 2)
+    cfg.nameserver_policy.insert(
+        "rule-set:custom".to_string(),
+        StringOrVec::One("udp://10.1.0.3:53".to_string()),
+    );
+
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+    let rs = Arc::new(MockRuleSetLookup {
+        calls: AtomicUsize::new(0),
+        match_empty: true,
+    });
+    resolver.set_rule_sets(Some(rs.clone()));
+
+    let pick = |dom: &str, allow_geo: bool| {
+        resolver.match_nameserver_policy_with(dom, allow_geo, |srvs| srvs[0].raw.clone())
+    };
+
+    // Duplicate pattern +.shared.example must resolve to the higher-precedence (tier 0) policy
+    assert_eq!(
+        pick("sub.shared.example", true).as_deref(),
+        Some("udp://10.1.0.1:53")
+    );
+    assert_eq!(
+        pick("shared.example", true).as_deref(),
+        Some("udp://10.1.0.1:53")
+    );
+    // Domain match already won at pol_idx=0, so rule_sets lookup must be completely skipped!
+    assert_eq!(rs.calls.load(Ordering::SeqCst), 0);
+
+    // Dynamic rule-set match works when allow_geo=true, and is suppressed when allow_geo=false
+    assert_eq!(pick("ruleset-hit.example", false), None);
+    assert_eq!(rs.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        pick("ruleset-hit.example", true).as_deref(),
+        Some("udp://10.1.0.1:53")
+    );
+    assert!(rs.calls.load(Ordering::SeqCst) >= 1);
+
+    // Empty domain skips domain/glob tables but preserves geo=true dynamic evaluation
+    assert_eq!(pick("", false), None);
+    assert_eq!(pick("", true).as_deref(), Some("udp://10.1.0.1:53"));
+}
+
+#[test]
+fn nameserver_policy_index_geo_false_catchall_suppression_and_empty_domain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    for catch_all in ["*", "+.*", ".*"] {
+        let mut cfg = DnsConfig {
+            enable: true,
+            ..Default::default()
+        };
+        cfg.nameserver_policy.insert(
+            catch_all.to_string(),
+            StringOrVec::One("udp://10.2.0.1:53".to_string()),
+        );
+        cfg.nameserver_policy.insert(
+            "exact.example".to_string(),
+            StringOrVec::One("udp://10.2.0.2:53".to_string()),
+        );
+        cfg.nameserver_policy.insert(
+            "+.sub.example".to_string(),
+            StringOrVec::One("udp://10.2.0.3:53".to_string()),
+        );
+
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo.clone(), false);
+        let pick = |dom: &str, allow_geo: bool| {
+            resolver.match_nameserver_policy_with(dom, allow_geo, |srvs| srvs[0].raw.clone())
+        };
+
+        // Catch-all is suppressed when geo=false, active when geo=true
+        let probe = if catch_all == "*" {
+            "localhost"
+        } else {
+            "unmatched.example"
+        };
+        assert_eq!(
+            pick(probe, false),
+            None,
+            "catch-all {catch_all} must be suppressed when geo=false"
+        );
+        assert_eq!(
+            pick(probe, true).as_deref(),
+            Some("udp://10.2.0.1:53"),
+            "catch-all {catch_all} must match {probe} when geo=true"
+        );
+        if catch_all == "*" {
+            assert_eq!(pick("unmatched.example", true), None);
+        } else if catch_all == "+.*" {
+            assert_eq!(
+                pick("localhost", true).as_deref(),
+                Some("udp://10.2.0.1:53")
+            );
+        } else {
+            assert_eq!(pick("localhost", true), None);
+        }
+
+        // Non-catch-all rules still match when geo=false and beat catch-all when geo=true
+        assert_eq!(
+            pick("exact.example", false).as_deref(),
+            Some("udp://10.2.0.2:53")
+        );
+        assert_eq!(
+            pick("a.sub.example", false).as_deref(),
+            Some("udp://10.2.0.3:53")
+        );
+        assert_eq!(
+            pick("a.sub.example", true).as_deref(),
+            Some("udp://10.2.0.3:53")
+        );
+
+        // Empty domain and lone dot return None even with catch-all and geo=true
+        assert_eq!(pick("", true), None);
+        assert_eq!(pick(".", true), None);
+        assert_eq!(pick("", false), None);
+    }
+}

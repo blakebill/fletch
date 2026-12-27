@@ -1,5 +1,5 @@
 use crate::common::Network;
-use crate::dns::fakeip::{wildcard_domain_match, FakeIpPool};
+use crate::dns::fakeip::{rhash_step, wildcard_domain_match, FakeIpPool, H_SEED};
 use crate::{
     config::{DnsConfig, StringOrVec},
     geodata::{CachedGeoIpBinding, CachedGeoSiteBinding, GeoDatabase},
@@ -251,14 +251,210 @@ pub(super) enum Sc {
 }
 pub(super) type CnameVia = Option<(&'static str, String)>;
 pub(super) type QOut = (Vec<IpAddr>, RC, Option<u32>, CnameVia);
-pub(super) enum Mat {
+const POL_EX: u8 = 1;
+const POL_PL: u8 = 2;
+const POL_DT: u8 = 4;
+const POL_ST: u8 = 8;
+
+#[inline(always)]
+fn pol_bloom_bit(fh: u64) -> (usize, u64) {
+    (
+        ((fh >> 24) & 3) as usize,
+        (1u64 << (fh & 63)) | (1u64 << ((fh >> 6) & 63)),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PolicySlot {
+    off: u32,
+    len: u16,
+    exact: u32,
+    plus: u32,
+    dot: u32,
+    star: u32,
+}
+impl Default for PolicySlot {
+    fn default() -> Self {
+        Self {
+            off: 0,
+            len: 0,
+            exact: u32::MAX,
+            plus: u32::MAX,
+            dot: u32::MAX,
+            star: u32::MAX,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PolicyTable {
+    arena: String,
+    slots: Vec<PolicySlot>,
+    bloom: [u64; 4],
+}
+impl PolicyTable {
+    fn build(es: Vec<(String, u8, u32)>) -> Self {
+        if es.is_empty() {
+            return Self::default();
+        }
+        let cap = (es.len() * 2).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = vec![PolicySlot::default(); cap];
+        let mut bloom = [0u64; 4];
+        let mut arena = String::new();
+        for (p, kind, pol_idx) in es {
+            let pb = p.as_bytes();
+            let h = pb.iter().rev().fold(H_SEED, |acc, &b| rhash_step(acc, b));
+            let fh = h ^ (h >> 32);
+            let (bw, bm) = pol_bloom_bit(fh);
+            bloom[bw] |= bm;
+            let mut i = ((fh >> 12) as usize) & mask;
+            while slots[i].len != 0 {
+                let o = slots[i].off as usize;
+                let l = slots[i].len as usize;
+                if l == pb.len() && &arena.as_bytes()[o..o + l] == pb {
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+            if slots[i].len == 0 {
+                slots[i].off = arena.len() as u32;
+                slots[i].len = pb.len() as u16;
+                arena.push_str(&p);
+            }
+            match kind {
+                POL_EX => slots[i].exact = slots[i].exact.min(pol_idx),
+                POL_PL => slots[i].plus = slots[i].plus.min(pol_idx),
+                POL_DT => slots[i].dot = slots[i].dot.min(pol_idx),
+                POL_ST => slots[i].star = slots[i].star.min(pol_idx),
+                _ => {}
+            }
+        }
+        Self {
+            arena,
+            slots,
+            bloom,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn lookup(&self, d: &[u8]) -> u32 {
+        if self.slots.is_empty() {
+            return u32::MAX;
+        }
+        let mask = self.slots.len() - 1;
+        let arena = self.arena.as_bytes();
+        let mut h = H_SEED;
+        let mut i = d.len();
+        let mut best = u32::MAX;
+        while i > 0 {
+            i -= 1;
+            h = rhash_step(h, d[i]);
+            if i != 0 && d[i - 1] != b'.' {
+                continue;
+            }
+            let fh = h ^ (h >> 32);
+            let (bw, bm) = pol_bloom_bit(fh);
+            if (self.bloom[bw] & bm) != bm {
+                continue;
+            }
+            let key = &d[i..];
+            let mut j = ((fh >> 12) as usize) & mask;
+            loop {
+                let s = self.slots[j];
+                if s.len == 0 {
+                    break;
+                }
+                let o = s.off as usize;
+                let l = s.len as usize;
+                if l == key.len() && &arena[o..o + l] == key {
+                    if i == 0 {
+                        best = best.min(s.exact).min(s.plus);
+                    } else {
+                        best = best.min(s.plus).min(s.dot);
+                        if s.star < best && !d[..i - 1].contains(&b'.') {
+                            best = s.star;
+                        }
+                    }
+                    break;
+                }
+                j = (j + 1) & mask;
+            }
+        }
+        best
+    }
+}
+
+enum Mat {
     Geo(String, CachedGeoSiteBinding),
     Rule(String),
     Dom(String),
 }
-pub(super) struct Pol {
-    pub(super) ms: Vec<Mat>,
-    pub(super) servers: Vec<Spec>,
+struct Pol {
+    ms: Vec<Mat>,
+    servers: Vec<Spec>,
+}
+pub(super) enum DynMat {
+    Geo(String, CachedGeoSiteBinding),
+    Rule(String),
+}
+#[derive(Default)]
+pub(super) struct PolicyIndex {
+    pub(super) servers: Vec<Vec<Spec>>,
+    pub(super) table: PolicyTable,
+    pub(super) globs: Vec<(u32, Box<[u8]>, bool)>,
+    pub(super) dynamic: Vec<(u32, DynMat)>,
+}
+impl PolicyIndex {
+    fn build(pols: Vec<Pol>) -> Self {
+        let mut servers = Vec::with_capacity(pols.len());
+        let mut entries = Vec::new();
+        let mut globs = Vec::new();
+        let mut dynamic = Vec::new();
+
+        for (idx, pol) in pols.into_iter().enumerate() {
+            let pol_idx = idx as u32;
+            servers.push(pol.servers);
+            for m in pol.ms {
+                match m {
+                    Mat::Geo(g, b) => dynamic.push((pol_idx, DynMat::Geo(g, b))),
+                    Mat::Rule(r) => dynamic.push((pol_idx, DynMat::Rule(r))),
+                    Mat::Dom(d) => {
+                        if matches!(d.as_str(), "*" | "+.*" | ".*") {
+                            globs.push((pol_idx, d.into_bytes().into_boxed_slice(), true));
+                            continue;
+                        }
+                        let (kind, rest) = if let Some(r) = d.strip_prefix("+.") {
+                            (POL_PL, r)
+                        } else if let Some(r) = d.strip_prefix('.') {
+                            (POL_DT, r)
+                        } else if let Some(r) =
+                            d.strip_prefix("*.").filter(|x| !x.contains(['*', '?']))
+                        {
+                            (POL_ST, r)
+                        } else {
+                            (POL_EX, d.as_str())
+                        };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        if rest.contains(['*', '?']) || rest.len() > u16::MAX as usize {
+                            globs.push((pol_idx, d.into_bytes().into_boxed_slice(), false));
+                        } else {
+                            entries.push((rest.to_string(), kind, pol_idx));
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            servers,
+            table: PolicyTable::build(entries),
+            globs,
+            dynamic,
+        }
+    }
 }
 pub(super) enum Hv {
     Ips(Vec<IpAddr>),
@@ -278,11 +474,11 @@ pub struct DnsConfigView {
     pub(super) whosts: Vec<(String, Hv)>,
     pub(super) def_ns: Vec<Spec>,
     pub(super) proxy_ns: Vec<Spec>,
-    pub(super) proxy_pol: Vec<Pol>,
+    pub(super) proxy_pol: PolicyIndex,
     pub(super) direct_ns: Vec<Spec>,
     pub(super) ns: Vec<Spec>,
     pub(super) fb: Vec<Spec>,
-    pub(super) pol: Vec<Pol>,
+    pub(super) pol: PolicyIndex,
     pub(super) fb_code: String,
     pub(super) fb_geoip_priv: bool,
     pub(super) fb_geoip_bind: CachedGeoIpBinding,
@@ -435,7 +631,7 @@ pub(super) fn build_cfg(
         pl(&cfg.proxy_server_nameserver),
         &cfg.fallback_filter,
     );
-    let pp = |raw: &HashMap<String, StringOrVec>| -> Vec<Pol> {
+    let pp = |raw: &HashMap<String, StringOrVec>| -> PolicyIndex {
         let mut out: Vec<_> = raw
             .iter()
             .filter_map(|(k, v)| {
@@ -497,7 +693,7 @@ pub(super) fn build_cfg(
                 ),
             )
         });
-        out
+        PolicyIndex::build(out)
     };
     let exp_proxy_ns = !exp.is_empty();
     let fb_code = if ff.geoip_code.is_empty() {
