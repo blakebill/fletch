@@ -196,6 +196,39 @@ fn bind_matcher(m: &RuleMatcher, geo: &GeoDatabase) {
         _ => {}
     }
 }
+fn collect_matcher_geodata_deps(
+    m: &RuleMatcher,
+    has_geosite: &mut bool,
+    has_geoip: &mut bool,
+    has_asn: &mut bool,
+) {
+    use RuleMatcher::*;
+    match m {
+        GeoSite { .. } => *has_geosite = true,
+        GeoIp { is_private, .. } if !is_private => *has_geoip = true,
+        IpAsn(_) | SrcIpAsn(_) => *has_asn = true,
+        And(xs) | Or(xs) => xs
+            .iter()
+            .for_each(|c| collect_matcher_geodata_deps(c, has_geosite, has_geoip, has_asn)),
+        Not(x) | NoResolve(x) => {
+            collect_matcher_geodata_deps(x, has_geosite, has_geoip, has_asn);
+        }
+        _ => {}
+    }
+}
+pub(crate) fn count_rule_geodata_dependencies(raw_rules: &[String]) -> (usize, usize, usize) {
+    let (mut geosite, mut geoip, mut asn) = (0usize, 0usize, 0usize);
+    for line in raw_rules {
+        if let Ok(rule) = parse_rule_line(line) {
+            let (mut gs, mut gi, mut a) = (false, false, false);
+            collect_matcher_geodata_deps(&rule.matcher, &mut gs, &mut gi, &mut a);
+            geosite += usize::from(gs);
+            geoip += usize::from(gi);
+            asn += usize::from(a);
+        }
+    }
+    (geosite, geoip, asn)
+}
 fn eval_matcher(
     m: &RuleMatcher,
     host: &str,
@@ -919,6 +952,7 @@ pub struct RuleEngine {
     max_nr_ip: usize,
     others: Vec<u32>,
     geo: Arc<GeoDatabase>,
+    geo_deps: (usize, usize, usize),
     rules_json_cache: OnceLock<Bytes>,
 }
 impl RuleEngine {
@@ -932,10 +966,16 @@ impl RuleEngine {
         let mut asn: [HashMap<u32, u32>; 2] = Default::default();
         let (mut ma, mut first_host_dep, mut min_ar, mut max_anr) =
             (usize::MAX, usize::MAX, usize::MAX, 0usize);
+        let (mut dep_gs, mut dep_gi, mut dep_asn) = (0usize, 0usize, 0usize);
         for line in raw_rules {
             let rule = match parse_rule_line(line) {
                 Ok(r) => {
                     bind_matcher(&r.matcher, &geo);
+                    let (mut gs, mut gi, mut a) = (false, false, false);
+                    collect_matcher_geodata_deps(&r.matcher, &mut gs, &mut gi, &mut a);
+                    dep_gs += usize::from(gs);
+                    dep_gi += usize::from(gi);
+                    dep_asn += usize::from(a);
                     r
                 }
                 Err(e) => {
@@ -1019,8 +1059,12 @@ impl RuleEngine {
             others,
             rules,
             geo,
+            geo_deps: (dep_gs, dep_gi, dep_asn),
             rules_json_cache: OnceLock::new(),
         }
+    }
+    pub fn geo_deps(&self) -> (usize, usize, usize) {
+        self.geo_deps
     }
     pub fn rule_count(&self) -> usize {
         self.rules.len()

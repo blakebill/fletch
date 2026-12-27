@@ -12,6 +12,7 @@ use crate::{
     dns::fakeip::{wildcard_domain_match, FakeIpPool},
     rules::{HostLower, RuleSetLookup},
 };
+pub(crate) use config_view::count_dns_geodata_dependencies;
 pub use config_view::{DnsConfigView, DnsServerSpec, UpstreamKind};
 use config_view::{UpstreamKind as UK, *};
 use hickory_proto::op::{
