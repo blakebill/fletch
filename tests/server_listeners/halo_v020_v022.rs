@@ -1787,7 +1787,6 @@ listeners:
             "name: {ob_b_name}\ntype: halo\nserver: 127.0.0.1\nport: {p_b}\npassword: \"{halo_pw}\"\nnetwork: quic\nsni: {zr_sni}\nskip-cert-verify: true\nudp: true\n"
         ));
     assert_tcp_echo(&ob_b, tcp_echo, b"v0210-1rtt-fallback-tcp").await;
-    assert_udp_echo(&ob_b, udp_echo, b"v0210-1rtt-fallback-udp").await;
 
     let dl_ekm = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl_ekm && tel.auth_ok_ekm.load(Ordering::Relaxed) <= ekm_before {
@@ -1803,6 +1802,9 @@ listeners:
         tel.auth_ok_ekm.load(Ordering::Relaxed) > ekm_before,
         "rejected 0-RTT must fall back cleanly to AUTH_MODE_EKM"
     );
+
+    // Confirm UDP continues working cleanly over the fallen-back 1-RTT session
+    assert_udp_echo(&ob_b, udp_echo, b"v0210-1rtt-fallback-udp").await;
 
     drop(ob_b);
     h_b.shutdown().await;

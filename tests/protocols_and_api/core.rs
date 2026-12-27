@@ -5515,7 +5515,7 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
         )],
         ..Default::default()
     };
-    let r_force_h3 = DnsResolver::new(&cfg_force_h3, &Default::default(), geo, false);
+    let r_force_h3 = DnsResolver::new(&cfg_force_h3, &Default::default(), geo.clone(), false);
     r_force_h3.set_detour_dialer(Arc::downgrade(&dl_no_udp_trait));
     assert!(
         r_force_h3.resolve("force-h3-fail.test").await.is_err(),
@@ -5527,6 +5527,94 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
             .load(std::sync::atomic::Ordering::SeqCst),
         tcp_dials_before_force,
         "forced h3:// must not dial TCP on failure"
+    );
+
+    // 4d. High-RTT (>180ms) healthy DoH3: TCP wins query #1 after stagger, but background H3
+    // completes without poisoning H3 into a 30s failure cooldown, so query #2 uses pooled H3.
+    struct RedirectUdpRelay {
+        sock: tokio::net::UdpSocket,
+        target: SocketAddr,
+    }
+    #[async_trait::async_trait]
+    impl fletch::proxy::PacketRelay for RedirectUdpRelay {
+        async fn send_to(&self, payload: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(self.sock.send_to(payload, self.target).await?)
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            let (n, sa) = self.sock.recv_from(buf).await?;
+            Ok((n, TargetAddr::Ip(sa)))
+        }
+    }
+    struct SlowH3DetourDialer {
+        tcp_addr: SocketAddr,
+        udp_addr: SocketAddr,
+        udp_delay: Duration,
+        udp_dials: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl fletch::dns::DnsDetourDialer for SlowH3DetourDialer {
+        async fn dial_dns_tcp(
+            &self,
+            _proxy_name: &str,
+            _host: &str,
+            _port: u16,
+        ) -> anyhow::Result<fletch::common::stream::BoxedStream> {
+            Ok(Box::new(TcpStream::connect(self.tcp_addr).await?))
+        }
+        async fn dial_dns_udp(
+            &self,
+            _proxy: &str,
+            _host: &str,
+            _port: u16,
+        ) -> anyhow::Result<Arc<dyn fletch::proxy::PacketRelay>> {
+            self.udp_dials
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.udp_delay).await;
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            Ok(Arc::new(RedirectUdpRelay {
+                sock,
+                target: self.udp_addr,
+            }))
+        }
+    }
+
+    let dl_slow_h3 = Arc::new(SlowH3DetourDialer {
+        tcp_addr: doh_tcp_addr,
+        udp_addr: doh3_addr,
+        udp_delay: Duration::from_millis(240),
+        udp_dials: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let dl_slow_h3_trait: Arc<dyn fletch::dns::DnsDetourDialer> = dl_slow_h3.clone();
+    let cfg_slow_h3 = fletch::config::DnsConfig {
+        enable: true,
+        prefer_h3: true,
+        nameserver: vec![format!(
+            "https://127.0.0.1:{}/dns-query/dev42#PROXY&sni=www.example.com&skip-cert-verify=true",
+            doh3_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_slow_h3 = DnsResolver::new(&cfg_slow_h3, &Default::default(), geo, false);
+    r_slow_h3.set_detour_dialer(Arc::downgrade(&dl_slow_h3_trait));
+
+    // Query #1 finishes via TCP fallback once the 180ms stagger elapses
+    assert_eq!(
+        r_slow_h3.resolve("slow-h3-1.detour.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+    );
+    // Allow the detached background H3 handshake (~240ms + local QUIC RTT) to complete & populate pool
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Query #2 must reuse the warm pooled DoH3 QUIC session instead of being stuck in a 30s cooldown
+    assert_eq!(
+        r_slow_h3.resolve("slow-h3-2.detour.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
+    );
+    assert_eq!(
+        dl_slow_h3
+            .udp_dials
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "high-RTT healthy H3 must complete in background and be reused on query #2 without redialing"
     );
 }
 
@@ -5914,6 +6002,49 @@ rules:
     let (st, _, _) = http_req(addr, "DELETE", "/proxies/SMART_G/smart/pin", None).await;
     assert_eq!(st, 204);
     assert!(tunnel.proxy_state_version() > v_before_unpin);
+
+    // 4b. SmartEngine failure/health transitions must also invalidate cached /proxies immediately
+    {
+        use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork};
+
+        let pb_before_fail = tunnel.proxies_json_bytes();
+        let (_, _, body_before_fail) = http_req(addr, "GET", "/proxies", None).await;
+        let got_before_fail: serde_json::Value = serde_json::from_str(&body_before_fail).unwrap();
+        let active_now = got_before_fail["proxies"]["SMART_G"]["now"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let other_node = if active_now == "NODE_A" {
+            "NODE_B"
+        } else {
+            "NODE_A"
+        };
+        let eng = tunnel
+            .get_proxy("SMART_G")
+            .unwrap()
+            .export_smart_engine_any()
+            .unwrap()
+            .downcast::<SmartEngine>()
+            .unwrap();
+        let v_before_fail = tunnel.proxy_state_version();
+        eng.record_for("", SmartNetwork::Tcp, &active_now, Outcome::Failure, 500.0);
+        assert!(
+            tunnel.proxy_state_version() > v_before_fail,
+            "SmartEngine failure must bump proxy_state_version"
+        );
+        let pb_after_fail = tunnel.proxies_json_bytes();
+        assert_ne!(
+            pb_after_fail.as_ptr(),
+            pb_before_fail.as_ptr(),
+            "/proxies cache must invalidate immediately after SmartEngine failure"
+        );
+        let (_, _, body_after_fail) = http_req(addr, "GET", "/proxies", None).await;
+        let got_after_fail: serde_json::Value = serde_json::from_str(&body_after_fail).unwrap();
+        assert_eq!(
+            got_after_fail["proxies"]["SMART_G"]["now"], other_node,
+            "GET /proxies must reflect SmartGroup failover to healthy node immediately"
+        );
+    }
 
     // 5. Delay probe (DelayHistory::record) + URLTest auto-switch invalidate /proxies immediately
     let v_before_delay = tunnel.proxy_state_version();
