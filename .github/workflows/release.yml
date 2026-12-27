@@ -22,12 +22,12 @@ on:
         default: false
         type: boolean
       run_tests:
-        description: 'Run full cargo test suite during release (default false; CI already tests main)'
+        description: 'Run full cargo test suite during release (default false; CI already tests main; always forced when skip_ci_check is true)'
         required: false
         default: false
         type: boolean
       skip_ci_check:
-        description: 'Skip requiring a passing CI run for this commit (emergency hotfix only)'
+        description: 'Skip requiring a passing CI run for this commit (emergency hotfix only; forces full test suite)'
         required: false
         default: false
         type: boolean
@@ -128,7 +128,7 @@ jobs:
           $repo = $env:GITHUB_REPO
 
           if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:SKIP_CI_CHECK -eq "true") {
-            Write-Host "::warning::Skipping CI verification check for commit $sha because workflow_dispatch input skip_ci_check=true was explicitly set."
+            Write-Host "::warning::Skipping CI verification check for commit $sha because workflow_dispatch input skip_ci_check=true was explicitly set. Full test suite will still run unconditionally in build-windows and build-linux."
             exit 0
           }
 
@@ -277,7 +277,7 @@ jobs:
           exit 0
 
       - name: Run full test suite (Windows ${{ matrix.win_arch }})
-        if: inputs.run_tests == true
+        if: inputs.run_tests == true || inputs.skip_ci_check == true
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
@@ -356,7 +356,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ inputs.run_tests == true && format('{0},{1}', matrix.musl_target, matrix.gnu_target) || matrix.musl_target }}
+          targets: ${{ (inputs.run_tests == true || inputs.skip_ci_check == true) && format('{0},{1}', matrix.musl_target, matrix.gnu_target) || matrix.musl_target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -379,7 +379,7 @@ jobs:
           "$BIN" keygen halo
 
       - name: Run full test suite (Linux ${{ matrix.deb_arch }})
-        if: inputs.run_tests == true
+        if: inputs.run_tests == true || inputs.skip_ci_check == true
         run: |
           sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
           cargo test --profile ci-test --locked --target ${{ matrix.gnu_target }} --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
