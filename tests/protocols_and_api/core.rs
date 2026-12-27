@@ -5073,6 +5073,7 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     };
 
     // 2. In-process DoH3 server verifying custom path & :authority SNI override
+    let doh3_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let doh3_addr = {
         let (cert, key) = generate_self_signed_tls();
         let mut srv_tls = rustls::ServerConfig::builder()
@@ -5091,12 +5092,15 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
             quinn::default_runtime().unwrap(),
         )
         .unwrap();
+        let conns_c = doh3_conns.clone();
         tokio::spawn(async move {
             while let Some(inc) = ep.accept().await {
+                let cc = conns_c.clone();
                 tokio::spawn(async move {
                     let Ok(conn) = inc.await else {
                         return;
                     };
+                    cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         tokio::spawn(async move {
                             let hdrs = read_h3_headers_map(&mut recv, "test-doh3").await.unwrap();
@@ -5235,7 +5239,35 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     let ips_h3 = r_h3.resolve("app.doh3.test").await.unwrap();
     assert_eq!(ips_h3, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]);
 
-    // Verify prefer-h3: true gracefully falls back to TCP DoH when UDP/QUIC fails
+    // Verify direct prefer-h3: true pools QUIC session when H3 is reachable (no TCP fallback)
+    let conns_before_prefer = doh3_conns.load(std::sync::atomic::Ordering::SeqCst);
+    let cfg_prefer_h3_ok = fletch::config::DnsConfig {
+        enable: true,
+        prefer_h3: true,
+        nameserver: vec![format!(
+            "https://127.0.0.1:{}/dns-query/dev42#sni=www.example.com&skip-cert-verify=true",
+            doh3_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_prefer_h3_ok =
+        DnsResolver::new(&cfg_prefer_h3_ok, &Default::default(), geo.clone(), false);
+    assert_eq!(
+        r_prefer_h3_ok.resolve("p1.doh3.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
+    );
+    assert_eq!(
+        r_prefer_h3_ok.resolve("p2.doh3.test").await.unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
+    );
+    assert_eq!(
+        doh3_conns.load(std::sync::atomic::Ordering::SeqCst) - conns_before_prefer,
+        1,
+        "reachable prefer-h3 must reuse pooled QUIC session across uncached lookups"
+    );
+
+    // Verify prefer-h3: true gracefully falls back to TCP DoH when UDP/QUIC fails,
+    // using staggered race + cooldown so 5 sequential uncached lookups stay far below 1500ms total.
     let cfg_fb = fletch::config::DnsConfig {
         enable: true,
         prefer_h3: true,
@@ -5246,8 +5278,24 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
         ..Default::default()
     };
     let r_fb = DnsResolver::new(&cfg_fb, &Default::default(), geo.clone(), false);
-    let ips_fb = r_fb.resolve("fallback.doh.test").await.unwrap();
-    assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]);
+    let fb_t0 = std::time::Instant::now();
+    for i in 0..5 {
+        let ips_fb = r_fb
+            .resolve(&format!("fallback{i}.doh.test"))
+            .await
+            .unwrap();
+        assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]);
+    }
+    let fb_elapsed = fb_t0.elapsed();
+    eprintln!(
+        "prefer-h3 direct TCP fallback (5 sequential uncached lookups): {:?}",
+        fb_elapsed
+    );
+    assert!(
+        fb_elapsed < std::time::Duration::from_millis(1200),
+        "5 sequential prefer-h3 fallback lookups took {:?}, expected < 1200ms (stagger + cooldown)",
+        fb_elapsed
+    );
 
     // Verify trailing-slash quic://host:port/ parsing and 8-way concurrent cold-start safety
     let cfg_conc = fletch::config::DnsConfig {
@@ -5399,9 +5447,21 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     };
     let r_det_fb = DnsResolver::new(&cfg_det_fb, &Default::default(), geo.clone(), false);
     r_det_fb.set_detour_dialer(Arc::downgrade(&dl_no_udp_trait));
+    for i in 0..5 {
+        assert_eq!(
+            r_det_fb
+                .resolve(&format!("fb{i}.detour.test"))
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+        );
+    }
     assert_eq!(
-        r_det_fb.resolve("fb.detour.test").await.unwrap(),
-        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+        dl_no_udp
+            .udp_dials
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "H3 cooldown must skip repeated proxy UDP dials on subsequent uncached lookups"
     );
     assert!(
         dl_no_udp
@@ -5410,6 +5470,43 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
             >= 1
     );
 
+    // flush_cache() must clear H3 cooldown so the next lookup probes H3 again
+    r_det_fb.flush_cache();
+    assert_eq!(
+        r_det_fb
+            .resolve("fb-after-flush.detour.test")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+    );
+    assert_eq!(
+        dl_no_udp
+            .udp_dials
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "flush_cache must clear H3 cooldown so H3 is probed again"
+    );
+
+    // Network/egress generation bump must invalidate stale H3 cooldown
+    fletch::dns::bump_egress_generation();
+    assert_eq!(
+        r_det_fb
+            .resolve("fb-after-egress.detour.test")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+    );
+    assert_eq!(
+        dl_no_udp
+            .udp_dials
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "egress generation bump must invalidate stale H3 cooldown"
+    );
+
+    let tcp_dials_before_force = dl_no_udp
+        .tcp_dials
+        .load(std::sync::atomic::Ordering::SeqCst);
     let cfg_force_h3 = fletch::config::DnsConfig {
         enable: true,
         nameserver: vec![format!(
@@ -5423,6 +5520,13 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     assert!(
         r_force_h3.resolve("force-h3-fail.test").await.is_err(),
         "forced h3://#PROXY must not silently downgrade to TCP DoH"
+    );
+    assert_eq!(
+        dl_no_udp
+            .tcp_dials
+            .load(std::sync::atomic::Ordering::SeqCst),
+        tcp_dials_before_force,
+        "forced h3:// must not dial TCP on failure"
     );
 }
 
