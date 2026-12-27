@@ -1779,7 +1779,7 @@ pub(super) fn bind_physical_socket(v6: bool, lo: bool, tcp: bool) -> Result<Sock
                 EGRESS_IPV4_IF_INDEX.load(Relaxed),
             )
         };
-        if tun && eg == 0 {
+        if tun && eg == 0 && TUN_AUTO_DETECT_INTERFACE.load(Relaxed) {
             bail!("no physical egress while TUN active");
         }
     }

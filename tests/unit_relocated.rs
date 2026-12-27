@@ -3361,3 +3361,243 @@ fn nameserver_policy_index_geo_false_catchall_suppression_and_empty_domain() {
         assert_eq!(pick("", false), None);
     }
 }
+
+#[test]
+fn proxy_ip_version_parsing_and_filtering() {
+    use fletch::config::ProxyIpVersion;
+    use std::net::Ipv6Addr;
+
+    assert_eq!(ProxyIpVersion::parse(None), ProxyIpVersion::Dual);
+    assert_eq!(ProxyIpVersion::parse(Some("")), ProxyIpVersion::Dual);
+    assert_eq!(ProxyIpVersion::parse(Some("dual")), ProxyIpVersion::Dual);
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv4")),
+        ProxyIpVersion::Ipv4Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv4_only")),
+        ProxyIpVersion::Ipv4Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv6")),
+        ProxyIpVersion::Ipv6Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv6_only")),
+        ProxyIpVersion::Ipv6Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv4-prefer")),
+        ProxyIpVersion::PreferIpv4
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("prefer_ipv4")),
+        ProxyIpVersion::PreferIpv4
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv6-prefer")),
+        ProxyIpVersion::PreferIpv6
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("prefer_ipv6")),
+        ProxyIpVersion::PreferIpv6
+    );
+
+    let v4_a = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    let v4_b = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    let v6_a = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+    let v6_b = IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
+    let mixed = vec![v6_a, v4_a, v6_b, v4_b];
+
+    assert_eq!(ProxyIpVersion::Dual.apply(mixed.clone()), mixed);
+    assert_eq!(
+        ProxyIpVersion::Ipv4Only.apply(mixed.clone()),
+        vec![v4_a, v4_b]
+    );
+    assert_eq!(
+        ProxyIpVersion::Ipv6Only.apply(mixed.clone()),
+        vec![v6_a, v6_b]
+    );
+    assert_eq!(
+        ProxyIpVersion::PreferIpv4.apply(mixed.clone()),
+        vec![v4_a, v4_b, v6_a, v6_b]
+    );
+    assert_eq!(
+        ProxyIpVersion::PreferIpv6.apply(mixed),
+        vec![v6_a, v6_b, v4_a, v4_b]
+    );
+
+    let yaml = r#"
+name: v6-pref-node
+type: socks5
+server: proxy.example.com
+port: 1080
+ip-version: ipv6-prefer
+"#;
+    let parsed: ProxyConfig = serde_yaml::from_str(yaml).expect("valid proxy yaml");
+    assert_eq!(parsed.ip_version.as_deref(), Some("ipv6-prefer"));
+    assert_eq!(parsed.effective_ip_version(), ProxyIpVersion::PreferIpv6);
+    assert!(!parsed.extra.contains_key("ip-version"));
+}
+
+#[tokio::test]
+async fn dial_proxy_tcp_with_ip_version_filters_and_orders_resolved_ips() {
+    use fletch::config::ProxyIpVersion;
+    use fletch::transport::dial_proxy_tcp_with_ip_version;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        let mut accepted = 0usize;
+        while let Ok((_s, _)) = listener.accept().await {
+            accepted += 1;
+            if accepted >= 2 {
+                break;
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "dual.proxy.test".to_string(),
+        StringOrVec::Many(vec!["::1".to_string(), "127.0.0.1".to_string()]),
+    );
+    hosts.insert(
+        "v4only.proxy.test".to_string(),
+        StringOrVec::One("127.0.0.1".to_string()),
+    );
+    hosts.insert(
+        "v6only.proxy.test".to_string(),
+        StringOrVec::One("::1".to_string()),
+    );
+    let dns = DnsResolver::new(&DnsConfig::default(), &hosts, geo, true);
+
+    // Ipv6Only against a v4-only host must fail with no matching IPv6 address.
+    let err_v6 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "v4only.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::Ipv6Only,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_v6.to_string().contains("no ipv6 IP address"),
+        "unexpected error: {err_v6:#}"
+    );
+
+    // Ipv4Only against a v6-only host must fail with no matching IPv4 address.
+    let err_v4 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "v6only.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::Ipv4Only,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_v4.to_string().contains("no ipv4 IP address"),
+        "unexpected error: {err_v4:#}"
+    );
+
+    // Ipv4Only against dual-stack host connects directly to 127.0.0.1.
+    let s1 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "dual.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::Ipv4Only,
+    )
+    .await
+    .expect("ipv4-only dial should succeed");
+    assert!(s1.peer_addr().unwrap().is_ipv4());
+
+    // PreferIpv4 against dual-stack host tries 127.0.0.1 first even though ::1 came first in hosts.
+    let s2 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "dual.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::PreferIpv4,
+    )
+    .await
+    .expect("prefer-ipv4 dial should succeed");
+    assert!(s2.peer_addr().unwrap().is_ipv4());
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+}
+
+#[test]
+fn win_tun_route_plan_respects_strict_route_and_auto_detect_interface() {
+    use fletch::inbound::tun::win_route::plan_win_tun_routes;
+    use std::net::Ipv6Addr;
+
+    // 1. Default strict_route=true, auto_detect_interface=true -> /1 split routes + watcher
+    let strict = plan_win_tun_routes(true, true, true, true);
+    assert_eq!(strict.interface_metric, Some(5));
+    assert_eq!(strict.v4_routes.len(), 2);
+    assert_eq!(
+        strict.v4_routes[0].prefix,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    assert_eq!(strict.v4_routes[0].prefix_len, 1);
+    assert_eq!(
+        strict.v4_routes[1].prefix,
+        IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0))
+    );
+    assert_eq!(strict.v4_routes[1].prefix_len, 1);
+    assert_eq!(strict.v6_routes.len(), 2);
+    assert_eq!(
+        strict.v6_routes[0].prefix,
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    );
+    assert_eq!(strict.v6_routes[0].prefix_len, 1);
+    assert_eq!(strict.v6_routes[1].prefix_len, 1);
+    assert!(strict.detect_egress);
+    assert!(strict.start_watcher);
+    assert!(!strict.warn_no_auto_detect_with_auto_route);
+
+    // 2. strict_route=false -> relaxed /0 default routes instead of /1 split takeover
+    let relaxed = plan_win_tun_routes(true, false, true, true);
+    assert_eq!(relaxed.interface_metric, Some(5));
+    assert_eq!(relaxed.v4_routes.len(), 1);
+    assert_eq!(
+        relaxed.v4_routes[0].prefix,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    assert_eq!(relaxed.v4_routes[0].prefix_len, 0);
+    assert_eq!(relaxed.v6_routes.len(), 1);
+    assert_eq!(
+        relaxed.v6_routes[0].prefix,
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    );
+    assert_eq!(relaxed.v6_routes[0].prefix_len, 0);
+    assert!(relaxed.detect_egress);
+    assert!(relaxed.start_watcher);
+    assert!(!relaxed.warn_no_auto_detect_with_auto_route);
+
+    // 3. auto_detect_interface=false with auto_route=true -> skips egress detection/watcher & warns
+    let no_detect = plan_win_tun_routes(true, true, false, false);
+    assert_eq!(no_detect.v4_routes.len(), 2);
+    assert!(no_detect.v6_routes.is_empty());
+    assert!(!no_detect.detect_egress);
+    assert!(!no_detect.start_watcher);
+    assert!(no_detect.warn_no_auto_detect_with_auto_route);
+
+    // 4. auto_route=false -> no routes, no metric, no loop warning
+    let manual = plan_win_tun_routes(false, false, false, true);
+    assert_eq!(manual.interface_metric, None);
+    assert!(manual.v4_routes.is_empty());
+    assert!(manual.v6_routes.is_empty());
+    assert!(!manual.detect_egress);
+    assert!(!manual.start_watcher);
+    assert!(!manual.warn_no_auto_detect_with_auto_route);
+}

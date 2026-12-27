@@ -42,14 +42,7 @@ impl ProxyEndpoint {
         }
     }
     async fn dial_raw(&self) -> Result<tokio::net::TcpStream> {
-        dial_proxy_tcp(
-            &self.dns,
-            &self.core.server,
-            self.core.port,
-            self.tcp_conc,
-            secs(8),
-        )
-        .await
+        self.core.dial_tcp(&self.dns, self.tcp_conc, secs(8)).await
     }
     async fn wrap_tls(&self, s: BoxS, alpn: Vec<String>) -> Result<BoxS> {
         if !self.tls {
@@ -228,16 +221,14 @@ impl OutboundHandler for Socks5Outbound {
                 }
                 sa
             }
-            TargetAddr::Domain(h, p) => SocketAddr::new(
-                *self
+            TargetAddr::Domain(h, p) => {
+                let ips = self
                     .ep
-                    .dns
-                    .resolve_proxy_server(&h)
-                    .await?
-                    .first()
-                    .ok_or_else(|| anyhow!("no UDP relay IP"))?,
-                p,
-            ),
+                    .core
+                    .ip_version
+                    .apply(self.ep.dns.resolve_proxy_server(&h).await?);
+                SocketAddr::new(*ips.first().ok_or_else(|| anyhow!("no UDP relay IP"))?, p)
+            }
         };
         let udp = create_udp_socket_for_ip(relay.is_ipv6(), relay.ip().is_loopback())?;
         let r = Socks5UdpRelay {

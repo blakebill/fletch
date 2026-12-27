@@ -395,6 +395,7 @@ async fn fletch_info(State(s): S) -> impl IntoResponse {
     let audit = s.tunnel.routing_snapshot().geo_deps.audit(&s.tunnel.geo);
     Json(
         json!({ "engine": "fletch", "version": FLETCH_VERSION, "smart": true, "tun": true, "mrs": true, "fgd": true,
+        "tunStrictRoute": true, "tunAutoDetectInterface": true, "proxyIpVersion": true,
         "smartModes": ["balanced", "latency", "stable"], "tunActive": s.tunnel.tun_active.load(Ordering::Relaxed),
         "tunMtu": s.tunnel.get_tun_mtu(), "tunStack": s.tunnel.get_tun_stack(),
         "configGeneration": s.tunnel.config_generation(), "geodataBackend": be,
@@ -433,7 +434,9 @@ async fn get_configs(State(s): S) -> impl IntoResponse {
         "allow-lan": c.allow_lan, "bind-address": c.bind_address,
         "mode": s.tunnel.get_mode().as_str(), "log-level": LogHub::global().level().as_str(),
         "ipv6": c.ipv6, "tun": { "enable": s.tunnel.effective_tun_enabled(),
-            "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu() } }),
+            "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu(),
+            "auto-route": c.tun.auto_route, "strict-route": c.tun.strict_route,
+            "auto-detect-interface": c.tun.auto_detect_interface } }),
     )
 }
 #[derive(Deserialize, Default)]
@@ -443,6 +446,8 @@ struct PatchTun {
     stack: Option<String>,
     device: Option<String>,
     auto_route: Option<bool>,
+    strict_route: Option<bool>,
+    auto_detect_interface: Option<bool>,
     mtu: Option<u32>,
 }
 #[derive(Deserialize, Default)]
@@ -460,7 +465,12 @@ struct PatchBody {
 async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
     if s.disable_http_reload {
         let disallowed_tun = b.tun.as_ref().is_some_and(|t| {
-            t.enable.is_some() || t.stack.is_some() || t.device.is_some() || t.auto_route.is_some()
+            t.enable.is_some()
+                || t.stack.is_some()
+                || t.device.is_some()
+                || t.auto_route.is_some()
+                || t.strict_route.is_some()
+                || t.auto_detect_interface.is_some()
         });
         if b.allow_lan.is_some() || b.bind_address.is_some() || disallowed_tun {
             return json_err(
@@ -496,6 +506,12 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
             if let Some(ar) = pt.auto_route {
                 c.tun.auto_route = ar;
             }
+            if let Some(sr) = pt.strict_route {
+                c.tun.strict_route = sr;
+            }
+            if let Some(ad) = pt.auto_detect_interface {
+                c.tun.auto_detect_interface = ad;
+            }
             if let Some(m) = pt.mtu {
                 mtu_opt = Some(m);
             }
@@ -507,6 +523,8 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
         let tun_svc_chg = prev_tun.enable != c.tun.enable
             || prev_tun.device != c.tun.device
             || prev_tun.auto_route != c.tun.auto_route
+            || prev_tun.strict_route != c.tun.strict_route
+            || prev_tun.auto_detect_interface != c.tun.auto_detect_interface
             || crate::inbound::should_use_system_tcp(&prev_tun.stack)
                 != crate::inbound::should_use_system_tcp(&c.tun.stack);
         let stack_chg = prev_tun.stack != c.tun.stack;
