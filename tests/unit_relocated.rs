@@ -4044,3 +4044,732 @@ async fn dry_run_http_put_configs_returns_400_with_actionable_diagnostics() {
         "HTTP 400 body should include missing rule target diagnostic:\n{resp}"
     );
 }
+
+// ============================================================================
+// PolicyGroup Version-Gated Lazy Selection Cache Tests
+// ============================================================================
+
+#[tokio::test]
+async fn policy_group_selection_cache_avoids_repeated_delay_reads_and_invalidates_on_mutations() {
+    use fletch::common::{Metadata, Network, TargetAddr};
+    use fletch::config::parse_and_validate_yaml;
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use fletch::rules::RuleSetLookup;
+    use fletch::tunnel::Tunnel;
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+    struct NoopRelay;
+    #[async_trait::async_trait]
+    impl PacketRelay for NoopRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            anyhow::bail!("noop")
+        }
+    }
+    struct NoopRuleSet;
+    impl RuleSetLookup for NoopRuleSet {
+        fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+            false
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    struct CountingProxy {
+        name: String,
+        udp: bool,
+        history: DelayHistory,
+        delay_reads: Arc<AtomicUsize>,
+        udp_checks: Arc<AtomicUsize>,
+        fail_tcp: AtomicBool,
+        relay: Arc<dyn PacketRelay>,
+    }
+    impl CountingProxy {
+        fn new(
+            name: &str,
+            udp: bool,
+            url: &str,
+            delay: Option<u16>,
+            delay_reads: Arc<AtomicUsize>,
+            udp_checks: Arc<AtomicUsize>,
+        ) -> Arc<Self> {
+            let history = DelayHistory::default();
+            if let Some(d) = delay {
+                history.record(url, d);
+            }
+            Arc::new(Self {
+                name: name.to_string(),
+                udp,
+                history,
+                delay_reads,
+                udp_checks,
+                fail_tcp: AtomicBool::new(false),
+                relay: Arc::new(NoopRelay),
+            })
+        }
+    }
+    #[async_trait::async_trait]
+    impl OutboundHandler for CountingProxy {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Direct"
+        }
+        fn support_udp(&self) -> bool {
+            self.udp_checks.fetch_add(1, Ordering::Relaxed);
+            self.udp
+        }
+        fn delay_history(&self) -> Option<&DelayHistory> {
+            Some(&self.history)
+        }
+        fn last_delay(&self, u: &str) -> Option<u16> {
+            self.delay_reads.fetch_add(1, Ordering::Relaxed);
+            self.history.last_delay(u)
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            if self.fail_tcp.load(Ordering::Acquire) {
+                anyhow::bail!("simulated tcp dial failure on {}", self.name);
+            }
+            let (s, _peer) = tokio::io::duplex(64);
+            Ok(DialedTcp::simple(Box::new(s), &self.name))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            Ok(DialedUdp::simple(self.relay.clone(), &self.name))
+        }
+    }
+
+    struct DynamicMockProvider {
+        groups: RwLock<HashMap<String, Vec<Arc<dyn OutboundHandler>>>>,
+        gen: AtomicU64,
+    }
+    impl DynamicProviderLookup for DynamicMockProvider {
+        fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            self.groups.read().get(name).cloned().unwrap_or_default()
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.groups.read().values().flatten().cloned().collect()
+        }
+        fn generation(&self) -> u64 {
+            self.gen.load(Ordering::Acquire)
+        }
+    }
+
+    let test_url = "http://www.gstatic.com/generate_204";
+    let delay_reads = Arc::new(AtomicUsize::new(0));
+    let udp_checks = Arc::new(AtomicUsize::new(0));
+
+    let p_a = CountingProxy::new(
+        "P_A",
+        true,
+        test_url,
+        Some(120),
+        delay_reads.clone(),
+        udp_checks.clone(),
+    );
+    let p_b = CountingProxy::new(
+        "P_B",
+        true,
+        test_url,
+        Some(40),
+        delay_reads.clone(),
+        udp_checks.clone(),
+    );
+    let p_c = CountingProxy::new(
+        "P_C",
+        false,
+        test_url,
+        Some(200),
+        delay_reads.clone(),
+        udp_checks.clone(),
+    );
+
+    let mut map: HashMap<String, Vec<Arc<dyn OutboundHandler>>> = HashMap::new();
+    map.insert(
+        "prov".to_string(),
+        vec![p_a.clone(), p_b.clone(), p_c.clone()],
+    );
+    let prov = Arc::new(DynamicMockProvider {
+        groups: RwLock::new(map),
+        gen: AtomicU64::new(1),
+    });
+
+    let yaml = format!(
+        concat!(
+            "mode: rule\n",
+            "log-level: silent\n",
+            "proxy-providers:\n",
+            "  prov:\n",
+            "    type: file\n",
+            "    path: ./prov.yaml\n",
+            "proxy-groups:\n",
+            "  - name: SEL_CHILD\n",
+            "    type: select\n",
+            "    use: [prov]\n",
+            "  - name: UT_FLAT\n",
+            "    type: url-test\n",
+            "    url: {url}\n",
+            "    tolerance: 20\n",
+            "    use: [prov]\n",
+            "  - name: FB_FLAT\n",
+            "    type: fallback\n",
+            "    url: {url}\n",
+            "    use: [prov]\n",
+            "  - name: UT_PARENT\n",
+            "    type: url-test\n",
+            "    url: {url}\n",
+            "    tolerance: 20\n",
+            "    proxies:\n",
+            "      - SEL_CHILD\n",
+            "      - UT_FLAT\n",
+            "  - name: LB_WITH_SEL\n",
+            "    type: load-balance\n",
+            "    strategy: round-robin\n",
+            "    proxies:\n",
+            "      - SEL_CHILD\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        ),
+        url = test_url
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    tun.set_providers(prov.clone(), Arc::new(NoopRuleSet));
+    let snap = tun.routing_snapshot();
+
+    let ut_flat = snap.get_proxy("UT_FLAT").unwrap();
+    let fb_flat = snap.get_proxy("FB_FLAT").unwrap();
+    let sel_child = snap.get_proxy("SEL_CHILD").unwrap();
+    let ut_parent = snap.get_proxy("UT_PARENT").unwrap();
+    let lb_with_sel = snap.get_proxy("LB_WITH_SEL").unwrap();
+
+    let meta_tcp = Metadata::from_target(
+        Network::Tcp,
+        "Test",
+        None,
+        TargetAddr::Domain("example.com".into(), 443),
+    );
+    let meta_udp = Metadata::from_target(
+        Network::Udp,
+        "Test",
+        None,
+        TargetAddr::Domain("example.com".into(), 53),
+    );
+
+    // 1. Warm up UT_FLAT and verify steady-state calls perform ZERO delay reads.
+    let d = ut_flat.dial_tcp(&meta_tcp).await.unwrap();
+    assert_eq!(d.chain[0], "P_B");
+    assert_eq!(ut_flat.current_selected().as_deref(), Some("P_B"));
+    assert_eq!(ut_flat.last_delay(test_url), Some(40));
+
+    let reads_after_warm = delay_reads.load(Ordering::Relaxed);
+    for _ in 0..50 {
+        let d = ut_flat.dial_tcp(&meta_tcp).await.unwrap();
+        assert_eq!(d.chain[0], "P_B");
+        let u = ut_flat.dial_udp(&meta_udp).await.unwrap();
+        assert_eq!(u.chain[0], "P_B");
+        assert_eq!(ut_flat.current_selected().as_deref(), Some("P_B"));
+        assert_eq!(ut_flat.last_delay(test_url), Some(40));
+    }
+    assert_eq!(
+        delay_reads.load(Ordering::Relaxed),
+        reads_after_warm,
+        "steady-state UrlTest pick/dial/current_selected/last_delay must do 0 member delay reads"
+    );
+
+    // 2. record_delay invalidates cache; switching current does NOT cause a redundant miss on next dial.
+    p_a.record_delay(test_url, 10);
+    let d = ut_flat.dial_tcp(&meta_tcp).await.unwrap();
+    assert_eq!(d.chain[0], "P_A");
+    let reads_after_switch = delay_reads.load(Ordering::Relaxed);
+    assert!(reads_after_switch > reads_after_warm);
+
+    for _ in 0..20 {
+        let d = ut_flat.dial_tcp(&meta_tcp).await.unwrap();
+        assert_eq!(d.chain[0], "P_A");
+        assert_eq!(ut_flat.current_selected().as_deref(), Some("P_A"));
+    }
+    assert_eq!(
+        delay_reads.load(Ordering::Relaxed),
+        reads_after_switch,
+        "updating UrlTest current must not cause a redundant cache miss on the next dial"
+    );
+
+    // 3. Warm up FB_FLAT and verify steady-state dial_tcp/dial_udp/current_selected/last_delay do 0 delay reads.
+    let d = fb_flat.dial_tcp(&meta_tcp).await.unwrap();
+    assert_eq!(d.chain[0], "P_A");
+    // Second call warms cache at the post-current-update version.
+    let _ = fb_flat.dial_tcp(&meta_tcp).await.unwrap();
+    let fb_reads = delay_reads.load(Ordering::Relaxed);
+    for _ in 0..50 {
+        let d = fb_flat.dial_tcp(&meta_tcp).await.unwrap();
+        assert_eq!(d.chain[0], "P_A");
+        let u = fb_flat.dial_udp(&meta_udp).await.unwrap();
+        assert_eq!(u.chain[0], "P_A");
+        assert_eq!(fb_flat.current_selected().as_deref(), Some("P_A"));
+        assert_eq!(fb_flat.last_delay(test_url), Some(10));
+    }
+    assert_eq!(
+        delay_reads.load(Ordering::Relaxed),
+        fb_reads,
+        "steady-state Fallback dial/current_selected/last_delay must do 0 member delay reads"
+    );
+
+    // 4. Nested Selector mutation (select_member) invalidates parent UrlTest & LoadBalance UDP cache.
+    sel_child.select_member("P_C").unwrap(); // P_C has delay 200 and udp=false
+    assert_eq!(ut_parent.current_selected().as_deref(), Some("UT_FLAT"));
+    // LB_WITH_SEL has only SEL_CHILD (currently P_C with udp=false) -> falls back to MissingOutbound error.
+    assert!(
+        lb_with_sel.dial_udp(&meta_udp).await.is_err(),
+        "LoadBalance with no UDP-capable members must fall back to MissingOutbound error"
+    );
+
+    // Warm UT_PARENT and verify 0 delay reads in steady state.
+    let parent_reads = delay_reads.load(Ordering::Relaxed);
+    for _ in 0..25 {
+        assert_eq!(ut_parent.current_selected().as_deref(), Some("UT_FLAT"));
+        assert_eq!(ut_parent.last_delay(test_url), Some(10));
+    }
+    assert_eq!(delay_reads.load(Ordering::Relaxed), parent_reads);
+
+    // Switch SEL_CHILD to P_B (udp=true) and make P_B fastest (5ms) -> invalidates both UT_PARENT and LB_WITH_SEL.
+    p_b.record_delay(test_url, 5);
+    sel_child.select_member("P_B").unwrap();
+    assert_eq!(ut_parent.current_selected().as_deref(), Some("UT_FLAT")); // UT_FLAT also picked P_B (5ms), hysteresis keeps UT_FLAT
+    let lb_u2 = lb_with_sel.dial_udp(&meta_udp).await.unwrap();
+    assert_eq!(lb_u2.chain[0], "P_B");
+
+    // 5. Provider generation bump invalidates cache.
+    let p_new = CountingProxy::new(
+        "P_NEW",
+        true,
+        test_url,
+        Some(1),
+        delay_reads.clone(),
+        udp_checks.clone(),
+    );
+    prov.groups
+        .write()
+        .insert("prov".to_string(), vec![p_new.clone()]);
+    prov.gen.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(ut_flat.current_selected().as_deref(), Some("P_NEW"));
+    assert_eq!(fb_flat.current_selected().as_deref(), Some("P_NEW"));
+}
+
+#[tokio::test]
+async fn policy_group_selection_cache_url_test_hysteresis_and_udp_isolation() {
+    use fletch::common::{Metadata, Network, TargetAddr};
+    use fletch::config::parse_and_validate_yaml;
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use fletch::rules::RuleSetLookup;
+    use fletch::tunnel::Tunnel;
+    use std::sync::atomic::AtomicUsize;
+
+    struct NoopRelay;
+    #[async_trait::async_trait]
+    impl PacketRelay for NoopRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            anyhow::bail!("noop")
+        }
+    }
+    struct NoopRuleSet;
+    impl RuleSetLookup for NoopRuleSet {
+        fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+            false
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+    struct MockNode {
+        name: String,
+        udp: bool,
+        history: DelayHistory,
+        delay_reads: Arc<AtomicUsize>,
+        relay: Arc<dyn PacketRelay>,
+    }
+    #[async_trait::async_trait]
+    impl OutboundHandler for MockNode {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Direct"
+        }
+        fn support_udp(&self) -> bool {
+            self.udp
+        }
+        fn delay_history(&self) -> Option<&DelayHistory> {
+            Some(&self.history)
+        }
+        fn last_delay(&self, u: &str) -> Option<u16> {
+            self.delay_reads.fetch_add(1, Ordering::Relaxed);
+            self.history.last_delay(u)
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            let (s, _peer) = tokio::io::duplex(64);
+            Ok(DialedTcp::simple(Box::new(s), &self.name))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            Ok(DialedUdp::simple(self.relay.clone(), &self.name))
+        }
+    }
+    struct StaticProv(Vec<Arc<dyn OutboundHandler>>);
+    impl DynamicProviderLookup for StaticProv {
+        fn provider_proxies(&self, _name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            self.0.clone()
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.0.clone()
+        }
+    }
+
+    let url = "http://www.gstatic.com/generate_204";
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mk = |name: &str, udp: bool, delay: u16| {
+        let h = DelayHistory::default();
+        h.record(url, delay);
+        Arc::new(MockNode {
+            name: name.to_string(),
+            udp,
+            history: h,
+            delay_reads: reads.clone(),
+            relay: Arc::new(NoopRelay),
+        })
+    };
+
+    // Initially A is fastest so current becomes A.
+    let a = mk("NODE_A", true, 100);
+    let b = mk("NODE_B", false, 200);
+    let c = mk("NODE_C", true, 200);
+
+    let yaml = format!(
+        "mode: rule\nlog-level: silent\nproxy-providers:\n  p:\n    type: file\n    path: ./p.yaml\nproxy-groups:\n  - name: UT\n    type: url-test\n    url: {url}\n    tolerance: 50\n    use: [p]\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let tun = Tunnel::from_config(parse_and_validate_yaml(&yaml).unwrap(), tmp.path()).unwrap();
+    tun.set_providers(
+        Arc::new(StaticProv(vec![a.clone(), b.clone(), c.clone()])),
+        Arc::new(NoopRuleSet),
+    );
+    let ut = tun.routing_snapshot().get_proxy("UT").unwrap();
+
+    let meta_tcp = Metadata::from_target(
+        Network::Tcp,
+        "Test",
+        None,
+        TargetAddr::Domain("hysteresis.example".into(), 443),
+    );
+    let meta_udp = Metadata::from_target(
+        Network::Udp,
+        "Test",
+        None,
+        TargetAddr::Domain("hysteresis.example".into(), 53),
+    );
+
+    // Establish current = NODE_A.
+    assert_eq!(ut.dial_tcp(&meta_tcp).await.unwrap().chain[0], "NODE_A");
+
+    // Now B (TCP-only) becomes 10ms and C (UDP) becomes 60ms.
+    // For UDP: A(100) <= C(60) + tol(50) => hysteresis keeps A, and UDP must NOT update current.
+    // For TCP: A(100) > B(10) + tol(50) => TCP switches to B and updates current = B.
+    b.record_delay(url, 10);
+    c.record_delay(url, 60);
+
+    // 1. UDP pick first: keeps A via hysteresis, does NOT mutate current.
+    assert_eq!(ut.dial_udp(&meta_udp).await.unwrap().chain[0], "NODE_A");
+    let r_after_udp = reads.load(Ordering::Relaxed);
+    // Repeated UDP picks hit cache with 0 delay reads and still keep A.
+    for _ in 0..10 {
+        assert_eq!(ut.dial_udp(&meta_udp).await.unwrap().chain[0], "NODE_A");
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), r_after_udp);
+
+    // 2. TCP pick now switches to B and updates current = NODE_B.
+    assert_eq!(ut.dial_tcp(&meta_tcp).await.unwrap().chain[0], "NODE_B");
+    let r_after_tcp = reads.load(Ordering::Relaxed);
+
+    // 3. Subsequent UDP pick sees current = NODE_B (TCP-only), so it selects NODE_C with 0 delay reads!
+    assert_eq!(ut.dial_udp(&meta_udp).await.unwrap().chain[0], "NODE_C");
+    assert_eq!(reads.load(Ordering::Relaxed), r_after_tcp);
+}
+
+#[tokio::test]
+async fn policy_group_selection_cache_fallback_load_balance_fork_and_cycle_guard() {
+    use fletch::common::{Metadata, Network, TargetAddr};
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use fletch::rules::RuleSetLookup;
+    use fletch::tunnel::Tunnel;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct NoopRelay;
+    #[async_trait::async_trait]
+    impl PacketRelay for NoopRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            anyhow::bail!("noop")
+        }
+    }
+    struct NoopRuleSet;
+    impl RuleSetLookup for NoopRuleSet {
+        fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+            false
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+    struct MockMember {
+        name: String,
+        udp: bool,
+        history: DelayHistory,
+        fail_tcp: AtomicBool,
+        udp_checks: Arc<AtomicUsize>,
+        dial_order: Arc<parking_lot::Mutex<Vec<String>>>,
+        relay: Arc<dyn PacketRelay>,
+    }
+    #[async_trait::async_trait]
+    impl OutboundHandler for MockMember {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Direct"
+        }
+        fn support_udp(&self) -> bool {
+            self.udp_checks.fetch_add(1, Ordering::Relaxed);
+            self.udp
+        }
+        fn delay_history(&self) -> Option<&DelayHistory> {
+            Some(&self.history)
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            self.dial_order.lock().push(self.name.clone());
+            if self.fail_tcp.load(Ordering::Acquire) {
+                anyhow::bail!("fail {}", self.name);
+            }
+            let (s, _peer) = tokio::io::duplex(64);
+            Ok(DialedTcp::simple(Box::new(s), &self.name))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            Ok(DialedUdp::simple(self.relay.clone(), &self.name))
+        }
+    }
+    struct StaticProv {
+        gen: u64,
+        members: Vec<Arc<dyn OutboundHandler>>,
+    }
+    impl DynamicProviderLookup for StaticProv {
+        fn provider_proxies(&self, _name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            self.members.clone()
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.members.clone()
+        }
+        fn generation(&self) -> u64 {
+            self.gen
+        }
+    }
+
+    let url = "http://www.gstatic.com/generate_204";
+    let udp_checks = Arc::new(AtomicUsize::new(0));
+    let dial_order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mk = |name: &str, udp: bool, delay: u16, fail: bool| {
+        let h = DelayHistory::default();
+        h.record(url, delay);
+        Arc::new(MockMember {
+            name: name.to_string(),
+            udp,
+            history: h,
+            fail_tcp: AtomicBool::new(fail),
+            udp_checks: udp_checks.clone(),
+            dial_order: dial_order.clone(),
+            relay: Arc::new(NoopRelay),
+        })
+    };
+
+    // M0 is dead (delay=0), M1 is live (udp=false, fails dial), M2 is live (udp=true, succeeds), M3 is live (udp=true).
+    let m0 = mk("M0_DEAD", true, 0, false);
+    let m1 = mk("M1_LIVE_FAIL", false, 50, true);
+    let m2 = mk("M2_LIVE_OK", true, 80, false);
+    let m3 = mk("M3_LIVE_OK", true, 90, false);
+
+    let yaml = format!(
+        concat!(
+            "mode: rule\n",
+            "log-level: silent\n",
+            "proxy-providers:\n",
+            "  p:\n",
+            "    type: file\n",
+            "    path: ./p.yaml\n",
+            "proxy-groups:\n",
+            "  - name: FB\n",
+            "    type: fallback\n",
+            "    url: {url}\n",
+            "    use: [p]\n",
+            "  - name: LB_RR\n",
+            "    type: load-balance\n",
+            "    strategy: round-robin\n",
+            "    use: [p]\n",
+            "  - name: LB_HASH\n",
+            "    type: load-balance\n",
+            "    strategy: consistent-hashing\n",
+            "    use: [p]\n",
+            "  - name: CYC_A\n",
+            "    type: url-test\n",
+            "    url: {url}\n",
+            "    proxies: [CYC_B]\n",
+            "  - name: CYC_B\n",
+            "    type: fallback\n",
+            "    url: {url}\n",
+            "    proxies: [CYC_A]\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        ),
+        url = url
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let raw_cfg: fletch::config::RawConfig = serde_yaml::from_str(&yaml).unwrap();
+    let tun = Tunnel::from_config(raw_cfg, tmp.path()).unwrap();
+    tun.set_providers(
+        Arc::new(StaticProv {
+            gen: 1,
+            members: vec![m0.clone(), m1.clone(), m2.clone(), m3.clone()],
+        }),
+        Arc::new(NoopRuleSet),
+    );
+    let snap_a = tun.routing_snapshot();
+
+    let fb = snap_a.get_proxy("FB").unwrap();
+    let lb_rr = snap_a.get_proxy("LB_RR").unwrap();
+    let lb_hash = snap_a.get_proxy("LB_HASH").unwrap();
+    let cyc_a = snap_a.get_proxy("CYC_A").unwrap();
+
+    let meta_tcp = Metadata::from_target(
+        Network::Tcp,
+        "Test",
+        None,
+        TargetAddr::Domain("failover.example".into(), 443),
+    );
+    let meta_udp = Metadata::from_target(
+        Network::Udp,
+        "Test",
+        None,
+        TargetAddr::Domain("hash-target.example".into(), 53),
+    );
+
+    // 1. Fallback tries live members (M1, M2) before dead (M0) and updates current = M2_LIVE_OK.
+    let res = fb.dial_tcp(&meta_tcp).await.unwrap();
+    assert_eq!(res.chain[0], "M2_LIVE_OK");
+    assert_eq!(
+        *dial_order.lock(),
+        vec!["M1_LIVE_FAIL".to_string(), "M2_LIVE_OK".to_string()]
+    );
+    assert_eq!(fb.current_selected().as_deref(), Some("M2_LIVE_OK"));
+
+    // When all live members fail dial, Fallback falls through to M0_DEAD.
+    m2.fail_tcp.store(true, Ordering::Release);
+    m3.fail_tcp.store(true, Ordering::Release);
+    dial_order.lock().clear();
+    let res2 = fb.dial_tcp(&meta_tcp).await.unwrap();
+    assert_eq!(res2.chain[0], "M0_DEAD");
+    assert_eq!(
+        *dial_order.lock(),
+        vec![
+            "M1_LIVE_FAIL".to_string(),
+            "M2_LIVE_OK".to_string(),
+            "M3_LIVE_OK".to_string(),
+            "M0_DEAD".to_string()
+        ]
+    );
+
+    // 2. LoadBalance UDP round-robin cycles only over UDP-capable members [M0_DEAD, M2_LIVE_OK, M3_LIVE_OK]
+    // and performs 0 support_udp() checks after warmup.
+    let first = lb_rr.dial_udp(&meta_udp).await.unwrap().chain[0].clone();
+    let checks_after_warm = udp_checks.load(Ordering::Relaxed);
+    let second = lb_rr.dial_udp(&meta_udp).await.unwrap().chain[0].clone();
+    let third = lb_rr.dial_udp(&meta_udp).await.unwrap().chain[0].clone();
+    let fourth = lb_rr.dial_udp(&meta_udp).await.unwrap().chain[0].clone();
+    assert_eq!(
+        [
+            first.as_str(),
+            second.as_str(),
+            third.as_str(),
+            fourth.as_str()
+        ],
+        ["M0_DEAD", "M2_LIVE_OK", "M3_LIVE_OK", "M0_DEAD"]
+    );
+    assert_eq!(
+        udp_checks.load(Ordering::Relaxed),
+        checks_after_warm,
+        "steady-state LoadBalance UDP dials must reuse cached udp_members slice"
+    );
+
+    // Consistent-hashing is deterministic for the same host_key.
+    let h1 = lb_hash.dial_udp(&meta_udp).await.unwrap().chain[0].clone();
+    let h2 = lb_hash.dial_udp(&meta_udp).await.unwrap().chain[0].clone();
+    assert_eq!(h1, h2);
+    assert_ne!(h1, "M1_LIVE_FAIL");
+
+    // 3. fork_for_snapshot isolation: switching providers forks PolicyGroup with an empty cache.
+    let new_m = mk("M_FORK_NEW", true, 5, false);
+    tun.set_providers(
+        Arc::new(StaticProv {
+            gen: 2,
+            members: vec![new_m],
+        }),
+        Arc::new(NoopRuleSet),
+    );
+    let snap_b = tun.routing_snapshot();
+    // Held snap_a stays bound to gen 1 members; snap_b resolves M_FORK_NEW.
+    assert_eq!(
+        snap_a
+            .get_proxy("LB_RR")
+            .unwrap()
+            .dial_udp(&meta_udp)
+            .await
+            .unwrap()
+            .chain[0],
+        "M2_LIVE_OK"
+    );
+    assert_eq!(
+        snap_b
+            .get_proxy("LB_RR")
+            .unwrap()
+            .dial_udp(&meta_udp)
+            .await
+            .unwrap()
+            .chain[0],
+        "M_FORK_NEW"
+    );
+    assert_eq!(
+        snap_b
+            .get_proxy("FB")
+            .unwrap()
+            .dial_tcp(&meta_tcp)
+            .await
+            .unwrap()
+            .chain[0],
+        "M_FORK_NEW"
+    );
+
+    // 4. Cycle guard: CYC_A <-> CYC_B must not overflow stack on last_delay or dial_tcp.
+    assert_eq!(cyc_a.last_delay(url), None);
+    let cyc_err = cyc_a.dial_tcp(&meta_tcp).await;
+    assert!(cyc_err.is_err());
+}

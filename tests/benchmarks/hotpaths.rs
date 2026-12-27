@@ -2321,3 +2321,293 @@ fn bench_nameserver_policy_lookup() {
     }
     println!("============================================================\n");
 }
+
+#[tokio::test]
+async fn policy_group_selection_cache_benchmark() {
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use std::sync::atomic::AtomicU64;
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+
+    struct NoopRelay;
+    #[async_trait::async_trait]
+    impl PacketRelay for NoopRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            anyhow::bail!("noop")
+        }
+    }
+
+    struct BenchProxy {
+        name: String,
+        udp: bool,
+        history: DelayHistory,
+        relay: Arc<dyn PacketRelay>,
+    }
+    impl BenchProxy {
+        fn new(name: String, udp: bool, url: &str, delay: u16) -> Arc<Self> {
+            let history = DelayHistory::default();
+            history.record(url, delay);
+            Arc::new(Self {
+                name,
+                udp,
+                history,
+                relay: Arc::new(NoopRelay),
+            })
+        }
+    }
+    #[async_trait::async_trait]
+    impl OutboundHandler for BenchProxy {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Direct"
+        }
+        fn support_udp(&self) -> bool {
+            self.udp
+        }
+        fn delay_history(&self) -> Option<&DelayHistory> {
+            Some(&self.history)
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            let (s, _peer) = tokio::io::duplex(64);
+            Ok(DialedTcp::simple(Box::new(s), &self.name))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            Ok(DialedUdp::simple(self.relay.clone(), &self.name))
+        }
+    }
+
+    struct BenchProvider {
+        groups: std::collections::HashMap<String, Vec<Arc<dyn OutboundHandler>>>,
+        gen: AtomicU64,
+    }
+    impl DynamicProviderLookup for BenchProvider {
+        fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            self.groups.get(name).cloned().unwrap_or_default()
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.groups.values().flatten().cloned().collect()
+        }
+        fn generation(&self) -> u64 {
+            self.gen.load(Ordering::Acquire)
+        }
+    }
+
+    let test_url = "http://www.gstatic.com/generate_204";
+    let mut flat_members: Vec<Arc<dyn OutboundHandler>> = Vec::with_capacity(100);
+    for i in 0..100usize {
+        // Put the best delay near the end so linear scans always traverse the list.
+        let delay = if i == 95 { 12 } else { 80 + (i as u16) };
+        flat_members.push(BenchProxy::new(
+            format!("FLAT_{i:03}"),
+            i % 2 == 0,
+            test_url,
+            delay,
+        ));
+    }
+    let mut groups_map: std::collections::HashMap<String, Vec<Arc<dyn OutboundHandler>>> =
+        std::collections::HashMap::new();
+    groups_map.insert("flat".to_string(), flat_members);
+    for g in 0..10usize {
+        let mut child_members: Vec<Arc<dyn OutboundHandler>> = Vec::with_capacity(10);
+        for m in 0..10usize {
+            let delay = if g == 8 && m == 7 {
+                10
+            } else {
+                50 + (g * 10 + m) as u16
+            };
+            child_members.push(BenchProxy::new(format!("N_{g}_{m}"), true, test_url, delay));
+        }
+        groups_map.insert(format!("nest_{g}"), child_members);
+    }
+
+    let mut yaml = String::with_capacity(8192);
+    yaml.push_str("mode: rule\nlog-level: silent\nproxy-providers:\n");
+    yaml.push_str("  flat:\n    type: file\n    path: ./flat.yaml\n");
+    for g in 0..10usize {
+        yaml.push_str(&format!(
+            "  nest_{g}:\n    type: file\n    path: ./nest_{g}.yaml\n"
+        ));
+    }
+    yaml.push_str("proxy-groups:\n");
+    yaml.push_str(&format!(
+        "  - name: UT_100\n    type: url-test\n    url: {test_url}\n    tolerance: 50\n    use: [flat]\n"
+    ));
+    yaml.push_str(&format!(
+        "  - name: FB_100\n    type: fallback\n    url: {test_url}\n    use: [flat]\n"
+    ));
+    yaml.push_str(
+        "  - name: LB_100_RR\n    type: load-balance\n    strategy: round-robin\n    use: [flat]\n",
+    );
+    yaml.push_str(
+        "  - name: LB_100_HASH\n    type: load-balance\n    strategy: consistent-hashing\n    use: [flat]\n",
+    );
+    for g in 0..10usize {
+        yaml.push_str(&format!(
+            "  - name: UT_CHILD_{g}\n    type: url-test\n    url: {test_url}\n    tolerance: 50\n    use: [nest_{g}]\n"
+        ));
+        yaml.push_str(&format!(
+            "  - name: FB_CHILD_{g}\n    type: fallback\n    url: {test_url}\n    use: [nest_{g}]\n"
+        ));
+    }
+    yaml.push_str(&format!(
+        "  - name: UT_NESTED_10x10\n    type: url-test\n    url: {test_url}\n    tolerance: 50\n    proxies:\n"
+    ));
+    for g in 0..10usize {
+        yaml.push_str(&format!("      - UT_CHILD_{g}\n"));
+    }
+    yaml.push_str(&format!(
+        "  - name: FB_NESTED_10x10\n    type: fallback\n    url: {test_url}\n    proxies:\n"
+    ));
+    for g in 0..10usize {
+        yaml.push_str(&format!("      - FB_CHILD_{g}\n"));
+    }
+    yaml.push_str("rules:\n  - MATCH,DIRECT\n");
+
+    struct NoopRuleSet;
+    impl fletch::rules::RuleSetLookup for NoopRuleSet {
+        fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+            false
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let prov: Arc<dyn DynamicProviderLookup> = Arc::new(BenchProvider {
+        groups: groups_map,
+        gen: AtomicU64::new(1),
+    });
+    tunnel.set_providers(prov, Arc::new(NoopRuleSet));
+
+    let snap = tunnel.routing_snapshot();
+    let ut_100 = snap.get_proxy("UT_100").unwrap();
+    let fb_100 = snap.get_proxy("FB_100").unwrap();
+    let lb_rr = snap.get_proxy("LB_100_RR").unwrap();
+    let lb_hash = snap.get_proxy("LB_100_HASH").unwrap();
+    let ut_nested = snap.get_proxy("UT_NESTED_10x10").unwrap();
+    let fb_nested = snap.get_proxy("FB_NESTED_10x10").unwrap();
+
+    let meta_tcp = Metadata::from_target(
+        Network::Tcp,
+        "Bench",
+        None,
+        TargetAddr::Domain("bench.example.com".into(), 443),
+    );
+    let meta_udp = Metadata::from_target(
+        Network::Udp,
+        "Bench",
+        None,
+        TargetAddr::Domain("bench.example.com".into(), 53),
+    );
+
+    // Warm up caches once
+    assert_eq!(ut_100.current_selected().as_deref(), Some("FLAT_095"));
+    assert_eq!(fb_100.current_selected().as_deref(), Some("FLAT_000"));
+    assert_eq!(ut_nested.current_selected().as_deref(), Some("UT_CHILD_8"));
+    assert_eq!(fb_nested.current_selected().as_deref(), Some("FB_CHILD_0"));
+    let _ = lb_rr.dial_udp(&meta_udp).await.unwrap();
+    let _ = lb_hash.dial_udp(&meta_udp).await.unwrap();
+    let _ = fb_100.dial_tcp(&meta_tcp).await.unwrap();
+    let _ = fb_nested.dial_tcp(&meta_tcp).await.unwrap();
+
+    fn bench_sync<T>(iters: usize, mut f: impl FnMut() -> T) -> (f64, f64, f64) {
+        let (a0, b0) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(f());
+        }
+        let ns_op = t0.elapsed().as_nanos() as f64 / iters as f64;
+        let (a1, b1) = alloc_stats();
+        let allocs_op = a1.saturating_sub(a0) as f64 / iters as f64;
+        let bytes_op = b1.saturating_sub(b0) as f64 / iters as f64;
+        (ns_op, allocs_op, bytes_op)
+    }
+
+    const SYNC_ITERS: usize = 50_000;
+    const ASYNC_ITERS: usize = 20_000;
+
+    let (ut_pick_ns, ut_pick_allocs, _) =
+        bench_sync(SYNC_ITERS, || ut_100.select_relay_member(&meta_tcp));
+    let (ut_cur_ns, ut_cur_allocs, _) = bench_sync(SYNC_ITERS, || ut_100.current_selected());
+    let (fb_pick_ns, fb_pick_allocs, _) =
+        bench_sync(SYNC_ITERS, || fb_100.select_relay_member(&meta_tcp));
+    let (fb_cur_ns, fb_cur_allocs, _) = bench_sync(SYNC_ITERS, || fb_100.current_selected());
+    let (ut_nest_pick_ns, ut_nest_pick_allocs, _) =
+        bench_sync(SYNC_ITERS, || ut_nested.select_relay_member(&meta_tcp));
+    let (ut_nest_cur_ns, ut_nest_cur_allocs, _) =
+        bench_sync(SYNC_ITERS, || ut_nested.current_selected());
+    let (ut_nest_delay_ns, ut_nest_delay_allocs, _) =
+        bench_sync(SYNC_ITERS, || ut_nested.last_delay(test_url));
+    let (fb_nest_pick_ns, fb_nest_pick_allocs, _) =
+        bench_sync(SYNC_ITERS, || fb_nested.select_relay_member(&meta_tcp));
+    let (fb_nest_cur_ns, fb_nest_cur_allocs, _) =
+        bench_sync(SYNC_ITERS, || fb_nested.current_selected());
+
+    // Async dial benchmarks (LoadBalance UDP + Fallback TCP)
+    let (a0, b0) = alloc_stats();
+    let t0 = Instant::now();
+    for _ in 0..ASYNC_ITERS {
+        black_box(lb_rr.dial_udp(&meta_udp).await.unwrap());
+    }
+    let lb_rr_udp_ns = t0.elapsed().as_nanos() as f64 / ASYNC_ITERS as f64;
+    let (a1, b1) = alloc_stats();
+    let lb_rr_udp_allocs = a1.saturating_sub(a0) as f64 / ASYNC_ITERS as f64;
+    let lb_rr_udp_bytes = b1.saturating_sub(b0) as f64 / ASYNC_ITERS as f64;
+
+    let (a0, b0) = alloc_stats();
+    let t0 = Instant::now();
+    for _ in 0..ASYNC_ITERS {
+        black_box(lb_hash.dial_udp(&meta_udp).await.unwrap());
+    }
+    let lb_hash_udp_ns = t0.elapsed().as_nanos() as f64 / ASYNC_ITERS as f64;
+    let (a1, b1) = alloc_stats();
+    let lb_hash_udp_allocs = a1.saturating_sub(a0) as f64 / ASYNC_ITERS as f64;
+    let lb_hash_udp_bytes = b1.saturating_sub(b0) as f64 / ASYNC_ITERS as f64;
+
+    let (a0, _b0) = alloc_stats();
+    let t0 = Instant::now();
+    for _ in 0..ASYNC_ITERS {
+        black_box(fb_100.dial_tcp(&meta_tcp).await.unwrap());
+    }
+    let fb_dial_ns = t0.elapsed().as_nanos() as f64 / ASYNC_ITERS as f64;
+    let (a1, _b1) = alloc_stats();
+    let fb_dial_allocs = a1.saturating_sub(a0) as f64 / ASYNC_ITERS as f64;
+
+    println!("\n========== POLICY GROUP SELECTION BENCHMARK ==========");
+    println!("UT_100 pick                : {ut_pick_ns:8.1} ns/op | {ut_pick_allocs:5.2} allocs");
+    println!("UT_100 current_selected    : {ut_cur_ns:8.1} ns/op | {ut_cur_allocs:5.2} allocs");
+    println!("FB_100 pick                : {fb_pick_ns:8.1} ns/op | {fb_pick_allocs:5.2} allocs");
+    println!("FB_100 current_selected    : {fb_cur_ns:8.1} ns/op | {fb_cur_allocs:5.2} allocs");
+    println!("FB_100 dial_tcp            : {fb_dial_ns:8.1} ns/op | {fb_dial_allocs:5.2} allocs");
+    println!(
+        "LB_100_RR dial_udp         : {lb_rr_udp_ns:8.1} ns/op | {lb_rr_udp_allocs:5.2} allocs | {lb_rr_udp_bytes:7.1} B"
+    );
+    println!(
+        "LB_100_HASH dial_udp       : {lb_hash_udp_ns:8.1} ns/op | {lb_hash_udp_allocs:5.2} allocs | {lb_hash_udp_bytes:7.1} B"
+    );
+    println!(
+        "UT_NESTED_10x10 pick       : {ut_nest_pick_ns:8.1} ns/op | {ut_nest_pick_allocs:5.2} allocs"
+    );
+    println!(
+        "UT_NESTED_10x10 current    : {ut_nest_cur_ns:8.1} ns/op | {ut_nest_cur_allocs:5.2} allocs"
+    );
+    println!(
+        "UT_NESTED_10x10 last_delay : {ut_nest_delay_ns:8.1} ns/op | {ut_nest_delay_allocs:5.2} allocs"
+    );
+    println!(
+        "FB_NESTED_10x10 pick       : {fb_nest_pick_ns:8.1} ns/op | {fb_nest_pick_allocs:5.2} allocs"
+    );
+    println!(
+        "FB_NESTED_10x10 current    : {fb_nest_cur_ns:8.1} ns/op | {fb_nest_cur_allocs:5.2} allocs"
+    );
+    println!("======================================================\n");
+}
