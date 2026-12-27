@@ -158,10 +158,18 @@ pub(super) async fn stream_one<
             skip_cert_verify,
             ..
         } => {
-            let tls_cfg = r.client_tls(DnsTlsKind::Dot, *skip_cert_verify);
-            framed(tls_conn(&tls_cfg, sni, dial().await?).await?, req, "DoT").await
+            stream_dns_pooled(
+                r,
+                view_gen,
+                mk_key(),
+                Some((sni.as_str(), *skip_cert_verify)),
+                req,
+                "DoT",
+                dial,
+            )
+            .await
         }
-        _ => framed(dial().await?, req, "TCP DNS").await,
+        _ => stream_dns_pooled(r, view_gen, mk_key(), None, req, "TCP DNS", dial).await,
     };
     match (res, tr) {
         (Ok(v), _) | (Err(_), Some(v)) => Ok(v),
@@ -236,6 +244,470 @@ pub(super) async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -
     r.put_cached(c.gen, epoch0, key, Arc::from(ips), NoError, Some(120));
     Ok(f)
 }
+const MAX_STREAM_INFLIGHT: usize = 64;
+
+struct MuxPending {
+    closed_err: Option<String>,
+    next_id: u16,
+    waiters: HashMap<u16, tokio::sync::oneshot::Sender<std::result::Result<Vec<u8>, String>>>,
+}
+
+struct MuxShared {
+    closed: AtomicBool,
+    cancel: CancellationToken,
+    pending: Mutex<MuxPending>,
+}
+
+impl MuxShared {
+    fn fail_all(&self, err: String) {
+        self.closed.store(true, Release);
+        let waiters = {
+            let mut p = self.pending.lock();
+            if p.closed_err.is_none() {
+                p.closed_err = Some(err.clone());
+            }
+            std::mem::take(&mut p.waiters)
+        };
+        for (_, tx) in waiters {
+            let _ = tx.send(Err(err.clone()));
+        }
+        self.cancel.cancel();
+    }
+}
+
+struct DnsMuxInner {
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    sem: Arc<tokio::sync::Semaphore>,
+    shared: Arc<MuxShared>,
+}
+
+impl Drop for DnsMuxInner {
+    fn drop(&mut self) {
+        self.shared.cancel.cancel();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DnsMuxClient {
+    inner: Arc<DnsMuxInner>,
+}
+
+struct PendingGuard<'a> {
+    shared: &'a MuxShared,
+    wire_id: u16,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.pending.lock().waiters.remove(&self.wire_id);
+        }
+    }
+}
+
+impl DnsMuxClient {
+    pub(super) fn spawn<S: DnsStream>(stream: S) -> Self {
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_STREAM_INFLIGHT);
+        let shared = Arc::new(MuxShared {
+            closed: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+            pending: Mutex::new(MuxPending {
+                closed_err: None,
+                next_id: rand::random::<u16>(),
+                waiters: HashMap::new(),
+            }),
+        });
+
+        let wr_shared = shared.clone();
+        tokio::spawn(async move {
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    _ = wr_shared.cancel.cancelled() => break,
+                    f = rx.recv() => match f {
+                        Some(frame) => frame,
+                        None => break,
+                    }
+                };
+                let mut batch = first;
+                while let Ok(next_frame) = rx.try_recv() {
+                    batch.extend_from_slice(&next_frame);
+                }
+                let write_res: std::io::Result<()> = tokio::select! {
+                    biased;
+                    _ = wr_shared.cancel.cancelled() => break,
+                    r = async {
+                        wr.write_all(&batch).await?;
+                        wr.flush().await
+                    } => r,
+                };
+                if let Err(e) = write_res {
+                    wr_shared.fail_all(format!("write error: {e}"));
+                    break;
+                }
+            }
+            wr_shared.cancel.cancel();
+        });
+
+        let rd_shared = shared.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut len_buf = [0u8; 2];
+                let read_len = tokio::select! {
+                    biased;
+                    _ = rd_shared.cancel.cancelled() => break,
+                    r = rd.read_exact(&mut len_buf) => r,
+                };
+                if let Err(e) = read_len {
+                    rd_shared.fail_all(format!("read error: {e}"));
+                    break;
+                }
+                let rlen = u16::from_be_bytes(len_buf) as usize;
+                if rlen < 2 {
+                    rd_shared.fail_all(format!("short DNS frame ({rlen}B)"));
+                    break;
+                }
+                let mut buf = vec![0u8; rlen];
+                let read_body = tokio::select! {
+                    biased;
+                    _ = rd_shared.cancel.cancelled() => break,
+                    r = rd.read_exact(&mut buf) => r,
+                };
+                if let Err(e) = read_body {
+                    rd_shared.fail_all(format!("read body error: {e}"));
+                    break;
+                }
+                let wire_id = u16::from_be_bytes([buf[0], buf[1]]);
+                let waiter = rd_shared.pending.lock().waiters.remove(&wire_id);
+                if let Some(resp_tx) = waiter {
+                    let _ = resp_tx.send(Ok(buf));
+                }
+            }
+        });
+
+        Self {
+            inner: Arc::new(DnsMuxInner {
+                tx,
+                sem: Arc::new(tokio::sync::Semaphore::new(MAX_STREAM_INFLIGHT)),
+                shared,
+            }),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.inner.shared.closed.load(Acquire) || self.inner.shared.cancel.is_cancelled()
+    }
+
+    pub(super) async fn exchange(&self, req: &[u8], lbl: &str) -> Result<(Vec<u8>, Message)> {
+        if req.len() < 2 {
+            bail!("{lbl} short request");
+        }
+        let n = u16::try_from(req.len()).map_err(|_| anyhow!("{lbl} >64KiB"))?;
+        let orig_id = [req[0], req[1]];
+        if self.is_closed() {
+            let msg = self
+                .inner
+                .shared
+                .pending
+                .lock()
+                .closed_err
+                .clone()
+                .unwrap_or_else(|| "connection closed".into());
+            bail!("{lbl} {msg}");
+        }
+
+        let mut buf = timed(3000, lbl, async {
+            let _permit = tokio::select! {
+                biased;
+                _ = self.inner.shared.cancel.cancelled() => {
+                    let msg = self
+                        .inner
+                        .shared
+                        .pending
+                        .lock()
+                        .closed_err
+                        .clone()
+                        .unwrap_or_else(|| "connection closed".into());
+                    bail!("{lbl} {msg}");
+                }
+                p = self.inner.sem.acquire() => p.map_err(|_| anyhow!("{lbl} semaphore closed"))?,
+            };
+
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+            let wire_id = {
+                let mut p = self.inner.shared.pending.lock();
+                if let Some(err) = &p.closed_err {
+                    bail!("{lbl} {err}");
+                }
+                let mut cand = p.next_id;
+                let mut chosen = None;
+                for _ in 0..=u16::MAX {
+                    cand = cand.wrapping_add(1);
+                    if !p.waiters.contains_key(&cand) {
+                        p.next_id = cand;
+                        chosen = Some(cand);
+                        break;
+                    }
+                }
+                let id = chosen.ok_or_else(|| anyhow!("{lbl} wire ID space exhausted"))?;
+                p.waiters.insert(id, resp_tx);
+                id
+            };
+            let mut guard = PendingGuard {
+                shared: &self.inner.shared,
+                wire_id,
+                armed: true,
+            };
+
+            let mut frame = Vec::with_capacity(2 + req.len());
+            frame.extend_from_slice(&n.to_be_bytes());
+            frame.extend_from_slice(&wire_id.to_be_bytes());
+            frame.extend_from_slice(&req[2..]);
+
+            let send_res = tokio::select! {
+                biased;
+                _ = self.inner.shared.cancel.cancelled() => {
+                    let msg = self
+                        .inner
+                        .shared
+                        .pending
+                        .lock()
+                        .closed_err
+                        .clone()
+                        .unwrap_or_else(|| "connection closed".into());
+                    Err(anyhow!("{lbl} {msg}"))
+                }
+                r = self.inner.tx.send(frame) => r.map_err(|_| anyhow!("{lbl} writer closed")),
+            };
+            send_res?;
+
+            let resp = resp_rx
+                .await
+                .map_err(|_| anyhow!("{lbl} connection closed"))?
+                .map_err(|e| anyhow!("{lbl} {e}"))?;
+            guard.armed = false;
+            Ok::<Vec<u8>, anyhow::Error>(resp)
+        })
+        .await?;
+
+        if buf.len() < 2 {
+            bail!("{lbl} short response");
+        }
+        buf[0] = orig_id[0];
+        buf[1] = orig_id[1];
+        let msg = validate_resp(req, &buf)?;
+        Ok((buf, msg))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stream_dns_pooled<
+    S: DnsStream,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<S>>,
+>(
+    r: &DnsResolver,
+    view_gen: u64,
+    key: String,
+    tls_opts: Option<(&str, bool)>,
+    req: &[u8],
+    lbl: &str,
+    dial: F,
+) -> Result<(Vec<u8>, Message)> {
+    enum StreamSlot<'a> {
+        Pooled(DnsMuxClient, u64),
+        Wait(tokio::sync::watch::Receiver<Option<StreamDialRes>>),
+        Lead(Option<DialGuard<'a, PooledDnsStream, StreamDialRes>>),
+    }
+
+    let mut dial = Some(dial);
+    let mut failed_pooled_id: Option<u64> = None;
+
+    loop {
+        let (gen, now) = (r.current_doh_gen(), Instant::now());
+        let use_pool = view_gen == gen.1;
+        let fresh =
+            |e: &PooledDnsStream, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
+
+        let slot = if use_pool {
+            let mut pool = r.stream_pool.lock();
+            if let Some(e) = pool.entries.get_mut(&key) {
+                if fresh(e, now) && failed_pooled_id != Some(e.id) {
+                    e.idle = now + DOH_IDLE;
+                    StreamSlot::Pooled(e.conn.clone(), e.id)
+                } else {
+                    let dial_key = (gen, key.clone());
+                    if let Some(rx) = pool.inflight.get(&dial_key) {
+                        StreamSlot::Wait(rx.clone())
+                    } else {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        pool.inflight.insert(dial_key.clone(), rx);
+                        StreamSlot::Lead(Some(DialGuard::new(&r.stream_pool, dial_key, tx)))
+                    }
+                }
+            } else {
+                let dial_key = (gen, key.clone());
+                if let Some(rx) = pool.inflight.get(&dial_key) {
+                    StreamSlot::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    pool.inflight.insert(dial_key.clone(), rx);
+                    StreamSlot::Lead(Some(DialGuard::new(&r.stream_pool, dial_key, tx)))
+                }
+            }
+        } else {
+            StreamSlot::Lead(None)
+        };
+
+        match slot {
+            StreamSlot::Pooled(conn, pooled_id) => match conn.exchange(req, lbl).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let evicted = {
+                        let mut pool = r.stream_pool.lock();
+                        if pool
+                            .entries
+                            .get(&key)
+                            .is_some_and(|ent| ent.id == pooled_id || ent.conn.is_closed())
+                        {
+                            pool.entries.remove(&key)
+                        } else {
+                            None
+                        }
+                    };
+                    drop(evicted);
+                    if failed_pooled_id.is_some() {
+                        return Err(e);
+                    }
+                    failed_pooled_id = Some(pooled_id);
+                    continue;
+                }
+            },
+            StreamSlot::Wait(mut rx) => {
+                if let Some(res) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    match res {
+                        Ok(conn) => return conn.exchange(req, lbl).await,
+                        Err(e) => return Err(anyhow!(e)),
+                    }
+                }
+                continue;
+            }
+            StreamSlot::Lead(mut guard) => {
+                let dial_fn = dial.take().ok_or_else(|| anyhow!("{lbl} dial consumed"))?;
+                if guard.is_none() {
+                    let stream = dial_fn().await?;
+                    return if let Some((sni, skip_cert_verify)) = tls_opts {
+                        let tls_cfg = r.client_tls(DnsTlsKind::Dot, skip_cert_verify);
+                        framed(tls_conn(&tls_cfg, sni, stream).await?, req, lbl).await
+                    } else {
+                        framed(stream, req, lbl).await
+                    };
+                }
+                let dial_res = async {
+                    let stream = dial_fn().await?;
+                    if let Some((sni, skip_cert_verify)) = tls_opts {
+                        let tls_cfg = r.client_tls(DnsTlsKind::Dot, skip_cert_verify);
+                        let tls = tls_conn(&tls_cfg, sni, stream).await?;
+                        Ok(DnsMuxClient::spawn(tls))
+                    } else {
+                        Ok(DnsMuxClient::spawn(stream))
+                    }
+                }
+                .await;
+                let conn = match dial_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Some(mut g) = guard.take() {
+                            g.done(Err(format!("{e:#}")));
+                        }
+                        return Err(e);
+                    }
+                };
+                let mut inserted_id: Option<u64> = None;
+                if let Some(mut g) = guard.take() {
+                    let mut to_drop = Vec::new();
+                    let tx = {
+                        let (n, mut pool) = (Instant::now(), r.stream_pool.lock());
+                        let cur_gen = r.current_doh_gen();
+                        if !conn.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
+                            let stale_keys: Vec<String> = pool
+                                .entries
+                                .iter()
+                                .filter(|(_, e)| !fresh(e, n))
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for k in stale_keys {
+                                if let Some(old) = pool.entries.remove(&k) {
+                                    to_drop.push(old);
+                                }
+                            }
+                            if pool.entries.len() >= DOH_MAX && !pool.entries.contains_key(&key) {
+                                if let Some(k) = pool
+                                    .entries
+                                    .iter()
+                                    .min_by_key(|x| x.1.idle)
+                                    .map(|x| x.0.clone())
+                                {
+                                    if let Some(old) = pool.entries.remove(&k) {
+                                        to_drop.push(old);
+                                    }
+                                }
+                            }
+                            let id = pool.alloc_id();
+                            if let Some(old) = pool.entries.insert(
+                                key.clone(),
+                                PooledDnsStream {
+                                    id,
+                                    conn: conn.clone(),
+                                    exp: n + DOH_AGE,
+                                    idle: n + DOH_IDLE,
+                                    g: gen,
+                                },
+                            ) {
+                                to_drop.push(old);
+                            }
+                            inserted_id = Some(id);
+                        }
+                        g.take_for_locked_publish(&mut pool)
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Some(Ok(conn.clone())));
+                    }
+                    drop(to_drop);
+                }
+                match conn.exchange(req, lbl).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) => {
+                        if let Some(id) = inserted_id {
+                            let evicted = {
+                                let mut pool = r.stream_pool.lock();
+                                if pool
+                                    .entries
+                                    .get(&key)
+                                    .is_some_and(|ent| ent.id == id || ent.conn.is_closed())
+                                {
+                                    pool.entries.remove(&key)
+                                } else {
+                                    None
+                                }
+                            };
+                            drop(evicted);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn doh_pooled<
     S: DnsStream,
