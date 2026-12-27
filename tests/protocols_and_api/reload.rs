@@ -6741,3 +6741,748 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
 
     bg_sd.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bench_dot_and_tcp_dns_dual_stack_workload() {
+    use fletch::config::DnsConfig;
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::{A, AAAA};
+    use hickory_proto::rr::{RData, Record, RecordType};
+    use std::collections::HashMap;
+    use std::net::Ipv6Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    fn build_dual_stack_resp(body: &[u8]) -> Vec<u8> {
+        let qmsg = Message::from_vec(body).unwrap();
+        let mut resp = Message::new();
+        resp.set_id(qmsg.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(ResponseCode::NoError);
+        if let Some(q) = qmsg.queries().first().cloned() {
+            resp.add_query(q.clone());
+            match q.query_type() {
+                RecordType::A => {
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(A(Ipv4Addr::new(198, 51, 100, 42))),
+                    ));
+                }
+                RecordType::AAAA => {
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::AAAA(AAAA(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42))),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        resp.to_vec().unwrap()
+    }
+
+    async fn serve_framed_dns<S>(stream: S, query_delay: Duration)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut rd, wr) = tokio::io::split(stream);
+        let wr = Arc::new(tokio::sync::Mutex::new(wr));
+        loop {
+            let mut len_buf = [0u8; 2];
+            if rd.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(len_buf) as usize;
+            let mut req = vec![0u8; len];
+            if rd.read_exact(&mut req).await.is_err() {
+                break;
+            }
+            let wr_c = wr.clone();
+            tokio::spawn(async move {
+                if !query_delay.is_zero() {
+                    tokio::time::sleep(query_delay).await;
+                }
+                let resp = build_dual_stack_resp(&req);
+                let mut frame = Vec::with_capacity(2 + resp.len());
+                frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&resp);
+                let mut w = wr_c.lock().await;
+                let _ = w.write_all(&frame).await;
+                let _ = w.flush().await;
+            });
+        }
+    }
+
+    let handshake_rtt = Duration::from_millis(12);
+    let query_rtt = Duration::from_millis(2);
+
+    // 1. Local loopback TCP DNS server with simulated RTT
+    let tcp_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_ln.local_addr().unwrap().port();
+    let tcp_accepted = Arc::new(AtomicUsize::new(0));
+    {
+        let (cnt, sd) = (tcp_accepted.clone(), bg_sd.clone());
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = tcp_ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                cnt.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.set_nodelay(true);
+                tokio::spawn(async move {
+                    tokio::time::sleep(handshake_rtt).await;
+                    serve_framed_dns(tcp, query_rtt).await;
+                });
+            }
+        });
+    }
+
+    // 2. Local loopback DoT server with simulated RTT
+    let (cert, key) = generate_self_signed_tls();
+    let srv_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(srv_tls));
+    let dot_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dot_port = dot_ln.local_addr().unwrap().port();
+    let dot_accepted = Arc::new(AtomicUsize::new(0));
+    {
+        let (acc, cnt, sd) = (acceptor, dot_accepted.clone(), bg_sd.clone());
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = dot_ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                cnt.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.set_nodelay(true);
+                let acc_t = acc.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(handshake_rtt).await;
+                    let Ok(tls) = acc_t.accept(tcp).await else {
+                        return;
+                    };
+                    serve_framed_dns(tls, query_rtt).await;
+                });
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    async fn run_workload(
+        label: &str,
+        upstream: String,
+        accepted: &Arc<AtomicUsize>,
+        geo: &Arc<GeoDatabase>,
+    ) -> (usize, Duration, Duration, Duration) {
+        let cfg = DnsConfig {
+            enable: true,
+            ipv6: true,
+            nameserver: vec![upstream],
+            ..Default::default()
+        };
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo.clone(), false);
+        let total_start = Instant::now();
+        let mut lats = Vec::with_capacity(50);
+        for i in 0..50 {
+            let t0 = Instant::now();
+            let ips = resolver
+                .resolve(&format!("bench-{label}-{i}.dualstack.test"))
+                .await
+                .unwrap();
+            assert_eq!(
+                ips.len(),
+                2,
+                "{label} dual-stack query {i} must return A+AAAA"
+            );
+            lats.push(t0.elapsed());
+        }
+        let total = total_start.elapsed();
+        lats.sort_unstable();
+        let p50 = lats[lats.len() / 2];
+        let p95 = lats[(lats.len() * 95) / 100];
+        let conns = accepted.load(Ordering::SeqCst);
+        eprintln!(
+            "[BENCH] {label}: 50 dual-stack queries (100 DNS exchanges) -> accepted_conns={conns}, p50={:.2}ms, p95={:.2}ms, total={:.2}ms",
+            p50.as_secs_f64() * 1000.0,
+            p95.as_secs_f64() * 1000.0,
+            total.as_secs_f64() * 1000.0,
+        );
+        (conns, p50, p95, total)
+    }
+
+    let (tcp_conns, _, _, _) = run_workload(
+        "tcp",
+        format!("tcp://127.0.0.1:{tcp_port}"),
+        &tcp_accepted,
+        &geo,
+    )
+    .await;
+    let (dot_conns, _, _, _) = run_workload(
+        "dot",
+        format!("tls://127.0.0.1:{dot_port}#skip-cert-verify=true"),
+        &dot_accepted,
+        &geo,
+    )
+    .await;
+
+    assert_eq!(
+        tcp_conns, 1,
+        "50 dual-stack TCP DNS queries must reuse 1 coalesced connection"
+    );
+    assert_eq!(
+        dot_conns, 1,
+        "50 dual-stack DoT queries must reuse 1 coalesced TLS connection"
+    );
+    bg_sd.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() {
+    use fletch::config::DnsConfig;
+    use fletch::dns::bump_egress_generation;
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::{A, AAAA, CNAME};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use std::collections::HashMap;
+    use std::net::Ipv6Addr;
+    use std::str::FromStr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    fn build_resp(body: &[u8]) -> (Vec<u8>, bool) {
+        let qmsg = Message::from_vec(body).unwrap();
+        let mut resp = Message::new();
+        resp.set_id(qmsg.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(ResponseCode::NoError);
+        let mut delay_for_ooo = false;
+        if let Some(q) = qmsg.queries().first().cloned() {
+            resp.add_query(q.clone());
+            let qname = q.name().to_utf8().to_ascii_lowercase();
+            let trimmed = qname.trim_end_matches('.');
+            if let Some(rest) = trimmed.strip_prefix("cname-hop-") {
+                if let Some((hop_s, _)) = rest.split_once('.') {
+                    if let Ok(hop) = hop_s.parse::<u8>() {
+                        if hop < 5 {
+                            let next = Name::from_str(&format!("cname-hop-{}.pool.test.", hop + 1))
+                                .unwrap();
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::CNAME(CNAME(next)),
+                            ));
+                            return (resp.to_vec().unwrap(), false);
+                        }
+                    }
+                }
+            }
+            match q.query_type() {
+                RecordType::A => {
+                    // Delay A slightly longer than AAAA to force out-of-order pipelined responses
+                    delay_for_ooo = true;
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(A(Ipv4Addr::new(198, 51, 100, 77))),
+                    ));
+                }
+                RecordType::AAAA => {
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::AAAA(AAAA(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77))),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        (resp.to_vec().unwrap(), delay_for_ooo)
+    }
+
+    async fn serve_pipelined<S>(stream: S, force_close: Arc<Notify>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut rd, wr) = tokio::io::split(stream);
+        let wr = Arc::new(tokio::sync::Mutex::new(wr));
+        loop {
+            let mut len_buf = [0u8; 2];
+            let read_res = tokio::select! {
+                biased;
+                _ = force_close.notified() => break,
+                r = rd.read_exact(&mut len_buf) => r,
+            };
+            if read_res.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(len_buf) as usize;
+            let mut req = vec![0u8; len];
+            if rd.read_exact(&mut req).await.is_err() {
+                break;
+            }
+            let wr_c = wr.clone();
+            tokio::spawn(async move {
+                let (resp, delay_ooo) = build_resp(&req);
+                if delay_ooo {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+                let mut frame = Vec::with_capacity(2 + resp.len());
+                frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&resp);
+                let mut w = wr_c.lock().await;
+                let _ = w.write_all(&frame).await;
+                let _ = w.flush().await;
+            });
+        }
+    }
+
+    let expected_ips = vec![
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77)),
+    ];
+
+    for is_dot in [false, true] {
+        let mode = if is_dot { "DoT" } else { "TCP" };
+        let acceptor = if is_dot {
+            let (cert, key) = generate_self_signed_tls();
+            let srv_tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+            Some(TlsAcceptor::from(Arc::new(srv_tls)))
+        } else {
+            None
+        };
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let hold_gate = Arc::new(AtomicBool::new(true));
+        let tcp_arrived = Arc::new(Notify::new());
+        let gate_release = Arc::new(Notify::new());
+        let force_close = Arc::new(Notify::new());
+
+        {
+            let (acc, accepted_c, hold_c, arrived_c, release_c, close_c, sd) = (
+                acceptor,
+                accepted.clone(),
+                hold_gate.clone(),
+                tcp_arrived.clone(),
+                gate_release.clone(),
+                force_close.clone(),
+                bg_sd.clone(),
+            );
+            tokio::spawn(async move {
+                loop {
+                    let (tcp, _) = tokio::select! {
+                        _ = sd.cancelled() => break,
+                        r = ln.accept() => match r {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        }
+                    };
+                    let _ = tcp.set_nodelay(true);
+                    accepted_c.fetch_add(1, Ordering::SeqCst);
+                    let (acc_t, hold_t, arrived_t, release_t, close_t) = (
+                        acc.clone(),
+                        hold_c.clone(),
+                        arrived_c.clone(),
+                        release_c.clone(),
+                        close_c.clone(),
+                    );
+                    tokio::spawn(async move {
+                        if hold_t.load(Ordering::Acquire) {
+                            let fut = release_t.notified();
+                            tokio::pin!(fut);
+                            fut.as_mut().enable();
+                            arrived_t.notify_waiters();
+                            if hold_t.load(Ordering::Acquire) {
+                                fut.await;
+                            }
+                        }
+                        if let Some(acc_tls) = acc_t {
+                            let Ok(tls) = acc_tls.accept(tcp).await else {
+                                return;
+                            };
+                            serve_pipelined(tls, close_t).await;
+                        } else {
+                            serve_pipelined(tcp, close_t).await;
+                        }
+                    });
+                }
+            });
+        }
+
+        let upstream = if is_dot {
+            format!("tls://127.0.0.1:{port}#skip-cert-verify=true")
+        } else {
+            format!("tcp://127.0.0.1:{port}")
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let cfg = DnsConfig {
+            enable: true,
+            ipv6: true,
+            nameserver: vec![upstream],
+            ..Default::default()
+        };
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo.clone(), false);
+
+        // 1. Concurrent dual-stack burst (8 domains = 16 A+AAAA queries) with out-of-order responses
+        //    must coalesce onto 1 accepted connection.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let r = resolver.clone();
+            handles.push(tokio::spawn(async move {
+                r.resolve(&format!("burst-{i}.{mode}.pool.test")).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+            .await
+            .expect("leader dial must reach server");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "{mode}: 8 dual-stack queries (16 A+AAAA) must coalesce onto 1 inflight dial"
+        );
+        hold_gate.store(false, Ordering::Release);
+        gate_release.notify_waiters();
+        for h in handles {
+            assert_eq!(h.await.unwrap().unwrap(), expected_ips);
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "{mode}: post-burst accepted connection count must remain 1"
+        );
+
+        // 2. Multi-hop CNAME chain (6 hops, A+AAAA) + subsequent uncached queries reuse warm connection
+        assert_eq!(
+            resolver.resolve("cname-hop-0.pool.test").await.unwrap(),
+            expected_ips
+        );
+        for i in 0..3 {
+            assert_eq!(
+                resolver
+                    .resolve(&format!("warm-{i}.{mode}.pool.test"))
+                    .await
+                    .unwrap(),
+                expected_ips
+            );
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "{mode}: 6-hop CNAME chain and subsequent uncached queries must reuse warm connection"
+        );
+
+        // 3. Server-side idle close triggers transparent single retry on a fresh dial
+        let before_close = accepted.load(Ordering::SeqCst);
+        force_close.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            resolver
+                .resolve(&format!("after-server-close.{mode}.pool.test"))
+                .await
+                .unwrap(),
+            expected_ips,
+            "{mode}: server-side idle close must transparently retry once on a fresh dial"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            before_close + 1,
+            "{mode}: transparent retry after server close must open exactly 1 fresh connection"
+        );
+
+        // 4. flush_cache evicts pooled stream and forces fresh dial
+        let before_flush = accepted.load(Ordering::SeqCst);
+        resolver.flush_cache();
+        assert_eq!(
+            resolver
+                .resolve(&format!("after-flush.{mode}.pool.test"))
+                .await
+                .unwrap(),
+            expected_ips
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            before_flush + 1,
+            "{mode}: flush_cache must evict pooled stream"
+        );
+
+        // 5. Egress generation bump evicts pooled stream and forces fresh dial
+        let before_egress = accepted.load(Ordering::SeqCst);
+        bump_egress_generation();
+        assert_eq!(
+            resolver
+                .resolve(&format!("after-egress.{mode}.pool.test"))
+                .await
+                .unwrap(),
+            expected_ips
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            before_egress + 1,
+            "{mode}: egress generation bump must evict pooled stream"
+        );
+
+        // 6. Idle expiry evicts pooled stream and forces fresh dial
+        let before_idle = accepted.load(Ordering::SeqCst);
+        resolver.backdate_stream_pool_for_test(Some(Duration::from_secs(31)), None);
+        assert_eq!(
+            resolver
+                .resolve(&format!("after-idle-exp.{mode}.pool.test"))
+                .await
+                .unwrap(),
+            expected_ips
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            before_idle + 1,
+            "{mode}: idle expiry must evict pooled stream"
+        );
+
+        // 7. Leader cancellation & 8. Generation isolation across config reload (commit_config_view)
+        if is_dot {
+            // DoT pauses mid-TLS handshake on the server gate
+            resolver.flush_cache();
+            let before_cancel = accepted.load(Ordering::SeqCst);
+            hold_gate.store(true, Ordering::Release);
+            let leader = tokio::spawn({
+                let r = resolver.clone();
+                async move { r.resolve(&format!("cancel-leader.{mode}.pool.test")).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+                .await
+                .expect("cancel leader must reach server");
+            let follower = tokio::spawn({
+                let r = resolver.clone();
+                async move {
+                    r.resolve(&format!("cancel-follower.{mode}.pool.test"))
+                        .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before_cancel + 1,
+                "{mode}: follower must wait on leader's inflight dial"
+            );
+            leader.abort();
+            let _ = leader.await;
+            hold_gate.store(false, Ordering::Release);
+            gate_release.notify_waiters();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), follower)
+                    .await
+                    .expect("follower must recover after leader cancellation")
+                    .unwrap()
+                    .unwrap(),
+                expected_ips
+            );
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before_cancel + 2,
+                "{mode}: cancelled leader + recovered follower must total 2 dials"
+            );
+
+            resolver.flush_cache();
+            let before_reload = accepted.load(Ordering::SeqCst);
+            hold_gate.store(true, Ordering::Release);
+            let old_gen_q = tokio::spawn({
+                let r = resolver.clone();
+                async move { r.resolve(&format!("gen1.{mode}.pool.test")).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+                .await
+                .expect("gen1 dial must reach server");
+
+            resolver.reload_from_config(&cfg, &HashMap::new(), false);
+            hold_gate.store(false, Ordering::Release);
+            let gen2_futs = (0..4).map(|i| {
+                let r = resolver.clone();
+                async move { r.resolve(&format!("gen2-{i}.{mode}.pool.test")).await }
+            });
+            for res in futures_util::future::join_all(gen2_futs).await {
+                assert_eq!(res.unwrap(), expected_ips);
+            }
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before_reload + 2,
+                "{mode}: gen2 burst must dial 1 fresh connection isolated from gen1"
+            );
+            gate_release.notify_waiters();
+            assert_eq!(old_gen_q.await.unwrap().unwrap(), expected_ips);
+            assert_eq!(
+                resolver
+                    .resolve(&format!("gen2-reuse.{mode}.pool.test"))
+                    .await
+                    .unwrap(),
+                expected_ips
+            );
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before_reload + 2,
+                "{mode}: gen1 completion must not poison or evict gen2's pooled stream"
+            );
+        } else {
+            // Detoured TCP DNS pauses inside dial_dns_tcp so we deterministically test
+            // inflight dial coalescing, leader cancellation, and stale-dial reload isolation.
+            struct GatedTcpDetourDialer {
+                tcp_dials: AtomicUsize,
+                hold: AtomicBool,
+                entered: Notify,
+                release: Notify,
+            }
+            #[async_trait::async_trait]
+            impl fletch::dns::DnsDetourDialer for GatedTcpDetourDialer {
+                async fn dial_dns_tcp(
+                    &self,
+                    _proxy_name: &str,
+                    host: &str,
+                    port: u16,
+                ) -> anyhow::Result<fletch::common::stream::BoxedStream> {
+                    self.tcp_dials.fetch_add(1, Ordering::SeqCst);
+                    if self.hold.load(Ordering::Acquire) {
+                        let fut = self.release.notified();
+                        tokio::pin!(fut);
+                        fut.as_mut().enable();
+                        self.entered.notify_waiters();
+                        if self.hold.load(Ordering::Acquire) {
+                            fut.await;
+                        }
+                    }
+                    let s = tokio::net::TcpStream::connect((host, port)).await?;
+                    let _ = s.set_nodelay(true);
+                    Ok(Box::new(s))
+                }
+                async fn dial_dns_udp(
+                    &self,
+                    _proxy: &str,
+                    _host: &str,
+                    _port: u16,
+                ) -> anyhow::Result<Arc<dyn fletch::proxy::PacketRelay>> {
+                    anyhow::bail!("unused")
+                }
+            }
+
+            let dialer = Arc::new(GatedTcpDetourDialer {
+                tcp_dials: AtomicUsize::new(0),
+                hold: AtomicBool::new(true),
+                entered: Notify::new(),
+                release: Notify::new(),
+            });
+            let det_cfg = DnsConfig {
+                enable: true,
+                ipv6: true,
+                nameserver: vec![format!("tcp://127.0.0.1:{port}#PROXY")],
+                ..Default::default()
+            };
+            let r_det = DnsResolver::new(&det_cfg, &HashMap::new(), geo.clone(), false);
+            let dialer_dyn: Arc<dyn fletch::dns::DnsDetourDialer> = dialer.clone();
+            r_det.set_detour_dialer(Arc::downgrade(&dialer_dyn));
+
+            // 7a. Leader cancellation mid-TCP-dial wakes follower cleanly
+            let leader = tokio::spawn({
+                let r = r_det.clone();
+                async move { r.resolve("cancel-leader.det-tcp.pool.test").await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+                .await
+                .expect("detour TCP cancel leader must enter dial_dns_tcp");
+            let follower = tokio::spawn({
+                let r = r_det.clone();
+                async move { r.resolve("cancel-follower.det-tcp.pool.test").await }
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                dialer.tcp_dials.load(Ordering::SeqCst),
+                1,
+                "TCP detour follower must wait on leader's inflight dial"
+            );
+            leader.abort();
+            let _ = leader.await;
+            dialer.hold.store(false, Ordering::Release);
+            dialer.release.notify_waiters();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), follower)
+                    .await
+                    .expect("TCP detour follower must recover after leader cancellation")
+                    .unwrap()
+                    .unwrap(),
+                expected_ips
+            );
+            assert_eq!(
+                dialer.tcp_dials.load(Ordering::SeqCst),
+                2,
+                "cancelled TCP detour leader + recovered follower must total 2 dials"
+            );
+
+            // 8a. Generation isolation across reload when stale TCP detour dial completes later
+            r_det.flush_cache();
+            let before_reload_dials = dialer.tcp_dials.load(Ordering::SeqCst);
+            dialer.hold.store(true, Ordering::Release);
+            let old_gen_q = tokio::spawn({
+                let r = r_det.clone();
+                async move { r.resolve("gen1.det-tcp.pool.test").await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+                .await
+                .expect("gen1 TCP detour dial must enter dial_dns_tcp");
+
+            r_det.reload_from_config(&det_cfg, &HashMap::new(), false);
+            dialer.hold.store(false, Ordering::Release);
+            let gen2_futs = (0..4).map(|i| {
+                let r = r_det.clone();
+                async move { r.resolve(&format!("gen2-{i}.det-tcp.pool.test")).await }
+            });
+            for res in futures_util::future::join_all(gen2_futs).await {
+                assert_eq!(res.unwrap(), expected_ips);
+            }
+            assert_eq!(
+                dialer.tcp_dials.load(Ordering::SeqCst),
+                before_reload_dials + 2,
+                "gen2 TCP detour burst must dial 1 fresh connection isolated from gen1"
+            );
+            dialer.release.notify_waiters();
+            assert_eq!(old_gen_q.await.unwrap().unwrap(), expected_ips);
+            assert_eq!(
+                r_det.resolve("gen2-reuse.det-tcp.pool.test").await.unwrap(),
+                expected_ips
+            );
+            assert_eq!(
+                dialer.tcp_dials.load(Ordering::SeqCst),
+                before_reload_dials + 2,
+                "gen1 TCP detour completion must not poison or evict gen2's pooled stream"
+            );
+        }
+    }
+
+    bg_sd.cancel();
+}

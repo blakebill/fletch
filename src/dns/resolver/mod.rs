@@ -208,6 +208,7 @@ pub(super) enum DohDialOut {
 }
 pub(super) type DohDialRes = std::result::Result<DohDialOut, String>;
 pub(super) type QuicDialRes = std::result::Result<Arc<DnsQuicSession>, String>;
+type StreamDialRes = std::result::Result<DnsMuxClient, String>;
 pub(super) struct PoolState<E, R> {
     pub(super) entries: HashMap<String, E>,
     pub(super) inflight: HashMap<DialKey, watch::Receiver<Option<R>>>,
@@ -294,6 +295,13 @@ pub(super) struct PooledDnsQuic {
     pub(super) idle: Instant,
     pub(super) g: DohGen,
 }
+struct PooledDnsStream {
+    id: u64,
+    conn: DnsMuxClient,
+    exp: Instant,
+    idle: Instant,
+    g: DohGen,
+}
 pub(super) struct H3Cooldown {
     pub(super) fails: u32,
     pub(super) until: Instant,
@@ -354,6 +362,7 @@ pub struct DnsResolver {
     health: Mutex<HashMap<String, UpHealth>>,
     doh_pool: Mutex<PoolState<PooledDoh, DohDialRes>>,
     quic_pool: Mutex<PoolState<PooledDnsQuic, QuicDialRes>>,
+    stream_pool: Mutex<PoolState<PooledDnsStream, StreamDialRes>>,
     h3_cooldown: Mutex<HashMap<String, H3Cooldown>>,
     history: Mutex<History>,
     doh_tls_override: Option<Arc<rustls::ClientConfig>>,
@@ -420,6 +429,7 @@ impl DnsResolver {
             inflight: d(),
             doh_pool: d(),
             quic_pool: d(),
+            stream_pool: d(),
             h3_cooldown: d(),
             doh_tls_override: doh_tls,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
@@ -516,8 +526,14 @@ impl DnsResolver {
             quic.inflight.clear();
             std::mem::take(&mut quic.entries)
         };
+        let evicted_streams = {
+            let mut sp = self.stream_pool.lock();
+            sp.inflight.clear();
+            std::mem::take(&mut sp.entries)
+        };
         self.h3_cooldown.lock().clear();
         drop(evicted_quic);
+        drop(evicted_streams);
     }
     pub fn reload_from_config(
         &self,
@@ -739,8 +755,31 @@ impl DnsResolver {
             quic.inflight.clear();
             std::mem::take(&mut quic.entries)
         };
+        let evicted_streams = {
+            let mut sp = self.stream_pool.lock();
+            sp.inflight.clear();
+            std::mem::take(&mut sp.entries)
+        };
         self.h3_cooldown.lock().clear();
         drop(evicted_quic);
+        drop(evicted_streams);
+    }
+    #[doc(hidden)]
+    pub fn backdate_stream_pool_for_test(
+        &self,
+        idle_backdate: Option<Duration>,
+        max_age_backdate: Option<Duration>,
+    ) {
+        let now = Instant::now();
+        let mut sp = self.stream_pool.lock();
+        for e in sp.entries.values_mut() {
+            if let Some(d) = idle_backdate {
+                e.idle = e.idle.checked_sub(d).unwrap_or(now);
+            }
+            if let Some(d) = max_age_backdate {
+                e.exp = e.exp.checked_sub(d).unwrap_or(now);
+            }
+        }
     }
     fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {
         if srvs.len() <= 1 {
