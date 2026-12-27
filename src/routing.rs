@@ -574,6 +574,7 @@ pub struct RoutingSnapshot {
     pub mode: TunnelMode,
     pub sniffer: Arc<Sniffer>,
     pub rules: Arc<RuleEngine>,
+    pub geo_deps: crate::geodata::GeoDependencyCounts,
     pub rule_providers: Option<Arc<dyn RuleSetLookup>>,
     pub proxies: Arc<RwLock<HashMap<String, Handler>>>,
     pub dynamic_providers: Option<Arc<dyn DynamicProviderLookup>>,
@@ -820,6 +821,7 @@ impl RoutingSnapshot {
     ) -> Self {
         let sniffer = Arc::new(Sniffer::from_config(&cfg.sniffer));
         let rules = Arc::new(RuleEngine::compile(&cfg.rules, geo));
+        let geo_deps = crate::geodata::GeoDependencyCounts::from_parts(rules.geo_deps(), &cfg.dns);
         let (proxies, dynamic_provider_slot) = build_proxy_registry_with_dns_view(
             cfg,
             dns,
@@ -833,6 +835,7 @@ impl RoutingSnapshot {
             mode: TunnelMode::parse(&cfg.mode),
             sniffer,
             rules,
+            geo_deps,
             rule_providers,
             proxies,
             dynamic_providers,

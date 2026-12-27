@@ -552,3 +552,66 @@ pub(super) fn build_cfg(
         fakeip_state,
     })
 }
+
+pub(crate) fn count_dns_geodata_dependencies(cfg: &DnsConfig) -> (usize, bool, usize) {
+    let count_policy = |raw: &HashMap<String, StringOrVec>| -> usize {
+        let mut count = 0usize;
+        for (k, v) in raw {
+            let has_servers = v
+                .as_vec()
+                .iter()
+                .any(|s| Spec::parse_with_prefer_h3(s, cfg.prefer_h3).is_some());
+            if !has_servers {
+                continue;
+            }
+            let mut pref = None;
+            for p in k.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
+                    (Some(true), r)
+                } else if let Some(r) = strip_ci(p, "geosite:") {
+                    (Some(false), r)
+                } else if !is_wc(p) && pref.is_some() {
+                    (pref, p)
+                } else {
+                    (None, p)
+                };
+                pref = rs;
+                if rs == Some(false) && !r.is_empty() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let nameserver_policy_geosite =
+        count_policy(&cfg.nameserver_policy) + count_policy(&cfg.proxy_server_nameserver_policy);
+    let fb_code = if cfg.fallback_filter.geoip_code.is_empty() {
+        "CN"
+    } else {
+        cfg.fallback_filter.geoip_code.as_str()
+    };
+    let fallback_filter_geoip =
+        cfg.fallback_filter.geoip && !fb_code.eq_ignore_ascii_case("PRIVATE");
+    let fake_ip_filter_geosite = if cfg.enable && cfg.enhanced_mode.eq_ignore_ascii_case("fake-ip")
+    {
+        cfg.fake_ip_filter
+            .iter()
+            .map(|raw| {
+                let t = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                t.strip_prefix("geosite:").map_or(0, |s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .count()
+                })
+            })
+            .sum()
+    } else {
+        0
+    };
+    (
+        nameserver_policy_geosite,
+        fallback_filter_geoip,
+        fake_ip_filter_geosite,
+    )
+}

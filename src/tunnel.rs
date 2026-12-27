@@ -649,6 +649,9 @@ impl Tunnel {
             None,
             None,
         );
+        if let Some(warn) = initial_snap.geo_deps.audit(&geo).format_warning() {
+            crate::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
+        }
         let proxies = ProxyRegistrySlot::new(&initial_snap.proxies);
         cfg.rules.clear();
         set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
@@ -992,6 +995,9 @@ impl Tunnel {
         self.set_tun_mtu(mtu);
         self.probe_recent_ms.lock().clear();
         self.restart_health_checks(&groups);
+        if let Some(warn) = next_snap.geo_deps.audit(&self.geo).format_warning() {
+            crate::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
+        }
         crate::klog_info!("[config] applied snapshot gen={next_gen}");
         Ok(())
     }
