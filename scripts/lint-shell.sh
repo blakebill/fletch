@@ -16,7 +16,7 @@ fi
 
 if ! command -v shellcheck >/dev/null 2>&1; then
   echo "shellcheck is required but was not found on PATH." >&2
-  echo "Install shellcheck (e.g. 'sudo apt-get install shellcheck' or 'brew install shellcheck') and retry." >&2
+  echo "Install shellcheck (e.g. 'sudo apt-get install shellcheck', 'brew install shellcheck', or 'winget install --id koalaman.shellcheck') and retry." >&2
   exit 1
 fi
 
