@@ -21,14 +21,8 @@ pub async fn start_dns_listener(
     r: Arc<DnsResolver>,
     sd: tokio_util::sync::CancellationToken,
 ) -> Result<SocketAddr> {
-    let t = listen.trim();
-    let addr: SocketAddr = (if t.starts_with(':') {
-        format!("0.0.0.0{t}")
-    } else {
-        t.into()
-    })
-    .parse()
-    .map_err(|e| anyhow!("Invalid dns.listen '{listen}': {e}"))?;
+    let addr: SocketAddr = crate::config::parse_listen_socket_addr(listen)
+        .map_err(|e| anyhow!("Invalid dns.listen '{listen}': {e}"))?;
     let udp = Arc::new(UdpSocket::from_std(bind_dns_socket(addr, false)?.into())?);
     let l = udp.local_addr()?;
     let tcp = TcpListener::from_std(bind_dns_socket(l, true)?.into())?;

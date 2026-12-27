@@ -10,6 +10,12 @@ pub struct TrojanOutbound {
     dns: Arc<DnsResolver>,
 }
 impl TrojanOutbound {
+    pub(crate) fn validate_config(cfg: &ProxyConfig, conc: bool) -> Result<StreamTransportOptions> {
+        let tr =
+            StreamTransportOptions::from_proxy_with_concurrency(cfg, cfg.tls.unwrap_or(true), conc);
+        tr.validate_network()?;
+        Ok(tr)
+    }
     pub fn from_config_with_concurrency(
         cfg: &ProxyConfig,
         dns: Arc<DnsResolver>,
@@ -20,9 +26,7 @@ impl TrojanOutbound {
         ));
         let mut pw_hash = [0u8; 56];
         pw_hash.copy_from_slice(&hex.as_bytes()[..56]);
-        let tr =
-            StreamTransportOptions::from_proxy_with_concurrency(cfg, cfg.tls.unwrap_or(true), conc);
-        tr.validate_network()?;
+        let tr = Self::validate_config(cfg, conc)?;
         Ok(Arc::new(Self {
             core: OutboundCore::from_config(cfg, true),
             pw_hash,

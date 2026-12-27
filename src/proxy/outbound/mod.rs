@@ -175,6 +175,67 @@ pub(crate) fn copy_out(src: &[u8], dst: &mut [u8]) -> usize {
     dst[..n].copy_from_slice(&src[..n]);
     n
 }
+#[inline]
+pub fn is_local_pseudo_proxy_type(proto: &str) -> bool {
+    matches!(
+        proto.trim().to_ascii_lowercase().as_str(),
+        "direct" | "reject" | "reject-drop"
+    )
+}
+
+/// Validates a proxy entry through the exact same protocol dispatch and
+/// configuration checks as `build_outbound_with_context`, without allocating
+/// sockets, spawning background tasks, or performing network I/O.
+pub fn validate_outbound_dry_run(cfg: &ProxyConfig, conc: bool) -> Result<()> {
+    let pr = cfg.proto.trim().to_ascii_lowercase();
+    if pr.is_empty() {
+        bail!("proxy '{}' missing type", cfg.name);
+    }
+    if is_local_pseudo_proxy_type(&pr) {
+        return Ok(());
+    }
+    match pr.as_str() {
+        "socks5" | "socks" | "http" | "https" | "anytls" | "ss" | "shadowsocks" | "trojan"
+        | "vless" | "vmess" | "halo" | "hysteria2" | "hy2" | "tuic" => {}
+        other => bail!(
+            "proxy '{}' uses unsupported protocol type '{other}'",
+            cfg.name
+        ),
+    }
+    if cfg.server.trim().is_empty() || cfg.port == 0 {
+        bail!("proxy '{}' missing valid server/port", cfg.name);
+    }
+    match pr.as_str() {
+        "socks5" | "socks" | "http" | "https" | "anytls" => Ok(()),
+        "ss" | "shadowsocks" => {
+            let _ = shadowsocks::ShadowsocksOutbound::validate_config(cfg)?;
+            Ok(())
+        }
+        "trojan" => {
+            let _ = trojan::TrojanOutbound::validate_config(cfg, conc)?;
+            Ok(())
+        }
+        "vless" => {
+            let _ = vless::VlessOutbound::validate_config(cfg, conc)?;
+            Ok(())
+        }
+        "vmess" => {
+            let _ = vmess::VmessOutbound::validate_config(cfg, conc)?;
+            Ok(())
+        }
+        "halo" => halo::HaloOutbound::validate_config(cfg),
+        "hysteria2" | "hy2" => {
+            let _ = hysteria2::Hysteria2Outbound::validate_config(cfg)?;
+            Ok(())
+        }
+        "tuic" => {
+            let _ = tuic::TuicOutbound::validate_config(cfg)?;
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
 pub fn build_outbound(
     cfg: &ProxyConfig,
     dns: Arc<DnsResolver>,
@@ -224,7 +285,7 @@ pub(crate) fn build_outbound_with_context(
         "halo" => Ok(halo::HaloOutbound::from_config_with_concurrency(
             cfg, dns, conc,
         )?),
-        "hysteria2" | "hy2" => Ok(hysteria2::Hysteria2Outbound::from_config(cfg, dns)),
+        "hysteria2" | "hy2" => Ok(hysteria2::Hysteria2Outbound::from_config(cfg, dns)?),
         "tuic" => Ok(tuic::TuicOutbound::from_config(cfg, dns)?),
         other => bail!(
             "proxy '{}' uses unsupported protocol type '{other}'",

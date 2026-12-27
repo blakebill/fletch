@@ -6378,12 +6378,22 @@ async fn test_controller_api_strict_validation_and_error_mapping() {
     assert_eq!(st, 400);
     assert!(!parse_err_message(&body).is_empty());
 
-    // 3. PUT /configs returns 204 with X-Fletch-Config-Generation and X-Fletch-Reload-Warnings
+    // 3. PUT /configs rejects unsupported static proxy protocols with 400, and returns 204 with
+    //    X-Fletch-Config-Generation and X-Fletch-Reload-Warnings on non-fatal validation warnings
     let yaml_with_bad_proxy = serde_json::json!({
         "payload": "mixed-port: 0\nmode: rule\nproxies:\n  - name: BrokenProxy\n    type: unsupported-proto\n    server: 127.0.0.1\n    port: 443\nrules:\n  - MATCH,DIRECT\n"
     })
     .to_string();
-    let (st, hdrs, _) = http_req_full(addr, "PUT", "/configs", Some(&yaml_with_bad_proxy)).await;
+    let (st, _, bad_body) = http_req_full(addr, "PUT", "/configs", Some(&yaml_with_bad_proxy)).await;
+    assert_eq!(st, 400);
+    assert!(parse_err_message(&bad_body).contains("unsupported-proto"));
+
+    let yaml_with_lenient_warning = serde_json::json!({
+        "payload": "mixed-port: 0\nmode: rule\nproxies:\n  - name: WarnProxy\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n    udp: maybe\nrules:\n  - MATCH,DIRECT\n"
+    })
+    .to_string();
+    let (st, hdrs, _) =
+        http_req_full(addr, "PUT", "/configs", Some(&yaml_with_lenient_warning)).await;
     assert_eq!(st, 204);
     let gen1: u64 = hdrs
         .get("x-fletch-config-generation")

@@ -3,7 +3,7 @@ use fletch::{
         default_unpack_output_path, generate_keygen_output, CliArgs, GeodataCommand, FLETCH_VERSION,
     },
     common::absolutize_path,
-    config::load_config_from_file,
+    config::{load_config_from_file_with_report, ValidationOptions},
     geodata::{
         compile_fgd_from_dat, compile_fgd_from_raw,
         fgd::{unpack_fgd_zst, FgdFile},
@@ -163,12 +163,30 @@ async fn main() {
         })
         .unwrap_or_else(|| absolutize_path(Path::new(".")));
     let cfg_path = res_cfg.unwrap_or_else(|| workdir.join("config.yaml"));
-    let mut cfg = load_config_from_file(&cfg_path).unwrap_or_else(|e| {
-        fatal(
-            "config",
-            format_args!("Config validation failed ({}): {e:#}", cfg_path.display()),
-        )
-    });
+    let val_opts = ValidationOptions::for_workdir(&workdir)
+        .with_controller_override(args.external_controller.as_deref());
+    let validated = match load_config_from_file_with_report(&cfg_path, &val_opts) {
+        Ok(v) => v,
+        Err(report) => {
+            if args.test_config {
+                eprintln!(
+                    "Config validation failed ({}):\n{}",
+                    cfg_path.display(),
+                    report.format_human()
+                );
+                std::process::exit(1);
+            }
+            fatal(
+                "config",
+                format_args!(
+                    "Config validation failed ({}):\n{}",
+                    cfg_path.display(),
+                    report.format_human()
+                ),
+            );
+        }
+    };
+    let mut cfg = validated.config;
     if let Some(v) = args.external_controller {
         cfg.external_controller = v;
     }
@@ -178,8 +196,10 @@ async fn main() {
     if let Some(v) = args.secret {
         cfg.secret = v;
     }
-    LogHub::global().set_level(LogLevel::parse(&cfg.log_level));
     if args.test_config {
+        for w in validated.report.warnings() {
+            fletch::flog_event!(LogLevel::Warning, "config", "validation_warning", "{w}");
+        }
         let geo = fletch::geodata::GeoDatabase::open(&workdir);
         if let Some(warn) = fletch::geodata::audit_config(&cfg, &geo).format_warning() {
             fletch::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
@@ -192,6 +212,10 @@ async fn main() {
             cfg_path.display()
         );
         return;
+    }
+    LogHub::global().set_level(LogLevel::parse(&cfg.log_level));
+    for w in validated.report.warnings() {
+        fletch::flog_event!(LogLevel::Warning, "config", "validation_warning", "{w}");
     }
 
     let tunnel = Tunnel::from_config(cfg, &workdir)
@@ -330,11 +354,20 @@ async fn reload_from_saved_config(
         return;
     };
     let _op = tunnel.lock_config_op().await;
-    let parsed = fletch::provider::run_provider_blocking(move || load_config_from_file(&path))
-        .await
-        .and_then(|r| r);
+    let workdir = tunnel.workdir().to_path_buf();
+    let parsed = fletch::provider::run_provider_blocking(move || {
+        let opts = ValidationOptions::for_workdir(&workdir);
+        load_config_from_file_with_report(&path, &opts)
+            .map_err(|r| anyhow::anyhow!("{}", r.format_human()))
+    })
+    .await
+    .and_then(|r| r);
     match parsed {
-        Ok(new_cfg) => {
+        Ok(validated) => {
+            for w in validated.report.warnings() {
+                fletch::flog_event!(LogLevel::Warning, "config", "reload_warning", "{w}");
+            }
+            let new_cfg = validated.config;
             let (staged_lookups, staged_state) = provider_mgr
                 .prepare_reload_providers(&new_cfg)
                 .await

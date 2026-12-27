@@ -29,7 +29,7 @@ mod imp {
             },
             dns::ROUTING_MARK,
             inbound::{
-                canon_ip, inbound_mono_ms, mixed::resolve_inbound_bind_ips, FakeRev,
+                canon_ip, inbound_mono_ms, mixed::try_resolve_inbound_bind_ips, FakeRev,
                 FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
             },
             klog_debug, klog_warn,
@@ -632,7 +632,7 @@ mod imp {
         if redir_port == 0 && tproxy_port == 0 {
             return Ok(());
         }
-        let ips = resolve_inbound_bind_ips(lan, addr, v6);
+        let ips = try_resolve_inbound_bind_ips(lan, addr, v6)?;
         let specs = [
             (
                 redir_port,

@@ -3601,3 +3601,444 @@ fn win_tun_route_plan_respects_strict_route_and_auto_detect_interface() {
     assert!(!manual.start_watcher);
     assert!(!manual.warn_no_auto_detect_with_auto_route);
 }
+
+#[test]
+fn dry_run_outbound_protocols_match_runtime_and_reject_dns() {
+    use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
+
+    // reject-drop, direct, and reject are valid local pseudo-types without server/port
+    let ok_yaml = r#"
+proxies:
+  - name: local-direct
+    type: direct
+  - name: local-reject
+    type: reject
+  - name: local-drop
+    type: reject-drop
+rules:
+  - MATCH,local-drop
+"#;
+    let res = parse_and_validate_yaml_with_report(ok_yaml, &ValidationOptions::default());
+    assert!(
+        res.is_ok(),
+        "direct/reject/reject-drop must pass validation: {:?}",
+        res.err()
+    );
+
+    // type: dns, unknown protocol, and invalid protocol fields must all fail in one report
+    let bad_yaml = r#"
+proxies:
+  - name: bad-dns
+    type: dns
+  - name: bad-unknown
+    type: nonexistent-proto
+    server: 1.2.3.4
+    port: 443
+  - name: bad-vless
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: not-a-uuid
+  - name: bad-halo
+    type: halo
+    server: 1.2.3.4
+    port: 443
+"#;
+    let err = parse_and_validate_yaml_with_report(bad_yaml, &ValidationOptions::default())
+        .expect_err(
+            "dns, unknown protocol, invalid vless uuid, and halo without password must fail",
+        );
+    let text = err.format_human();
+    assert!(
+        text.contains("unsupported protocol type 'dns'"),
+        "expected dns protocol error, got:\n{text}"
+    );
+    assert!(
+        text.contains("unsupported protocol type 'nonexistent-proto'"),
+        "expected unknown protocol error, got:\n{text}"
+    );
+    assert!(
+        text.contains("invalid VLESS UUID"),
+        "expected VLESS UUID error, got:\n{text}"
+    );
+    assert!(
+        text.contains("requires password"),
+        "expected HALO password error, got:\n{text}"
+    );
+    assert!(
+        err.error_count() >= 4,
+        "must collect all 4 outbound errors in one run, got {}:\n{text}",
+        err.error_count()
+    );
+}
+
+#[test]
+fn dry_run_addresses_reject_invalid_and_normalize_colon_port() {
+    use fletch::config::{
+        parse_and_validate_yaml_with_report, parse_bind_ip_address, parse_listen_socket_addr,
+        ValidationOptions,
+    };
+    use fletch::inbound::mixed::try_resolve_inbound_bind_ips;
+
+    // :port normalization is consistent for both external-controller and dns.listen
+    assert_eq!(
+        parse_listen_socket_addr(":9090").unwrap(),
+        "0.0.0.0:9090".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_listen_socket_addr(":53").unwrap(),
+        "0.0.0.0:53".parse::<SocketAddr>().unwrap()
+    );
+    assert!(parse_listen_socket_addr("localhost:9090").is_err());
+    assert!(parse_bind_ip_address("localhost").is_err());
+    assert!(parse_bind_ip_address("127.0.0.999").is_err());
+    assert!(parse_bind_ip_address("*").unwrap().is_none());
+    assert!(parse_bind_ip_address("[::1]").unwrap().is_some());
+
+    // try_resolve_inbound_bind_ips rejects invalid bind-address when allow-lan is true (no 0.0.0.0 fallback)
+    assert!(try_resolve_inbound_bind_ips(true, "localhost", false).is_err());
+
+    // Valid :port in both external-controller and dns.listen passes
+    let colon_yaml = r#"
+external-controller: ":9090"
+dns:
+  enable: true
+  listen: ":5353"
+"#;
+    assert!(parse_and_validate_yaml_with_report(colon_yaml, &ValidationOptions::default()).is_ok());
+
+    // Invalid bind-address, listeners[].listen, dns.listen, and --controller override all fail together
+    let bad_yaml = r#"
+bind-address: "not-an-ip"
+dns:
+  enable: true
+  listen: "localhost:53"
+listeners:
+  - name: l1
+    type: mixed
+    listen: "typo-host"
+    port: 7890
+"#;
+    let opts = ValidationOptions::default().with_controller_override(Some("bad-controller:9090"));
+    let err = parse_and_validate_yaml_with_report(bad_yaml, &opts)
+        .expect_err("invalid addresses must fail validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("bind-address"),
+        "missing bind-address error:\n{text}"
+    );
+    assert!(
+        text.contains("external-controller"),
+        "missing external-controller error:\n{text}"
+    );
+    assert!(
+        text.contains("dns.listen"),
+        "missing dns.listen error:\n{text}"
+    );
+    assert!(
+        text.contains("listeners[0].listen"),
+        "missing listeners[0].listen error:\n{text}"
+    );
+}
+
+#[test]
+fn dry_run_listener_tls_pem_checks_missing_corrupt_and_valid_files() {
+    use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = ValidationOptions::for_workdir(dir.path());
+
+    // 1. Missing PEM files fail with file path
+    let missing_yaml = r#"
+listeners:
+  - name: tls-missing
+    type: trojan
+    listen: 127.0.0.1
+    port: 8443
+    password: secret
+    certificate: missing-cert.pem
+    private-key: missing-key.pem
+"#;
+    let err = parse_and_validate_yaml_with_report(missing_yaml, &opts)
+        .expect_err("missing PEM files must fail dry-run validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("missing-cert.pem"),
+        "error should name missing cert path:\n{text}"
+    );
+
+    // 2. Corrupt PEM files fail with file path and parse reason
+    let bad_cert = dir.path().join("corrupt.crt");
+    let bad_key = dir.path().join("corrupt.key");
+    std::fs::write(&bad_cert, "not a valid pem certificate").unwrap();
+    std::fs::write(&bad_key, "not a valid pem key").unwrap();
+    let corrupt_yaml = r#"
+listeners:
+  - name: tls-corrupt
+    type: trojan
+    listen: 127.0.0.1
+    port: 8443
+    password: secret
+    certificate: corrupt.crt
+    private-key: corrupt.key
+"#;
+    let err = parse_and_validate_yaml_with_report(corrupt_yaml, &opts)
+        .expect_err("corrupt PEM files must fail dry-run validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("corrupt.crt"),
+        "error should name corrupt cert path:\n{text}"
+    );
+    assert!(
+        text.contains("PEM") || text.contains("certificate"),
+        "error should include parse reason:\n{text}"
+    );
+
+    // 3. Valid PEM files succeed
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(dir.path().join("ok.crt"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.path().join("ok.key"), cert.key_pair.serialize_pem()).unwrap();
+    let ok_yaml = r#"
+listeners:
+  - name: tls-ok
+    type: trojan
+    listen: 127.0.0.1
+    port: 8443
+    password: secret
+    certificate: ok.crt
+    private-key: ok.key
+"#;
+    let res = parse_and_validate_yaml_with_report(ok_yaml, &opts);
+    assert!(res.is_ok(), "valid PEM files must pass: {:?}", res.err());
+}
+
+#[test]
+fn dry_run_references_validate_rule_targets_rule_sets_and_dialer_proxy() {
+    use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
+
+    let bad_yaml = r#"
+proxies:
+  - name: hop-a
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    dialer-proxy: missing-dialer
+rules:
+  - DOMAIN,example.com,MISSING_TARGET
+  - RULE-SET,missing-provider,DIRECT
+  - AND,((DOMAIN,foo.com),(RULE-SET,nested-missing-provider)),DIRECT
+  - MATCH,DIRECT
+"#;
+    let err = parse_and_validate_yaml_with_report(bad_yaml, &ValidationOptions::strict())
+        .expect_err("missing references must fail validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("missing-dialer"),
+        "missing dialer-proxy error:\n{text}"
+    );
+    assert!(
+        text.contains("MISSING_TARGET"),
+        "missing rule target error:\n{text}"
+    );
+    assert!(
+        text.contains("missing-provider"),
+        "missing RULE-SET provider error:\n{text}"
+    );
+    assert!(
+        text.contains("nested-missing-provider"),
+        "missing nested RULE-SET provider error:\n{text}"
+    );
+    assert!(
+        err.error_count() >= 4,
+        "expected all 4 reference errors in one report, got {}:\n{text}",
+        err.error_count()
+    );
+}
+
+#[test]
+fn dry_run_yaml_errors_preserve_location_and_lenient_fields_emit_warnings() {
+    use fletch::config::{
+        parse_and_validate_yaml_with_report, DiagnosticSeverity, ValidationOptions,
+    };
+
+    // 1. YAML type error includes field path and line/column
+    let type_err_yaml = "mixed-port: 7890\nproxies:\n  - name: p1\n    type: socks5\n    server: 127.0.0.1\n    port: not-a-port\n";
+    let err = parse_and_validate_yaml_with_report(type_err_yaml, &ValidationOptions::default())
+        .expect_err("invalid port must fail");
+    let first = err.errors().next().unwrap();
+    assert_eq!(first.path.as_deref(), Some("proxies[0].port"));
+    assert!(
+        first.line.is_some() && first.column.is_some(),
+        "diagnostic must carry YAML line and column: {first:?}"
+    );
+
+    // 2. Top-level type error includes field path and line/column
+    let top_err_yaml = "mode: rule\nmixed-port: \"bad-port\"\n";
+    let err2 = parse_and_validate_yaml_with_report(top_err_yaml, &ValidationOptions::default())
+        .expect_err("invalid mixed-port must fail");
+    let d2 = err2.errors().next().unwrap();
+    assert_eq!(d2.path.as_deref(), Some("mixed-port"));
+    assert_eq!(d2.line, Some(2));
+
+    // 3. Invalid optional lenient fields emit warnings instead of disappearing silently
+    let warn_yaml = r#"
+proxies:
+  - name: p1
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    udp: "maybe"
+    alterId: "not-a-number"
+listeners:
+  - name: l1
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    tls: "invalid-bool"
+"#;
+    let validated = parse_and_validate_yaml_with_report(warn_yaml, &ValidationOptions::default())
+        .expect("config with only invalid optional lenient fields should succeed with warnings");
+    let warnings: Vec<_> = validated.report.warnings().collect();
+    assert_eq!(
+        warnings.len(),
+        3,
+        "expected exactly 3 lenient warnings (no duplicates), got {:?}",
+        warnings
+    );
+    assert!(warnings
+        .iter()
+        .all(|w| w.severity == DiagnosticSeverity::Warning));
+    let warn_text = validated.report.format_human();
+    assert!(
+        warn_text.contains("proxies[0].udp"),
+        "expected warning for proxies[0].udp:\n{warn_text}"
+    );
+    assert!(
+        warn_text.contains("proxies[0].alterId"),
+        "expected warning for proxies[0].alterId:\n{warn_text}"
+    );
+    assert!(
+        warn_text.contains("listeners[0].tls"),
+        "expected warning for listeners[0].tls:\n{warn_text}"
+    );
+}
+
+#[test]
+fn dry_run_cli_test_flag_prints_regardless_of_silent_log_level() {
+    let bin = env!("CARGO_BIN_EXE_fletch");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Valid config with log-level: silent prints Config OK to stdout and exits 0
+    let ok_path = dir.path().join("ok.yaml");
+    std::fs::write(
+        &ok_path,
+        "log-level: silent\nproxies:\n  - name: drop\n    type: reject-drop\nrules:\n  - MATCH,drop\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin)
+        .args(["-t", "-f", ok_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fletch -t should succeed on valid silent config; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Config OK"),
+        "fletch -t must print Config OK even under log-level: silent, got stdout={stdout:?}"
+    );
+
+    // 2. Invalid config with log-level: silent and --controller override prints all diagnostics to stderr
+    let bad_path = dir.path().join("bad.yaml");
+    std::fs::write(
+        &bad_path,
+        "log-level: silent\nbind-address: bad-host\nproxies:\n  - name: p1\n    type: dns\n",
+    )
+    .unwrap();
+    let out_bad = std::process::Command::new(bin)
+        .args([
+            "-t",
+            "-f",
+            bad_path.to_str().unwrap(),
+            "--controller",
+            "localhost:9090",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_bad.status.success(),
+        "fletch -t must exit non-zero on invalid config"
+    );
+    let stderr = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        stderr.contains("bind-address"),
+        "missing bind-address:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("external-controller"),
+        "missing external-controller:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("unsupported protocol type 'dns'"),
+        "missing dns protocol error:\n{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dry_run_http_put_configs_returns_400_with_actionable_diagnostics() {
+    use fletch::config::parse_and_validate_yaml;
+    use fletch::hub::start_controller;
+    use fletch::tunnel::Tunnel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let init_cfg =
+        parse_and_validate_yaml("mode: rule\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n")
+            .unwrap();
+    let tun = Tunnel::from_config(init_cfg, dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tun,
+        None,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+
+    let bad_payload = serde_json::json!({
+        "payload": "bind-address: bad-ip\nproxies:\n  - name: x\n    type: dns\nrules:\n  - DOMAIN,example.com,NO_SUCH_PROXY\n"
+    })
+    .to_string();
+    let req = format!(
+        "PUT /configs HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_payload}",
+        bad_payload.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    cancel.cancel();
+
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "expected HTTP 400 on invalid PUT /configs payload, got:\n{resp}"
+    );
+    assert!(
+        resp.contains("bind-address"),
+        "HTTP 400 body should include bind-address diagnostic:\n{resp}"
+    );
+    assert!(
+        resp.contains("unsupported protocol type 'dns'"),
+        "HTTP 400 body should include protocol diagnostic:\n{resp}"
+    );
+    assert!(
+        resp.contains("NO_SUCH_PROXY"),
+        "HTTP 400 body should include missing rule target diagnostic:\n{resp}"
+    );
+}

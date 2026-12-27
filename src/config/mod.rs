@@ -1,10 +1,13 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    path::{Component, Path},
+pub mod validation;
+
+pub use validation::{
+    parse_bind_ip_address, parse_listen_socket_addr, validate_config_with_options, Diagnostic,
+    DiagnosticSeverity, ValidatedConfig, ValidationOptions, ValidationReport,
 };
+
+use std::{borrow::Cow, collections::HashMap, path::Path};
 use {
-    anyhow::{bail, Context, Result},
+    anyhow::{anyhow, Result},
     serde::{Deserialize, Deserializer, Serialize},
     serde_yaml::Value,
 };
@@ -336,7 +339,7 @@ impl ListenerConfig {
 }
 
 type DeRes<T, E> = std::result::Result<T, E>;
-fn yaml_scalar(v: Value) -> Option<String> {
+pub(crate) fn yaml_scalar(v: Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s),
         Value::Number(n) => Some(n.to_string()),
@@ -344,7 +347,7 @@ fn yaml_scalar(v: Value) -> Option<String> {
         _ => None,
     }
 }
-fn yaml_bool(v: Value) -> Option<bool> {
+pub(crate) fn yaml_bool(v: Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(b),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -360,7 +363,7 @@ fn yaml_bool(v: Value) -> Option<bool> {
         _ => None,
     }
 }
-fn yaml_u16(v: Value) -> Option<u16> {
+pub(crate) fn yaml_u16(v: Value) -> Option<u16> {
     match v {
         Value::Number(n) => u16::try_from(n.as_u64()?).ok(),
         Value::String(s) => s.trim().parse().ok(),
@@ -382,9 +385,22 @@ fn yaml_u32(v: Value) -> Option<u32> {
     }
 }
 macro_rules! de_lenient {
-    (opt $fn:ident, $t:ty, $p:ident) => {
+    (opt $fn:ident, $t:ty, $p:ident, $kind:literal) => {
         fn $fn<'de, D: Deserializer<'de>>(d: D) -> DeRes<Option<$t>, D::Error> {
-            Ok(Option::<Value>::deserialize(d)?.and_then($p))
+            match Option::<Value>::deserialize(d)? {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => {
+                    let parsed = $p(v.clone());
+                    if parsed.is_none() {
+                        validation::record_deser_warning(format!(
+                            "ignoring invalid optional {} value {}",
+                            $kind,
+                            validation::format_yaml_value(&v)
+                        ));
+                    }
+                    Ok(parsed)
+                }
+            }
         }
     };
     (req $fn:ident, $t:ty, $p:ident, $def:expr, $err:literal) => {
@@ -396,22 +412,56 @@ macro_rules! de_lenient {
         }
     };
 }
-de_lenient!(opt de_opt_string_lenient, String, yaml_scalar);
-de_lenient!(opt de_opt_bool_lenient, bool, yaml_bool);
-de_lenient!(opt de_opt_u16_lenient, u16, yaml_u16);
+de_lenient!(opt de_opt_string_lenient, String, yaml_scalar, "string");
+de_lenient!(opt de_opt_bool_lenient, bool, yaml_bool, "boolean");
+de_lenient!(opt de_opt_u16_lenient, u16, yaml_u16, "u16");
 de_lenient!(req de_bool_lenient, bool, yaml_bool, false, "invalid boolean");
 de_lenient!(req de_u16_lenient, u16, yaml_u16, 0, "invalid port");
 de_lenient!(req de_u32_lenient, u32, yaml_u32, 0, "invalid u32");
 fn de_string_lenient<'de, D: Deserializer<'de>>(d: D) -> DeRes<String, D::Error> {
-    Ok(Option::<Value>::deserialize(d)?
-        .and_then(yaml_scalar)
-        .unwrap_or_default())
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(v) => match yaml_scalar(v.clone()) {
+            Some(s) => Ok(s),
+            None => {
+                validation::record_deser_warning(format!(
+                    "ignoring invalid string value {}",
+                    validation::format_yaml_value(&v)
+                ));
+                Ok(String::new())
+            }
+        },
+    }
 }
 fn de_string_vec_lenient<'de, D: Deserializer<'de>>(d: D) -> DeRes<Vec<String>, D::Error> {
     Ok(match Option::<Value>::deserialize(d)? {
-        Some(Value::Sequence(vs)) => vs.into_iter().filter_map(yaml_scalar).collect(),
-        Some(v) => yaml_scalar(v).into_iter().collect(),
-        None => Vec::new(),
+        Some(Value::Sequence(vs)) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for v in vs {
+                if v.is_null() {
+                    continue;
+                }
+                match yaml_scalar(v.clone()) {
+                    Some(s) => out.push(s),
+                    None => validation::record_deser_warning(format!(
+                        "ignoring non-scalar list item {}",
+                        validation::format_yaml_value(&v)
+                    )),
+                }
+            }
+            out
+        }
+        Some(Value::Null) | None => Vec::new(),
+        Some(v) => match yaml_scalar(v.clone()) {
+            Some(s) => vec![s],
+            None => {
+                validation::record_deser_warning(format!(
+                    "ignoring invalid string list value {}",
+                    validation::format_yaml_value(&v)
+                ));
+                Vec::new()
+            }
+        },
     })
 }
 fn de_opt_string_vec_lenient<'de, D: Deserializer<'de>>(
@@ -419,10 +469,32 @@ fn de_opt_string_vec_lenient<'de, D: Deserializer<'de>>(
 ) -> DeRes<Option<Vec<String>>, D::Error> {
     Ok(match Option::<Value>::deserialize(d)? {
         None | Some(Value::Null) => None,
-        Some(Value::Sequence(vs)) => Some(vs.into_iter().filter_map(yaml_scalar).collect()),
-        Some(v) => yaml_scalar(v)
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| vec![s]),
+        Some(Value::Sequence(vs)) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for v in vs {
+                if v.is_null() {
+                    continue;
+                }
+                match yaml_scalar(v.clone()) {
+                    Some(s) => out.push(s),
+                    None => validation::record_deser_warning(format!(
+                        "ignoring non-scalar list item {}",
+                        validation::format_yaml_value(&v)
+                    )),
+                }
+            }
+            Some(out)
+        }
+        Some(v) => match yaml_scalar(v.clone()) {
+            Some(s) => (!s.trim().is_empty()).then_some(vec![s]),
+            None => {
+                validation::record_deser_warning(format!(
+                    "ignoring invalid optional string list value {}",
+                    validation::format_yaml_value(&v)
+                ));
+                None
+            }
+        },
     })
 }
 fn de_listener_users<'de, D: Deserializer<'de>>(d: D) -> DeRes<Vec<ListenerUserConfig>, D::Error> {
@@ -635,11 +707,26 @@ pub(crate) fn quote_sensitive_yaml_scalars(yaml: &str) -> Cow<'_, str> {
 }
 
 pub fn load_config_from_file(path: &Path) -> Result<RawConfig> {
-    parse_and_validate_yaml(
-        &std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?,
-    )
+    load_config_from_file_with_report(path, &ValidationOptions::default())
+        .map(|v| v.config)
+        .map_err(|r| anyhow!("{}", r.format_human()))
 }
+
+pub fn load_config_from_file_with_report(
+    path: &Path,
+    opts: &ValidationOptions<'_>,
+) -> std::result::Result<ValidatedConfig, ValidationReport> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut report = ValidationReport::default();
+            report.push_error(None, format!("failed to read {}: {e}", path.display()));
+            return Err(report);
+        }
+    };
+    parse_and_validate_yaml_with_report(&raw, opts)
+}
+
 pub(crate) fn strip_nulls(val: &mut Value) {
     match val {
         Value::Mapping(m) => {
@@ -653,26 +740,66 @@ pub(crate) fn strip_nulls(val: &mut Value) {
         _ => {}
     }
 }
+
 pub fn parse_and_validate_yaml(yaml: &str) -> Result<RawConfig> {
+    parse_and_validate_yaml_with_report(yaml, &ValidationOptions::default())
+        .map(|v| v.config)
+        .map_err(|r| anyhow!("{}", r.format_human()))
+}
+
+pub fn parse_and_validate_yaml_with_report(
+    yaml: &str,
+    opts: &ValidationOptions<'_>,
+) -> std::result::Result<ValidatedConfig, ValidationReport> {
+    let mut report = ValidationReport::default();
     let quoted = quote_sensitive_yaml_scalars(yaml.trim_start_matches('\u{FEFF}'));
-    let mut val: Value = serde_yaml::from_str(&quoted).context("invalid YAML configuration")?;
+    let mut val: Value = match serde_yaml::from_str(&quoted) {
+        Ok(v) => v,
+        Err(e) => {
+            let (line, col) = e
+                .location()
+                .map(|loc| (Some(loc.line()), Some(loc.column())))
+                .unwrap_or((None, None));
+            report.push_error_at(None, line, col, format!("invalid YAML configuration: {e}"));
+            return Err(report);
+        }
+    };
     if val.is_null() {
         val = Value::Mapping(serde_yaml::Mapping::new());
     }
-    val.apply_merge().context("invalid YAML merge key (<<)")?;
+    if let Err(e) = val.apply_merge() {
+        let (line, col) = e
+            .location()
+            .map(|loc| (Some(loc.line()), Some(loc.column())))
+            .unwrap_or((None, None));
+        report.push_error_at(None, line, col, format!("invalid YAML merge key (<<): {e}"));
+        return Err(report);
+    }
     strip_nulls(&mut val);
     let mtu_explicit = val
         .as_mapping()
         .and_then(|m| m.get(Value::String("tun".into())))
         .and_then(Value::as_mapping)
         .is_some_and(|t| t.contains_key(Value::String("mtu".into())));
-    let mut cfg: RawConfig = serde_yaml::from_value(val).context("invalid YAML configuration")?;
+    let mut cfg: RawConfig =
+        match validation::deserialize_raw_config_with_diagnostics(&quoted, val, &mut report) {
+            Ok(c) => c,
+            Err(()) => return Err(report),
+        };
     cfg.tun.mtu_explicit = ExplicitFlag(mtu_explicit);
     cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
     normalize_listeners(&mut cfg.listeners);
-    validate_config(&cfg)?;
-    Ok(cfg)
+    validate_config_with_options(&cfg, opts, &mut report);
+    if report.has_errors() {
+        Err(report)
+    } else {
+        Ok(ValidatedConfig {
+            config: cfg,
+            report,
+        })
+    }
 }
+
 fn normalize_listeners(ls: &mut [ListenerConfig]) {
     for l in ls {
         if l.port == 0 {
@@ -690,516 +817,12 @@ fn normalize_listeners(ls: &mut [ListenerConfig]) {
     }
 }
 
-fn check_re(who: &str, name: &str, f: &Option<String>, ef: &Option<String>) -> Result<()> {
-    for (k, pat) in [("filter", f), ("exclude-filter", ef)] {
-        if let Some(p) = pat.as_deref().filter(|s| !s.is_empty()) {
-            regex::Regex::new(p).with_context(|| format!("{who} '{name}' invalid {k} regex"))?;
-        }
-    }
-    Ok(())
-}
-fn check_prov(
-    kind: &str,
-    name: &str,
-    ty: &str,
-    url: Option<&str>,
-    path: Option<&str>,
-) -> Result<()> {
-    match ty.trim().to_ascii_lowercase().as_str() {
-        "http" => {
-            let u = url.map(str::trim).unwrap_or("");
-            let ok = u
-                .get(..7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("http://") && !u[7..].trim().is_empty())
-                || u.get(..8).is_some_and(|s| {
-                    s.eq_ignore_ascii_case("https://") && !u[8..].trim().is_empty()
-                });
-            if !ok {
-                bail!("{kind}-provider '{name}' requires http:// or https:// url");
-            }
-        }
-        "file" => {}
-        o => bail!("{kind}-provider '{name}' unsupported type '{o}'"),
-    }
-    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
-        let pb = Path::new(p);
-        if matches!(p, "." | "./" | ".\\")
-            || pb.components().all(|c| matches!(c, Component::CurDir))
-            || pb.components().any(|c| matches!(c, Component::ParentDir))
-        {
-            bail!("{kind}-provider '{name}' unsafe path '{p}'");
-        }
-    }
-    Ok(())
-}
-
 pub fn validate_config(cfg: &RawConfig) -> Result<()> {
-    if !matches!(
-        cfg.mode.trim().to_ascii_lowercase().as_str(),
-        "rule" | "global" | "direct" | ""
-    ) {
-        bail!("invalid mode: {}", cfg.mode);
-    }
-    let mut known: HashSet<&str> = [
-        "DIRECT",
-        "REJECT",
-        "REJECT-DROP",
-        "PASS",
-        "COMPATIBLE",
-        "GLOBAL",
-    ]
-    .into();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for p in &cfg.proxies {
-        if p.name.trim().is_empty() {
-            bail!("proxy entry missing name");
-        }
-        if !seen.insert(&p.name) {
-            bail!("duplicate proxy name '{}'", p.name);
-        }
-        let pr = p.proto.trim().to_ascii_lowercase();
-        if pr.is_empty() {
-            bail!("proxy '{}' missing type", p.name);
-        }
-        if !matches!(pr.as_str(), "direct" | "reject" | "dns")
-            && (p.server.trim().is_empty() || p.port == 0)
-        {
-            bail!("proxy '{}' missing valid server/port", p.name);
-        }
-        known.insert(&p.name);
-    }
-    for g in &cfg.proxy_groups {
-        if g.name.trim().is_empty() {
-            bail!("proxy-group missing name");
-        }
-        if !seen.insert(&g.name) {
-            bail!("duplicate proxy/group name '{}'", g.name);
-        }
-        match g.group_type.trim().to_ascii_lowercase().as_str() {
-            "select" | "url-test" | "fallback" | "load-balance" | "relay" => {}
-            "smart" => {
-                if let Some(m) = &g.mode {
-                    if !matches!(
-                        m.trim().to_ascii_lowercase().as_str(),
-                        "" | "balanced" | "latency" | "stable"
-                    ) {
-                        bail!("proxy-group '{}' unsupported smart mode '{m}'", g.name);
-                    }
-                }
-            }
-            o => bail!("proxy-group '{}' unsupported type '{o}'", g.name),
-        }
-        known.insert(&g.name);
-    }
-    for g in &cfg.proxy_groups {
-        let inc = [
-            g.include_all,
-            g.include_all_proxies,
-            g.include_all_providers,
-        ]
-        .contains(&Some(true));
-        if g.proxies.is_empty() && g.use_providers.is_empty() && !inc {
-            bail!("proxy-group '{}' empty", g.name);
-        }
-        for p in &g.use_providers {
-            if !cfg.proxy_providers.contains_key(p) {
-                bail!("group '{}' unknown proxy-provider '{p}'", g.name);
-            }
-        }
-        for m in &g.proxies {
-            if !known.contains(m.as_str()) {
-                bail!("group '{}' unknown proxy '{m}'", g.name);
-            }
-        }
-        if let Some(fb) = g
-            .empty_fallback
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !known.contains(fb) {
-                bail!("group '{}' unknown empty-fallback '{fb}'", g.name);
-            }
-        }
-        check_re("proxy-group", &g.name, &g.filter, &g.exclude_filter)?;
-    }
-    for (n, p) in &cfg.proxy_providers {
-        check_prov(
-            "proxy",
-            n,
-            &p.provider_type,
-            p.url.as_deref(),
-            p.path.as_deref(),
-        )?;
-        check_re("proxy-provider", n, &p.filter, &p.exclude_filter)?;
-    }
-    for (n, r) in &cfg.rule_providers {
-        check_prov(
-            "rule",
-            n,
-            &r.provider_type,
-            r.url.as_deref(),
-            r.path.as_deref(),
-        )?;
-        let fmt = r
-            .format
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let mrs = fmt == "mrs"
-            || (fmt.is_empty()
-                && r.path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        r.url
-                            .as_deref()
-                            .map(|u| u.split(['?', '#']).next().unwrap_or(u))
-                    })
-                    .is_some_and(|p| p.trim().to_ascii_lowercase().ends_with(".mrs")));
-        if mrs
-            && !matches!(
-                r.behavior.trim().to_ascii_lowercase().as_str(),
-                "domain" | "ipcidr" | "ip-cidr"
-            )
-        {
-            bail!("rule-provider '{n}' cannot use format 'mrs' with behavior 'classical'");
-        }
-    }
-    for (i, l) in cfg.rules.iter().enumerate() {
-        let t = l.trim();
-        if !t.is_empty() && !t.starts_with('#') {
-            crate::rules::parse_rule_line(t).with_context(|| format!("invalid rule {i}: '{l}'"))?;
-        }
-    }
-    validate_listeners(&cfg.listeners, &known)?;
-    validate_dialer_proxy_acyclic(cfg)?;
-    validate_proxy_group_acyclic(cfg)
-}
-
-fn validate_listeners(ls: &[ListenerConfig], known: &HashSet<&str>) -> Result<()> {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(ls.len());
-    for l in ls {
-        if l.name.trim().is_empty() {
-            bail!("listener entry missing name");
-        }
-        if !seen.insert(&l.name) {
-            bail!("duplicate listener name '{}'", l.name);
-        }
-        if l.port == 0 {
-            bail!("listener '{}' missing valid port", l.name);
-        }
-        if let Some(p) = l.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !known.contains(p) {
-                bail!("listener '{}' references unknown proxy '{p}'", l.name);
-            }
-        }
-        let has_cert = l
-            .certificate
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_key = l
-            .private_key
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        if has_cert != has_key {
-            bail!(
-                "listener '{}' must provide both certificate and private-key",
-                l.name
-            );
-        }
-        let req_tls = |what: &str| -> Result<()> {
-            if !l.tls_configured() {
-                bail!(
-                    "listener '{}' ({what}) requires certificate+private-key or self-signed: true",
-                    l.name
-                );
-            }
-            Ok(())
-        };
-        let has_pw = l.password.as_deref().is_some_and(|s| !s.is_empty())
-            || l.users.iter().any(|u| !u.password.is_empty());
-        let check_net = |n: &str| -> Result<()> {
-            let nl = n.trim().to_ascii_lowercase();
-            if !matches!(
-                nl.as_str(),
-                "" | "tcp" | "ws" | "h2" | "grpc" | "http" | "httpupgrade"
-            ) {
-                bail!("listener '{}' unsupported network '{nl}'", l.name);
-            }
-            Ok(())
-        };
-        let proto = l.proto.trim().to_ascii_lowercase();
-        match proto.as_str() {
-            "redir" | "tproxy" => {}
-            "mixed" | "http" | "socks" | "socks5" => {
-                if l.tls == Some(true) {
-                    req_tls(&proto)?;
-                }
-            }
-            "ss" | "shadowsocks" => {
-                let cipher = l.cipher.as_deref().unwrap_or("aes-128-gcm");
-                let kind = crate::proxy::outbound::shadowsocks::SsCipherKind::parse(cipher)
-                    .with_context(|| format!("listener '{}'", l.name))?;
-                if kind.is_2022() {
-                    let pw = l.password.as_deref().unwrap_or("");
-                    if pw.is_empty() && l.users.is_empty() {
-                        bail!("listener '{}' (SS-2022) requires password", l.name);
-                    }
-                    if !pw.is_empty() {
-                        crate::proxy::outbound::shadowsocks::SsAeadKey::from_password(kind, pw)
-                            .with_context(|| format!("listener '{}' password", l.name))?;
-                    }
-                    for u in &l.users {
-                        crate::proxy::outbound::shadowsocks::SsAeadKey::from_password(
-                            kind,
-                            &u.password,
-                        )
-                        .with_context(|| format!("listener '{}' user '{}'", l.name, u.username))?;
-                    }
-                } else if !has_pw {
-                    bail!("listener '{}' (Shadowsocks) requires password", l.name);
-                }
-            }
-            "trojan" => {
-                if !has_pw {
-                    bail!("listener '{}' (Trojan) requires password or users", l.name);
-                }
-                check_net(l.effective_network())?;
-                if l.tls.unwrap_or(true) {
-                    req_tls("Trojan")?;
-                }
-            }
-            "vless" => {
-                validate_listener_uuids(l, "VLESS", false, false)?;
-                check_net(l.effective_network())?;
-                let check_flow = |f: Option<&str>| -> Result<bool> {
-                    match crate::proxy::outbound::vless::parse_vless_flow(f) {
-                        Some(v) => Ok(v >= crate::proxy::outbound::vless::FLOW_VISION),
-                        None => bail!(
-                            "listener '{}' unsupported VLESS flow '{}'",
-                            l.name,
-                            f.unwrap_or("")
-                        ),
-                    }
-                };
-                let mut any_vision = check_flow(l.flow.as_deref())?;
-                for u in &l.users {
-                    any_vision |= check_flow(u.flow.as_deref())?;
-                }
-                if any_vision
-                    && !matches!(
-                        l.effective_network().trim().to_ascii_lowercase().as_str(),
-                        "" | "tcp"
-                    )
-                {
-                    bail!("listener '{}' VLESS Vision requires network: tcp", l.name);
-                }
-                if let Some(rc) = &l.reality_config {
-                    if rc.dest.trim().is_empty() {
-                        bail!("listener '{}' REALITY requires dest", l.name);
-                    }
-                    crate::transport::reality::parse_reality_public_key(&rc.private_key)
-                        .with_context(|| format!("listener '{}' REALITY private-key", l.name))?;
-                    for sid in &rc.short_id {
-                        crate::transport::reality::parse_reality_short_id(sid)
-                            .with_context(|| format!("listener '{}' REALITY short-id", l.name))?;
-                    }
-                } else if l.tls == Some(true) || any_vision {
-                    req_tls("VLESS")?;
-                }
-            }
-            "vmess" => {
-                validate_listener_uuids(l, "VMess", false, true)?;
-                check_net(l.effective_network())?;
-                if l.tls == Some(true) {
-                    req_tls("VMess")?;
-                }
-            }
-            "anytls" => {
-                if !has_pw {
-                    bail!("listener '{}' (AnyTLS) requires password or users", l.name);
-                }
-                req_tls("AnyTLS")?;
-            }
-            "halo" => {
-                if !has_pw {
-                    bail!("listener '{}' (HALO) requires password or users", l.name);
-                }
-                req_tls("HALO")?;
-                if let Some(n) = l.network.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-                    if !matches!(n.as_str(), "" | "auto" | "quic" | "h3" | "h2" | "tcp") {
-                        bail!("listener '{}' unsupported HALO network '{n}'", l.name);
-                    }
-                }
-                if let Some(f) = l.flow.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-                    if !matches!(
-                        f.as_str(),
-                        "" | "auto" | "halo-splice" | "splice" | "halo-cdn" | "cdn"
-                    ) {
-                        bail!("listener '{}' unsupported HALO flow '{f}'", l.name);
-                    }
-                }
-            }
-            "hysteria2" | "hy2" => {
-                if !has_pw {
-                    bail!(
-                        "listener '{}' (Hysteria2) requires password or users",
-                        l.name
-                    );
-                }
-                req_tls("Hysteria2")?;
-            }
-            "tuic" => {
-                validate_listener_uuids(l, "TUIC", true, false)?;
-                req_tls("TUIC")?;
-            }
-            other => bail!("listener '{}' unsupported type '{other}'", l.name),
-        }
-    }
-    Ok(())
-}
-
-fn validate_listener_uuids(
-    l: &ListenerConfig,
-    proto: &str,
-    fallback_username: bool,
-    check_alter_id: bool,
-) -> Result<()> {
-    let mut cnt = 0usize;
-    if let Some(u) = l.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        uuid::Uuid::parse_str(u)
-            .map_err(|e| anyhow::anyhow!("listener '{}' invalid uuid '{u}': {e}", l.name))?;
-        cnt += 1;
-    }
-    for u in &l.users {
-        if check_alter_id && u.alter_id.unwrap_or(0) != 0 {
-            bail!(
-                "listener '{}' {proto} only supports AEAD (alterId: 0)",
-                l.name
-            );
-        }
-        let raw = if !u.uuid.trim().is_empty() {
-            u.uuid.trim()
-        } else if fallback_username {
-            u.username.trim()
-        } else {
-            u.password.trim()
-        };
-        uuid::Uuid::parse_str(raw).map_err(|e| {
-            anyhow::anyhow!(
-                "listener '{}' user '{}' invalid uuid '{raw}': {e}",
-                l.name,
-                u.username
-            )
-        })?;
-        cnt += 1;
-    }
-    if cnt == 0 {
-        bail!("listener '{}' ({proto}) requires uuid or users", l.name);
-    }
-    Ok(())
-}
-
-fn validate_dialer_proxy_acyclic(cfg: &RawConfig) -> Result<()> {
-    let mut next: HashMap<&str, &str> = HashMap::new();
-    for p in &cfg.proxies {
-        if let Some(dp) = p
-            .dialer_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if dp == p.name {
-                bail!("proxy '{}' dialer-proxy cannot reference itself", p.name);
-            }
-            next.insert(p.name.as_str(), dp);
-        }
-    }
-    let mut state: HashMap<&str, u8> = HashMap::with_capacity(next.len());
-    for &start in next.keys() {
-        if state.get(start).copied().unwrap_or(0) != 0 {
-            continue;
-        }
-        let mut path = Vec::new();
-        let mut cur = start;
-        loop {
-            state.insert(cur, 1);
-            path.push(cur);
-            let Some(&nx) = next.get(cur) else {
-                break;
-            };
-            match state.get(nx).copied().unwrap_or(0) {
-                1 => {
-                    let idx = path.iter().position(|&x| x == nx).unwrap_or(0);
-                    let mut cycle = path[idx..].to_vec();
-                    cycle.push(nx);
-                    bail!(
-                        "cyclic dialer-proxy reference detected: {}",
-                        cycle.join(" -> ")
-                    );
-                }
-                2 => break,
-                _ => cur = nx,
-            }
-        }
-        for n in path {
-            state.insert(n, 2);
-        }
-    }
-    Ok(())
-}
-
-fn validate_proxy_group_acyclic(cfg: &RawConfig) -> Result<()> {
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(cfg.proxy_groups.len() + 1);
-    for g in &cfg.proxy_groups {
-        let mut e: Vec<&str> = g.proxies.iter().map(String::as_str).collect();
-        if let Some(fb) = g
-            .empty_fallback
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            e.push(fb);
-        }
-        adj.insert(&g.name, e);
-    }
-    adj.entry("GLOBAL")
-        .or_insert_with(|| cfg.proxy_groups.iter().map(|g| g.name.as_str()).collect());
-    let (mut st, mut stk) = (HashMap::<&str, u8>::with_capacity(adj.len()), Vec::new());
-    fn dfs<'a>(
-        n: &'a str,
-        a: &HashMap<&'a str, Vec<&'a str>>,
-        st: &mut HashMap<&'a str, u8>,
-        stk: &mut Vec<&'a str>,
-    ) -> Result<()> {
-        st.insert(n, 1);
-        stk.push(n);
-        for &nx in a
-            .get(n)
-            .into_iter()
-            .flatten()
-            .filter(|&&x| a.contains_key(x))
-        {
-            match st.get(nx).copied().unwrap_or(0) {
-                1 => {
-                    let mut c = stk[stk.iter().position(|&x| x == nx).unwrap_or(0)..].to_vec();
-                    c.push(nx);
-                    bail!("cyclic proxy-group reference detected: {}", c.join(" -> "));
-                }
-                0 => dfs(nx, a, st, stk)?,
-                _ => {}
-            }
-        }
-        stk.pop();
-        st.insert(n, 2);
+    let mut report = ValidationReport::default();
+    validate_config_with_options(cfg, &ValidationOptions::default(), &mut report);
+    if report.has_errors() {
+        Err(anyhow!("{}", report.format_human()))
+    } else {
         Ok(())
     }
-    for &k in adj.keys() {
-        if st.get(k).copied().unwrap_or(0) == 0 {
-            dfs(k, &adj, &mut st, &mut stk)?;
-        }
-    }
-    Ok(())
 }

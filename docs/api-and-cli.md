@@ -62,6 +62,8 @@ All fields are optional (kebab-case). Every field is validated before mutating r
     "stack": "gvisor",
     "device": "Dart TUN",
     "auto-route": true,
+    "strict-route": true,
+    "auto-detect-interface": true,
     "mtu": 9000
   }
 }
@@ -77,7 +79,7 @@ Accepts an optional JSON body:
 - `{"path": "/path/to/config.yaml"}`: Loads and validates YAML from disk and updates the saved config path.
 - Empty body `{}` (or zero-byte body): Reloads the currently tracked config file path from disk, or returns `400 Bad Request` with `{"message":"..."}` if no config file path is tracked.
 
-On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments `configGeneration` (visible in `/fletch/info`, `/connections`, `/halo/health`, and the `X-Fletch-Config-Generation` response header), reports the count of skipped malformed proxies in `X-Fletch-Reload-Warnings`, transfers live Smart Selection v2 state (`Arc<SmartEngine>`) to same-name `Smart` groups without cold-start loss, and commits atomically via `ArcSwap`.
+On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments `configGeneration` (visible in `/fletch/info`, `/connections`, `/halo/health`, and the `X-Fletch-Config-Generation` response header), reports the count of non-fatal reload warnings in `X-Fletch-Reload-Warnings`, transfers live Smart Selection v2 state (`Arc<SmartEngine>`) to same-name `Smart` groups without cold-start loss, and commits atomically via `ArcSwap`.
 
 ---
 

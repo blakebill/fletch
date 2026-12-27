@@ -1,6 +1,9 @@
 use crate::{
     cli::FLETCH_VERSION,
-    config::{load_config_from_file, parse_and_validate_yaml},
+    config::{
+        load_config_from_file_with_report, parse_and_validate_yaml_with_report,
+        parse_listen_socket_addr, ValidationOptions,
+    },
     feedback::DialFeedbackStore,
     log_store::{LogHub, LogLevel},
     transport::halo::HaloTelemetry,
@@ -188,8 +191,7 @@ pub async fn start_controller_with_options(
     shutdown: CancellationToken,
     disable_http_reload: bool,
 ) -> Result<SocketAddr> {
-    let addr: SocketAddr = listen
-        .parse()
+    let addr: SocketAddr = parse_listen_socket_addr(listen)
         .map_err(|e| anyhow::anyhow!("Controller invalid address '{listen}': {e}"))?;
     let listener = TcpListener::bind(addr)
         .await
@@ -701,9 +703,13 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             "No config payload, path, or tracked config file available to reload",
         );
     };
-    let parsed = match crate::provider::run_provider_blocking(move || match src {
-        ReloadSource::Payload(y) => parse_and_validate_yaml(&y),
-        ReloadSource::File(p) => load_config_from_file(&p),
+    let workdir = s.tunnel.workdir().to_path_buf();
+    let parsed = match crate::provider::run_provider_blocking(move || {
+        let opts = ValidationOptions::for_workdir(&workdir);
+        match src {
+            ReloadSource::Payload(y) => parse_and_validate_yaml_with_report(&y, &opts),
+            ReloadSource::File(p) => load_config_from_file_with_report(&p, &opts),
+        }
     })
     .await
     {
@@ -715,15 +721,19 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             )
         }
     };
-    let cfg = match parsed {
-        Ok(c) => c,
-        Err(e) => {
+    let validated = match parsed {
+        Ok(v) => v,
+        Err(report) => {
             return json_err(
                 SC::BAD_REQUEST,
-                format!("Config reload parse failed: {e:#}"),
+                format!("Config validation failed:\n{}", report.format_human()),
             )
         }
     };
+    for w in validated.report.warnings() {
+        crate::flog_event!(LogLevel::Warning, "config", "reload_warning", "{w}");
+    }
+    let cfg = validated.config;
     let (staged_lookups, staged_state) = match s.provider_hook.as_ref() {
         Some(h) => h.prepare_reload_providers(&cfg).await.unzip(),
         None => (None, None),
@@ -756,7 +766,8 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
     if let Ok(v) = HeaderValue::from_str(&report.generation.to_string()) {
         headers.insert(HeaderName::from_static("x-fletch-config-generation"), v);
     }
-    if let Ok(v) = HeaderValue::from_str(&report.skipped_proxies.to_string()) {
+    let reload_warnings = validated.report.warning_count() + report.skipped_proxies;
+    if let Ok(v) = HeaderValue::from_str(&reload_warnings.to_string()) {
         headers.insert(HeaderName::from_static("x-fletch-reload-warnings"), v);
     }
     resp

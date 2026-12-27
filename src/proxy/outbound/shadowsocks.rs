@@ -724,11 +724,7 @@ pub struct ShadowsocksOutbound {
     dns: Arc<DnsResolver>,
 }
 impl ShadowsocksOutbound {
-    pub fn from_config_with_concurrency(
-        cfg: &ProxyConfig,
-        dns: Arc<DnsResolver>,
-        tcp_conc: bool,
-    ) -> Result<Arc<Self>> {
+    pub(crate) fn validate_config(cfg: &ProxyConfig) -> Result<SsAeadKey> {
         if let Some(p) = cfg
             .plugin
             .as_deref()
@@ -741,10 +737,14 @@ impl ShadowsocksOutbound {
             );
         }
         let kind = SsCipherKind::parse(cfg.cipher.as_deref().unwrap_or("aes-128-gcm"))?;
-        let key = Arc::new(SsAeadKey::from_password(
-            kind,
-            cfg.password.as_deref().unwrap_or(""),
-        )?);
+        SsAeadKey::from_password(kind, cfg.password.as_deref().unwrap_or(""))
+    }
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        tcp_conc: bool,
+    ) -> Result<Arc<Self>> {
+        let key = Arc::new(Self::validate_config(cfg)?);
         Ok(Arc::new(Self {
             core: OutboundCore::from_config(cfg, true),
             key,

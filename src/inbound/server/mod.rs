@@ -60,26 +60,20 @@ pub(crate) const HS_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SERVER_TCP_CONNS: usize = 4096;
 const MAX_SERVER_QUIC_CONNS: usize = 2048;
 
-pub(crate) fn resolve_listener_bind_ips(listen: &str, ipv6: bool) -> Vec<(IpAddr, bool)> {
-    let t = listen.trim();
-    let bare = t
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(t);
-    if bare.is_empty() || bare == "*" {
-        if ipv6 {
-            return vec![
-                (IpAddr::V4(Ipv4Addr::UNSPECIFIED), true),
-                (IpAddr::V6(Ipv6Addr::UNSPECIFIED), false),
-            ];
+pub(crate) fn resolve_listener_bind_ips(listen: &str, ipv6: bool) -> Result<Vec<(IpAddr, bool)>> {
+    match crate::config::parse_bind_ip_address(listen)? {
+        None => {
+            if ipv6 {
+                Ok(vec![
+                    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), true),
+                    (IpAddr::V6(Ipv6Addr::UNSPECIFIED), false),
+                ])
+            } else {
+                Ok(vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true)])
+            }
         }
-        return vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true)];
+        Some(ip) => Ok(vec![(ip, true)]),
     }
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return vec![(ip, true)];
-    }
-    klog_warn!("[server] invalid listener listen '{listen}'; falling back to 0.0.0.0");
-    vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true)]
 }
 
 pub(crate) fn bind_server_tcp(addr: SocketAddr) -> Result<TcpListener> {
@@ -1077,7 +1071,8 @@ pub async fn start_configured_listeners(
     cancel: &CancellationToken,
 ) -> Result<()> {
     for l in listeners {
-        let ips = resolve_listener_bind_ips(&l.listen, ipv6);
+        let ips = resolve_listener_bind_ips(&l.listen, ipv6)
+            .with_context(|| format!("listener '{}'", l.name))?;
         let proto = l.proto.trim().to_ascii_lowercase();
         for &(ip, req) in &ips {
             let bind = SocketAddr::new(ip, l.port);
