@@ -5573,4 +5573,144 @@ rules:
     assert_eq!(cfg_dec.routing_mark, 6666);
 }
 
+#[tokio::test]
+async fn controller_connections_summary_endpoint_matches_snapshot_and_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+
+    // Register multiple active connections and accumulate traffic counters
+    let mut ids = Vec::new();
+    for i in 0..12u16 {
+        let meta = Metadata::from_target(
+            Network::Tcp,
+            "mixed",
+            None,
+            TargetAddr::Domain(format!("svc{i}.example.com"), 443),
+        );
+        let conn = tunnel.connections.register(
+            &meta,
+            "MATCH".to_string(),
+            "".to_string(),
+            vec!["DIRECT".to_string()],
+        );
+        ids.push(conn.id);
+    }
+    tunnel.connections.traffic.add_upload(123_456);
+    tunnel.connections.traffic.add_download(987_654);
+
+    // Direct ConnectionManager::summary() matches snapshot()
+    let direct_summary = tunnel.connections.summary();
+    let direct_snap = tunnel.connections.snapshot();
+    assert_eq!(direct_summary.upload_total, direct_snap.upload_total);
+    assert_eq!(direct_summary.download_total, direct_snap.download_total);
+    assert_eq!(
+        direct_summary.active_connections,
+        direct_snap.connections.len()
+    );
+    assert_eq!(direct_summary.active_connections, 12);
+
+    let api_addr = start_controller(
+        "127.0.0.1:0",
+        "summary-secret".to_string(),
+        None,
+        tunnel.clone(),
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+
+    async fn http_get(addr: SocketAddr, path: &str, secret: Option<&str>) -> (String, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let auth = secret
+            .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+            .unwrap_or_default();
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), body.to_string())
+    }
+
+    // Unauthorized request must be rejected
+    let (unauth_head, _) = http_get(api_addr, "/fletch/connections/summary", None).await;
+    assert!(
+        unauth_head.starts_with("HTTP/1.1 401"),
+        "expected 401 without secret, got: {unauth_head}"
+    );
+
+    // Authorized GET /fletch/connections/summary must return 200, Cache-Control: no-store, < 128B body
+    let (sum_head, sum_body) = http_get(
+        api_addr,
+        "/fletch/connections/summary",
+        Some("summary-secret"),
+    )
+    .await;
+    assert!(
+        sum_head.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {sum_head}"
+    );
+    assert!(
+        sum_head
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "missing Cache-Control: no-store header: {sum_head}"
+    );
+    assert!(
+        sum_body.len() < 128,
+        "summary payload must stay < 128 bytes, got {} bytes: {sum_body}",
+        sum_body.len()
+    );
+
+    let (full_head, full_body) = http_get(api_addr, "/connections", Some("summary-secret")).await;
+    assert!(full_head.starts_with("HTTP/1.1 200"));
+
+    let sum_json: serde_json::Value = serde_json::from_str(&sum_body).unwrap();
+    let full_json: serde_json::Value = serde_json::from_str(&full_body).unwrap();
+    assert_eq!(sum_json["uploadTotal"], full_json["uploadTotal"]);
+    assert_eq!(sum_json["downloadTotal"], full_json["downloadTotal"]);
+    assert_eq!(
+        sum_json["activeConnections"].as_u64(),
+        Some(full_json["connections"].as_array().unwrap().len() as u64)
+    );
+    assert_eq!(sum_json["uploadTotal"].as_u64(), Some(123_456));
+    assert_eq!(sum_json["downloadTotal"].as_u64(), Some(987_654));
+    assert_eq!(sum_json["activeConnections"].as_u64(), Some(12));
+
+    // Unregistering connections updates summary immediately
+    for id in ids.iter().take(5) {
+        tunnel.connections.unregister(*id);
+    }
+    let (_, sum_body_after) = http_get(
+        api_addr,
+        "/fletch/connections/summary",
+        Some("summary-secret"),
+    )
+    .await;
+    let sum_after: serde_json::Value = serde_json::from_str(&sum_body_after).unwrap();
+    assert_eq!(sum_after["activeConnections"].as_u64(), Some(7));
+
+    // Read-only: POST must be rejected with 405
+    let mut s = TcpStream::connect(api_addr).await.unwrap();
+    s.write_all(
+        b"POST /fletch/connections/summary HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer summary-secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut post_resp = Vec::new();
+    s.read_to_end(&mut post_resp).await.unwrap();
+    let post_text = String::from_utf8(post_resp).unwrap();
+    assert!(
+        post_text.starts_with("HTTP/1.1 405"),
+        "expected 405 for POST, got: {post_text}"
+    );
+
+    shutdown.cancel();
+}
+
 // ==================== VLESS REALITY + uTLS + XTLS-Vision + XUDP Tests ====================

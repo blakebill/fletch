@@ -212,6 +212,13 @@ pub struct ConnectionsSnapshotJson {
     pub download_total: u64,
     pub connections: Vec<ConnectionItemJson>,
 }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionsSummaryJson {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub active_connections: usize,
+}
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 pub struct ActiveConnection {
     pub id: u64,
@@ -335,6 +342,14 @@ impl ConnectionManager {
             upload_total,
             download_total,
             connections: self.conns.iter().map(|e| e.value().to_json()).collect(),
+        }
+    }
+    pub fn summary(&self) -> ConnectionsSummaryJson {
+        let (upload_total, download_total) = self.traffic.totals();
+        ConnectionsSummaryJson {
+            upload_total,
+            download_total,
+            active_connections: self.conns.len(),
         }
     }
 }
