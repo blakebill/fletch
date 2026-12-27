@@ -2284,3 +2284,100 @@ fn provider_refresh_and_config_reload_do_not_stall_single_thread_tokio_runtime()
         );
     });
 }
+
+#[test]
+fn missing_dat_lookups_are_cached_until_reload_invalidation() {
+    use fletch::geodata::fgd::{compile_fgd_v2_bytes, FgdGeoSiteV2Entry, FgdGeoSiteV2Input};
+
+    // 1. Verify missing `.dat` lookups are cached as negative hits until `compile_and_activate_fgd`
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = GeoDatabase::open(tmp.path());
+    assert_eq!(geo.backend_info().0, "none");
+
+    let cn_ip = IpAddr::V4(Ipv4Addr::new(1, 0, 1, 1));
+    assert!(!geo.match_geosite("google", "www.google.com"));
+    assert!(!geo.match_geoip("CN", cn_ip));
+    assert!(geo.match_geoip("PRIVATE", IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+
+    // Write valid geosite.dat and geoip.dat after the initial misses
+    let geosite_dat = build_geosite_dat(&[("google", &[(2, "google.com", &[])])]);
+    let geoip_dat = build_geoip_dat(&[("CN", &["1.0.1.0/24".parse().unwrap()], false)]);
+    std::fs::write(tmp.path().join("geosite.dat"), &geosite_dat).unwrap();
+    std::fs::write(tmp.path().join("geoip.dat"), &geoip_dat).unwrap();
+
+    // Cached misses must still return false without re-probing the filesystem
+    assert!(!geo.match_geosite("google", "www.google.com"));
+    assert!(!geo.match_geosite("google@!cn", "www.google.com"));
+    assert!(!geo.match_geoip("CN", cn_ip));
+    assert!(!geo.match_geoip("cn", cn_ip));
+
+    // Compiling and activating fletch.fgd clears cached misses and activates the new data
+    let stats = geo.compile_and_activate_fgd(None).unwrap();
+    assert_eq!(stats.geosite_categories, 1);
+    assert_eq!(stats.geoip_categories, 1);
+    assert!(geo.match_geosite("google", "www.google.com"));
+    assert!(geo.match_geoip("CN", cn_ip));
+
+    // 2. Verify `reload_staged_or_active_fgd` also clears cached `.dat` misses for fallback lookups
+    let tmp2 = tempfile::tempdir().unwrap();
+    let geo2 = GeoDatabase::open(tmp2.path());
+
+    // Populate negative cache entries when `.dat` files are absent
+    assert!(!geo2.match_geosite("google", "www.google.com"));
+    assert!(!geo2.match_geoip("CN", cn_ip));
+
+    // Write `.dat` files; cached misses remain until reload
+    std::fs::write(tmp2.path().join("geosite.dat"), &geosite_dat).unwrap();
+    std::fs::write(tmp2.path().join("geoip.dat"), &geoip_dat).unwrap();
+    assert!(!geo2.match_geosite("google", "www.google.com"));
+    assert!(!geo2.match_geoip("CN", cn_ip));
+
+    // Stage a minimal `fletch.fgd.stage` containing only an unrelated category so `google` and `CN`
+    // must still fall back to `.dat` after reload
+    let mut other_site = FgdGeoSiteV2Input::default();
+    other_site.suffixes.push(FgdGeoSiteV2Entry {
+        value: "other.example".to_string(),
+        attr_mask: 0,
+    });
+    let (staged_bytes, _, _) = compile_fgd_v2_bytes(&[("other".to_string(), other_site)], &[]);
+    std::fs::write(tmp2.path().join("fletch.fgd.stage"), &staged_bytes).unwrap();
+
+    let report = geo2.reload_staged_or_active_fgd().unwrap();
+    assert!(report.crc32_ok);
+    assert!(geo2.match_geosite("other", "sub.other.example"));
+    // Both geosite_cache and geoip_cache were cleared, so legacy `.dat` lookups now succeed
+    assert!(geo2.match_geosite("google", "www.google.com"));
+    assert!(geo2.match_geoip("CN", cn_ip));
+}
+
+#[test]
+fn missing_dat_repeated_lookups_and_cache_eviction_bound() {
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = GeoDatabase::open(tmp.path());
+    let ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    // Warm up the negative cache entries for "google" and "us"
+    assert!(!geo.match_geosite("google", "www.google.com"));
+    assert!(!geo.match_geoip("US", ip));
+
+    // Benchmark 100k repeated lookups with absent `.dat` files
+    let iters = 100_000u32;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        assert!(!geo.match_geosite("google", "www.google.com"));
+        assert!(!geo.match_geoip("US", ip));
+    }
+    let elapsed = t0.elapsed();
+    let ns_per_pair = elapsed.as_nanos() as f64 / iters as f64;
+    eprintln!(
+        "[BENCH] {iters} missing .dat (geosite+geoip) lookup pairs: {elapsed:?} ({ns_per_pair:.1} ns/pair)"
+    );
+
+    // Exercise >512 distinct missing keys to confirm the 512-entry eviction path stays healthy
+    for i in 0..600u32 {
+        assert!(!geo.match_geosite(&format!("missing-site-{i}"), "example.com"));
+        assert!(!geo.match_geoip(&format!("missing-ip-{i}"), ip));
+    }
+}
