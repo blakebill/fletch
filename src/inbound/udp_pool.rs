@@ -831,7 +831,8 @@ impl UdpRelayPoolHandle {
         let mut meta = build_meta();
         if self
             .tun()
-            .prepare_udp_meta_with_snap(&snap, &mut meta, Some(payload))
+            .prepare_udp_meta_with_snap_async(&snap, &mut meta, Some(payload))
+            .await
             .is_err()
         {
             return None;
@@ -997,11 +998,13 @@ impl UdpRelayPool {
         }
         let snap = self.tun.routing_snapshot();
         let mut meta = build_meta();
-        if let Err(e) = self
+        match self
             .tun
-            .prepare_udp_meta_with_snap(&snap, &mut meta, Some(payload))
+            .try_prepare_udp_meta_with_snap_fast(&snap, &mut meta, Some(payload))
         {
-            return FastDispatchOutcome::PrepareErr(e);
+            Ok(Some(())) => {}
+            Ok(None) => return FastDispatchOutcome::NeedDial(None),
+            Err(e) => return FastDispatchOutcome::PrepareErr(e),
         }
         let Some(decision) = self.tun.try_resolve_route_decision_fast(&snap, &mut meta) else {
             return FastDispatchOutcome::NeedDial(None);
