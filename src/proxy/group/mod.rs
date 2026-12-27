@@ -609,6 +609,59 @@ impl GroupBase {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SelectionCacheKey {
+    epoch: u64,
+    provider_gen: u64,
+    provider_ptr: usize,
+    reg_len: usize,
+    state_ver: u64,
+}
+impl SelectionCacheKey {
+    #[inline]
+    fn from_resolved(res: &ResolvedMembers, state_ver: u64) -> Self {
+        Self {
+            epoch: res.epoch,
+            provider_gen: res.provider_gen,
+            provider_ptr: res.provider_ptr,
+            reg_len: res.reg_len,
+            state_ver,
+        }
+    }
+}
+
+struct UrlTestSelection {
+    tcp: Option<Handler>,
+    udp: Handler,
+    selected_name: Option<String>,
+    primary_delay: Option<u16>,
+}
+
+struct FallbackSelection {
+    primary: Handler,
+    tcp_candidates: Arc<[Handler]>,
+    udp_candidates: Arc<[Handler]>,
+    selected_name: String,
+    primary_delay: Option<u16>,
+}
+
+enum SelectionCacheData {
+    Selector {
+        chosen: Handler,
+        selected_name: String,
+    },
+    UrlTest(UrlTestSelection),
+    Fallback(FallbackSelection),
+    LoadBalance {
+        udp_members: Arc<[Handler]>,
+    },
+}
+
+struct SelectionCache {
+    key: SelectionCacheKey,
+    data: SelectionCacheData,
+}
+
 #[derive(Clone)]
 pub(crate) enum GroupKind {
     Selector(Arc<RwLock<String>>),
@@ -630,24 +683,48 @@ pub(crate) enum GroupKind {
 pub(crate) struct PolicyGroup {
     base: GroupBase,
     kind: GroupKind,
+    selection_cache: ArcSwapOption<SelectionCache>,
 }
 impl PolicyGroup {
     pub(crate) fn new(base: GroupBase, kind: GroupKind) -> Arc<Self> {
-        Arc::new(Self { base, kind })
+        Arc::new(Self {
+            base,
+            kind,
+            selection_cache: ArcSwapOption::empty(),
+        })
     }
     fn is_relay(&self) -> bool {
         matches!(self.kind, GroupKind::Relay)
     }
-    fn pick(&self, meta: Option<&Metadata>, udp: bool) -> Handler {
-        let res = self.base.source.resolve_cached();
-        match &self.kind {
-            GroupKind::Selector(sel) => {
-                if res.members.is_empty() {
-                    return self.base.fallback.clone();
-                }
-                if let Some(&i) = res.tag_index.get(sel.read().as_str()) {
-                    return res.members[i].clone();
-                }
+    #[inline]
+    fn fast_selection_cache<R>(
+        &self,
+        res: &ResolvedMembers,
+        map: impl FnOnce(&SelectionCacheData) -> Option<R>,
+    ) -> Option<R> {
+        let key = SelectionCacheKey::from_resolved(res, crate::proxy::proxy_state_version());
+        let guard = self.selection_cache.load();
+        let entry = (*guard).as_ref()?;
+        if entry.key == key {
+            map(&entry.data)
+        } else {
+            None
+        }
+    }
+    fn rebuild_selector(
+        &self,
+        res: &ResolvedMembers,
+        sel: &Arc<RwLock<String>>,
+    ) -> Arc<SelectionCache> {
+        let ver_before = crate::proxy::proxy_state_version();
+        let mut bumped_ver = None;
+        let chosen = if res.members.is_empty() {
+            self.base.fallback.clone()
+        } else {
+            let hit = res.tag_index.get(sel.read().as_str()).copied();
+            if let Some(i) = hit {
+                res.members[i].clone()
+            } else {
                 let first = res.members[0].clone();
                 let mut w = sel.write();
                 if *w != first.name() {
@@ -655,88 +732,351 @@ impl PolicyGroup {
                     *w = first.name().into();
                     drop(w);
                     if !was_empty {
-                        crate::proxy::bump_proxy_state_version();
+                        bumped_ver = Some(crate::proxy::bump_proxy_state_version());
                     }
                 }
                 first
+            }
+        };
+        let selected_name = chosen.name().to_string();
+        let (store_ver, can_store) = match bumped_ver {
+            Some(v) => (v, v == ver_before.wrapping_add(1)),
+            None => (
+                ver_before,
+                crate::proxy::proxy_state_version() == ver_before,
+            ),
+        };
+        let entry = Arc::new(SelectionCache {
+            key: SelectionCacheKey::from_resolved(res, store_ver),
+            data: SelectionCacheData::Selector {
+                chosen,
+                selected_name,
+            },
+        });
+        if can_store {
+            self.selection_cache.store(Some(Arc::clone(&entry)));
+        }
+        entry
+    }
+    fn rebuild_url_test(
+        &self,
+        res: &ResolvedMembers,
+        url: &str,
+        tolerance: u16,
+        current: &Arc<RwLock<String>>,
+        udp: bool,
+    ) -> Arc<SelectionCache> {
+        let ver_before = crate::proxy::proxy_state_version();
+        let cur = current.read().clone();
+        let mut first: Option<(&Handler, Option<u16>)> = None;
+        let mut best: Option<(&Handler, u16)> = None;
+        let mut cur_e: Option<(&Handler, Option<u16>)> = None;
+        let mut udp_first: Option<&Handler> = None;
+        let mut udp_best: Option<(&Handler, u16)> = None;
+        let mut udp_cur_e: Option<(&Handler, Option<u16>)> = None;
+
+        for p in res.members.iter() {
+            let raw_d = p.last_delay(url);
+            let d = raw_d.filter(|&v| v > 0);
+            if first.is_none() {
+                first = Some((p, raw_d));
+            }
+            let is_cur = p.name() == cur;
+            if is_cur {
+                cur_e = Some((p, raw_d));
+            }
+            if let Some(ms) = d {
+                if best.is_none_or(|(_, b)| ms < b) {
+                    best = Some((p, ms));
+                }
+            }
+            if p.support_udp() {
+                if udp_first.is_none() {
+                    udp_first = Some(p);
+                }
+                if is_cur {
+                    udp_cur_e = Some((p, d));
+                }
+                if let Some(ms) = d {
+                    if udp_best.is_none_or(|(_, b)| ms < b) {
+                        udp_best = Some((p, ms));
+                    }
+                }
+            }
+        }
+
+        let (tcp_chosen, tcp_delay, tcp_from_members, tcp_switched) = match first {
+            None => (
+                self.base.fallback.clone(),
+                self.base.fallback.last_delay(url),
+                false,
+                false,
+            ),
+            Some((fp, fp_raw)) => match (best, cur_e) {
+                (Some((_, bd)), Some((cp, raw)))
+                    if raw.is_some_and(|cd| cd > 0 && cd <= bd.saturating_add(tolerance)) =>
+                {
+                    (cp.clone(), raw, true, false)
+                }
+                (Some((bp, bd)), _) => (bp.clone(), Some(bd), true, cur != bp.name()),
+                (None, Some((cp, raw))) => (cp.clone(), raw, true, false),
+                (None, None) => (fp.clone(), fp_raw, true, cur != fp.name()),
+            },
+        };
+
+        let mut bumped_ver = None;
+        let udp_chosen = if !udp && tcp_from_members && tcp_switched {
+            let mut w = current.write();
+            if *w != tcp_chosen.name() {
+                let was_empty = w.is_empty();
+                *w = tcp_chosen.name().into();
+                drop(w);
+                if !was_empty {
+                    bumped_ver = Some(crate::proxy::bump_proxy_state_version());
+                }
+            }
+            if tcp_chosen.support_udp() {
+                tcp_chosen.clone()
+            } else {
+                udp_best
+                    .map(|(p, _)| p)
+                    .or(udp_first)
+                    .cloned()
+                    .unwrap_or_else(|| self.base.fallback.clone())
+            }
+        } else {
+            match udp_first {
+                None => self.base.fallback.clone(),
+                Some(uf) => match (udp_best, udp_cur_e) {
+                    (Some((_, bd)), Some((cp, Some(cd)))) if cd <= bd.saturating_add(tolerance) => {
+                        cp.clone()
+                    }
+                    (Some((bp, _)), _) => bp.clone(),
+                    (None, Some((cp, _))) => cp.clone(),
+                    (None, None) => uf.clone(),
+                },
+            }
+        };
+
+        let ut = if udp && tcp_from_members && tcp_switched {
+            UrlTestSelection {
+                tcp: None,
+                udp: udp_chosen,
+                selected_name: None,
+                primary_delay: None,
+            }
+        } else {
+            let selected_name = tcp_chosen.name().to_string();
+            UrlTestSelection {
+                tcp: Some(tcp_chosen),
+                udp: udp_chosen,
+                selected_name: Some(selected_name),
+                primary_delay: tcp_delay,
+            }
+        };
+
+        let (store_ver, can_store) = match bumped_ver {
+            Some(v) => (v, v == ver_before.wrapping_add(1)),
+            None => (
+                ver_before,
+                crate::proxy::proxy_state_version() == ver_before,
+            ),
+        };
+        let entry = Arc::new(SelectionCache {
+            key: SelectionCacheKey::from_resolved(res, store_ver),
+            data: SelectionCacheData::UrlTest(ut),
+        });
+        if can_store {
+            self.selection_cache.store(Some(Arc::clone(&entry)));
+        }
+        entry
+    }
+    fn rebuild_fallback(
+        &self,
+        res: &ResolvedMembers,
+        url: &str,
+        current: &Arc<RwLock<String>>,
+    ) -> Arc<SelectionCache> {
+        let ver_before = crate::proxy::proxy_state_version();
+        let cur = current.read().clone();
+        let mut live_tcp = Vec::with_capacity(res.members.len());
+        let mut dead_tcp = Vec::new();
+        let mut live_udp = Vec::new();
+        let mut dead_udp = Vec::new();
+        let mut first_live_delay: Option<Option<u16>> = None;
+        let mut first_member_delay: Option<Option<u16>> = None;
+        let mut cur_is_live = false;
+
+        for p in res.members.iter() {
+            let d = p.last_delay(url);
+            if first_member_delay.is_none() {
+                first_member_delay = Some(d);
+            }
+            let is_dead = d == Some(0);
+            let udp_ok = p.support_udp();
+            if is_dead {
+                dead_tcp.push(p.clone());
+                if udp_ok {
+                    dead_udp.push(p.clone());
+                }
+            } else {
+                if first_live_delay.is_none() {
+                    first_live_delay = Some(d);
+                }
+                if !cur.is_empty() && p.name() == cur {
+                    cur_is_live = true;
+                }
+                live_tcp.push(p.clone());
+                if udp_ok {
+                    live_udp.push(p.clone());
+                }
+            }
+        }
+        live_tcp.extend(dead_tcp);
+        live_udp.extend(dead_udp);
+        let (primary, primary_delay) = match live_tcp.first() {
+            Some(p) => (p.clone(), first_live_delay.or(first_member_delay).flatten()),
+            None => (
+                self.base.fallback.clone(),
+                self.base.fallback.last_delay(url),
+            ),
+        };
+        let selected_name = if cur_is_live {
+            cur
+        } else {
+            primary.name().to_string()
+        };
+        let entry = Arc::new(SelectionCache {
+            key: SelectionCacheKey::from_resolved(res, ver_before),
+            data: SelectionCacheData::Fallback(FallbackSelection {
+                primary,
+                tcp_candidates: Arc::from(live_tcp),
+                udp_candidates: Arc::from(live_udp),
+                selected_name,
+                primary_delay,
+            }),
+        });
+        if crate::proxy::proxy_state_version() == ver_before {
+            self.selection_cache.store(Some(Arc::clone(&entry)));
+        }
+        entry
+    }
+    fn rebuild_load_balance_udp(&self, res: &ResolvedMembers) -> Arc<[Handler]> {
+        let ver_before = crate::proxy::proxy_state_version();
+        let udp_members: Arc<[Handler]> = res
+            .members
+            .iter()
+            .filter(|p| p.support_udp())
+            .cloned()
+            .collect();
+        if crate::proxy::proxy_state_version() == ver_before {
+            self.selection_cache.store(Some(Arc::new(SelectionCache {
+                key: SelectionCacheKey::from_resolved(res, ver_before),
+                data: SelectionCacheData::LoadBalance {
+                    udp_members: Arc::clone(&udp_members),
+                },
+            })));
+        }
+        udp_members
+    }
+    #[inline]
+    fn select_load_balance_member(
+        &self,
+        members: &[Handler],
+        meta: Option<&Metadata>,
+        round_robin: bool,
+        rr: &AtomicUsize,
+    ) -> Handler {
+        let len = members.len();
+        if len == 0 {
+            return self.base.fallback.clone();
+        }
+        let idx = if round_robin {
+            rr.fetch_add(1, Ordering::Relaxed) % len
+        } else {
+            let h = meta
+                .map(Metadata::host_key)
+                .unwrap_or_default()
+                .bytes()
+                .fold(0xcbf29ce484222325u64, |h, b| {
+                    (h ^ b as u64).wrapping_mul(0x100000001b3)
+                });
+            (h as usize) % len
+        };
+        members[idx].clone()
+    }
+    fn pick(&self, meta: Option<&Metadata>, udp: bool) -> Handler {
+        let res = self.base.source.resolve_cached();
+        match &self.kind {
+            GroupKind::Selector(sel) => {
+                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::Selector { chosen, .. } => Some(chosen.clone()),
+                    _ => None,
+                }) {
+                    return h;
+                }
+                let entry = self.rebuild_selector(&res, sel);
+                match &entry.data {
+                    SelectionCacheData::Selector { chosen, .. } => chosen.clone(),
+                    _ => unreachable!(),
+                }
             }
             GroupKind::UrlTest {
                 url,
                 tolerance,
                 current,
             } => {
-                let (cur, mut first, mut best, mut cur_e) =
-                    (current.read().clone(), None, None, None);
-                for p in res.members.iter().filter(|p| !udp || p.support_udp()) {
-                    if first.is_none() {
-                        first = Some(p);
-                    }
-                    let d = p.last_delay(url).filter(|&v| v > 0);
-                    if p.name() == cur {
-                        cur_e = Some((p, d));
-                    }
-                    if let Some(ms) = d {
-                        if best.is_none_or(|(_, b)| ms < b) {
-                            best = Some((p, ms));
+                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::UrlTest(ut) => {
+                        if udp {
+                            Some(ut.udp.clone())
+                        } else {
+                            ut.tcp.clone()
                         }
                     }
+                    _ => None,
+                }) {
+                    return h;
                 }
-                let Some(first) = first else {
-                    return self.base.fallback.clone();
-                };
-                let chosen = match (best, cur_e) {
-                    (Some((_, bd)), Some((cp, Some(cd))))
-                        if cd <= bd.saturating_add(*tolerance) =>
-                    {
-                        return cp.clone()
+                let entry = self.rebuild_url_test(&res, url, *tolerance, current, udp);
+                match &entry.data {
+                    SelectionCacheData::UrlTest(ut) => {
+                        if udp {
+                            ut.udp.clone()
+                        } else {
+                            ut.tcp.clone().expect("non-UDP url-test rebuild sets tcp")
+                        }
                     }
-                    (Some((bp, _)), _) => bp,
-                    (None, Some((cp, _))) => return cp.clone(),
-                    (None, None) => first,
-                };
-                if !udp && cur != chosen.name() {
-                    let was_empty = cur.is_empty();
-                    *current.write() = chosen.name().into();
-                    if !was_empty {
-                        crate::proxy::bump_proxy_state_version();
-                    }
+                    _ => unreachable!(),
                 }
-                chosen.clone()
             }
-            GroupKind::Fallback { url, .. } => res
-                .members
-                .iter()
-                .find(|p| p.last_delay(url) != Some(0))
-                .or_else(|| res.members.first())
-                .cloned()
-                .unwrap_or_else(|| self.base.fallback.clone()),
+            GroupKind::Fallback { url, current } => {
+                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::Fallback(fb) => Some(fb.primary.clone()),
+                    _ => None,
+                }) {
+                    return h;
+                }
+                let entry = self.rebuild_fallback(&res, url, current);
+                match &entry.data {
+                    SelectionCacheData::Fallback(fb) => fb.primary.clone(),
+                    _ => unreachable!(),
+                }
+            }
             GroupKind::LoadBalance { round_robin, rr } => {
-                let mut f: Vec<_> = if udp {
-                    res.members.iter().filter(|p| p.support_udp()).collect()
-                } else {
-                    Vec::new()
-                };
-                let len = if udp { f.len() } else { res.members.len() };
-                if len == 0 {
-                    return self.base.fallback.clone();
+                if !udp {
+                    return self.select_load_balance_member(&res.members, meta, *round_robin, rr);
                 }
-                let idx = if *round_robin {
-                    rr.fetch_add(1, Ordering::Relaxed) % len
-                } else {
-                    let h = meta
-                        .map(Metadata::host_key)
-                        .unwrap_or_default()
-                        .bytes()
-                        .fold(0xcbf29ce484222325u64, |h, b| {
-                            (h ^ b as u64).wrapping_mul(0x100000001b3)
-                        });
-                    (h as usize) % len
-                };
-                if udp {
-                    f.swap_remove(idx).clone()
-                } else {
-                    res.members[idx].clone()
+                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::LoadBalance { udp_members } => {
+                        Some(self.select_load_balance_member(udp_members, meta, *round_robin, rr))
+                    }
+                    _ => None,
+                }) {
+                    return h;
                 }
+                let udp_members = self.rebuild_load_balance_udp(&res);
+                self.select_load_balance_member(&udp_members, meta, *round_robin, rr)
             }
             GroupKind::Relay => self.base.fallback.clone(),
         }
@@ -750,30 +1090,54 @@ impl PolicyGroup {
     ) -> Result<T> {
         run_with_group_depth(&self.base.name, async {
             if let GroupKind::Fallback { url, current } = &self.kind {
-                let res = self.base.source.resolve_cached();
-                if res.members.is_empty() {
+                let (is_empty, candidates) = {
+                    let res = self.base.source.resolve_cached();
+                    if let Some(pair) = self.fast_selection_cache(&res, |d| match d {
+                        SelectionCacheData::Fallback(fb) => Some((
+                            fb.tcp_candidates.is_empty(),
+                            if udp {
+                                Arc::clone(&fb.udp_candidates)
+                            } else {
+                                Arc::clone(&fb.tcp_candidates)
+                            },
+                        )),
+                        _ => None,
+                    }) {
+                        pair
+                    } else {
+                        let entry = self.rebuild_fallback(&res, url, current);
+                        match &entry.data {
+                            SelectionCacheData::Fallback(fb) => (
+                                fb.tcp_candidates.is_empty(),
+                                if udp {
+                                    Arc::clone(&fb.udp_candidates)
+                                } else {
+                                    Arc::clone(&fb.tcp_candidates)
+                                },
+                            ),
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                if is_empty {
                     return dial(self.base.fallback.clone()).await;
                 }
                 let mut err = None;
-                for dead in [false, true] {
-                    for p in res.members.iter().filter(|p| {
-                        (p.last_delay(url) == Some(0)) == dead && (!udp || p.support_udp())
-                    }) {
-                        match dial(p.clone()).await {
-                            Ok(mut r) => {
-                                if *current.read() != p.name() {
-                                    let mut w = current.write();
-                                    if *w != p.name() {
-                                        *w = p.name().into();
-                                        drop(w);
-                                        crate::proxy::bump_proxy_state_version();
-                                    }
+                for p in candidates.iter() {
+                    match dial(p.clone()).await {
+                        Ok(mut r) => {
+                            if *current.read() != p.name() {
+                                let mut w = current.write();
+                                if *w != p.name() {
+                                    *w = p.name().into();
+                                    drop(w);
+                                    crate::proxy::bump_proxy_state_version();
                                 }
-                                chain(&mut r).push(self.base.name.clone());
-                                return Ok(r);
                             }
-                            Err(e) => err = Some(e),
+                            chain(&mut r).push(self.base.name.clone());
+                            return Ok(r);
                         }
+                        Err(e) => err = Some(e),
                     }
                 }
                 return Err(err.unwrap_or_else(|| {
@@ -1018,6 +1382,7 @@ impl OutboundHandler for PolicyGroup {
     }
     fn sync_dynamic_members(&self) {
         self.base.source.invalidate();
+        self.selection_cache.store(None);
     }
     fn mark_group_touched(&self) {
         self.base.touched.store(true, Ordering::Release);
@@ -1038,6 +1403,7 @@ impl OutboundHandler for PolicyGroup {
                 .base
                 .fork(dns_view, local_ports, rule_sets, registry, dyn_slot),
             kind: self.kind.clone(),
+            selection_cache: ArcSwapOption::empty(),
         }))
     }
     fn info_json(&self) -> ProxyInfoJson {
@@ -1068,9 +1434,59 @@ impl OutboundHandler for PolicyGroup {
             GroupKind::Selector(_) => self
                 .base
                 .last_delay_of(u, "", || Some(self.pick(None, false))),
-            GroupKind::UrlTest { url, .. } | GroupKind::Fallback { url, .. } => self
-                .base
-                .last_delay_of(u, url, || Some(self.pick(None, false))),
+            GroupKind::UrlTest {
+                url,
+                tolerance,
+                current,
+            } => {
+                if u.is_empty() || u == url {
+                    enter_sync_group_depth()
+                        .and_then(|_g| {
+                            let res = self.base.source.resolve_cached();
+                            if let Some(d) = self.fast_selection_cache(&res, |d| match d {
+                                SelectionCacheData::UrlTest(ut) if ut.tcp.is_some() => {
+                                    Some(ut.primary_delay)
+                                }
+                                _ => None,
+                            }) {
+                                return d;
+                            }
+                            let entry =
+                                self.rebuild_url_test(&res, url, *tolerance, current, false);
+                            match &entry.data {
+                                SelectionCacheData::UrlTest(ut) => ut.primary_delay,
+                                _ => unreachable!(),
+                            }
+                        })
+                        .or_else(|| self.base.history.last_delay(u))
+                } else {
+                    self.base
+                        .last_delay_of(u, url, || Some(self.pick(None, false)))
+                }
+            }
+            GroupKind::Fallback { url, current } => {
+                if u.is_empty() || u == url {
+                    enter_sync_group_depth()
+                        .and_then(|_g| {
+                            let res = self.base.source.resolve_cached();
+                            if let Some(d) = self.fast_selection_cache(&res, |d| match d {
+                                SelectionCacheData::Fallback(fb) => Some(fb.primary_delay),
+                                _ => None,
+                            }) {
+                                return d;
+                            }
+                            let entry = self.rebuild_fallback(&res, url, current);
+                            match &entry.data {
+                                SelectionCacheData::Fallback(fb) => fb.primary_delay,
+                                _ => unreachable!(),
+                            }
+                        })
+                        .or_else(|| self.base.history.last_delay(u))
+                } else {
+                    self.base
+                        .last_delay_of(u, url, || Some(self.pick(None, false)))
+                }
+            }
             _ => self.base.history.last_delay(u),
         }
     }
@@ -1101,19 +1517,56 @@ impl OutboundHandler for PolicyGroup {
                 self.base.source.resolve_cached().tags.first().cloned()
             }
             GroupKind::Relay => self.base.source.resolve_cached().tags.last().cloned(),
-            GroupKind::Fallback { url, current } => {
-                let (res, cur) = (self.base.source.resolve_cached(), current.read().clone());
-                if !cur.is_empty()
-                    && res
-                        .tag_index
-                        .get(&cur)
-                        .is_some_and(|&i| res.members[i].last_delay(url) != Some(0))
-                {
-                    return Some(cur);
+            GroupKind::Selector(sel) => {
+                let res = self.base.source.resolve_cached();
+                if let Some(name) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::Selector { selected_name, .. } => {
+                        Some(selected_name.clone())
+                    }
+                    _ => None,
+                }) {
+                    return Some(name);
                 }
-                Some(self.pick(None, false).name().into())
+                let entry = self.rebuild_selector(&res, sel);
+                match &entry.data {
+                    SelectionCacheData::Selector { selected_name, .. } => {
+                        Some(selected_name.clone())
+                    }
+                    _ => unreachable!(),
+                }
             }
-            _ => Some(self.pick(None, false).name().into()),
+            GroupKind::UrlTest {
+                url,
+                tolerance,
+                current,
+            } => {
+                let res = self.base.source.resolve_cached();
+                if let Some(name) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::UrlTest(ut) => ut.selected_name.clone(),
+                    _ => None,
+                }) {
+                    return Some(name);
+                }
+                let entry = self.rebuild_url_test(&res, url, *tolerance, current, false);
+                match &entry.data {
+                    SelectionCacheData::UrlTest(ut) => ut.selected_name.clone(),
+                    _ => unreachable!(),
+                }
+            }
+            GroupKind::Fallback { url, current } => {
+                let res = self.base.source.resolve_cached();
+                if let Some(name) = self.fast_selection_cache(&res, |d| match d {
+                    SelectionCacheData::Fallback(fb) => Some(fb.selected_name.clone()),
+                    _ => None,
+                }) {
+                    return Some(name);
+                }
+                let entry = self.rebuild_fallback(&res, url, current);
+                match &entry.data {
+                    SelectionCacheData::Fallback(fb) => Some(fb.selected_name.clone()),
+                    _ => unreachable!(),
+                }
+            }
         }
     }
     fn expand_relay_group(&self) -> Option<Vec<Handler>> {
