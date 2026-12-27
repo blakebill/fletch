@@ -31,7 +31,7 @@ pre-commit run --all-files
 pre-commit run --hook-stage pre-push --all-files
 ```
 
-- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash -n`, `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash scripts/lint-shell.sh` (`bash -n` + `shellcheck`), `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
 - **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
 
 ## Static Checks & Lints
@@ -40,8 +40,7 @@ Mirrors `test-linux` (`Validate shell scripts` and `Format and Clippy static che
 
 ```bash
 # 1. Validate shell script syntax and ShellCheck rules
-bash -n scripts/install.sh scripts/package-deb.sh
-shellcheck scripts/install.sh scripts/package-deb.sh
+bash scripts/lint-shell.sh
 
 # 2. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
 test -f LICENSE

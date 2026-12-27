@@ -160,9 +160,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate shell scripts
-        run: |
-          bash -n scripts/install.sh scripts/package-deb.sh
-          shellcheck scripts/install.sh scripts/package-deb.sh
+        run: bash scripts/lint-shell.sh
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
