@@ -571,7 +571,7 @@ impl HaloDial {
                 match timed(dial_to, conn.open_bi(), "HALO 0-RTT open_bi timeout").await {
                     Ok((mut asend, arecv)) => {
                         let _ = asend.set_priority(PRIORITY_LOW_LAT);
-                        let token = encode_0rtt_auth_token(&self.master_key, &self.sni_bind);
+                        let token = encode_0rtt_auth_token_v2(&self.master_key, &self.sni_bind);
                         let mut auth_buf = encode_h3_halo_headers(&self.sni, &self.path, &token);
                         encode_plain_frame(&mut auth_buf, FLAG_FIN, FRAME_FIN, 0, &[]);
                         if asend.write_all(&auth_buf).await.is_ok() {
@@ -1326,7 +1326,7 @@ impl HaloDial {
             prio = prio.with_halo_fast_bytes();
             wrap_fast_tcp_stream(Box::new(prio), hints, &target)
         } else {
-            let tok = encode_auth_token(&self.master_key, &st.extra.ekm, false);
+            let tok = encode_auth_token_v2(&self.master_key, &st.extra.ekm, false);
             let pre_hdr = encode_h3_halo_headers(&self.sni, &self.path, &tok);
             let eg = crate::dns::current_egress_generation();
             Ok(Box::new(
@@ -1507,7 +1507,7 @@ impl HaloDial {
         bulk: Option<(Arc<AtomicUsize>, bool)>,
         fast_bytes: bool,
     ) -> Result<BoxS> {
-        let bearer = encode_bearer_token_stack(&self.master_key, ekm, self.is_cdn());
+        let bearer = encode_bearer_token_v2_stack(&self.master_key, ekm, self.is_cdn());
         let auth_val = HeaderValue::from_bytes(&bearer)?;
         let mut rb = Request::builder().method(Method::POST);
         rb = if let Some(ref uri) = self.h2_uri {
@@ -1939,7 +1939,7 @@ impl HaloDial {
         let mut ekm = [0u8; 32];
         tls.engine()
             .export_keying_material(&mut ekm, EKM_LABEL, EKM_CTX)?;
-        let token = encode_auth_token(&self.master_key, &ekm, self.is_cdn());
+        let token = encode_auth_token_v2(&self.master_key, &ekm, self.is_cdn());
         let hdr = build_http1_upgrade_request(&self.sni, &self.path, &token);
         Ok(self.wrap_client_halo(
             HaloOuter::Splice(tls),
@@ -1976,7 +1976,7 @@ impl HaloDial {
             self.spawn_replenish_tcp_standby();
             self.ensure_idle_reaper();
         }
-        let token = encode_auth_token(&self.master_key, &ekm, self.is_cdn());
+        let token = encode_auth_token_v2(&self.master_key, &ekm, self.is_cdn());
         let req = build_http1_upgrade_request(&self.sni, &self.path, &token);
         record_carrier_ok(cm, None, pool_hit, t0);
         Ok((tls, req))

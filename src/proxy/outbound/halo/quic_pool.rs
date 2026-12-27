@@ -271,7 +271,7 @@ pub(super) async fn open_1rtt_quic_auth(
 ) -> Result<quinn::RecvStream> {
     let (mut asend, arecv) = conn.open_bi().await?;
     let _ = asend.set_priority(PRIORITY_LOW_LAT);
-    let token = encode_auth_token(mk, ekm, false);
+    let token = encode_auth_token_v2(mk, ekm, false);
     let mut auth_buf = encode_h3_halo_headers(sni, path, &token);
     encode_plain_frame(&mut auth_buf, FLAG_FIN, FRAME_FIN, 0, &[]);
     asend.write_all(&auth_buf).await?;
