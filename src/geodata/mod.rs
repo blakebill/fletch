@@ -392,17 +392,16 @@ impl GeoDatabase {
         if let Some(c) = cache.read().get(key) {
             return c.clone();
         }
-        if !path.exists() {
-            return None;
-        }
         let mut loaded = None;
-        let mut f = Some(build);
-        let _ = scan_dat(path, Some(key), |_, raw| {
-            if let Some(b) = f.take() {
-                loaded = FgdFile::from_bytes(b(raw)?).ok().map(Arc::new);
-            }
-            Ok(())
-        });
+        if path.exists() {
+            let mut f = Some(build);
+            let _ = scan_dat(path, Some(key), |_, raw| {
+                if let Some(b) = f.take() {
+                    loaded = FgdFile::from_bytes(b(raw)?).ok().map(Arc::new);
+                }
+                Ok(())
+            });
+        }
         let mut w = cache.write();
         if w.len() >= 512 && !w.contains_key(key) {
             if let Some(ev) = w.keys().next().cloned() {
