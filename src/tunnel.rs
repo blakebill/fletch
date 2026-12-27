@@ -523,6 +523,7 @@ pub struct Tunnel {
     linux_tun_dev: RwLock<Option<String>>,
     wakers: RwLock<Vec<Waker>>,
     local_ports: Arc<RwLock<HashSet<u16>>>,
+    workdir: PathBuf,
     cfg_path: RwLock<Option<PathBuf>>,
     rebinder: RwLock<Option<Arc<dyn InboundRebinder>>>,
     hc_cancel: RwLock<CancellationToken>,
@@ -671,6 +672,7 @@ impl Tunnel {
             linux_tun_dev: RwLock::default(),
             wakers: RwLock::default(),
             local_ports,
+            workdir: workdir.to_path_buf(),
             cfg_path: RwLock::default(),
             rebinder: RwLock::default(),
             hc_cancel: RwLock::default(),
@@ -700,6 +702,9 @@ impl Tunnel {
     }
     pub fn local_inbound_ports(&self) -> Arc<RwLock<HashSet<u16>>> {
         self.local_ports.clone()
+    }
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
     }
     pub fn set_config_path(&self, p: PathBuf) {
         *self.cfg_path.write() = Some(p);

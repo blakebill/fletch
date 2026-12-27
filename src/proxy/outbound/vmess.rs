@@ -804,19 +804,26 @@ pub struct VmessOutbound {
     p: Arc<VmessDial>,
 }
 impl VmessOutbound {
-    pub fn from_config_with_concurrency(
+    pub(crate) fn validate_config(
         cfg: &ProxyConfig,
-        dns: Arc<DnsResolver>,
         conc: bool,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<(Uuid, StreamTransportOptions, VmessSecurity)> {
         let u = cfg.uuid.as_deref().unwrap_or("");
         let id = Uuid::parse_str(u.trim()).map_err(|e| anyhow!("invalid VMess UUID '{u}': {e}"))?;
-        let (cmd_key, auth_c) = vmess_cmd_key_and_aes(id.as_bytes());
         let (tr, sec) = (
             StreamTransportOptions::from_proxy_with_concurrency(cfg, false, conc),
             VmessSecurity::parse(cfg.cipher.as_deref().unwrap_or("auto"))?,
         );
         tr.validate_network()?;
+        Ok((id, tr, sec))
+    }
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        conc: bool,
+    ) -> Result<Arc<Self>> {
+        let (id, tr, sec) = Self::validate_config(cfg, conc)?;
+        let (cmd_key, auth_c) = vmess_cmd_key_and_aes(id.as_bytes());
         Ok(Arc::new(Self {
             p: Arc::new(VmessDial {
                 core: OutboundCore::from_config(cfg, true),

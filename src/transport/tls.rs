@@ -349,18 +349,69 @@ fn resolve_cert_path(raw: &str, workdir: &Path) -> PathBuf {
 }
 
 fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>> {
+    load_certified_key_from_pem_with_labels(cert_pem, key_pem, None, None)
+}
+
+fn load_certified_key_from_pem_with_labels(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    cert_label: Option<&Path>,
+    key_label: Option<&Path>,
+) -> Result<Arc<CertifiedKey>> {
+    crate::init_crypto_provider();
+    let cert_ctx = |msg: String| match cert_label {
+        Some(p) => anyhow!("invalid PEM certificate '{}': {msg}", p.display()),
+        None => anyhow!("invalid PEM certificate: {msg}"),
+    };
+    let key_ctx = |msg: String| match key_label {
+        Some(p) => anyhow!("invalid PEM private key '{}': {msg}", p.display()),
+        None => anyhow!("invalid PEM private key: {msg}"),
+    };
     let certs: Vec<Cert<'static>> = Cert::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| anyhow!("invalid PEM certificate: {e}"))?;
+        .map_err(|e| cert_ctx(e.to_string()))?;
     if certs.is_empty() {
-        bail!("PEM certificate file contains no certificates");
+        return Err(cert_ctx("file contains no certificates".into()));
     }
-    let key = PrivateKeyDer::from_pem_slice(key_pem)
-        .map_err(|e| anyhow!("invalid PEM private key: {e}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| key_ctx(e.to_string()))?;
     #[allow(deprecated)]
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
-        .map_err(|e| anyhow!("unsupported private key algorithm: {e}"))?;
+        .map_err(|e| key_ctx(format!("unsupported private key algorithm: {e}")))?;
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+}
+
+/// Dry-run validation for listener TLS PEM certificate and private-key inputs.
+/// Resolves relative file paths against `workdir` and parses both PEM payloads
+/// without binding sockets or starting background hot-reload tasks.
+pub fn validate_server_tls_pem(cert: &str, key: &str, workdir: &Path) -> Result<()> {
+    let c = cert.trim();
+    let k = key.trim();
+    if c.is_empty() || k.is_empty() {
+        bail!("server TLS requires both certificate and private-key");
+    }
+    let (cb, cert_path) = if is_inline_pem(c) {
+        (c.as_bytes().to_vec(), None)
+    } else {
+        let cp = resolve_cert_path(c, workdir);
+        let bytes = std::fs::read(&cp)
+            .with_context(|| format!("failed to read certificate '{}'", cp.display()))?;
+        (bytes, Some(cp))
+    };
+    let (kb, key_path) = if is_inline_pem(k) {
+        (k.as_bytes().to_vec(), None)
+    } else {
+        let kp = resolve_cert_path(k, workdir);
+        let bytes = std::fs::read(&kp)
+            .with_context(|| format!("failed to read private-key '{}'", kp.display()))?;
+        (bytes, Some(kp))
+    };
+    let _ = load_certified_key_from_pem_with_labels(
+        &cb,
+        &kb,
+        cert_path.as_deref(),
+        key_path.as_deref(),
+    )?;
+    Ok(())
 }
 
 fn generate_self_signed_certified_key(sni_hint: Option<&str>) -> Result<Arc<CertifiedKey>> {
@@ -442,7 +493,12 @@ impl HotReloadCertResolver {
                     .with_context(|| format!("read certificate {}", cp.display()))?;
                 let kb = std::fs::read(&kp)
                     .with_context(|| format!("read private-key {}", kp.display()))?;
-                let ck = load_certified_key_from_pem(&cb, &kb)?;
+                let ck = load_certified_key_from_pem_with_labels(
+                    &cb,
+                    &kb,
+                    Some(cp.as_path()),
+                    Some(kp.as_path()),
+                )?;
                 let (cm, km) = (file_mtime(&cp), file_mtime(&kp));
                 (Some((cp, kp)), ck, cm, km)
             }

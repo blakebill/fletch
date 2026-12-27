@@ -112,11 +112,11 @@ fn hp(s: &str) -> Result<TargetAddr> {
     TargetAddr::parse_host_port(s)
 }
 
-pub fn resolve_inbound_bind_ips(
+pub fn try_resolve_inbound_bind_ips(
     allow_lan: bool,
     bind_addr: &str,
     ipv6: bool,
-) -> Vec<(IpAddr, bool)> {
+) -> Result<Vec<(IpAddr, bool)>> {
     let dual = |a, b| {
         if ipv6 {
             vec![(V4(a), true), (V6(b), false)]
@@ -125,21 +125,30 @@ pub fn resolve_inbound_bind_ips(
         }
     };
     if !allow_lan {
-        return dual(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+        return Ok(dual(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST));
     }
-    let t = bind_addr.trim();
-    let bare = t
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(t);
-    if bare.is_empty() || bare == "*" {
-        return dual(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED);
+    match crate::config::parse_bind_ip_address(bind_addr)? {
+        None => Ok(dual(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED)),
+        Some(ip) => Ok(vec![(ip, true)]),
     }
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return vec![(ip, true)];
-    }
-    klog_warn!("[inbound] Invalid bind-address '{bind_addr}'; wildcard");
-    dual(Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED)
+}
+
+pub fn resolve_inbound_bind_ips(
+    allow_lan: bool,
+    bind_addr: &str,
+    ipv6: bool,
+) -> Vec<(IpAddr, bool)> {
+    try_resolve_inbound_bind_ips(allow_lan, bind_addr, ipv6).unwrap_or_else(|e| {
+        klog_warn!("[inbound] {e}; falling back to localhost");
+        if ipv6 {
+            vec![
+                (V4(Ipv4Addr::LOCALHOST), true),
+                (V6(Ipv6Addr::LOCALHOST), false),
+            ]
+        } else {
+            vec![(V4(Ipv4Addr::LOCALHOST), true)]
+        }
+    })
 }
 
 async fn run_hs<F: Future<Output = Result<T>>, T>(

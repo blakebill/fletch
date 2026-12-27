@@ -269,6 +269,38 @@ impl Drop for HaloOutbound {
 }
 
 impl HaloOutbound {
+    pub(crate) fn validate_config(cfg: &ProxyConfig) -> Result<()> {
+        crate::init_crypto_provider();
+        let _pw = cfg
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("HALO '{}' requires password", cfg.name))?;
+        match norm_opt(cfg.flow.as_deref()).as_deref() {
+            None | Some("") | Some("auto" | "halo-splice" | "splice" | "halo-cdn" | "cdn") => {}
+            Some(o) => bail!("HALO '{}' unsupported flow '{o}'", cfg.name),
+        }
+        match norm_opt(cfg.network.as_deref()).as_deref() {
+            None | Some("") | Some("auto" | "quic" | "h3" | "h2" | "tcp") => {}
+            Some(o) => bail!("HALO '{}' unsupported network '{o}'", cfg.name),
+        }
+        let sni = cfg.effective_sni();
+        let skip_cert_verify = cfg.skip_cert_verify.unwrap_or(false);
+        let sal_pw = parse_salamander_pw(cfg);
+        let quic_alpn = cfg
+            .alpn
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["h3".to_string()]);
+        let cc_name = norm_opt(cfg.congestion_controller.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bbr".to_string());
+        let mut quic_tr = halo_quic_transport(32, sal_pw.is_some());
+        apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
+        let _ = build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
+        Ok(())
+    }
     pub fn from_config_with_concurrency(
         cfg: &ProxyConfig,
         dns: Arc<DnsResolver>,
