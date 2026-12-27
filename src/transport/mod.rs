@@ -10,7 +10,7 @@ pub mod tcp {
 }
 use crate::{
     common::stream::BoxedStream as BoxS,
-    config::ProxyConfig,
+    config::{ProxyConfig, ProxyIpVersion},
     dns::{dial_physical_tcp, DnsResolver},
 };
 use std::{
@@ -39,6 +39,24 @@ use {
 };
 type P<T> = Poll<IoRes<T>>;
 pub(crate) use crate::common::{parse_ip_literal, timed, unix_secs};
+pub async fn dial_proxy_tcp_with_ip_version(
+    d: &DnsResolver,
+    h: &str,
+    p: u16,
+    c: bool,
+    to: Duration,
+    ip_ver: ProxyIpVersion,
+) -> Result<TcpStream> {
+    let resolved = match parse_ip_literal(h) {
+        Some(i) => vec![i],
+        None => d.resolve_proxy_server(h).await?,
+    };
+    let filtered = ip_ver.apply(resolved);
+    if filtered.is_empty() {
+        bail!("no {} IP address for proxy server {h}", ip_ver.label());
+    }
+    dial_ips_tcp(&filtered, p, c, to).await
+}
 pub async fn dial_proxy_tcp(
     d: &DnsResolver,
     h: &str,
@@ -46,16 +64,7 @@ pub async fn dial_proxy_tcp(
     c: bool,
     to: Duration,
 ) -> Result<TcpStream> {
-    dial_ips_tcp(
-        &match parse_ip_literal(h) {
-            Some(i) => vec![i],
-            None => d.resolve_proxy_server(h).await?,
-        },
-        p,
-        c,
-        to,
-    )
-    .await
+    dial_proxy_tcp_with_ip_version(d, h, p, c, to, ProxyIpVersion::Dual).await
 }
 pub async fn dial_direct_tcp(
     d: &DnsResolver,
@@ -747,6 +756,18 @@ pub async fn wrap_stream_transport(
     }
     wrap_stream_network(s, srv, p, o, o.tls, to).await
 }
+pub async fn dial_stream_transport_with_ip_version(
+    dns: &DnsResolver,
+    srv: &str,
+    p: u16,
+    o: &StreamTransportOptions,
+    to: Duration,
+    ip_ver: ProxyIpVersion,
+) -> Result<BoxS> {
+    o.validate_network()?;
+    let tcp = dial_proxy_tcp_with_ip_version(dns, srv, p, o.tcp_concurrent, to, ip_ver).await?;
+    wrap_stream_transport(Box::new(tcp), srv, p, o, to).await
+}
 pub async fn dial_stream_transport(
     dns: &DnsResolver,
     srv: &str,
@@ -754,7 +775,5 @@ pub async fn dial_stream_transport(
     o: &StreamTransportOptions,
     to: Duration,
 ) -> Result<BoxS> {
-    o.validate_network()?;
-    let tcp = dial_proxy_tcp(dns, srv, p, o.tcp_concurrent, to).await?;
-    wrap_stream_transport(Box::new(tcp), srv, p, o, to).await
+    dial_stream_transport_with_ip_version(dns, srv, p, o, to, ProxyIpVersion::Dual).await
 }

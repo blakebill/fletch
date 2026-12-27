@@ -766,14 +766,9 @@ impl OutboundHandler for ShadowsocksOutbound {
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
         Ok(self.wrap(
             Box::new(
-                dial_proxy_tcp(
-                    &self.dns,
-                    &self.core.server,
-                    self.core.port,
-                    self.tcp_conc,
-                    secs(8),
-                )
-                .await?,
+                self.core
+                    .dial_tcp(&self.dns, self.tcp_conc, secs(8))
+                    .await?,
             ),
             meta,
         ))

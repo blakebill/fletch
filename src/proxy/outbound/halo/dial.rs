@@ -318,14 +318,9 @@ impl HaloDial {
     }
 
     pub(super) async fn dial_tcp_raw(&self) -> Result<tokio::net::TcpStream> {
-        dial_proxy_tcp(
-            &self.dns,
-            &self.core.server,
-            self.core.port,
-            self.tcp_concurrent,
-            secs(10),
-        )
-        .await
+        self.core
+            .dial_tcp(&self.dns, self.tcp_concurrent, secs(10))
+            .await
     }
 
     pub(super) async fn handle_quic_attempt<T, F: Future<Output = Result<T>>>(

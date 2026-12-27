@@ -112,12 +112,76 @@ cfg_struct!(RealityOpts {
     #[serde(deserialize_with = "de_string_lenient")]
     short_id: String
 });
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyIpVersion {
+    #[default]
+    Dual,
+    Ipv4Only,
+    Ipv6Only,
+    PreferIpv4,
+    PreferIpv6,
+}
+
+impl ProxyIpVersion {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("ipv4" | "ipv4-only" | "ipv4_only") => Self::Ipv4Only,
+            Some("ipv6" | "ipv6-only" | "ipv6_only") => Self::Ipv6Only,
+            Some("ipv4-prefer" | "prefer-ipv4" | "prefer_ipv4") => Self::PreferIpv4,
+            Some("ipv6-prefer" | "prefer-ipv6" | "prefer_ipv6") => Self::PreferIpv6,
+            _ => Self::Dual,
+        }
+    }
+
+    pub fn apply(self, mut ips: Vec<std::net::IpAddr>) -> Vec<std::net::IpAddr> {
+        match self {
+            Self::Dual => ips,
+            Self::Ipv4Only => {
+                ips.retain(std::net::IpAddr::is_ipv4);
+                ips
+            }
+            Self::Ipv6Only => {
+                ips.retain(std::net::IpAddr::is_ipv6);
+                ips
+            }
+            Self::PreferIpv4 => {
+                let (mut v4, v6): (Vec<_>, Vec<_>) =
+                    ips.into_iter().partition(std::net::IpAddr::is_ipv4);
+                v4.extend(v6);
+                v4
+            }
+            Self::PreferIpv6 => {
+                let (mut v6, v4): (Vec<_>, Vec<_>) =
+                    ips.into_iter().partition(std::net::IpAddr::is_ipv6);
+                v6.extend(v4);
+                v6
+            }
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dual => "dual",
+            Self::Ipv4Only => "ipv4",
+            Self::Ipv6Only => "ipv6",
+            Self::PreferIpv4 => "ipv4-prefer",
+            Self::PreferIpv6 => "ipv6-prefer",
+        }
+    }
+}
+
 cfg_struct!(ProxyConfig {
     #[serde(deserialize_with = "de_string_lenient")] name: String,
     server: String, #[serde(rename = "type")] proto: String,
     #[serde(deserialize_with = "de_u16_lenient")] port: u16,
     (cipher, uuid, network, sni, servername, client_fingerprint, flow, packet_encoding,
      plugin, obfs, congestion_controller, udp_relay_mode): Option<String>,
+    #[serde(rename = "ip-version", deserialize_with = "de_opt_string_lenient")] ip_version: Option<String>,
     #[serde(deserialize_with = "de_opt_string_lenient")] (password, username, obfs_password, up, down): Option<String>,
     #[serde(alias = "underlying-proxy", deserialize_with = "de_opt_string_lenient")] dialer_proxy: Option<String>,
     #[serde(rename = "alterId", alias = "alter-id", deserialize_with = "de_opt_u16_lenient")] alter_id: Option<u16>,
@@ -146,6 +210,9 @@ impl ProxyConfig {
     }
     pub fn effective_network(&self) -> &str {
         self.network.as_deref().unwrap_or("tcp")
+    }
+    pub fn effective_ip_version(&self) -> ProxyIpVersion {
+        ProxyIpVersion::parse(self.ip_version.as_deref())
     }
 }
 cfg_struct!(ProxyProviderConfig {

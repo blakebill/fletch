@@ -158,14 +158,10 @@ impl VlessDial {
         ))
     }
     async fn dial(&self, cmd: u8, target: Option<&TargetAddr>) -> Result<BoxS> {
-        let tcp = dial_proxy_tcp(
-            &self.dns,
-            &self.core.server,
-            self.core.port,
-            self.tr.tcp_concurrent,
-            secs(10),
-        )
-        .await?;
+        let tcp = self
+            .core
+            .dial_tcp(&self.dns, self.tr.tcp_concurrent, secs(10))
+            .await?;
         self.wrap(Box::new(tcp), cmd, target, secs(10)).await
     }
 }

@@ -78,6 +78,7 @@ pub static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
 static EGRESS_IFACE_NAME: RwLock<String> = RwLock::new(String::new());
 pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static TUN_AUTO_DETECT_INTERFACE: AtomicBool = AtomicBool::new(true);
 pub static LINUX_TUN_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static EGRESS_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[inline]

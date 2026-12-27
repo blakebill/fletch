@@ -384,15 +384,14 @@ impl Drop for ConnectingGuard<'_> {
 impl AnyTlsSession {
     async fn connect(
         dns: &DnsResolver,
-        srv: &str,
-        port: u16,
+        core: &OutboundCore,
         pw: &[u8; 32],
         tls_opts: &TlsOptions,
         conc: bool,
     ) -> Result<Arc<Self>> {
         let (egress_gen, tcp) = (
             crate::dns::current_egress_generation(),
-            dial_proxy_tcp(dns, srv, port, conc, secs(10)).await?,
+            core.dial_tcp(dns, conc, secs(10)).await?,
         );
         let mut tls = connect_tls(tcp, tls_opts, secs(10)).await?;
         let settings = format!(
@@ -890,8 +889,7 @@ impl AnyTlsOutbound {
     async fn dial_claimed(&self) -> Result<Arc<AnyTlsSession>> {
         let s = AnyTlsSession::connect(
             &self.dns,
-            &self.core.server,
-            self.core.port,
+            &self.core,
             &self.pw,
             &self.tls_opts,
             self.tcp_conc,

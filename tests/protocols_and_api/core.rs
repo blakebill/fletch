@@ -374,6 +374,9 @@ rules:
     assert_eq!(info_json["engine"], "fletch");
     assert_eq!(info_json["version"], FLETCH_VERSION);
     assert_eq!(info_json["smart"], true);
+    assert_eq!(info_json["tunStrictRoute"], true);
+    assert_eq!(info_json["tunAutoDetectInterface"], true);
+    assert_eq!(info_json["proxyIpVersion"], true);
 
     let fb_resp = api_request(
         api_addr,
@@ -405,7 +408,25 @@ rules:
     let patch_resp = api_request(api_addr, "PATCH", "/configs", Some(r#"{"mode":"global"}"#)).await;
     assert!(patch_resp.contains("204"));
     let cfg_resp = api_request(api_addr, "GET", "/configs", None).await;
-    assert!(cfg_resp.contains(r#""mode":"global""#));
+    let cfg_body = cfg_resp.split("\r\n\r\n").nth(1).unwrap();
+    let cfg_json: serde_json::Value = serde_json::from_str(cfg_body).unwrap();
+    assert_eq!(cfg_json["mode"], "global");
+    assert_eq!(cfg_json["tun"]["strict-route"], true);
+    assert_eq!(cfg_json["tun"]["auto-detect-interface"], true);
+
+    let patch_tun_resp = api_request(
+        api_addr,
+        "PATCH",
+        "/configs",
+        Some(r#"{"tun":{"strict-route":false,"auto-detect-interface":false}}"#),
+    )
+    .await;
+    assert!(patch_tun_resp.contains("204"));
+    let cfg_resp2 = api_request(api_addr, "GET", "/configs", None).await;
+    let cfg_body2 = cfg_resp2.split("\r\n\r\n").nth(1).unwrap();
+    let cfg_json2: serde_json::Value = serde_json::from_str(cfg_body2).unwrap();
+    assert_eq!(cfg_json2["tun"]["strict-route"], false);
+    assert_eq!(cfg_json2["tun"]["auto-detect-interface"], false);
 
     shutdown.cancel();
     let _ = DialFeedbackStore::global().snapshot_since(0, true);

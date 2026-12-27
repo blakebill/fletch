@@ -34,9 +34,7 @@ pub(crate) mod prelude {
     pub(crate) use super::{copy_out, impl_outbound_core, is_transient_udp_err, OutboundCore};
     pub(crate) use ext::*;
     pub(crate) mod ext {
-        pub(crate) use crate::transport::{
-            arr, be16, copy_buf, dial_proxy_tcp, eof_err, inv_err, io_err, oth_err,
-        };
+        pub(crate) use crate::transport::{arr, be16, copy_buf, eof_err, inv_err, io_err, oth_err};
         pub(crate) use crate::transport::{
             poll_drain_tx, put_or_spill, rand_bytes, timed, unix_secs,
         };
@@ -74,14 +72,19 @@ pub(crate) mod prelude {
     }
 }
 
+use crate::config::ProxyIpVersion;
 use crate::proxy::DelayHistory;
-use crate::transport::{dial_stream_transport, wrap_stream_transport, StreamTransportOptions};
+use crate::transport::{
+    dial_proxy_tcp_with_ip_version, dial_stream_transport_with_ip_version, wrap_stream_transport,
+    StreamTransportOptions,
+};
 use prelude::ext::*;
 pub(crate) struct OutboundCore {
     pub name: String,
     pub server: String,
     pub port: u16,
     pub udp: bool,
+    pub ip_version: ProxyIpVersion,
     pub history: DelayHistory,
 }
 impl OutboundCore {
@@ -91,6 +94,7 @@ impl OutboundCore {
             server: cfg.server.clone(),
             port: cfg.port,
             udp: cfg.udp.unwrap_or(udp),
+            ip_version: cfg.effective_ip_version(),
             history: Default::default(),
         }
     }
@@ -100,6 +104,7 @@ impl OutboundCore {
             server: String::new(),
             port: 0,
             udp,
+            ip_version: ProxyIpVersion::Dual,
             history: Default::default(),
         }
     }
@@ -117,19 +122,39 @@ impl OutboundCore {
         }
     }
     pub(crate) async fn resolve_first(&self, dns: &DnsResolver, p: &str) -> Result<SocketAddr> {
-        let ips = dns.resolve_proxy_server(&self.server).await?;
+        let ips = self
+            .ip_version
+            .apply(dns.resolve_proxy_server(&self.server).await?);
         Ok(SocketAddr::new(
-            *ips.first()
-                .ok_or_else(|| anyhow!("no IP for {p} {}", self.server))?,
+            *ips.first().ok_or_else(|| {
+                anyhow!("no {} IP for {p} {}", self.ip_version.label(), self.server)
+            })?,
             self.port,
         ))
+    }
+    pub(crate) async fn dial_tcp(
+        &self,
+        dns: &DnsResolver,
+        conc: bool,
+        to: Duration,
+    ) -> Result<tokio::net::TcpStream> {
+        dial_proxy_tcp_with_ip_version(dns, &self.server, self.port, conc, to, self.ip_version)
+            .await
     }
     pub(crate) async fn dial_stream(
         &self,
         d: &DnsResolver,
         tr: &StreamTransportOptions,
     ) -> Result<BoxS> {
-        dial_stream_transport(d, &self.server, self.port, tr, secs(10)).await
+        dial_stream_transport_with_ip_version(
+            d,
+            &self.server,
+            self.port,
+            tr,
+            secs(10),
+            self.ip_version,
+        )
+        .await
     }
     pub(crate) async fn wrap_stream(&self, s: BoxS, tr: &StreamTransportOptions) -> Result<BoxS> {
         wrap_stream_transport(s, &self.server, self.port, tr, secs(10)).await
