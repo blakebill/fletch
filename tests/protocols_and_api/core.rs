@@ -5469,4 +5469,375 @@ rules:
     assert_eq!(cfg_dec.routing_mark, 6666);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn controller_rules_proxies_cache_and_compact_connections_contract() {
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::outbound::direct::DirectOutbound;
+    use fletch::proxy::OutboundHandler;
+    use fletch::rules::RuleSetLookup;
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    init_crypto_provider();
+
+    struct MockProxyProvider {
+        proxies: RwLock<Vec<Arc<dyn OutboundHandler>>>,
+        gen: AtomicU64,
+    }
+    impl DynamicProviderLookup for MockProxyProvider {
+        fn provider_proxies(&self, _name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            self.proxies.read().clone()
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.proxies.read().clone()
+        }
+        fn find_proxy(&self, name: &str) -> Option<Arc<dyn OutboundHandler>> {
+            self.proxies
+                .read()
+                .iter()
+                .find(|p| p.name() == name)
+                .cloned()
+        }
+        fn generation(&self) -> u64 {
+            self.gen.load(Ordering::Acquire)
+        }
+    }
+    struct EmptyRuleSets;
+    impl RuleSetLookup for EmptyRuleSets {
+        fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+            false
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    async fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        };
+        s.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            s.write_all(body_bytes).await.unwrap();
+        }
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let raw = String::from_utf8_lossy(&resp).into_owned();
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let content_type = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-type")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        (status, content_type, resp_body.to_string())
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml_v1 = r#"
+mode: rule
+log-level: silent
+proxies:
+  - name: NODE_A
+    type: socks5
+    server: 127.0.0.1
+    port: 10801
+  - name: NODE_B
+    type: socks5
+    server: 127.0.0.1
+    port: 10802
+proxy-groups:
+  - name: SELECT_G
+    type: select
+    proxies:
+      - NODE_A
+      - NODE_B
+  - name: URL_G
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    proxies:
+      - NODE_A
+      - NODE_B
+  - name: SMART_G
+    type: smart
+    proxies:
+      - NODE_A
+      - NODE_B
+rules:
+  - DOMAIN,alpha.example.com,SELECT_G
+  - DOMAIN-SUFFIX,beta.example.com,URL_G
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml_v1).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let sd = CancellationToken::new();
+    let addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tunnel.clone(),
+        None,
+        sd.clone(),
+    )
+    .await
+    .unwrap();
+
+    // 1. /rules cache reuse + exact JSON schema
+    let rb1 = tunnel.rules_json_bytes();
+    let rb2 = tunnel.rules_json_bytes();
+    assert_eq!(
+        rb1.as_ptr(),
+        rb2.as_ptr(),
+        "/rules cache must reuse the exact same Bytes allocation across polls"
+    );
+    assert_eq!(rb1, rb2);
+    let (st, ct, body_r1) = http_req(addr, "GET", "/rules", None).await;
+    assert_eq!(st, 200);
+    assert!(ct.contains("application/json"));
+    let expected_rules: serde_json::Value = serde_json::json!({ "rules": tunnel.rules_summary() });
+    let got_rules: serde_json::Value = serde_json::from_str(&body_r1).unwrap();
+    assert_eq!(got_rules, expected_rules);
+
+    // 2. /proxies cache reuse + exact JSON schema
+    let pb1 = tunnel.proxies_json_bytes();
+    let pb2 = tunnel.proxies_json_bytes();
+    assert_eq!(
+        pb1.as_ptr(),
+        pb2.as_ptr(),
+        "/proxies cache must reuse the exact same Bytes allocation when unchanged"
+    );
+    assert_eq!(pb1, pb2);
+    let (st, ct, body_p1) = http_req(addr, "GET", "/proxies", None).await;
+    assert_eq!(st, 200);
+    assert!(ct.contains("application/json"));
+    let got_p1: serde_json::Value = serde_json::from_str(&body_p1).unwrap();
+    assert_eq!(got_p1["proxies"]["SELECT_G"]["now"], "NODE_A");
+
+    // 3. PUT /proxies/{name} bumps proxy_state_version and invalidates /proxies immediately
+    let v_before_sel = tunnel.proxy_state_version();
+    let (st, _, _) = http_req(
+        addr,
+        "PUT",
+        "/proxies/SELECT_G",
+        Some(r#"{"name":"NODE_B"}"#),
+    )
+    .await;
+    assert_eq!(st, 204);
+    assert!(tunnel.proxy_state_version() > v_before_sel);
+    let pb_after_sel = tunnel.proxies_json_bytes();
+    assert_ne!(pb_after_sel.as_ptr(), pb1.as_ptr());
+    let (st, _, body_p2) = http_req(addr, "GET", "/proxies", None).await;
+    assert_eq!(st, 200);
+    let got_p2: serde_json::Value = serde_json::from_str(&body_p2).unwrap();
+    assert_eq!(got_p2["proxies"]["SELECT_G"]["now"], "NODE_B");
+
+    // 4. Smart pin & unpin invalidate /proxies immediately
+    let v_before_pin = tunnel.proxy_state_version();
+    let (st, _, _) = http_req(
+        addr,
+        "PUT",
+        "/proxies/SMART_G",
+        Some(r#"{"name":"NODE_B"}"#),
+    )
+    .await;
+    assert_eq!(st, 204);
+    assert!(tunnel.proxy_state_version() > v_before_pin);
+    let (_, _, body_pin) = http_req(addr, "GET", "/proxies", None).await;
+    let got_pin: serde_json::Value = serde_json::from_str(&body_pin).unwrap();
+    assert_eq!(got_pin["proxies"]["SMART_G"]["now"], "NODE_B");
+
+    let v_before_unpin = tunnel.proxy_state_version();
+    let (st, _, _) = http_req(addr, "DELETE", "/proxies/SMART_G/smart/pin", None).await;
+    assert_eq!(st, 204);
+    assert!(tunnel.proxy_state_version() > v_before_unpin);
+
+    // 5. Delay probe (DelayHistory::record) + URLTest auto-switch invalidate /proxies immediately
+    let v_before_delay = tunnel.proxy_state_version();
+    tunnel
+        .get_proxy("NODE_A")
+        .unwrap()
+        .record_delay("http://www.gstatic.com/generate_204", 250);
+    tunnel
+        .get_proxy("NODE_B")
+        .unwrap()
+        .record_delay("http://www.gstatic.com/generate_204", 15);
+    assert!(tunnel.proxy_state_version() > v_before_delay);
+    let (_, _, body_delay) = http_req(addr, "GET", "/proxies", None).await;
+    let got_delay: serde_json::Value = serde_json::from_str(&body_delay).unwrap();
+    assert_eq!(got_delay["proxies"]["NODE_B"]["history"][0]["delay"], 15);
+    assert_eq!(got_delay["proxies"]["URL_G"]["now"], "NODE_B");
+
+    // 6. Proxy provider refresh invalidates /proxies immediately
+    let prov = Arc::new(MockProxyProvider {
+        proxies: RwLock::new(vec![]),
+        gen: AtomicU64::new(1),
+    });
+    tunnel.set_providers(prov.clone(), Arc::new(EmptyRuleSets));
+    let pb_before_prov = tunnel.proxies_json_bytes();
+    let v_before_prov = tunnel.proxy_state_version();
+    prov.proxies.write().push(DirectOutbound::new(
+        "PROV_NODE_1",
+        tunnel.dns.clone(),
+        false,
+    ));
+    prov.gen.fetch_add(1, Ordering::AcqRel);
+    tunnel.sync_all_groups();
+    assert!(tunnel.proxy_state_version() > v_before_prov);
+    let pb_after_prov = tunnel.proxies_json_bytes();
+    assert_ne!(pb_after_prov.as_ptr(), pb_before_prov.as_ptr());
+    let (_, _, body_prov) = http_req(addr, "GET", "/proxies", None).await;
+    let got_prov: serde_json::Value = serde_json::from_str(&body_prov).unwrap();
+    assert!(got_prov["proxies"].get("PROV_NODE_1").is_some());
+
+    // 7. PUT /configs replaces RoutingSnapshot and updates both /rules and /proxies
+    let yaml_v2 = r#"
+mode: rule
+log-level: silent
+proxies:
+  - name: NODE_C
+    type: socks5
+    server: 127.0.0.1
+    port: 10803
+rules:
+  - DOMAIN,gamma.example.com,NODE_C
+  - MATCH,DIRECT
+"#;
+    let reload_body = serde_json::json!({ "payload": yaml_v2 }).to_string();
+    let (st, _, _) = http_req(addr, "PUT", "/configs", Some(&reload_body)).await;
+    assert_eq!(st, 204);
+    let rb_after_reload = tunnel.rules_json_bytes();
+    assert_ne!(rb_after_reload.as_ptr(), rb1.as_ptr());
+    let (st, _, body_r2) = http_req(addr, "GET", "/rules", None).await;
+    assert_eq!(st, 200);
+    let got_r2: serde_json::Value = serde_json::from_str(&body_r2).unwrap();
+    assert_eq!(got_r2["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(got_r2["rules"][0]["payload"], "gamma.example.com");
+    let (st, _, body_p_v2) = http_req(addr, "GET", "/proxies", None).await;
+    assert_eq!(st, 200);
+    let got_p_v2: serde_json::Value = serde_json::from_str(&body_p_v2).unwrap();
+    assert!(got_p_v2["proxies"].get("NODE_C").is_some());
+    assert!(got_p_v2["proxies"].get("NODE_A").is_none());
+
+    // 8. /connections default, live atomic updates, summary=1, limit/offset, and 400 validation
+    tunnel.connections.traffic.add_upload(1234);
+    tunnel.connections.traffic.add_download(5678);
+    let mut registered = Vec::new();
+    for i in 0..5u16 {
+        let mut meta = Metadata::from_target(
+            Network::Tcp,
+            "Mixed",
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000 + i)),
+            TargetAddr::Domain(format!("host-{i}.example.com"), 443),
+        );
+        meta.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+        meta.process_name = Some("dart.exe".into());
+        meta.process_path = Some("/opt/dart".into());
+        let conn = tunnel.connections.register_with_gen(
+            &meta,
+            "DOMAIN".into(),
+            format!("host-{i}.example.com"),
+            vec!["DIRECT".into()],
+            2,
+        );
+        conn.stats
+            .upload
+            .fetch_add(100 + i as u64, Ordering::Relaxed);
+        conn.stats
+            .download
+            .fetch_add(200 + i as u64, Ordering::Relaxed);
+        registered.push(conn);
+    }
+
+    let (st, ct, body_c_full) = http_req(addr, "GET", "/connections", None).await;
+    assert_eq!(st, 200);
+    assert!(ct.contains("application/json"));
+    let got_c_full: serde_json::Value = serde_json::from_str(&body_c_full).unwrap();
+    assert_eq!(got_c_full["uploadTotal"], 1234);
+    assert_eq!(got_c_full["downloadTotal"], 5678);
+    let conns_arr = got_c_full["connections"].as_array().unwrap();
+    assert_eq!(conns_arr.len(), 5);
+    let sample = &conns_arr[0];
+    assert!(sample["id"].is_string());
+    assert!(sample["start"].is_string());
+    assert_eq!(sample["rule"], "DOMAIN");
+    assert_eq!(sample["configGeneration"], 2);
+    assert_eq!(sample["metadata"]["destinationIP"], "93.184.216.34");
+    assert_eq!(sample["metadata"]["destinationPort"], "443");
+    assert_eq!(sample["metadata"]["network"], "tcp");
+    assert_eq!(sample["metadata"]["type"], "Mixed");
+    assert_eq!(sample["metadata"]["sourceIP"], "127.0.0.1");
+    assert_eq!(sample["metadata"]["process"], "dart.exe");
+    assert_eq!(sample["metadata"]["processPath"], "/opt/dart");
+
+    // Live atomic counter update is visible on next poll
+    registered[0].stats.upload.fetch_add(900, Ordering::Relaxed);
+    let (_, _, body_c_live) = http_req(addr, "GET", "/connections", None).await;
+    let got_c_live: serde_json::Value = serde_json::from_str(&body_c_live).unwrap();
+    let target_id = registered[0].id.to_string();
+    let updated_entry = got_c_live["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == target_id)
+        .unwrap();
+    assert_eq!(updated_entry["upload"], 1000);
+
+    // summary=1 returns totals and empty connections array
+    let (st, _, body_c_sum) = http_req(addr, "GET", "/connections?summary=1", None).await;
+    assert_eq!(st, 200);
+    let got_c_sum: serde_json::Value = serde_json::from_str(&body_c_sum).unwrap();
+    assert_eq!(got_c_sum["uploadTotal"], 1234);
+    assert_eq!(got_c_sum["downloadTotal"], 5678);
+    assert_eq!(got_c_sum["connections"].as_array().unwrap().len(), 0);
+
+    // limit & offset bound returned slice
+    let (st, _, body_c_page) = http_req(addr, "GET", "/connections?limit=2&offset=1", None).await;
+    assert_eq!(st, 200);
+    let got_c_page: serde_json::Value = serde_json::from_str(&body_c_page).unwrap();
+    assert_eq!(got_c_page["connections"].as_array().unwrap().len(), 2);
+
+    let (st, _, body_c_tail) = http_req(addr, "GET", "/connections?limit=10&offset=4", None).await;
+    assert_eq!(st, 200);
+    let got_c_tail: serde_json::Value = serde_json::from_str(&body_c_tail).unwrap();
+    assert_eq!(got_c_tail["connections"].as_array().unwrap().len(), 1);
+
+    let (st, _, body_c_zero) = http_req(addr, "GET", "/connections?limit=0", None).await;
+    assert_eq!(st, 200);
+    let got_c_zero: serde_json::Value = serde_json::from_str(&body_c_zero).unwrap();
+    assert_eq!(got_c_zero["connections"].as_array().unwrap().len(), 0);
+
+    // Invalid query parameters return HTTP 400
+    for bad in [
+        "/connections?limit=abc",
+        "/connections?offset=-1",
+        "/connections?limit=10&offset=nope",
+        "/connections?summary=maybe",
+    ] {
+        let (st, _, _) = http_req(addr, "GET", bad, None).await;
+        assert_eq!(st, 400, "expected 400 for {bad}");
+    }
+
+    sd.cancel();
+}
+
 // ==================== VLESS REALITY + uTLS + XTLS-Vision + XUDP Tests ====================

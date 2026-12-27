@@ -26,7 +26,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     io::ErrorKind,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{
         atomic::{
@@ -41,6 +41,7 @@ use {
     anyhow::{anyhow, bail, Result},
     arc_swap::ArcSwap,
     async_trait::async_trait,
+    bytes::Bytes,
     dashmap::DashMap,
     futures_util::{stream, StreamExt},
     parking_lot::{Mutex, MutexGuard, RwLock},
@@ -217,42 +218,22 @@ pub struct ActiveConnection {
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
-    start: SystemTime,
-    host: String,
-    dst_ip: Option<IpAddr>,
-    dst_port: u16,
-    network: Network,
-    inbound_type: String,
-    src_addr: Option<SocketAddr>,
-    process: Option<String>,
-    process_path: Option<String>,
+    id_str: String,
+    start_rfc3339: String,
+    metadata: ConnectionMetadataJson,
 }
 impl ActiveConnection {
     pub fn to_json(&self) -> ConnectionItemJson {
-        let (source_ip, source_port) = self
-            .src_addr
-            .map(|s| (s.ip().to_string(), s.port().to_string()))
-            .unwrap_or_default();
         ConnectionItemJson {
-            id: self.id.to_string(),
-            start: chrono::DateTime::<chrono::Utc>::from(self.start).to_rfc3339(),
+            id: self.id_str.clone(),
+            start: self.start_rfc3339.clone(),
             upload: self.stats.upload.load(Relaxed),
             download: self.stats.download.load(Relaxed),
             rule: self.rule.clone(),
             rule_payload: self.rule_payload.clone(),
             chains: self.chains.clone(),
             config_generation: self.config_gen,
-            metadata: ConnectionMetadataJson {
-                host: self.host.clone(),
-                destination_ip: self.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                destination_port: self.dst_port.to_string(),
-                network: self.network.as_str().into(),
-                inbound_type: self.inbound_type.clone(),
-                source_ip,
-                source_port,
-                process: self.process.clone().unwrap_or_default(),
-                process_path: self.process_path.clone().unwrap_or_default(),
-            },
+            metadata: self.metadata.clone(),
         }
     }
 }
@@ -290,6 +271,10 @@ impl ConnectionManager {
         config_gen: u64,
     ) -> Arc<ActiveConnection> {
         let id = NEXT_CONN_ID.fetch_add(1, Relaxed);
+        let (source_ip, source_port) = m
+            .src_addr
+            .map(|s| (s.ip().to_string(), s.port().to_string()))
+            .unwrap_or_default();
         let conn = Arc::new(ActiveConnection {
             id,
             config_gen,
@@ -297,15 +282,19 @@ impl ConnectionManager {
             rule,
             rule_payload: rp,
             chains,
-            start: SystemTime::now(),
-            host: m.effective_host().into(),
-            dst_ip: m.dst_ip,
-            dst_port: m.dst_port,
-            network: m.network,
-            inbound_type: m.inbound_type.clone(),
-            src_addr: m.src_addr,
-            process: m.process_name.clone(),
-            process_path: m.process_path.clone(),
+            id_str: id.to_string(),
+            start_rfc3339: chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339(),
+            metadata: ConnectionMetadataJson {
+                host: m.effective_host().into(),
+                destination_ip: m.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                destination_port: m.dst_port.to_string(),
+                network: m.network.as_str().into(),
+                inbound_type: m.inbound_type.clone(),
+                source_ip,
+                source_port,
+                process: m.process_name.clone().unwrap_or_default(),
+                process_path: m.process_path.clone().unwrap_or_default(),
+            },
         });
         self.conns.insert(id, conn.clone());
         conn
@@ -332,6 +321,86 @@ impl ConnectionManager {
             upload_total,
             download_total,
             connections: self.conns.iter().map(|e| e.value().to_json()).collect(),
+        }
+    }
+    pub fn snapshot_json_bytes(
+        &self,
+        summary_only: bool,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Bytes {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ConnectionItemRef<'a> {
+            id: &'a str,
+            start: &'a str,
+            upload: u64,
+            download: u64,
+            rule: &'a str,
+            rule_payload: &'a str,
+            chains: &'a [String],
+            config_generation: u64,
+            metadata: &'a ConnectionMetadataJson,
+        }
+        struct ConnectionsSliceRef<'a>(&'a [Arc<ActiveConnection>]);
+        impl Serialize for ConnectionsSliceRef<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for c in self.0 {
+                    seq.serialize_element(&ConnectionItemRef {
+                        id: &c.id_str,
+                        start: &c.start_rfc3339,
+                        upload: c.stats.upload.load(Relaxed),
+                        download: c.stats.download.load(Relaxed),
+                        rule: &c.rule,
+                        rule_payload: &c.rule_payload,
+                        chains: &c.chains,
+                        config_generation: c.config_gen,
+                        metadata: &c.metadata,
+                    })?;
+                }
+                seq.end()
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ConnectionsSnapshotRef<'a> {
+            upload_total: u64,
+            download_total: u64,
+            connections: ConnectionsSliceRef<'a>,
+        }
+        let (upload_total, download_total) = self.traffic.totals();
+        let conns: Vec<Arc<ActiveConnection>> = if summary_only || limit == Some(0) {
+            Vec::new()
+        } else {
+            let cap = limit
+                .map(|l| l.min(self.conns.len().saturating_sub(offset)))
+                .unwrap_or_else(|| self.conns.len().saturating_sub(offset));
+            let mut out = Vec::with_capacity(cap);
+            let iter = self.conns.iter().skip(offset);
+            match limit {
+                Some(l) => out.extend(iter.take(l).map(|e| e.value().clone())),
+                None => out.extend(iter.map(|e| e.value().clone())),
+            }
+            out
+        };
+        let mut buf = Vec::with_capacity(64 + conns.len() * 256);
+        let _ = serde_json::to_writer(
+            &mut buf,
+            &ConnectionsSnapshotRef {
+                upload_total,
+                download_total,
+                connections: ConnectionsSliceRef(&conns),
+            },
+        );
+        if buf.is_empty() {
+            Bytes::from_static(b"{\"uploadTotal\":0,\"downloadTotal\":0,\"connections\":[]}")
+        } else {
+            Bytes::from(buf)
         }
     }
 }
@@ -408,14 +477,17 @@ impl Drop for ProxyRegistryWriteGuard<'_> {
             for h in handlers {
                 h.sync_dynamic_members();
             }
+            crate::proxy::bump_proxy_state_version();
         }
     }
 }
+type ProxyCacheKey = (u64, u64, u64);
 pub struct Tunnel {
     pub config: RwLock<RawConfig>,
     pub geo: Arc<GeoDatabase>,
     pub dns: Arc<DnsResolver>,
     routing: ArcSwap<RoutingSnapshot>,
+    proxies_json_cache: RwLock<Option<(ProxyCacheKey, Bytes)>>,
     pub proxies: ProxyRegistrySlot,
     pub connections: Arc<ConnectionManager>,
     pub(crate) udp_stats: Arc<crate::inbound::UdpPoolStats>,
@@ -563,6 +635,7 @@ impl Tunnel {
             geo,
             dns,
             routing: ArcSwap::from_pointee(initial_snap),
+            proxies_json_cache: RwLock::new(None),
             proxies,
             connections: Arc::new(ConnectionManager::new()),
             udp_stats: Arc::new(crate::inbound::UdpPoolStats::new()),
@@ -698,6 +771,17 @@ impl Tunnel {
     }
     pub fn rules_summary(&self) -> Vec<RuleSummary> {
         self.routing.load().rules.summaries()
+    }
+    pub fn rules_json_bytes(&self) -> Bytes {
+        self.routing.load().rules.rules_json_bytes()
+    }
+    #[inline]
+    pub fn proxy_state_version(&self) -> u64 {
+        crate::proxy::proxy_state_version()
+    }
+    #[inline]
+    pub fn bump_proxy_state_version(&self) -> u64 {
+        crate::proxy::bump_proxy_state_version()
     }
     pub fn set_half_close_timeout(&self, t: Duration) {
         self.hc_ms
@@ -880,6 +964,7 @@ impl Tunnel {
             Arc::new(next_snap.fork_with_providers(merged_dp, merged_rp))
         });
         self.proxies.set(&self.routing_snapshot().proxies);
+        self.bump_proxy_state_version();
         self.set_tun_mtu(mtu);
         self.probe_recent_ms.lock().clear();
         self.restart_health_checks(&groups);
@@ -892,15 +977,50 @@ impl Tunnel {
         self.proxies.set(&self.routing_snapshot().proxies);
         self.dns.set_rule_sets(Some(rp));
         self.sync_all_groups();
+        self.bump_proxy_state_version();
     }
     pub fn sync_all_groups(&self) {
         self.routing_snapshot().sync_all_groups();
+        self.bump_proxy_state_version();
     }
     pub fn get_proxy(&self, name: &str) -> Option<Handler> {
         self.routing_snapshot().get_proxy(name)
     }
     pub fn all_proxies_json(&self) -> HashMap<String, ProxyInfoJson> {
         self.routing_snapshot().all_proxies_json()
+    }
+    pub fn proxies_json_bytes(&self) -> Bytes {
+        #[derive(Serialize)]
+        struct ProxiesResponse {
+            proxies: HashMap<String, ProxyInfoJson>,
+        }
+        let snap = self.routing_snapshot();
+        let cache_key = |s: &RoutingSnapshot| -> ProxyCacheKey {
+            (
+                s.generation,
+                s.dynamic_providers.as_ref().map_or(0, |p| p.generation()),
+                crate::proxy::proxy_state_version(),
+            )
+        };
+        let key_before = cache_key(&snap);
+        if let Some((cached_key, cached_bytes)) = self.proxies_json_cache.read().as_ref() {
+            if *cached_key == key_before {
+                return cached_bytes.clone();
+            }
+        }
+        let payload = ProxiesResponse {
+            proxies: snap.all_proxies_json(),
+        };
+        let bytes = serde_json::to_vec(&payload)
+            .map(Bytes::from)
+            .unwrap_or_else(|_| Bytes::from_static(b"{\"proxies\":{}}"));
+        if cache_key(&snap) == key_before {
+            let mut slot = self.proxies_json_cache.write();
+            if slot.as_ref().is_none_or(|(k, _)| *k < key_before) {
+                *slot = Some((key_before, bytes.clone()));
+            }
+        }
+        bytes
     }
     pub fn try_resolve_route_decision_fast(
         &self,

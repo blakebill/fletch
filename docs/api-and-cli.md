@@ -97,7 +97,7 @@ On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments 
 | `PUT /providers/proxies/{name}` | — | Triggers immediate HTTP refresh of proxy provider `{name}` (`204`, `502` on upstream error, `404` if unknown) |
 | `GET /providers/rules` | — | `200` `{"providers":{...}}` rule provider metadata & rule counts |
 | `PUT /providers/rules/{name}` | — | Triggers immediate HTTP refresh of rule provider `{name}` (`204`, `502`, `404`) |
-| `GET /connections` | — | `200` `{"uploadTotal":...,"downloadTotal":...,"connections":[...]}` where each connection includes `id`, `start`, `upload`, `download`, `rule`, `rulePayload`, `chains`, `configGeneration`, and `metadata` (`host`, `destinationIP`, `destinationPort`, `network`, `type`, `sourceIP`, `sourcePort`, `process`, `processPath`) |
+| `GET /connections` | Optional `?summary=1`, `?limit=<N>&offset=<M>` (`400` on invalid values) | `200` `{"uploadTotal":...,"downloadTotal":...,"connections":[...]}` where each connection includes `id`, `start`, `upload`, `download`, `rule`, `rulePayload`, `chains`, `configGeneration`, and `metadata` (`host`, `destinationIP`, `destinationPort`, `network`, `type`, `sourceIP`, `sourcePort`, `process`, `processPath`). When `summary=1`, returns totals with `"connections":[]` |
 | `DELETE /connections` | — | Cancels and closes all active connections (`204`) |
 | `DELETE /connections/{id}` | — | Cancels and closes a single connection by numeric ID (`204`) |
 | `GET /traffic` | WebSocket or HTTP NDJSON (`no-store`) | Streams 1-second traffic deltas: `{"up":1024,"down":65536}` |

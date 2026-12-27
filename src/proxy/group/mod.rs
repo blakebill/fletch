@@ -649,7 +649,15 @@ impl PolicyGroup {
                     return res.members[i].clone();
                 }
                 let first = res.members[0].clone();
-                *sel.write() = first.name().into();
+                let mut w = sel.write();
+                if *w != first.name() {
+                    let was_empty = w.is_empty();
+                    *w = first.name().into();
+                    drop(w);
+                    if !was_empty {
+                        crate::proxy::bump_proxy_state_version();
+                    }
+                }
                 first
             }
             GroupKind::UrlTest {
@@ -686,8 +694,12 @@ impl PolicyGroup {
                     (None, Some((cp, _))) => return cp.clone(),
                     (None, None) => first,
                 };
-                if !udp {
+                if !udp && cur != chosen.name() {
+                    let was_empty = cur.is_empty();
                     *current.write() = chosen.name().into();
+                    if !was_empty {
+                        crate::proxy::bump_proxy_state_version();
+                    }
                 }
                 chosen.clone()
             }
@@ -749,7 +761,14 @@ impl PolicyGroup {
                     }) {
                         match dial(p.clone()).await {
                             Ok(mut r) => {
-                                *current.write() = p.name().into();
+                                if *current.read() != p.name() {
+                                    let mut w = current.write();
+                                    if *w != p.name() {
+                                        *w = p.name().into();
+                                        drop(w);
+                                        crate::proxy::bump_proxy_state_version();
+                                    }
+                                }
                                 chain(&mut r).push(self.base.name.clone());
                                 return Ok(r);
                             }
@@ -1073,6 +1092,7 @@ impl OutboundHandler for PolicyGroup {
             );
         }
         *sel.write() = name.into();
+        crate::proxy::bump_proxy_state_version();
         Ok(())
     }
     fn current_selected(&self) -> Option<String> {

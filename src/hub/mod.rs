@@ -84,6 +84,13 @@ fn json_no_store<T: Serialize>(v: T) -> Response {
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
+fn json_bytes_response(body: Bytes) -> Response {
+    (
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        body,
+    )
+        .into_response()
+}
 fn prov_json(s: &HubState, rules: bool) -> Json<serde_json::Value> {
     Json(
         s.provider_hook
@@ -197,7 +204,7 @@ pub async fn start_controller_with_options(
         .route("/", get(|| async { Json(json!({ "hello": "fletch" })) }))
         .route("/version", get(|| async { Json(json!({ "fletch": true, "meta": true, "version": FLETCH_VERSION })) }))
         .route("/configs", get(get_configs).patch(patch_configs).put(put_configs))
-        .route("/proxies", get(h!(s => Json(json!({ "proxies": s.tunnel.all_proxies_json() })))))
+        .route("/proxies", get(h!(s => json_bytes_response(s.tunnel.proxies_json_bytes()))))
         .route("/proxies/{name}", get(h!(s, n => s.tunnel.get_proxy(&n).map_or_else(
             || json_err(SC::NOT_FOUND, format!("proxy '{n}' not found")), |p| Json(p.info_json()).into_response())))
             .put(put_proxy_select))
@@ -205,11 +212,11 @@ pub async fn start_controller_with_options(
         .route("/proxies/{name}/smart", get(get_proxy_smart))
         .route("/proxies/{name}/smart/pin", delete(delete_proxy_smart_pin))
         .route("/smart/decisions", get(get_smart_decisions))
-        .route("/connections", get(h!(s => Json(s.tunnel.connections.snapshot())))
+        .route("/connections", get(get_connections)
             .delete(h!(s => { s.tunnel.connections.close_all(); NC })))
         .route("/connections/{id}", delete(h!(s, id => { let _ = s.tunnel.connections.close_one(&id); NC })))
         .route("/traffic", get(get_traffic)).route("/logs", get(get_logs)).route("/fletch/info", get(fletch_info))
-        .route("/rules", get(h!(s => Json(json!({ "rules": s.tunnel.rules_summary() })))))
+        .route("/rules", get(h!(s => json_bytes_response(s.tunnel.rules_json_bytes()))))
         .route("/cache/dns/flush", post(h!(s => { s.tunnel.dns.flush_cache(); NC })))
         .route("/cache/fakeip/flush", post(h!(s => { s.tunnel.dns.fakeip.flush(); NC })))
         .route("/fletch/dns/records", get(h!(s => json_no_store(s.tunnel.dns.records_snapshot())))
@@ -831,6 +838,39 @@ async fn delete_proxy_smart_pin(State(s): S, Path(n): P) -> Response {
         Ok(()) => NC.into_response(),
         Err(e) => json_err(SC::BAD_REQUEST, e.to_string()),
     }
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConnectionsQ {
+    limit: Option<String>,
+    offset: Option<String>,
+    summary: Option<String>,
+}
+async fn get_connections(State(s): S, Query(q): Query<ConnectionsQ>) -> Response {
+    let limit = match q.limit.as_deref() {
+        None | Some("") => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => Some(v),
+            Err(_) => return json_err(SC::BAD_REQUEST, "invalid limit query parameter"),
+        },
+    };
+    let offset = match q.offset.as_deref() {
+        None | Some("") => 0usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => return json_err(SC::BAD_REQUEST, "invalid offset query parameter"),
+        },
+    };
+    let summary = match q.summary.as_deref() {
+        None | Some("") | Some("0") | Some("false") => false,
+        Some("1") | Some("true") => true,
+        Some(_) => return json_err(SC::BAD_REQUEST, "invalid summary query parameter"),
+    };
+    json_bytes_response(
+        s.tunnel
+            .connections
+            .snapshot_json_bytes(summary, offset, limit),
+    )
 }
 async fn get_dial_feedback(Query(q): Query<StreamQ>) -> Response {
     let since = match q.since.as_deref() {

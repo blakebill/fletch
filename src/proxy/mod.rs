@@ -49,6 +49,18 @@ impl DialedUdp {
     }
 }
 
+static PROXY_STATE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub fn proxy_state_version() -> u64 {
+    PROXY_STATE_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub fn bump_proxy_state_version() -> u64 {
+    PROXY_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DelayHistoryEntry {
     pub time: String,
@@ -84,6 +96,8 @@ impl DelayHistory {
             e.1.drain(0..e.1.len() - 10);
         }
         st.push(e);
+        drop(st);
+        bump_proxy_state_version();
     }
     pub fn last_delay(&self, url: &str) -> Option<u16> {
         self.last_delay_with_seq(url).map(|(d, _)| d)

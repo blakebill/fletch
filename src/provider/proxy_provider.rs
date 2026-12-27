@@ -180,6 +180,7 @@ impl ProxyProviderEntry {
         if let Some(ref g) = self.generation {
             g.fetch_add(1, Ordering::AcqRel);
         }
+        crate::proxy::bump_proxy_state_version();
         if let Some(sig) = new_sig {
             self.meta.set_cache_sig(sig);
         }
