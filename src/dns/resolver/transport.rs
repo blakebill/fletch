@@ -187,18 +187,78 @@ pub(super) async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -
     }
     let epoch0 = r.cache_epoch.load(Acquire);
     let key = format!("bootstrap:{qh}");
-    if let Some(ip) = r
-        .get_cached_for_gen(&key, c.gen)
-        .and_then(|x| x.0.first().copied())
-    {
+    let check = || {
+        r.get_cached_for_gen(&key, c.gen)
+            .and_then(|(ips, rc, ttl)| {
+                (!ips.is_empty()).then(|| FOut {
+                    ips,
+                    src: "bootstrap",
+                    up: String::new(),
+                    rc,
+                    ttl,
+                })
+            })
+    };
+    if let Some(ip) = check().and_then(|o| o.ips.first().copied()) {
         return Ok(ip);
     }
+    let fk = format!("{}:{}:bootstrap:{depth}:{qh}", c.gen, epoch0);
+    for _ in 0..4 {
+        let slot = {
+            let mut m = r.inflight.lock();
+            if let Some(rx) = m.get(&fk) {
+                Err(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                m.insert(fk.clone(), rx);
+                Ok(Fg(&r.inflight, fk.clone(), Some(tx)))
+            }
+        };
+        let mut g = match slot {
+            Ok(g) => g,
+            Err(mut rx) => {
+                if let Some(v) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    return v
+                        .map_err(|m| anyhow!(m))
+                        .and_then(|o| o.ips.first().copied().ok_or_else(|| anyhow!("empty")));
+                }
+                continue;
+            }
+        };
+        let res = match check() {
+            Some(o) => Ok(o),
+            None => compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth).await,
+        };
+        g.done(res.as_ref().map(Clone::clone).map_err(|e| format!("{e:#}")));
+        return res.and_then(|o| o.ips.first().copied().ok_or_else(|| anyhow!("empty")));
+    }
+    if let Some(ip) = check().and_then(|o| o.ips.first().copied()) {
+        return Ok(ip);
+    }
+    compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth)
+        .await
+        .and_then(|o| o.ips.first().copied().ok_or_else(|| anyhow!("empty")))
+}
+async fn compute_bootstrap(
+    r: &DnsResolver,
+    c: &Cfg,
+    epoch0: u64,
+    norm: &str,
+    qh: &str,
+    key: &str,
+    depth: u8,
+) -> Result<FOut> {
     let mut cands = vec![];
     let mut add = |l: &[Spec], d: bool| {
         for s in l {
             if !matches!(s.kind, UK::System)
                 && (!d || is_dir(s))
-                && !srv_eq(s, &norm, qh)
+                && !srv_eq(s, norm, qh)
                 && !cands.iter().any(|x: &Spec| x.raw == s.raw)
             {
                 cands.push(s.clone());
@@ -206,35 +266,53 @@ pub(super) async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -
         }
     };
     if depth < 2 {
-        if let Some(p) = r.pol_alias(&c.proxy_pol, &norm, qh, false, None) {
+        if let Some(p) = r.pol_alias(&c.proxy_pol, norm, qh, false, None) {
             add(p, false);
         }
-        if let Some(p) = r.pol_alias(&c.pol, &norm, qh, false, None) {
+        if let Some(p) = r.pol_alias(&c.pol, norm, qh, false, None) {
             add(p, true);
         }
     }
     add(&c.def_ns, false);
-    for srv in &cands {
-        if let Ok((ips, _, ttl, _)) =
-            Box::pin(query_one(r, c, qh, srv, Sc::Boot(depth), None)).await
-        {
-            if let Some(&first) = ips.first() {
-                r.put_cached(
-                    c.gen,
-                    epoch0,
-                    key,
-                    Arc::from(ips),
-                    NoError,
-                    ttl.or(Some(300)),
-                );
-                return Ok(first);
-            }
-        }
+    if let Ok(((ips, _, ttl, _), _)) = race_group(
+        r,
+        &cands,
+        |srv| Box::pin(async move { query_one(r, c, qh, &srv, Sc::Boot(depth), None).await }),
+        |out| (!out.0.is_empty()).then_some(out),
+    )
+    .await
+    {
+        let ttl = ttl.or(Some(300));
+        let ips: Arc<[IpAddr]> = Arc::from(ips);
+        r.put_cached(c.gen, epoch0, key.to_string(), ips.clone(), NoError, ttl);
+        return Ok(FOut {
+            ips,
+            src: "bootstrap",
+            up: String::new(),
+            rc: NoError,
+            ttl: ttl.unwrap_or(300),
+        });
     }
     let ips = system_lookup(qh, c.ipv6).await?;
-    let f = *ips.first().ok_or_else(|| anyhow!("empty"))?;
-    r.put_cached(c.gen, epoch0, key, Arc::from(ips), NoError, Some(120));
-    Ok(f)
+    if ips.is_empty() {
+        bail!("empty");
+    }
+    let ips: Arc<[IpAddr]> = Arc::from(ips);
+    r.put_cached(
+        c.gen,
+        epoch0,
+        key.to_string(),
+        ips.clone(),
+        NoError,
+        Some(120),
+    );
+    Ok(FOut {
+        ips,
+        src: "bootstrap",
+        up: String::new(),
+        rc: NoError,
+        ttl: 120,
+    })
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn doh_pooled<
