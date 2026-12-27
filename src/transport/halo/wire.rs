@@ -15,6 +15,9 @@ pub const EKM_CTX: &[u8] = b"halo-v1";
 pub const AUTH_MODE_EKM: u8 = 0x01;
 pub const AUTH_MODE_CDN: u8 = 0x02;
 pub const AUTH_MODE_0RTT: u8 = 0x03;
+pub const AUTH_MODE_EKM_V2: u8 = 0x11;
+pub const AUTH_MODE_CDN_V2: u8 = 0x12;
+pub const AUTH_MODE_0RTT_V2: u8 = 0x13;
 pub const MAX_AUTH_SKEW_SECS: u64 = 120;
 
 pub const FRAME_HDR_LEN: usize = 8;

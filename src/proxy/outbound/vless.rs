@@ -158,14 +158,10 @@ impl VlessDial {
         ))
     }
     async fn dial(&self, cmd: u8, target: Option<&TargetAddr>) -> Result<BoxS> {
-        let tcp = dial_proxy_tcp(
-            &self.dns,
-            &self.core.server,
-            self.core.port,
-            self.tr.tcp_concurrent,
-            secs(10),
-        )
-        .await?;
+        let tcp = self
+            .core
+            .dial_tcp(&self.dns, self.tr.tcp_concurrent, secs(10))
+            .await?;
         self.wrap(Box::new(tcp), cmd, target, secs(10)).await
     }
 }
@@ -259,11 +255,17 @@ pub struct VlessOutbound {
     p: Arc<VlessDial>,
 }
 impl VlessOutbound {
-    pub fn from_config_with_concurrency(
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn validate_config(
         cfg: &ProxyConfig,
-        dns: Arc<DnsResolver>,
         conc: bool,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<(
+        [u8; 16],
+        StreamTransportOptions,
+        Option<RealityClientOptions>,
+        u8,
+        bool,
+    )> {
         let u = cfg.uuid.as_deref().unwrap_or("");
         let parsed =
             Uuid::parse_str(u.trim()).map_err(|e| anyhow!("invalid VLESS UUID '{u}': {e}"))?;
@@ -311,10 +313,18 @@ impl VlessOutbound {
             None | Some("" | "none") => flow >= FLOW_VISION,
             Some(o) => bail!("VLESS '{}' bad packet-encoding '{o}'", cfg.name),
         };
+        Ok((*parsed.as_bytes(), tr, reality, flow, use_xudp))
+    }
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        conc: bool,
+    ) -> Result<Arc<Self>> {
+        let (uuid, tr, reality, flow, use_xudp) = Self::validate_config(cfg, conc)?;
         Ok(Arc::new(Self {
             p: Arc::new(VlessDial {
                 core: OutboundCore::from_config(cfg, true),
-                uuid: *parsed.as_bytes(),
+                uuid,
                 tr,
                 reality,
                 flow,

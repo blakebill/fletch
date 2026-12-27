@@ -184,7 +184,10 @@ pub struct TuicOutbound {
     next_assoc: AtomicU16,
 }
 impl TuicOutbound {
-    pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
+    pub(crate) fn validate_config(
+        cfg: &ProxyConfig,
+    ) -> Result<([u8; 16], String, quinn::ClientConfig, bool)> {
+        crate::init_crypto_provider();
         let u = cfg.uuid.as_deref().unwrap_or("");
         let parsed =
             Uuid::parse_str(u.trim()).map_err(|e| anyhow!("invalid TUIC UUID '{u}': {e}"))?;
@@ -203,9 +206,13 @@ impl TuicOutbound {
         apply_quic_congestion(&mut tr, cfg.congestion_controller.as_deref());
         let client_cfg =
             build_quic_client_config(&sni, &alpn, cfg.skip_cert_verify.unwrap_or(false), tr)?;
+        Ok((*parsed.as_bytes(), sni, client_cfg, native_udp))
+    }
+    pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
+        let (uuid, sni, client_cfg, native_udp) = Self::validate_config(cfg)?;
         Ok(Arc::new(Self {
             core: OutboundCore::from_config(cfg, true),
-            uuid: *parsed.as_bytes(),
+            uuid,
             pw: cfg.password.clone().unwrap_or_default(),
             sni,
             client_cfg,

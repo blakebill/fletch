@@ -9,13 +9,13 @@ use crate::transport::{
     h2::{h2_client_handshake, read_h3_headers_map, H2Stream},
     halo::{
         build_http1_upgrade_request, decode_halo_quic_dgram, derive_0rtt_bind_key,
-        derive_master_key, encode_0rtt_auth_token, encode_auth_token, encode_bearer_token_stack,
-        encode_h3_halo_headers, encode_halo_stream_udp, encode_plain_frame,
-        for_each_halo_quic_dgram, parse_halo_stream_udp_frame, peer_cap_from_http1_hdrs,
-        CarrierMetrics, HaloFailKind, HaloOuter, HaloPoolInspect, HaloProfile, HaloStream,
-        HaloTelemetry, RespStripMode, StreamUdpFrame, CARRIER_H2, CARRIER_QUIC, CARRIER_TCP,
-        EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_FIN, FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP,
-        HALO_ECHO_TARGET, HINT_ENCRYPTED, HINT_LOW_LATENCY,
+        derive_master_key, encode_0rtt_auth_token_v2, encode_auth_token_v2,
+        encode_bearer_token_v2_stack, encode_h3_halo_headers, encode_halo_stream_udp,
+        encode_plain_frame, for_each_halo_quic_dgram, parse_halo_stream_udp_frame,
+        peer_cap_from_http1_hdrs, CarrierMetrics, HaloFailKind, HaloOuter, HaloPoolInspect,
+        HaloProfile, HaloStream, HaloTelemetry, RespStripMode, StreamUdpFrame, CARRIER_H2,
+        CARRIER_QUIC, CARRIER_TCP, EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_FIN, FRAME_FIN,
+        FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_ENCRYPTED, HINT_LOW_LATENCY,
     },
     http_status,
     tls::{connect_tls, TlsOptions},
@@ -269,6 +269,38 @@ impl Drop for HaloOutbound {
 }
 
 impl HaloOutbound {
+    pub(crate) fn validate_config(cfg: &ProxyConfig) -> Result<()> {
+        crate::init_crypto_provider();
+        let _pw = cfg
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("HALO '{}' requires password", cfg.name))?;
+        match norm_opt(cfg.flow.as_deref()).as_deref() {
+            None | Some("") | Some("auto" | "halo-splice" | "splice" | "halo-cdn" | "cdn") => {}
+            Some(o) => bail!("HALO '{}' unsupported flow '{o}'", cfg.name),
+        }
+        match norm_opt(cfg.network.as_deref()).as_deref() {
+            None | Some("") | Some("auto" | "quic" | "h3" | "h2" | "tcp") => {}
+            Some(o) => bail!("HALO '{}' unsupported network '{o}'", cfg.name),
+        }
+        let sni = cfg.effective_sni();
+        let skip_cert_verify = cfg.skip_cert_verify.unwrap_or(false);
+        let sal_pw = parse_salamander_pw(cfg);
+        let quic_alpn = cfg
+            .alpn
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["h3".to_string()]);
+        let cc_name = norm_opt(cfg.congestion_controller.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bbr".to_string());
+        let mut quic_tr = halo_quic_transport(32, sal_pw.is_some());
+        apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
+        let _ = build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
+        Ok(())
+    }
     pub fn from_config_with_concurrency(
         cfg: &ProxyConfig,
         dns: Arc<DnsResolver>,

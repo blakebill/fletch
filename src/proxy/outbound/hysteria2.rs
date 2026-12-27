@@ -295,7 +295,8 @@ pub struct Hysteria2Outbound {
     next_sid: AtomicU32,
 }
 impl Hysteria2Outbound {
-    pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Arc<Self> {
+    pub(crate) fn validate_config(cfg: &ProxyConfig) -> Result<(String, quinn::ClientConfig, u64)> {
+        crate::init_crypto_provider();
         let alpn = cfg
             .alpn
             .clone()
@@ -308,9 +309,12 @@ impl Hysteria2Outbound {
         );
         let tr = build_hy2_transport(up_bps, down_bps);
         let client_cfg =
-            build_quic_client_config(&sni, &alpn, cfg.skip_cert_verify.unwrap_or(false), tr)
-                .expect("Hy2");
-        Arc::new(Self {
+            build_quic_client_config(&sni, &alpn, cfg.skip_cert_verify.unwrap_or(false), tr)?;
+        Ok((sni, client_cfg, down_bps))
+    }
+    pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
+        let (sni, client_cfg, down_bps) = Self::validate_config(cfg)?;
+        Ok(Arc::new(Self {
             core: OutboundCore::from_config(cfg, true),
             pw: cfg.password.clone().unwrap_or_default(),
             sni,
@@ -320,7 +324,7 @@ impl Hysteria2Outbound {
             dns,
             pool: QuicEndpointPool::new(),
             next_sid: AtomicU32::new(1),
-        })
+        }))
     }
     async fn dial_conn(&self) -> Result<QuicConn<Hy2Extra>> {
         let (ep, conn) = dial_quic_connection(

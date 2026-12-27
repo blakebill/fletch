@@ -1,10 +1,13 @@
 use crate::{
     cli::FLETCH_VERSION,
-    config::{load_config_from_file, parse_and_validate_yaml},
+    config::{
+        load_config_from_file_with_report, parse_and_validate_yaml_with_report,
+        parse_listen_socket_addr, ValidationOptions,
+    },
     feedback::DialFeedbackStore,
     log_store::{LogHub, LogLevel},
     transport::halo::HaloTelemetry,
-    tunnel::{Tunnel, TunnelMode},
+    tunnel::{DelayProbeError, Tunnel, TunnelMode},
 };
 use axum::{
     body::Body,
@@ -13,7 +16,7 @@ use axum::{
         Path, Query, Request, State,
     },
     http::{
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN},
+        header::{HeaderName, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN},
         HeaderValue, Method, StatusCode as SC,
     },
     middleware::{self, Next},
@@ -22,6 +25,7 @@ use axum::{
     Json, Router,
 };
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -106,8 +110,9 @@ fn prov_json(s: &HubState, rules: bool) -> Json<serde_json::Value> {
     )
 }
 async fn prov_refresh(s: HubState, name: String, rules: bool) -> Response {
+    let kind = if rules { "rule" } else { "proxy" };
     let Some(h) = &s.provider_hook else {
-        return SC::NOT_FOUND.into_response();
+        return json_err(SC::NOT_FOUND, format!("{kind} provider '{name}' not found"));
     };
     match if rules {
         h.refresh_rule_provider(&name).await
@@ -116,7 +121,17 @@ async fn prov_refresh(s: HubState, name: String, rules: bool) -> Response {
     } {
         Some(Ok(_)) => NC.into_response(),
         Some(Err(e)) => json_err(SC::BAD_GATEWAY, format!("{e:#}")),
-        None => SC::NOT_FOUND.into_response(),
+        None => json_err(SC::NOT_FOUND, format!("{kind} provider '{name}' not found")),
+    }
+}
+async fn delete_connection(State(s): S, Path(id): P) -> Response {
+    if id.parse::<u64>().is_err() {
+        return json_err(SC::BAD_REQUEST, format!("invalid connection id '{id}'"));
+    }
+    if s.tunnel.connections.close_one(&id) {
+        NC.into_response()
+    } else {
+        json_err(SC::NOT_FOUND, format!("connection '{id}' not found"))
     }
 }
 fn stream_feed<F: futures_util::Stream<Item = String> + Send + 'static>(
@@ -176,8 +191,7 @@ pub async fn start_controller_with_options(
     shutdown: CancellationToken,
     disable_http_reload: bool,
 ) -> Result<SocketAddr> {
-    let addr: SocketAddr = listen
-        .parse()
+    let addr: SocketAddr = parse_listen_socket_addr(listen)
         .map_err(|e| anyhow::anyhow!("Controller invalid address '{listen}': {e}"))?;
     let listener = TcpListener::bind(addr)
         .await
@@ -214,7 +228,7 @@ pub async fn start_controller_with_options(
         .route("/smart/decisions", get(get_smart_decisions))
         .route("/connections", get(get_connections)
             .delete(h!(s => { s.tunnel.connections.close_all(); NC })))
-        .route("/connections/{id}", delete(h!(s, id => { let _ = s.tunnel.connections.close_one(&id); NC })))
+        .route("/connections/{id}", delete(delete_connection))
         .route(
             "/fletch/connections/summary",
             get(h!(s => json_no_store(s.tunnel.connections.summary()))),
@@ -392,12 +406,18 @@ async fn auth_middleware(State(s): S, req: Request, next: Next) -> Response {
 async fn fletch_info(State(s): S) -> impl IntoResponse {
     let ((be, gs, gi), (has_asn, asn_r)) =
         (s.tunnel.geo.backend_info(), s.tunnel.geo.backend_asn_info());
+    let audit = s.tunnel.routing_snapshot().geo_deps.audit(&s.tunnel.geo);
     Json(
         json!({ "engine": "fletch", "version": FLETCH_VERSION, "smart": true, "tun": true, "mrs": true, "fgd": true,
+        "tunStrictRoute": true, "tunAutoDetectInterface": true, "proxyIpVersion": true,
         "smartModes": ["balanced", "latency", "stable"], "tunActive": s.tunnel.tun_active.load(Ordering::Relaxed),
         "tunMtu": s.tunnel.get_tun_mtu(), "tunStack": s.tunnel.get_tun_stack(),
         "configGeneration": s.tunnel.config_generation(), "geodataBackend": be,
-        "fgdGeositeCategories": gs, "fgdGeoipCategories": gi, "fgdHasAsn": has_asn, "fgdAsnRanges": asn_r }),
+        "fgdGeositeCategories": gs, "fgdGeoipCategories": gi, "fgdHasAsn": has_asn, "fgdAsnRanges": asn_r,
+        "geodataDegraded": audit.is_degraded(),
+        "geodataDegradedRules": audit.degraded_rule_count(),
+        "geodataDegradedDnsPolicies": audit.degraded_dns_policy_count(),
+        "geodataDependencies": audit.dependencies }),
     )
 }
 async fn geo_op(s: HubState, compile: bool) -> Response {
@@ -428,7 +448,9 @@ async fn get_configs(State(s): S) -> impl IntoResponse {
         "allow-lan": c.allow_lan, "bind-address": c.bind_address,
         "mode": s.tunnel.get_mode().as_str(), "log-level": LogHub::global().level().as_str(),
         "ipv6": c.ipv6, "tun": { "enable": s.tunnel.effective_tun_enabled(),
-            "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu() } }),
+            "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu(),
+            "auto-route": c.tun.auto_route, "strict-route": c.tun.strict_route,
+            "auto-detect-interface": c.tun.auto_detect_interface } }),
     )
 }
 #[derive(Deserialize, Default)]
@@ -438,7 +460,11 @@ struct PatchTun {
     stack: Option<String>,
     device: Option<String>,
     auto_route: Option<bool>,
+    strict_route: Option<bool>,
+    auto_detect_interface: Option<bool>,
     mtu: Option<u32>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case", default)]
@@ -451,11 +477,22 @@ struct PatchBody {
     tun: Option<PatchTun>,
     keep_alive_idle: Option<u64>,
     keep_alive_interval: Option<u64>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
-async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
+async fn patch_configs(State(s): S, raw: Bytes) -> Response {
+    let b: PatchBody = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => return json_err(SC::BAD_REQUEST, format!("Invalid PATCH /configs body: {e}")),
+    };
     if s.disable_http_reload {
         let disallowed_tun = b.tun.as_ref().is_some_and(|t| {
-            t.enable.is_some() || t.stack.is_some() || t.device.is_some() || t.auto_route.is_some()
+            t.enable.is_some()
+                || t.stack.is_some()
+                || t.device.is_some()
+                || t.auto_route.is_some()
+                || t.strict_route.is_some()
+                || t.auto_detect_interface.is_some()
         });
         if b.allow_lan.is_some() || b.bind_address.is_some() || disallowed_tun {
             return json_err(
@@ -464,9 +501,49 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
             );
         }
     }
+    let mut unknown_keys: Vec<String> = b.extra.keys().cloned().collect();
+    if let Some(pt) = &b.tun {
+        unknown_keys.extend(pt.extra.keys().map(|k| format!("tun.{k}")));
+    }
+    if !unknown_keys.is_empty() {
+        unknown_keys.sort();
+        return json_err(
+            SC::BAD_REQUEST,
+            format!(
+                "Unsupported PATCH /configs field(s): {}",
+                unknown_keys.join(", ")
+            ),
+        );
+    }
+    let next_mode = match b.mode.as_deref().map(TunnelMode::try_parse).transpose() {
+        Ok(v) => v,
+        Err(e) => return json_err(SC::BAD_REQUEST, e),
+    };
+    let next_log = match b.log_level.as_deref().map(LogLevel::try_parse).transpose() {
+        Ok(v) => v,
+        Err(e) => return json_err(SC::BAD_REQUEST, e),
+    };
+    if let Some(addr) = b.bind_address.as_deref() {
+        if crate::config::parse_bind_ip_address(addr).is_err() {
+            return json_err(
+                SC::BAD_REQUEST,
+                format!(
+                    "invalid bind-address '{addr}' (expected '', '*', or an IPv4/IPv6 address)"
+                ),
+            );
+        }
+    }
+    let validated_stack = match b
+        .tun
+        .as_ref()
+        .and_then(|t| t.stack.as_deref())
+        .map(crate::tunnel::try_normalize_stack_name)
+        .transpose()
+    {
+        Ok(v) => v,
+        Err(e) => return json_err(SC::BAD_REQUEST, e),
+    };
     let _op = s.tunnel.lock_config_op().await;
-    let next_mode = b.mode.as_deref().map(TunnelMode::parse);
-    let next_log = b.log_level.as_deref().map(LogLevel::parse);
     let (prev_bind, prev_tun, rebind, tun_svc_chg, stack_chg, mtu_opt, next_stack) = {
         let mut c = s.tunnel.config.write();
         let prev_bind = (c.allow_lan, c.bind_address.clone());
@@ -482,14 +559,20 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
             if let Some(en) = pt.enable {
                 c.tun.enable = en;
             }
-            if let Some(st) = pt.stack {
-                c.tun.stack = crate::tunnel::normalize_stack_name(&st);
+            if let Some(st) = validated_stack {
+                c.tun.stack = st;
             }
             if let Some(dev) = pt.device {
                 c.tun.device = dev;
             }
             if let Some(ar) = pt.auto_route {
                 c.tun.auto_route = ar;
+            }
+            if let Some(sr) = pt.strict_route {
+                c.tun.strict_route = sr;
+            }
+            if let Some(ad) = pt.auto_detect_interface {
+                c.tun.auto_detect_interface = ad;
             }
             if let Some(m) = pt.mtu {
                 mtu_opt = Some(m);
@@ -502,6 +585,8 @@ async fn patch_configs(State(s): S, Json(b): Json<PatchBody>) -> Response {
         let tun_svc_chg = prev_tun.enable != c.tun.enable
             || prev_tun.device != c.tun.device
             || prev_tun.auto_route != c.tun.auto_route
+            || prev_tun.strict_route != c.tun.strict_route
+            || prev_tun.auto_detect_interface != c.tun.auto_detect_interface
             || crate::inbound::should_use_system_tcp(&prev_tun.stack)
                 != crate::inbound::should_use_system_tcp(&c.tun.stack);
         let stack_chg = prev_tun.stack != c.tun.stack;
@@ -601,11 +686,18 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
     } else if let Some(saved) = s.tunnel.config_path() {
         (ReloadSource::File(saved), None)
     } else {
-        return NC.into_response();
+        return json_err(
+            SC::BAD_REQUEST,
+            "No config payload, path, or tracked config file available to reload",
+        );
     };
-    let parsed = match crate::provider::run_provider_blocking(move || match src {
-        ReloadSource::Payload(y) => parse_and_validate_yaml(&y),
-        ReloadSource::File(p) => load_config_from_file(&p),
+    let workdir = s.tunnel.workdir().to_path_buf();
+    let parsed = match crate::provider::run_provider_blocking(move || {
+        let opts = ValidationOptions::for_workdir(&workdir);
+        match src {
+            ReloadSource::Payload(y) => parse_and_validate_yaml_with_report(&y, &opts),
+            ReloadSource::File(p) => load_config_from_file_with_report(&p, &opts),
+        }
     })
     .await
     {
@@ -617,29 +709,36 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             )
         }
     };
-    let cfg = match parsed {
-        Ok(c) => c,
-        Err(e) => {
+    let validated = match parsed {
+        Ok(v) => v,
+        Err(report) => {
             return json_err(
                 SC::BAD_REQUEST,
-                format!("Config reload parse failed: {e:#}"),
+                format!("Config validation failed:\n{}", report.format_human()),
             )
         }
     };
+    for w in validated.report.warnings() {
+        crate::flog_event!(LogLevel::Warning, "config", "reload_warning", "{w}");
+    }
+    let cfg = validated.config;
     let (staged_lookups, staged_state) = match s.provider_hook.as_ref() {
         Some(h) => h.prepare_reload_providers(&cfg).await.unzip(),
         None => (None, None),
     };
-    if let Err(e) = s
+    let report = match s
         .tunnel
-        .reload_config_with_providers(cfg.clone(), staged_lookups)
+        .reload_config_with_providers_report(cfg.clone(), staged_lookups)
         .await
     {
-        return json_err(
-            SC::INTERNAL_SERVER_ERROR,
-            format!("Config reload failed: {e:#}"),
-        );
-    }
+        Ok(r) => r,
+        Err(e) => {
+            return json_err(
+                SC::INTERNAL_SERVER_ERROR,
+                format!("Config reload failed: {e:#}"),
+            );
+        }
+    };
     if let Some(p) = new_path {
         s.tunnel.set_config_path(p);
     }
@@ -650,7 +749,16 @@ async fn put_configs(State(s): S, raw: Bytes) -> Response {
             h.reload_providers(&cfg).await;
         }
     }
-    NC.into_response()
+    let mut resp = NC.into_response();
+    let headers = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&report.generation.to_string()) {
+        headers.insert(HeaderName::from_static("x-fletch-config-generation"), v);
+    }
+    let reload_warnings = validated.report.warning_count() + report.skipped_proxies;
+    if let Ok(v) = HeaderValue::from_str(&reload_warnings.to_string()) {
+        headers.insert(HeaderName::from_static("x-fletch-reload-warnings"), v);
+    }
+    resp
 }
 #[derive(Deserialize)]
 struct SelectBody {
@@ -693,7 +801,9 @@ async fn get_proxy_delay(State(s): S, Path(n): P, Query(q): Query<DelayQ>) -> Re
         .await
     {
         Ok(delay) => Json(json!({ "delay": delay })).into_response(),
-        Err(e) => json_err(SC::GATEWAY_TIMEOUT, e.to_string()),
+        Err(DelayProbeError::ProxyNotFound(m)) => json_err(SC::NOT_FOUND, m),
+        Err(DelayProbeError::InvalidUrl(m)) => json_err(SC::BAD_REQUEST, m),
+        Err(DelayProbeError::ProbeFailed(m)) => json_err(SC::GATEWAY_TIMEOUT, m),
     }
 }
 async fn get_group_delay(State(s): S, Path(n): P, Query(q): Query<DelayQ>) -> Response {

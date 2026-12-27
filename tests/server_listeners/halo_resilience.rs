@@ -6005,3 +6005,401 @@ async fn quality_v0190_halo_1000_cycle_degrade_recover_stress() {
     q_ep.close(0u32.into(), b"done");
     h_h2.shutdown().await;
 }
+
+#[tokio::test]
+async fn halo_v2_key_hint_and_h2_auth_cache() {
+    use base64::{engine::general_purpose as b64, Engine};
+    use fletch::transport::h2::h2_client_handshake;
+    use fletch::transport::halo::{
+        derive_0rtt_bind_key, derive_key_hint, derive_master_key, encode_0rtt_auth_token_at,
+        encode_0rtt_auth_token_v2_at, encode_auth_token_at, encode_auth_token_v2_at,
+        encode_bearer_token_stack, encode_bearer_token_v2_stack, HaloProfile, HaloServerAuth,
+        HaloTelemetry, AUTH_MODE_0RTT, AUTH_MODE_0RTT_V2, AUTH_MODE_CDN_V2, AUTH_MODE_EKM,
+        AUTH_MODE_EKM_V2, EKM_CTX, EKM_LABEL, MAX_AUTH_SKEW_SECS,
+    };
+    use fletch::transport::tls::{connect_tls, TlsOptions};
+    use std::sync::atomic::Ordering;
+
+    init_crypto_provider();
+
+    let ekm = [0x33u8; 32];
+    let sni_bind = derive_0rtt_bind_key("edge.example.com");
+    let now = 1_760_000_000u64;
+
+    // 1. v2 round-trip encoding (EKM, CDN, 0-RTT, stack bearer) and key_hint determinism
+    let mk_a = derive_master_key("v2-user-alice-secret");
+    let mk_b = derive_master_key("v2-user-bob-secret");
+    let hint_a = derive_key_hint(&mk_a);
+    let hint_b = derive_key_hint(&mk_b);
+    assert_eq!(hint_a, derive_key_hint(&mk_a));
+    assert_ne!(hint_a, hint_b);
+
+    let tok_v2_ekm = encode_auth_token_v2_at(&mk_a, &ekm, false, now, [1; 8]);
+    let tok_v2_cdn = encode_auth_token_v2_at(&mk_a, &ekm, true, now, [2; 8]);
+    let tok_v2_0rtt = encode_0rtt_auth_token_v2_at(&mk_a, &sni_bind, now, [3; 8]);
+    assert_eq!(tok_v2_ekm.len(), 76);
+    assert_eq!(tok_v2_cdn.len(), 76);
+    assert_eq!(tok_v2_0rtt.len(), 76);
+
+    let bearer_v1 = encode_bearer_token_stack(&mk_a, &ekm, false);
+    let bearer_v2 = encode_bearer_token_v2_stack(&mk_a, &ekm, false);
+    assert_eq!(bearer_v1.len(), 73);
+    assert_eq!(bearer_v2.len(), 83);
+    assert!(bearer_v1.starts_with(b"Bearer "));
+    assert!(bearer_v2.starts_with(b"Bearer "));
+
+    let auth = HaloServerAuth::new(
+        vec![
+            ("alice".into(), "v2-user-alice-secret".into()),
+            ("bob".into(), "v2-user-bob-secret".into()),
+        ],
+        true,
+    )
+    .unwrap();
+    let prof_a = HaloProfile::from_master_key(&mk_a);
+    let tel = HaloTelemetry::global();
+
+    let ekm_ok_before = tel.auth_ok_ekm.load(Ordering::Relaxed);
+    let (u, p, m) = auth
+        .verify_at(&tok_v2_ekm, &ekm, now)
+        .expect("v2 EKM must verify");
+    assert_eq!(u, "alice");
+    assert_eq!(p.default_path, prof_a.default_path);
+    assert_eq!(m, AUTH_MODE_EKM_V2);
+    assert!(tel.auth_ok_ekm.load(Ordering::Relaxed) > ekm_ok_before);
+    assert!(
+        auth.verify_at(&tok_v2_ekm, &ekm, now).is_none(),
+        "v2 EKM replay must be rejected"
+    );
+
+    let cdn_ok_before = tel.auth_ok_cdn.load(Ordering::Relaxed);
+    let (u, _, m) = auth
+        .verify_at(&tok_v2_cdn, &[0xFF; 32], now)
+        .expect("v2 CDN must verify regardless of conn EKM");
+    assert_eq!(u, "alice");
+    assert_eq!(m, AUTH_MODE_CDN_V2);
+    assert!(tel.auth_ok_cdn.load(Ordering::Relaxed) > cdn_ok_before);
+
+    let (u, _, m) = auth
+        .verify_quic_token_at(&tok_v2_0rtt, None, &sni_bind, now)
+        .expect("v2 0-RTT must verify");
+    assert_eq!(u, "alice");
+    assert_eq!(m, AUTH_MODE_0RTT_V2);
+    assert!(
+        auth.verify_quic_token_at(&tok_v2_0rtt, None, &sni_bind, now)
+            .is_none(),
+        "v2 0-RTT replay must be rejected"
+    );
+
+    // v2 1-RTT QUIC EKM requires Some(ekm)
+    let tok_v2_qekm = encode_auth_token_v2_at(&mk_a, &ekm, false, now, [4; 8]);
+    assert!(
+        auth.verify_quic_token_at(&tok_v2_qekm, None, &sni_bind, now)
+            .is_none(),
+        "v2 EKM without QUIC EKM must be rejected"
+    );
+    let (u, _, m) = auth
+        .verify_quic_token_at(&tok_v2_qekm, Some(&ekm), &sni_bind, now)
+        .expect("v2 EKM with QUIC EKM must verify");
+    assert_eq!(u, "alice");
+    assert_eq!(m, AUTH_MODE_EKM_V2);
+
+    // 2. Mixed v1/v2 acceptance & zero-downtime dual-password rotation
+    let tok_v1_ekm = encode_auth_token_at(&mk_a, &ekm, false, now, [5; 8]);
+    let tok_v1_0rtt = encode_0rtt_auth_token_at(&mk_b, &sni_bind, now, [6; 8]);
+    assert_eq!(
+        auth.verify_at(&tok_v1_ekm, &ekm, now).unwrap().2,
+        AUTH_MODE_EKM
+    );
+    assert_eq!(
+        auth.verify_quic_token_at(&tok_v1_0rtt, None, &sni_bind, now)
+            .unwrap()
+            .2,
+        AUTH_MODE_0RTT
+    );
+
+    let rot_auth = HaloServerAuth::new(
+        vec![
+            ("alice".into(), "alice-old-pw".into()),
+            ("alice".into(), "alice-new-pw".into()),
+        ],
+        false,
+    )
+    .unwrap();
+    let mk_old = derive_master_key("alice-old-pw");
+    let mk_new = derive_master_key("alice-new-pw");
+    assert_ne!(derive_key_hint(&mk_old), derive_key_hint(&mk_new));
+    let t_rot_old = encode_auth_token_v2_at(&mk_old, &ekm, false, now, [7; 8]);
+    let t_rot_new = encode_auth_token_v2_at(&mk_new, &ekm, false, now, [8; 8]);
+    assert_eq!(
+        rot_auth.verify_at(&t_rot_old, &ekm, now).unwrap().0,
+        "alice"
+    );
+    assert_eq!(
+        rot_auth.verify_at(&t_rot_new, &ekm, now).unwrap().0,
+        "alice"
+    );
+
+    // 3. key_hint collision bucket (both front and back positions evaluated without early exit)
+    let mut col_auth = HaloServerAuth::new(
+        vec![
+            ("alice".into(), "v2-user-alice-secret".into()),
+            ("bob".into(), "v2-user-bob-secret".into()),
+        ],
+        false,
+    )
+    .unwrap();
+    // Put bob (idx 1) at front of alice's hint bucket -> bucket is [1, 0]
+    col_auth.register_hint_alias_for_test(hint_a, 1, true);
+    // Put alice (idx 0) at back of bob's hint bucket -> bucket is [1, 0]
+    col_auth.register_hint_alias_for_test(hint_b, 0, false);
+
+    let tok_col_a = encode_auth_token_v2_at(&mk_a, &ekm, false, now, [9; 8]);
+    let tok_col_b = encode_auth_token_v2_at(&mk_b, &ekm, false, now, [10; 8]);
+    assert_eq!(
+        col_auth.verify_at(&tok_col_a, &ekm, now).unwrap().0,
+        "alice",
+        "match at second position in collision bucket must succeed"
+    );
+    assert_eq!(
+        col_auth.verify_at(&tok_col_b, &ekm, now).unwrap().0,
+        "bob",
+        "match at first position in collision bucket must succeed"
+    );
+
+    // 4. key_hint miss telemetry & tampered key_hint & cross-version mode mismatch
+    let mk_unknown = derive_master_key("unregistered-user-secret");
+    let tok_miss = encode_auth_token_v2_at(&mk_unknown, &ekm, false, now, [11; 8]);
+    let fail_mac_before = tel.auth_fail_mac.load(Ordering::Relaxed);
+    let fail_mal_before = tel.auth_fail_malformed.load(Ordering::Relaxed);
+    assert!(
+        auth.verify_at(&tok_miss, &ekm, now).is_none(),
+        "unknown key_hint must be rejected"
+    );
+    assert_eq!(
+        tel.auth_fail_mac.load(Ordering::Relaxed),
+        fail_mac_before + 1,
+        "key_hint miss must increment auth_fail_mac"
+    );
+    assert_eq!(
+        tel.auth_fail_malformed.load(Ordering::Relaxed),
+        fail_mal_before,
+        "key_hint miss must not increment auth_fail_malformed"
+    );
+
+    // Tampering with key_hint in a valid v2 token must fail MAC
+    let mut raw_tamper = b64::URL_SAFE_NO_PAD
+        .decode(encode_auth_token_v2_at(&mk_a, &ekm, false, now, [12; 8]))
+        .unwrap();
+    raw_tamper[1] ^= 0xFF;
+    let tok_tamper = b64::URL_SAFE_NO_PAD.encode(&raw_tamper);
+    assert!(auth.verify_at(&tok_tamper, &ekm, now).is_none());
+
+    // Cross-version mode mismatch (76-char token with v1 mode byte) -> auth_fail_malformed
+    let mut raw_xver = b64::URL_SAFE_NO_PAD
+        .decode(encode_auth_token_v2_at(&mk_a, &ekm, false, now, [13; 8]))
+        .unwrap();
+    raw_xver[0] = AUTH_MODE_EKM;
+    let tok_xver = b64::URL_SAFE_NO_PAD.encode(&raw_xver);
+    let fail_mal_before = tel.auth_fail_malformed.load(Ordering::Relaxed);
+    assert!(auth.verify_at(&tok_xver, &ekm, now).is_none());
+    assert_eq!(
+        tel.auth_fail_malformed.load(Ordering::Relaxed),
+        fail_mal_before + 1
+    );
+
+    // 5. verify_at_cached: direct EKM caches & falls back; CDN ignores cache
+    let direct_auth = HaloServerAuth::new(
+        vec![
+            ("alice".into(), "v2-user-alice-secret".into()),
+            ("bob".into(), "v2-user-bob-secret".into()),
+        ],
+        false,
+    )
+    .unwrap();
+    let t_v1_b1 = encode_auth_token_at(&mk_b, &ekm, false, now, [14; 8]);
+    let (u, _, m, idx_b) = direct_auth
+        .verify_at_cached(&t_v1_b1, &ekm, now, None)
+        .unwrap();
+    assert_eq!((u.as_str(), m, idx_b), ("bob", AUTH_MODE_EKM, 1));
+    let t_v1_b2 = encode_auth_token_at(&mk_b, &ekm, false, now, [15; 8]);
+    let (u, _, _, idx_b2) = direct_auth
+        .verify_at_cached(&t_v1_b2, &ekm, now, Some(idx_b))
+        .unwrap();
+    assert_eq!((u.as_str(), idx_b2), ("bob", 1));
+    // Fallback when another user's token arrives with stale cache hint
+    let t_v1_a1 = encode_auth_token_at(&mk_a, &ekm, false, now, [16; 8]);
+    let (u, _, _, idx_a) = direct_auth
+        .verify_at_cached(&t_v1_a1, &ekm, now, Some(idx_b))
+        .unwrap();
+    assert_eq!((u.as_str(), idx_a), ("alice", 0));
+
+    // CDN mode must ignore cached_user_idx and verify interleaved users cleanly
+    let t_cdn_a = encode_auth_token_v2_at(&mk_a, &ekm, true, now, [17; 8]);
+    let t_cdn_b = encode_auth_token_v2_at(&mk_b, &ekm, true, now, [18; 8]);
+    let (u1, _, m1, _) = auth.verify_at_cached(&t_cdn_a, &ekm, now, Some(1)).unwrap();
+    let (u2, _, m2, _) = auth.verify_at_cached(&t_cdn_b, &ekm, now, Some(0)).unwrap();
+    assert_eq!((u1.as_str(), m1), ("alice", AUTH_MODE_CDN_V2));
+    assert_eq!((u2.as_str(), m2), ("bob", AUTH_MODE_CDN_V2));
+
+    // 6. Live H2 Direct (!allow_cdn): legacy v1 cached fast path + decoy on replay/skew/invalid
+    let p_direct = free_port();
+    let p_cdn = free_port();
+    let mut srv_yaml = format!(
+        "listeners:\n  - name: halo-h2-direct-cache\n    type: halo\n    listen: 127.0.0.1\n    port: {p_direct}\n    self-signed: true\n    udp: false\n    users:\n"
+    );
+    for i in 0..64 {
+        srv_yaml.push_str(&format!(
+            "      - username: u{i}\n        password: \"direct-h2-secret-{i:04}\"\n"
+        ));
+    }
+    srv_yaml.push_str(&format!(
+        "  - name: halo-h2-cdn-mux\n    type: halo\n    listen: 127.0.0.1\n    port: {p_cdn}\n    flow: halo-cdn\n    self-signed: true\n    udp: false\n    users:\n      - username: alice\n        password: \"cdn-alice-secret\"\n      - username: bob\n        password: \"cdn-bob-secret\"\n      - username: carol\n        password: \"cdn-carol-secret\"\n"
+    ));
+    let h = ServerTestHarness::start(&srv_yaml).await;
+
+    let tcp = TcpStream::connect(("127.0.0.1", p_direct)).await.unwrap();
+    let tls = connect_tls(
+        tcp,
+        &TlsOptions {
+            sni: "localhost".into(),
+            alpn: vec!["h2".into()],
+            skip_cert_verify: true,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let mut direct_ekm = [0u8; 32];
+    tls.get_ref()
+        .1
+        .export_keying_material(&mut direct_ekm, EKM_LABEL, Some(EKM_CTX))
+        .unwrap();
+    let (sender, h2_conn) = h2_client_handshake(tls, Duration::from_secs(5), "h2 direct")
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    let send_h2_tok = |sender: &h2::client::SendRequest<bytes::Bytes>, tok: String| {
+        let s = sender.clone();
+        async move {
+            let mut cli = s.ready().await.unwrap();
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/api/v1/sync")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(())
+                .unwrap();
+            let (resp_fut, _send) = cli.send_request(req, true).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+                .await
+                .unwrap()
+                .unwrap();
+            resp.status().as_u16()
+        }
+    };
+
+    let mk_last = derive_master_key("direct-h2-secret-0063");
+    let now_live = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let v1_s1 = encode_auth_token_at(&mk_last, &direct_ekm, false, now_live, [0xA1; 8]);
+    let v1_s2 = encode_auth_token_at(&mk_last, &direct_ekm, false, now_live, [0xA2; 8]);
+    let v2_s3 = encode_auth_token_v2_at(&mk_last, &direct_ekm, false, now_live, [0xA3; 8]);
+    let v1_skew = encode_auth_token_at(
+        &mk_last,
+        &direct_ekm,
+        false,
+        now_live - MAX_AUTH_SKEW_SECS - 10,
+        [0xA4; 8],
+    );
+    let v1_bad = encode_auth_token_at(&mk_unknown, &direct_ekm, false, now_live, [0xA5; 8]);
+    let v1_s7 = encode_auth_token_at(&mk_last, &direct_ekm, false, now_live, [0xA6; 8]);
+
+    assert_eq!(send_h2_tok(&sender, v1_s1.clone()).await, 200);
+    assert_eq!(
+        send_h2_tok(&sender, v1_s2).await,
+        200,
+        "cached v1 repeat stream must succeed"
+    );
+    assert_eq!(
+        send_h2_tok(&sender, v2_s3).await,
+        200,
+        "v2 stream on same H2 conn must succeed"
+    );
+    assert_eq!(
+        send_h2_tok(&sender, v1_s1).await,
+        404,
+        "replayed v1 token on cached H2 conn must return decoy 404"
+    );
+    assert_eq!(
+        send_h2_tok(&sender, v1_skew).await,
+        404,
+        "skewed v1 token on cached H2 conn must return decoy 404"
+    );
+    assert_eq!(
+        send_h2_tok(&sender, v1_bad).await,
+        404,
+        "invalid MAC token on cached H2 conn must return decoy 404"
+    );
+    assert_eq!(
+        send_h2_tok(&sender, v1_s7).await,
+        200,
+        "valid v1 stream after decoys must still succeed"
+    );
+
+    // 7. Live H2 CDN (allow_cdn = true): interleaved distinct users on ONE H2 connection
+    let tcp_cdn = TcpStream::connect(("127.0.0.1", p_cdn)).await.unwrap();
+    let tls_cdn = connect_tls(
+        tcp_cdn,
+        &TlsOptions {
+            sni: "localhost".into(),
+            alpn: vec!["h2".into()],
+            skip_cert_verify: true,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let (cdn_sender, cdn_h2_conn) = h2_client_handshake(tls_cdn, Duration::from_secs(5), "h2 cdn")
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = cdn_h2_conn.await;
+    });
+
+    let mk_c_a = derive_master_key("cdn-alice-secret");
+    let mk_c_b = derive_master_key("cdn-bob-secret");
+    let mk_c_c = derive_master_key("cdn-carol-secret");
+    let zero_ekm = [0u8; 32];
+    let cdn_ok_start = tel.auth_ok_cdn.load(Ordering::Relaxed);
+    let interleaved = [
+        encode_auth_token_v2_at(&mk_c_a, &zero_ekm, true, now_live, [0xB1; 8]),
+        encode_auth_token_v2_at(&mk_c_b, &zero_ekm, true, now_live, [0xB2; 8]),
+        encode_auth_token_at(&mk_c_c, &zero_ekm, true, now_live, [0xB3; 8]),
+        encode_auth_token_v2_at(&mk_c_a, &zero_ekm, true, now_live, [0xB4; 8]),
+        encode_auth_token_at(&mk_c_b, &zero_ekm, true, now_live, [0xB5; 8]),
+    ];
+    for (i, tok) in interleaved.into_iter().enumerate() {
+        assert_eq!(
+            send_h2_tok(&cdn_sender, tok).await,
+            200,
+            "CDN interleaved stream {i} must succeed"
+        );
+    }
+    assert!(
+        tel.auth_ok_cdn.load(Ordering::Relaxed) >= cdn_ok_start + 5,
+        "all 5 interleaved CDN streams must record auth_ok_cdn"
+    );
+    let cdn_bad = encode_auth_token_v2_at(&mk_unknown, &zero_ekm, true, now_live, [0xB6; 8]);
+    assert_eq!(
+        send_h2_tok(&cdn_sender, cdn_bad).await,
+        404,
+        "invalid CDN token on shared H2 conn must return decoy 404"
+    );
+
+    h.shutdown().await;
+}

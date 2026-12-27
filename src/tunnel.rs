@@ -53,7 +53,28 @@ use {
     tokio_util::sync::CancellationToken,
 };
 type Waker = tokio::sync::mpsc::UnboundedSender<()>;
-type ProbeOutcome = std::result::Result<u16, String>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelayProbeError {
+    ProxyNotFound(String),
+    InvalidUrl(String),
+    ProbeFailed(String),
+}
+impl std::fmt::Display for DelayProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProxyNotFound(m) | Self::InvalidUrl(m) | Self::ProbeFailed(m) => f.write_str(m),
+        }
+    }
+}
+impl std::error::Error for DelayProbeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadReport {
+    pub generation: u64,
+    pub skipped_proxies: usize,
+}
+
+type ProbeOutcome = std::result::Result<u16, DelayProbeError>;
 type ProbeWatchRx = tokio::sync::watch::Receiver<Option<ProbeOutcome>>;
 const BG_PROBE_CONCURRENCY: usize = 12;
 
@@ -66,14 +87,10 @@ struct InflightProbeGuard {
 }
 
 impl InflightProbeGuard {
-    fn finish(mut self, res: &Result<u16>) {
+    fn finish(mut self, res: &ProbeOutcome) {
         self.inflight.lock().remove(&self.key);
         if let Some(tx) = self.tx.take() {
-            let out = match res {
-                Ok(ms) => Ok(*ms),
-                Err(e) => Err(format!("{e:#}")),
-            };
-            let _ = tx.send(Some(out));
+            let _ = tx.send(Some(res.clone()));
         }
     }
 }
@@ -82,7 +99,9 @@ impl Drop for InflightProbeGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
             self.inflight.lock().remove(&self.key);
-            let _ = tx.send(Some(Err("delay probe cancelled".into())));
+            let _ = tx.send(Some(Err(DelayProbeError::ProbeFailed(
+                "delay probe cancelled".into(),
+            ))));
         }
     }
 }
@@ -523,6 +542,7 @@ pub struct Tunnel {
     linux_tun_dev: RwLock<Option<String>>,
     wakers: RwLock<Vec<Waker>>,
     local_ports: Arc<RwLock<HashSet<u16>>>,
+    workdir: PathBuf,
     cfg_path: RwLock<Option<PathBuf>>,
     rebinder: RwLock<Option<Arc<dyn InboundRebinder>>>,
     hc_cancel: RwLock<CancellationToken>,
@@ -539,7 +559,17 @@ pub(crate) fn normalize_stack_name(raw: &str) -> String {
     if t.is_empty() {
         "gvisor".into()
     } else {
-        t.to_ascii_lowercase()
+        try_normalize_stack_name(t).unwrap_or_else(|_| t.to_ascii_lowercase())
+    }
+}
+pub(crate) fn try_normalize_stack_name(raw: &str) -> std::result::Result<String, String> {
+    let t = raw.trim();
+    let lower = t.to_ascii_lowercase();
+    match lower.as_str() {
+        "gvisor" | "system" | "mixed" => Ok(lower),
+        _ => Err(format!(
+            "invalid tun.stack '{t}' (expected 'gvisor', 'system', or 'mixed')"
+        )),
     }
 }
 fn collect_local_ports(cfg: &RawConfig) -> HashSet<u16> {
@@ -649,6 +679,9 @@ impl Tunnel {
             None,
             None,
         );
+        if let Some(warn) = initial_snap.geo_deps.audit(&geo).format_warning() {
+            crate::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
+        }
         let proxies = ProxyRegistrySlot::new(&initial_snap.proxies);
         cfg.rules.clear();
         set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
@@ -671,6 +704,7 @@ impl Tunnel {
             linux_tun_dev: RwLock::default(),
             wakers: RwLock::default(),
             local_ports,
+            workdir: workdir.to_path_buf(),
             cfg_path: RwLock::default(),
             rebinder: RwLock::default(),
             hc_cancel: RwLock::default(),
@@ -700,6 +734,9 @@ impl Tunnel {
     }
     pub fn local_inbound_ports(&self) -> Arc<RwLock<HashSet<u16>>> {
         self.local_ports.clone()
+    }
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
     }
     pub fn set_config_path(&self, p: PathBuf) {
         *self.cfg_path.write() = Some(p);
@@ -865,9 +902,18 @@ impl Tunnel {
     }
     pub async fn reload_config_with_providers(
         &self,
-        mut cfg: RawConfig,
+        cfg: RawConfig,
         staged_providers: Option<(Arc<dyn DynamicProviderLookup>, Arc<dyn RuleSetLookup>)>,
     ) -> Result<()> {
+        self.reload_config_with_providers_report(cfg, staged_providers)
+            .await
+            .map(|_| ())
+    }
+    pub async fn reload_config_with_providers_report(
+        &self,
+        mut cfg: RawConfig,
+        staged_providers: Option<(Arc<dyn DynamicProviderLookup>, Arc<dyn RuleSetLookup>)>,
+    ) -> Result<ReloadReport> {
         let _commit = self.commit_lock.lock().await;
         if !cfg.tun.mtu_explicit.0 && cfg.tun.mtu == crate::config::DEFAULT_TUN_MTU {
             cfg.tun.mtu = self.get_tun_mtu();
@@ -960,6 +1006,7 @@ impl Tunnel {
             .rule_providers
             .as_ref()
             .map(|p| Arc::as_ptr(p) as *const () as usize);
+        let skipped_proxies = next_snap.skipped_proxies;
         self.routing.rcu(|cur| {
             if has_staged_providers {
                 return next_snap.clone();
@@ -992,8 +1039,14 @@ impl Tunnel {
         self.set_tun_mtu(mtu);
         self.probe_recent_ms.lock().clear();
         self.restart_health_checks(&groups);
+        if let Some(warn) = next_snap.geo_deps.audit(&self.geo).format_warning() {
+            crate::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
+        }
         crate::klog_info!("[config] applied snapshot gen={next_gen}");
-        Ok(())
+        Ok(ReloadReport {
+            generation: next_gen,
+            skipped_proxies,
+        })
     }
     pub fn set_providers(&self, pp: Arc<dyn DynamicProviderLookup>, rp: Arc<dyn RuleSetLookup>) {
         self.routing
@@ -1668,7 +1721,32 @@ impl Tunnel {
         name: &str,
         test_url: &str,
         timeout_ms: u64,
-    ) -> Result<u16> {
+    ) -> std::result::Result<u16, DelayProbeError> {
+        let snap = self.routing_snapshot();
+        let proxy = snap
+            .get_proxy(name)
+            .ok_or_else(|| DelayProbeError::ProxyNotFound(format!("proxy '{name}' not found")))?;
+        let u = url::Url::parse(test_url).map_err(|e| {
+            DelayProbeError::InvalidUrl(format!("invalid delay test URL '{test_url}': {e}"))
+        })?;
+        let tls = match u.scheme().to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" => false,
+            s => {
+                return Err(DelayProbeError::InvalidUrl(format!(
+                    "unsupported scheme '{s}'"
+                )));
+            }
+        };
+        let rh = u
+            .host_str()
+            .ok_or_else(|| DelayProbeError::InvalidUrl("delay test URL missing host".into()))?;
+        let bare = strip_brackets(rh);
+        if bare.is_empty() {
+            return Err(DelayProbeError::InvalidUrl(
+                "delay test URL has empty host".into(),
+            ));
+        }
         let key = (name.to_string(), test_url.to_string());
         let role = {
             let mut map = self.probe_inflight.lock();
@@ -1688,15 +1766,24 @@ impl Tunnel {
             Ok(guard) => guard,
             Err(mut rx) => loop {
                 if let Some(out) = rx.borrow_and_update().clone() {
-                    return out.map_err(|m| anyhow!("{m}"));
+                    return out;
                 }
                 if rx.changed().await.is_err() {
-                    bail!("delay probe closed");
+                    return Err(DelayProbeError::ProbeFailed("delay probe closed".into()));
                 }
             },
         };
         let res = self
-            .probe_proxy_delay_inner(name, test_url, timeout_ms)
+            .probe_proxy_delay_inner(
+                proxy,
+                snap.unified_delay,
+                test_url,
+                &u,
+                tls,
+                rh,
+                bare,
+                timeout_ms,
+            )
             .await;
         {
             let mut rec = self.probe_recent_ms.lock();
@@ -1708,30 +1795,18 @@ impl Tunnel {
         leader_guard.finish(&res);
         res
     }
+    #[allow(clippy::too_many_arguments)]
     async fn probe_proxy_delay_inner(
         &self,
-        name: &str,
+        proxy: Handler,
+        unified: bool,
         test_url: &str,
+        u: &url::Url,
+        tls: bool,
+        rh: &str,
+        bare: &str,
         timeout_ms: u64,
-    ) -> Result<u16> {
-        let snap = self.routing_snapshot();
-        let proxy = snap
-            .get_proxy(name)
-            .ok_or_else(|| anyhow!("proxy '{name}' not found"))?;
-        let u = url::Url::parse(test_url)
-            .map_err(|e| anyhow!("invalid delay test URL '{test_url}': {e}"))?;
-        let tls = match u.scheme().to_ascii_lowercase().as_str() {
-            "https" => true,
-            "http" => false,
-            s => bail!("unsupported scheme '{s}'"),
-        };
-        let rh = u
-            .host_str()
-            .ok_or_else(|| anyhow!("delay test URL missing host"))?;
-        let bare = strip_brackets(rh);
-        if bare.is_empty() {
-            bail!("delay test URL has empty host");
-        }
+    ) -> std::result::Result<u16, DelayProbeError> {
         let (def_p, path, q) = (
             if tls { 443 } else { 80 },
             if u.path().is_empty() { "/" } else { u.path() },
@@ -1744,7 +1819,7 @@ impl Tunnel {
             format!("{rh}:{port}")
         };
         let req = format!("GET {path}{q} HTTP/1.1\r\nHost: {hh}\r\nUser-Agent: Fletch/{}\r\nConnection: close\r\n\r\n", crate::cli::FLETCH_VERSION);
-        let (meta, budget, unified, t0, mut last_err) = (
+        let (meta, budget, t0, mut last_err) = (
             Metadata::from_target(
                 Network::Tcp,
                 "DelayProbe",
@@ -1752,7 +1827,6 @@ impl Tunnel {
                 parse_target_hp(bare, port),
             ),
             Duration::from_millis(timeout_ms.clamp(500, 60_000)),
-            snap.unified_delay,
             Instant::now(),
             anyhow!("delay probe failed"),
         );
@@ -1860,7 +1934,7 @@ impl Tunnel {
             }
         }
         proxy.record_delay(test_url, 0);
-        Err(last_err)
+        Err(DelayProbeError::ProbeFailed(format!("{last_err:#}")))
     }
     pub fn restart_health_checks(&self, groups: &[ProxyGroupConfig]) {
         let next = CancellationToken::new();

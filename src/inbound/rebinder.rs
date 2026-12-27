@@ -5,7 +5,7 @@ use super::tun;
 #[cfg(feature = "client")]
 use std::sync::atomic::AtomicBool;
 use {
-    super::mixed::{resolve_inbound_bind_ips, start_mixed_listener},
+    super::mixed::{start_mixed_listener, try_resolve_inbound_bind_ips},
     super::tproxy::bind_transparent_listeners,
     crate::{
         config::{ListenerConfig, RawConfig, TunConfig},
@@ -15,7 +15,6 @@ use {
     },
     anyhow::{anyhow, Result},
     std::{
-        net::SocketAddr,
         path::PathBuf,
         sync::{
             atomic::{AtomicU32, Ordering::*},
@@ -54,7 +53,7 @@ pub async fn bind_mixed_listeners(
     c: &CancellationToken,
     ph: &str,
 ) -> Result<()> {
-    let ips = resolve_inbound_bind_ips(lan, addr, v6);
+    let ips = try_resolve_inbound_bind_ips(lan, addr, v6)?;
     for &p in ports {
         for &(ip, req) in &ips {
             let Err(e) = start_mixed_listener((ip, p).into(), t.clone(), c.clone()).await else {
@@ -300,12 +299,7 @@ impl LiveInboundRebinder {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(a) = &want {
-            let n = if a.starts_with(':') {
-                format!("0.0.0.0{a}")
-            } else {
-                a.clone()
-            };
-            n.parse::<SocketAddr>()
+            crate::config::parse_listen_socket_addr(a)
                 .map_err(|e| anyhow!("Invalid dns.listen '{a}': {e}"))?;
         }
         let mut st = self.dns.lock().await;

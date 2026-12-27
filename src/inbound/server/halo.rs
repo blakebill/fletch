@@ -28,8 +28,9 @@ use crate::{
             extract_h2_token, for_each_halo_quic_dgram, parse_halo_stream_udp_frame,
             parse_http1_request_meta, read_initial_frame_buf, sanitize_hdr_val, FastStreamAccount,
             HaloOuter, HaloProfile, HaloServerAuth, HaloStream, HaloTelemetry, StreamUdpFrame,
-            AUTH_MODE_0RTT, AUTH_MODE_EKM, EKM_CTX, EKM_LABEL, FAST_STREAM_MAGIC, FLAG_SPLICE_CAP,
-            FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP, HALO_ECHO_TARGET, HINT_LOW_LATENCY,
+            AUTH_MODE_0RTT, AUTH_MODE_0RTT_V2, AUTH_MODE_EKM, AUTH_MODE_EKM_V2, EKM_CTX, EKM_LABEL,
+            FAST_STREAM_MAGIC, FLAG_SPLICE_CAP, FRAME_FIN, FRAME_OPEN_TCP, FRAME_OPEN_UDP,
+            HALO_ECHO_TARGET, HINT_LOW_LATENCY,
         },
         http_status, read_http_raw, relay_tcp_fallback, timed,
         vision::RustlsRecordStream,
@@ -1148,7 +1149,7 @@ async fn handle_halo_quic_conn(
                 note_unauth_reject(&c_auth, &c_unauth, &c_conn, &c_cancel);
                 return;
             };
-            if mode == AUTH_MODE_0RTT {
+            if matches!(mode, AUTH_MODE_0RTT | AUTH_MODE_0RTT_V2) {
                 HaloTelemetry::global()
                     .zero_rtt_accepted
                     .fetch_add(1, Relaxed);
@@ -1261,6 +1262,7 @@ async fn handle_halo_tcp_conn(
         let mut h2_conn = h2_server_handshake(tls, HS_TIMEOUT, "HALO H2 handshake timeout").await?;
         let conn_cancel = cancel.child_token();
         let mut authed_once = false;
+        let mut cached_user_idx: Option<usize> = None;
         let mut decoy_cnt = 0usize;
         let max_decoy = if ctx.allow_cdn {
             MAX_UNAUTHED_DECOY_CDN
@@ -1294,7 +1296,9 @@ async fn handle_halo_tcp_conn(
                 break;
             };
             let token = extract_h2_token(req.headers());
-            let Some((user, profile, _)) = token.and_then(|t| ctx.auth.verify_with_mode(t, &ekm))
+            let hint_idx = if ctx.allow_cdn { None } else { cached_user_idx };
+            let Some((user, profile, auth_mode, user_idx)) =
+                token.and_then(|t| ctx.auth.verify_with_mode_cached(t, &ekm, hint_idx))
             else {
                 send_h2_decoy(&req, &mut respond, &ctx, &tun.dns).await;
                 if !authed_once {
@@ -1305,6 +1309,9 @@ async fn handle_halo_tcp_conn(
                 }
                 continue;
             };
+            if !ctx.allow_cdn && matches!(auth_mode, AUTH_MODE_EKM | AUTH_MODE_EKM_V2) {
+                cached_user_idx = Some(user_idx);
+            }
             authed_once = true;
             let Ok(resp) = http::Response::builder()
                 .status(200)
@@ -1375,7 +1382,7 @@ async fn handle_halo_tcp_conn(
     .await?;
     tls.flush().await?;
 
-    let allow_splice = auth_mode == AUTH_MODE_EKM && !ctx.allow_cdn;
+    let allow_splice = matches!(auth_mode, AUTH_MODE_EKM | AUTH_MODE_EKM_V2) && !ctx.allow_cdn;
     dispatch_halo_stream(
         HaloOuter::Splice(tls),
         BytesMut::from(&raw[end..]),

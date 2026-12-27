@@ -170,4 +170,4 @@ sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
 
 - The release workflow (`.github/workflows/release.yml`) checks in the `meta` job that `.github/workflows/ci.yml` has at least one completed run with `conclusion == "success"` for the commit SHA being released before starting build or publish jobs.
 - Tag pushes (`v*`) always enforce this CI check.
-- For emergency hotfixes, a maintainer may trigger `.github/workflows/release.yml` via `workflow_dispatch` with `skip_ci_check: true` (logged as a workflow warning) and/or `run_tests: true` to run the full test suite inline during the release build.
+- For emergency hotfixes, a maintainer may trigger `.github/workflows/release.yml` via `workflow_dispatch` with `skip_ci_check: true` (logged as a workflow warning, which automatically forces the full test suite inline in `build-windows` and `build-linux`), or set `run_tests: true` to run the full test suite inline during a normal release build.

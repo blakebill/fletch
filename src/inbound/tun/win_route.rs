@@ -14,15 +14,99 @@ pub fn parse_reg_nameserver_output(text: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunRouteEntry {
+    pub prefix: std::net::IpAddr,
+    pub prefix_len: u8,
+    pub metric: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunRoutePlan {
+    pub interface_metric: Option<u32>,
+    pub v4_routes: Vec<TunRouteEntry>,
+    pub v6_routes: Vec<TunRouteEntry>,
+    pub detect_egress: bool,
+    pub start_watcher: bool,
+    pub warn_no_auto_detect_with_auto_route: bool,
+}
+
+pub fn plan_win_tun_routes(
+    auto_route: bool,
+    strict_route: bool,
+    auto_detect_interface: bool,
+    has_v6: bool,
+) -> TunRoutePlan {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let (interface_metric, v4_routes, v6_routes) = if !auto_route {
+        (None, Vec::new(), Vec::new())
+    } else if strict_route {
+        let v4 = vec![
+            TunRouteEntry {
+                prefix: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix_len: 1,
+                metric: 0,
+            },
+            TunRouteEntry {
+                prefix: IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
+                prefix_len: 1,
+                metric: 0,
+            },
+        ];
+        let v6 = if has_v6 {
+            vec![
+                TunRouteEntry {
+                    prefix: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    prefix_len: 1,
+                    metric: 0,
+                },
+                TunRouteEntry {
+                    prefix: IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)),
+                    prefix_len: 1,
+                    metric: 0,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        (Some(5), v4, v6)
+    } else {
+        let v4 = vec![TunRouteEntry {
+            prefix: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix_len: 0,
+            metric: 0,
+        }];
+        let v6 = if has_v6 {
+            vec![TunRouteEntry {
+                prefix: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                prefix_len: 0,
+                metric: 0,
+            }]
+        } else {
+            Vec::new()
+        };
+        (Some(5), v4, v6)
+    };
+    TunRoutePlan {
+        interface_metric,
+        v4_routes,
+        v6_routes,
+        detect_egress: auto_detect_interface,
+        start_watcher: auto_detect_interface,
+        warn_no_auto_detect_with_auto_route: auto_route && !auto_detect_interface,
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use {
-        super::parse_reg_nameserver_output,
+        super::{parse_reg_nameserver_output, plan_win_tun_routes, TunRouteEntry},
         crate::{
             common::write_bytes_atomic,
             dns::resolver::{
                 bump_egress_generation, EGRESS_IPV4_IF_INDEX as E4, EGRESS_IPV6_IF_INDEX as E6,
-                TUN_IPV4_ACTIVE as T4, TUN_IPV6_ACTIVE as T6,
+                TUN_AUTO_DETECT_INTERFACE as AUTO_DETECT, TUN_IPV4_ACTIVE as T4,
+                TUN_IPV6_ACTIVE as T6,
             },
             klog_info, klog_warn,
         },
@@ -193,7 +277,7 @@ mod imp {
         }
         running && is_fletch
     }
-    fn purge_split_routes_for_luid(luid_val: u64, v6: bool) {
+    fn purge_tun_routes_for_luid(luid_val: u64, v6: bool) {
         let family = if v6 { AF_INET6 } else { AF_INET };
         let mut tbl: *mut MIB_IPFORWARD_TABLE2 = null_mut();
         if unsafe { GetIpForwardTable2(family, &mut tbl) } != NO_ERROR || tbl.is_null() {
@@ -202,12 +286,17 @@ mod imp {
         unsafe {
             let base = addr_of!((*tbl).Table).cast::<MIB_IPFORWARD_ROW2>();
             for r in from_raw_parts(base, (*tbl).NumEntries as usize) {
-                if r.InterfaceLuid.Value != luid_val || r.DestinationPrefix.PrefixLength != 1 {
+                let pl = r.DestinationPrefix.PrefixLength;
+                if r.InterfaceLuid.Value != luid_val || (pl != 0 && pl != 1) {
                     continue;
                 }
-                let is_split = if v6 {
+                let is_managed = if v6 {
                     let b = r.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte;
-                    (b[0] == 0x00 || b[0] == 0x80) && b[1..].iter().all(|&x| x == 0)
+                    if pl == 0 {
+                        b.iter().all(|&x| x == 0)
+                    } else {
+                        (b[0] == 0x00 || b[0] == 0x80) && b[1..].iter().all(|&x| x == 0)
+                    }
                 } else {
                     let o = r
                         .DestinationPrefix
@@ -217,9 +306,13 @@ mod imp {
                         .S_un
                         .S_addr
                         .to_ne_bytes();
-                    (o[0] == 0 || o[0] == 128) && o[1] == 0 && o[2] == 0 && o[3] == 0
+                    if pl == 0 {
+                        o == [0, 0, 0, 0]
+                    } else {
+                        (o[0] == 0 || o[0] == 128) && o[1] == 0 && o[2] == 0 && o[3] == 0
+                    }
                 };
-                if is_split {
+                if is_managed {
                     let _ = DeleteIpForwardEntry2(r);
                 }
             }
@@ -259,10 +352,10 @@ mod imp {
             j.luid
         );
         if j.split_v4 {
-            purge_split_routes_for_luid(j.luid, false);
+            purge_tun_routes_for_luid(j.luid, false);
         }
         if j.split_v6 {
-            purge_split_routes_for_luid(j.luid, true);
+            purge_tun_routes_for_luid(j.luid, true);
         }
         if !j.if_target.is_empty() {
             let nm = format!("name={}", j.if_target);
@@ -422,6 +515,7 @@ mod imp {
             self.fw.store(false, Release);
             self.update_journal(|j| j.firewall_rule = false);
         }
+        #[allow(clippy::too_many_arguments)]
         pub fn install(
             luid_val: u64,
             dev: &str,
@@ -429,9 +523,22 @@ mod imp {
             v6: Option<Ipv6Net>,
             mtu: u32,
             auto_route: bool,
+            strict_route: bool,
+            auto_detect_interface: bool,
             dns: &[Ipv4Addr],
         ) -> Result<Self> {
-            Self::install_with_journal(luid_val, dev, v4, v6, mtu, auto_route, dns, None)
+            Self::install_with_journal(
+                luid_val,
+                dev,
+                v4,
+                v6,
+                mtu,
+                auto_route,
+                strict_route,
+                auto_detect_interface,
+                dns,
+                None,
+            )
         }
         #[allow(clippy::too_many_arguments)]
         pub fn install_with_journal(
@@ -441,11 +548,31 @@ mod imp {
             v6: Option<Ipv6Net>,
             mtu: u32,
             auto_route: bool,
+            strict_route: bool,
+            auto_detect_interface: bool,
             dns: &[Ipv4Addr],
             workdir: Option<&Path>,
         ) -> Result<Self> {
+            let plan = plan_win_tun_routes(
+                auto_route,
+                strict_route,
+                auto_detect_interface,
+                v6.is_some(),
+            );
             ACTIVE_LUID.store(luid_val, Release);
-            refresh_physical_egress();
+            AUTO_DETECT.store(plan.detect_egress, Release);
+            if plan.detect_egress {
+                refresh_physical_egress();
+            } else {
+                E4.store(0, Release);
+                E6.store(0, Release);
+                bump_egress_generation();
+                if plan.warn_no_auto_detect_with_auto_route {
+                    klog_warn!(
+                        "[TUN] auto-route enabled with auto-detect-interface=false; outbound sockets rely on OS routing and may loop if the OS default route points to TUN"
+                    );
+                }
+            }
             let (v4e, v6e) = (E4.load(Relaxed), E6.load(Relaxed));
             let mut g = Self {
                 addrs: Vec::new(),
@@ -453,13 +580,10 @@ mod imp {
                 dns: None,
                 fw: AtomicBool::new(false),
                 journal: None,
-                watcher: Some(EgressWatcher::start()),
+                watcher: plan.start_watcher.then(EgressWatcher::start),
             };
-            let (luid, mut ifx, met) = (
-                NET_LUID_LH { Value: luid_val },
-                0u32,
-                auto_route.then_some(5),
-            );
+            let (luid, mut ifx, met) =
+                (NET_LUID_LH { Value: luid_val }, 0u32, plan.interface_metric);
             let _ = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut ifx) };
             if let Some(wd) = workdir {
                 let jp = wd.join(JOURNAL_FILE);
@@ -524,23 +648,25 @@ mod imp {
                 ));
             }
             if auto_route {
+                purge_tun_routes_for_luid(luid_val, false);
                 g.update_journal(|j| j.split_v4 = true);
-                add_split_route(&luid, false, &mut g.routes)?;
+                add_planned_routes(&luid, &plan.v4_routes, &mut g.routes)?;
                 T4.store(true, Relaxed);
-                if v4e == 0 {
+                if plan.detect_egress && v4e == 0 {
                     klog_warn!("[TUN] IPv4 auto-route has no physical egress");
                 }
                 if v6_ok {
+                    purge_tun_routes_for_luid(luid_val, true);
                     g.update_journal(|j| j.split_v6 = true);
-                    add_split_route(&luid, true, &mut g.routes)?;
+                    add_planned_routes(&luid, &plan.v6_routes, &mut g.routes)?;
                     T6.store(true, Relaxed);
-                    if v6e == 0 {
+                    if plan.detect_egress && v6e == 0 {
                         klog_info!("[TUN] IPv6 auto-route has no physical egress");
                     }
                 }
             } else {
-                purge_split_routes_for_luid(luid_val, false);
-                purge_split_routes_for_luid(luid_val, true);
+                purge_tun_routes_for_luid(luid_val, false);
+                purge_tun_routes_for_luid(luid_val, true);
             }
             Ok(g)
         }
@@ -549,6 +675,7 @@ mod imp {
         fn drop(&mut self) {
             drop(self.watcher.take());
             ACTIVE_LUID.store(0, Release);
+            AUTO_DETECT.store(true, Release);
             T4.store(false, Relaxed);
             T6.store(false, Relaxed);
             E4.store(0, Relaxed);
@@ -698,28 +825,24 @@ mod imp {
             Ok(false)
         }
     }
-    fn add_split_route(
+    fn add_planned_routes(
         luid: &NET_LUID_LH,
-        v6: bool,
+        entries: &[TunRouteEntry],
         out: &mut Vec<MIB_IPFORWARD_ROW2>,
     ) -> Result<()> {
-        let (ps, nh) = if v6 {
-            let hi = V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0));
-            ([V6(Ipv6Addr::UNSPECIFIED), hi], V6(Ipv6Addr::UNSPECIFIED))
-        } else {
-            (
-                [V4([0u8; 4].into()), V4([128u8, 0, 0, 0].into())],
-                V4([0u8; 4].into()),
-            )
-        };
-        for p in ps {
+        for e in entries {
+            let nh = match e.prefix {
+                V4(_) => V4(Ipv4Addr::UNSPECIFIED),
+                V6(_) => V6(Ipv6Addr::UNSPECIFIED),
+            };
             let mut r: MIB_IPFORWARD_ROW2 = unsafe { zeroed() };
             unsafe { InitializeIpForwardEntry(&mut r) };
-            (r.InterfaceLuid, r.DestinationPrefix.PrefixLength, r.Metric) = (*luid, 1, 0);
-            (r.DestinationPrefix.Prefix, r.NextHop) = (sa(p), sa(nh));
+            (r.InterfaceLuid, r.DestinationPrefix.PrefixLength, r.Metric) =
+                (*luid, e.prefix_len, e.metric);
+            (r.DestinationPrefix.Prefix, r.NextHop) = (sa(e.prefix), sa(nh));
             chk(
                 unsafe { CreateIpForwardEntry2(&r) },
-                &format!("route {p}/1"),
+                &format!("route {}/{}", e.prefix, e.prefix_len),
             )?;
             out.push(r);
         }
@@ -868,12 +991,15 @@ mod imp {
     impl TunRouteGuard {
         pub fn mark_firewall_rule_installed(&self) {}
         pub fn clear_firewall_rule_installed(&self) {}
+        #[allow(clippy::too_many_arguments)]
         pub fn install(
             _: u64,
             _: &str,
             _: Ipv4Net,
             _: Option<Ipv6Net>,
             _: u32,
+            _: bool,
+            _: bool,
             _: bool,
             _: &[Ipv4Addr],
         ) -> Result<Self> {
@@ -886,6 +1012,8 @@ mod imp {
             _: Ipv4Net,
             _: Option<Ipv6Net>,
             _: u32,
+            _: bool,
+            _: bool,
             _: bool,
             _: &[Ipv4Addr],
             _: Option<&Path>,

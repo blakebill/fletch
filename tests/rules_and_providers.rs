@@ -2381,3 +2381,330 @@ fn missing_dat_repeated_lookups_and_cache_eviction_bound() {
         assert!(!geo.match_geoip(&format!("missing-ip-{i}"), ip));
     }
 }
+
+#[test]
+fn geodata_dependency_audit_counts_rules_dns_and_capabilities() {
+    use fletch::geodata::audit_config;
+
+    let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - 119.29.29.29
+  fallback:
+    - 1.1.1.1
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+  nameserver-policy:
+    "geosite:cn,google": 119.29.29.29
+    "geosite:netflix": 8.8.8.8
+    "rule-set:corp": 1.1.1.1
+  proxy-server-nameserver-policy:
+    "geosite:private": 223.5.5.5
+  fake-ip-filter:
+    - "*.lan"
+    - "geosite:private,cn"
+    - "geosite:connectivity-check"
+rules:
+  - DOMAIN,example.com,DIRECT
+  - GEOIP,PRIVATE,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - IP-ASN,13335,DIRECT
+  - SRC-IP-ASN,15169,DIRECT
+  - AND,((GEOSITE,google),(GEOIP,US)),DIRECT
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+
+    // 1. Empty workdir ("none"): all non-private geodata dependencies are degraded
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = GeoDatabase::open(tmp.path());
+    let audit = audit_config(&cfg, &geo);
+    assert_eq!(audit.backend, "none");
+    assert!(!audit.capabilities.geosite);
+    assert!(!audit.capabilities.geoip);
+    assert!(!audit.capabilities.asn);
+    assert_eq!(audit.dependencies.geosite_rules, 2);
+    assert_eq!(audit.dependencies.geoip_rules, 2);
+    assert_eq!(audit.dependencies.asn_rules, 2);
+    assert_eq!(audit.dependencies.dns_nameserver_policy_geosite, 4);
+    assert!(audit.dependencies.dns_fallback_filter_geoip);
+    assert_eq!(audit.dependencies.dns_fake_ip_filter_geosite, 3);
+    assert!(audit.is_degraded());
+    assert_eq!(audit.degraded_rule_count(), 6);
+    assert_eq!(audit.degraded_dns_policy_count(), 8);
+
+    let warn = audit.format_warning().expect("expected warning");
+    assert!(warn.contains("backend 'none'"), "warn={warn}");
+    assert!(warn.contains("GeoSite, GeoIP, ASN"), "warn={warn}");
+    assert!(
+        warn.contains("6 rule(s) and 8 DNS policy/filter(s)"),
+        "warn={warn}"
+    );
+    assert!(warn.contains("GEOSITE rules=2"), "warn={warn}");
+    assert!(warn.contains("GEOIP rules=2"), "warn={warn}");
+    assert!(warn.contains("IP-ASN/SRC-IP-ASN rules=2"), "warn={warn}");
+    assert!(warn.contains("fletch.fgd"), "warn={warn}");
+    assert!(
+        warn.contains(&tmp.path().display().to_string()),
+        "warn={warn}"
+    );
+
+    // 2. Config with no geodata rules (only DOMAIN, GEOIP,PRIVATE, fallback-filter PRIVATE, redir-host)
+    let no_geo_yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  fallback-filter:
+    geoip: true
+    geoip-code: PRIVATE
+  fake-ip-filter:
+    - "geosite:cn"
+rules:
+  - DOMAIN,example.com,DIRECT
+  - GEOIP,PRIVATE,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#;
+    let no_geo_cfg = parse_and_validate_yaml(no_geo_yaml).unwrap();
+    let no_geo_audit = audit_config(&no_geo_cfg, &geo);
+    assert!(!no_geo_audit.is_degraded());
+    assert!(no_geo_audit.format_warning().is_none());
+
+    // 3. Legacy geosite.dat satisfies GeoSite only; GeoIP and ASN remain degraded
+    let geosite_dat = build_geosite_dat(&[("cn", &[(2, "cn.example", &[])])]);
+    std::fs::write(tmp.path().join("geosite.dat"), &geosite_dat).unwrap();
+    let geo_dat = GeoDatabase::open(tmp.path());
+    let audit_dat = audit_config(&cfg, &geo_dat);
+    assert_eq!(audit_dat.backend, "dat-lazy");
+    assert!(audit_dat.capabilities.geosite);
+    assert!(!audit_dat.capabilities.geoip);
+    assert!(!audit_dat.capabilities.asn);
+    assert_eq!(audit_dat.degraded_geosite_rules, 0);
+    assert_eq!(audit_dat.degraded_dns_nameserver_policy_geosite, 0);
+    assert_eq!(audit_dat.degraded_dns_fake_ip_filter_geosite, 0);
+    assert_eq!(audit_dat.degraded_geoip_rules, 2);
+    assert!(audit_dat.degraded_dns_fallback_filter_geoip);
+    assert_eq!(audit_dat.degraded_asn_rules, 2);
+
+    // 4. Compiled fletch.fgd (with GeoSite + GeoIP) + ASN.mmdb satisfies all capabilities
+    let geoip_dat = build_geoip_dat(&[("CN", &["1.0.1.0/24".parse().unwrap()], false)]);
+    std::fs::write(tmp.path().join("geoip.dat"), &geoip_dat).unwrap();
+    geo_dat.compile_and_activate_fgd(None).unwrap();
+    let audit_fgd = audit_config(&cfg, &geo_dat);
+    assert_eq!(audit_fgd.backend, "fgd-mmap");
+    assert!(audit_fgd.capabilities.geosite);
+    assert!(audit_fgd.capabilities.geoip);
+    assert!(!audit_fgd.capabilities.asn);
+    assert_eq!(audit_fgd.degraded_rule_count(), 2);
+    assert_eq!(audit_fgd.degraded_dns_policy_count(), 0);
+
+    std::fs::write(tmp.path().join("ASN.mmdb"), b"stub").unwrap();
+    let audit_full = audit_config(&cfg, &geo_dat);
+    assert!(audit_full.capabilities.asn);
+    assert!(!audit_full.is_degraded());
+    assert!(audit_full.format_warning().is_none());
+}
+
+#[test]
+fn geodata_missing_dependency_warns_on_startup_reload_and_fletch_info() {
+    use fletch::log_store::{LogHub, LogLevel};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        LogHub::global().set_level(LogLevel::Info);
+        let mut rx = LogHub::global().subscribe();
+
+        let drain_geodata_warnings = |rx: &mut tokio::sync::broadcast::Receiver<
+            fletch::log_store::LogEvent,
+        >|
+         -> Vec<String> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if ev.level == "warning" && ev.payload.starts_with("[geodata]") {
+                    out.push(ev.payload);
+                }
+            }
+            out
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let no_geo_cfg = parse_and_validate_yaml(
+            r#"
+mode: rule
+rules:
+  - DOMAIN,example.com,DIRECT
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+
+        // 1. Startup without geodata rules emits zero geodata warnings
+        let _ = drain_geodata_warnings(&mut rx);
+        let tunnel = Tunnel::from_config(no_geo_cfg, tmp.path()).unwrap();
+        assert!(
+            drain_geodata_warnings(&mut rx).is_empty(),
+            "expected no geodata warning when no geodata rules are configured"
+        );
+
+        // 2. Reload adding geodata rules emits exactly one consolidated warning
+        let with_geo_cfg = parse_and_validate_yaml(
+            r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - 119.29.29.29
+  fallback:
+    - 1.1.1.1
+  fallback-filter:
+    geoip: true
+  fake-ip-filter:
+    - "geosite:cn"
+rules:
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - IP-ASN,13335,DIRECT
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+        tunnel
+            .reload_config_with_providers(with_geo_cfg.clone(), None)
+            .await
+            .unwrap();
+        let reload_warns = drain_geodata_warnings(&mut rx);
+        assert_eq!(
+            reload_warns.len(),
+            1,
+            "expected 1 consolidated geodata warning on reload, got: {reload_warns:?}"
+        );
+        assert!(reload_warns[0].contains("backend 'none'"));
+        assert!(reload_warns[0].contains("3 rule(s) and 2 DNS policy/filter(s)"));
+
+        // 3. Startup with geodata rules emits exactly one consolidated warning
+        let _tunnel2 = Tunnel::from_config(with_geo_cfg, tmp.path()).unwrap();
+        let start_warns = drain_geodata_warnings(&mut rx);
+        assert_eq!(
+            start_warns.len(),
+            1,
+            "expected 1 consolidated geodata warning on startup, got: {start_warns:?}"
+        );
+
+        // 4. GET /fletch/info reports additive diagnostic fields without breaking existing keys
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let api_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let shutdown = CancellationToken::new();
+        start_controller(
+            &api_addr.to_string(),
+            String::new(),
+            None,
+            tunnel.clone(),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let info = http_get_json(api_addr, "/fletch/info").await;
+        assert_eq!(info["engine"], "fletch");
+        assert_eq!(info["geodataBackend"], "none");
+        assert_eq!(info["fgdGeositeCategories"], 0);
+        assert_eq!(info["fgdGeoipCategories"], 0);
+        assert_eq!(info["geodataDegraded"], true);
+        assert_eq!(info["geodataDegradedRules"], 3);
+        assert_eq!(info["geodataDegradedDnsPolicies"], 2);
+        assert_eq!(info["geodataDependencies"]["geositeRules"], 1);
+        assert_eq!(info["geodataDependencies"]["geoipRules"], 1);
+        assert_eq!(info["geodataDependencies"]["asnRules"], 1);
+        assert_eq!(info["geodataDependencies"]["dnsFallbackFilterGeoip"], true);
+        assert_eq!(info["geodataDependencies"]["dnsFakeIpFilterGeosite"], 1);
+
+        shutdown.cancel();
+    });
+}
+
+#[test]
+fn fletch_test_config_cli_warns_on_missing_geodata_and_exits_zero() {
+    let bin = env!("CARGO_BIN_EXE_fletch");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Config with geodata rules in an empty workdir: exit 0, Config OK + [geodata] warning
+    let cfg_with_geo = tmp.path().join("with_geo.yaml");
+    std::fs::write(
+        &cfg_with_geo,
+        r#"
+mode: rule
+dns:
+  enable: true
+  fallback-filter:
+    geoip: true
+rules:
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - IP-ASN,13335,DIRECT
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin)
+        .args(["-t", "-c"])
+        .arg(&cfg_with_geo)
+        .arg("-d")
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fletch -t should exit 0 on valid YAML: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Config OK"), "stdout={stdout}");
+    assert!(stdout.contains("[geodata]"), "stdout={stdout}");
+    assert!(stdout.contains("GEOSITE rules=1"), "stdout={stdout}");
+    assert!(stdout.contains("GEOIP rules=1"), "stdout={stdout}");
+    assert!(
+        stdout.contains("IP-ASN/SRC-IP-ASN rules=1"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("fletch.fgd"), "stdout={stdout}");
+
+    // 2. Config without geodata rules: exit 0, Config OK, and zero [geodata] warnings
+    let cfg_no_geo = tmp.path().join("no_geo.yaml");
+    std::fs::write(
+        &cfg_no_geo,
+        r#"
+mode: rule
+rules:
+  - DOMAIN,example.com,DIRECT
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let out2 = std::process::Command::new(bin)
+        .args(["-t", "-c"])
+        .arg(&cfg_no_geo)
+        .arg("-d")
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stdout2.contains("Config OK"), "stdout={stdout2}");
+    assert!(
+        !stdout2.contains("[geodata]"),
+        "expected no [geodata] warning, stdout={stdout2}"
+    );
+}

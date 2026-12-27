@@ -440,6 +440,8 @@ pub async fn start_tun(
         v6,
         mtu,
         cfg.auto_route,
+        cfg.strict_route,
+        cfg.auto_detect_interface,
         dns,
         Some(workdir),
     )

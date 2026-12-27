@@ -10,8 +10,8 @@ async fn bench_v0171_halo_four_protocol_and_impairment_matrix() {
     use fletch::proxy::outbound::{build_outbound, direct::DirectOutbound};
     use fletch::proxy::OutboundHandler;
     use fletch::transport::halo::{
-        derive_master_key, encode_auth_token_at, HaloServerAuth, HaloTelemetry, CARRIER_H2,
-        CARRIER_QUIC, CARRIER_TCP, REPLAY_BUCKET_SECS,
+        derive_master_key, encode_auth_token_at, encode_auth_token_v2_at, HaloServerAuth,
+        HaloTelemetry, CARRIER_H2, CARRIER_QUIC, CARRIER_TCP, REPLAY_BUCKET_SECS,
     };
     use fletch::transport::reality::x25519_basepoint;
     use serde_json::{json, Value as JsonValue};
@@ -494,6 +494,17 @@ listeners:
                 )
             })
             .collect();
+        let v2_iters = 2000usize;
+        let v2_tokens: Vec<(String, u64)> = (0..v2_iters)
+            .map(|i| {
+                let ts = base_ts + ((i / 200) as u64) * REPLAY_BUCKET_SECS;
+                let nonce = (i as u64 + 10_001).to_le_bytes();
+                (
+                    encode_auth_token_v2_at(&last_mk, &ekm_bench, false, ts, nonce),
+                    ts,
+                )
+            })
+            .collect();
         let t_a = Instant::now();
         for (tok, ts) in &tokens {
             let ok = auth.verify_at(tok, &ekm_bench, *ts);
@@ -502,11 +513,23 @@ listeners:
         }
         let ns_per = t_a.elapsed().as_nanos() as f64 / iters as f64;
         let ops_s = 1_000_000_000.0 / ns_per.max(1.0);
+
+        let t_v2 = Instant::now();
+        for (tok, ts) in &v2_tokens {
+            let ok = auth.verify_at(tok, &ekm_bench, *ts);
+            assert!(ok.is_some());
+            black_box(ok);
+        }
+        let v2_ns_per = t_v2.elapsed().as_nanos() as f64 / v2_iters as f64;
+        let v2_ops_s = 1_000_000_000.0 / v2_ns_per.max(1.0);
         auth_scale.push(json!({
             "users": n_users,
             "iters": iters,
             "nsPerVerify": r2(ns_per),
             "opsPerSec": ops_s.round() as u64,
+            "v2Iters": v2_iters,
+            "v2NsPerVerify": r2(v2_ns_per),
+            "v2OpsPerSec": v2_ops_s.round() as u64,
         }));
     }
 
@@ -4276,4 +4299,204 @@ listeners:
     );
 
     srv_sd.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_halo_v2_auth_scale_and_h2_1024_users() {
+    use fletch::transport::h2::h2_client_handshake;
+    use fletch::transport::halo::{
+        derive_master_key, encode_auth_token_at, encode_auth_token_v2_at, HaloServerAuth, EKM_CTX,
+        EKM_LABEL, REPLAY_BUCKET_SECS,
+    };
+    use fletch::transport::tls::{connect_tls, TlsOptions};
+    use serde_json::json;
+
+    init_crypto_provider();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut rows = Vec::new();
+    let ekm_bench = [0x44u8; 32];
+    for &n_users in &[1usize, 16, 128, 1024] {
+        let users: Vec<(String, String)> = (0..n_users)
+            .map(|i| (format!("u{i}"), format!("bench-user-secret-{i:04}")))
+            .collect();
+        let last_mk = derive_master_key(&users[n_users - 1].1);
+        let auth = HaloServerAuth::new(users, false).unwrap();
+        let v1_iters = if n_users >= 1024 { 400usize } else { 2000usize };
+        let v2_iters = 4000usize;
+        let base_ts = 1_800_000_000u64;
+
+        let v1_tokens: Vec<(String, u64)> = (0..v1_iters)
+            .map(|i| {
+                let ts = base_ts + ((i / 200) as u64) * REPLAY_BUCKET_SECS;
+                let nonce = (i as u64 + 1).to_le_bytes();
+                (
+                    encode_auth_token_at(&last_mk, &ekm_bench, false, ts, nonce),
+                    ts,
+                )
+            })
+            .collect();
+        let v2_tokens: Vec<(String, u64)> = (0..v2_iters)
+            .map(|i| {
+                let ts = base_ts + ((i / 200) as u64) * REPLAY_BUCKET_SECS;
+                let nonce = (i as u64 + 100_001).to_le_bytes();
+                (
+                    encode_auth_token_v2_at(&last_mk, &ekm_bench, false, ts, nonce),
+                    ts,
+                )
+            })
+            .collect();
+
+        let t_v1 = Instant::now();
+        for (tok, ts) in &v1_tokens {
+            let ok = auth.verify_at(tok, &ekm_bench, *ts);
+            assert!(ok.is_some());
+            black_box(ok);
+        }
+        let v1_ns = t_v1.elapsed().as_nanos() as f64 / v1_iters as f64;
+
+        let t_v2 = Instant::now();
+        for (tok, ts) in &v2_tokens {
+            let ok = auth.verify_at(tok, &ekm_bench, *ts);
+            assert!(ok.is_some());
+            black_box(ok);
+        }
+        let v2_ns = t_v2.elapsed().as_nanos() as f64 / v2_iters as f64;
+
+        rows.push(json!({
+            "users": n_users,
+            "v1NsPerVerify": r2(v1_ns),
+            "v1OpsPerSec": (1_000_000_000.0 / v1_ns.max(1.0)).round() as u64,
+            "v2NsPerVerify": r2(v2_ns),
+            "v2OpsPerSec": (1_000_000_000.0 / v2_ns.max(1.0)).round() as u64,
+            "speedup": r2(v1_ns / v2_ns.max(1.0)),
+        }));
+    }
+
+    // 2. Direct HTTP/2 multi-stream latency: 1 user vs 1,024 users (v2 and legacy v1 cached)
+    async fn bench_h2_streams(n_users: usize, use_v2: bool, n_streams: usize) -> f64 {
+        use fletch::inbound::LiveInboundRebinder;
+        use std::net::TcpListener as StdTcpListener;
+        use tokio::net::TcpStream;
+
+        let tcp_probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp_probe.local_addr().unwrap().port();
+        drop(tcp_probe);
+
+        let mut yaml = format!(
+            "listeners:\n  - name: halo-h2-bench-{n_users}-{}\n    type: halo\n    listen: 127.0.0.1\n    port: {port}\n    self-signed: true\n    udp: false\n    users:\n",
+            if use_v2 { "v2" } else { "v1" }
+        );
+        for i in 0..n_users {
+            yaml.push_str(&format!(
+                "      - username: u{i}\n        password: \"h2-bench-secret-{i:04}\"\n"
+            ));
+        }
+        let last_pw = format!("h2-bench-secret-{:04}", n_users - 1);
+        let sdir = tempfile::tempdir().unwrap();
+        let cfg = parse_and_validate_yaml(&yaml).expect("valid bench YAML");
+        let tun = Tunnel::from_config(cfg.clone(), sdir.path()).expect("init tunnel");
+        let sd = CancellationToken::new();
+        let rb = LiveInboundRebinder::new(&tun, sdir.path().to_path_buf(), sd.clone(), false);
+        tun.set_inbound_rebinder(rb.clone());
+        rb.sync_listeners(&cfg.listeners, cfg.ipv6)
+            .await
+            .expect("start halo bench listener");
+
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = tcp.set_nodelay(true);
+        let tls = connect_tls(
+            tcp,
+            &TlsOptions {
+                sni: "localhost".into(),
+                alpn: vec!["h2".into()],
+                skip_cert_verify: true,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut ekm = [0u8; 32];
+        tls.get_ref()
+            .1
+            .export_keying_material(&mut ekm, EKM_LABEL, Some(EKM_CTX))
+            .unwrap();
+        let (sender, h2_conn) = h2_client_handshake(tls, Duration::from_secs(5), "h2 bench")
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        let mk = derive_master_key(&last_pw);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Warmup stream (populates H2 EKM cached_user_idx for v1)
+        {
+            let tok = if use_v2 {
+                encode_auth_token_v2_at(&mk, &ekm, false, now, 0u64.to_le_bytes())
+            } else {
+                encode_auth_token_at(&mk, &ekm, false, now, 0u64.to_le_bytes())
+            };
+            let mut cli = sender.clone().ready().await.unwrap();
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/api/v1/sync")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(())
+                .unwrap();
+            let (resp_fut, _send) = cli.send_request(req, true).unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        }
+
+        let tokens: Vec<String> = (1..=n_streams)
+            .map(|i| {
+                let nonce = (i as u64).to_le_bytes();
+                if use_v2 {
+                    encode_auth_token_v2_at(&mk, &ekm, false, now, nonce)
+                } else {
+                    encode_auth_token_at(&mk, &ekm, false, now, nonce)
+                }
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        for tok in tokens {
+            let mut cli = sender.clone().ready().await.unwrap();
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/api/v1/sync")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(())
+                .unwrap();
+            let (resp_fut, _send) = cli.send_request(req, true).unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        }
+        let us_per_stream = t0.elapsed().as_micros() as f64 / n_streams as f64;
+        sd.cancel();
+        rb.shutdown_all().await;
+        us_per_stream
+    }
+
+    let h2_1u_v2 = bench_h2_streams(1, true, 200).await;
+    let h2_1024u_v2 = bench_h2_streams(1024, true, 200).await;
+    let h2_1024u_v1_cached = bench_h2_streams(1024, false, 200).await;
+
+    let summary = json!({
+        "authScale": rows,
+        "h2MultiStreamUsPerStream": {
+            "users1_v2": r2(h2_1u_v2),
+            "users1024_v2": r2(h2_1024u_v2),
+            "users1024_v1_cached": r2(h2_1024u_v1_cached),
+        }
+    });
+    println!(
+        "=== HALO_V2_AUTH_SCALE_BENCHMARK ===\n{}",
+        serde_json::to_string_pretty(&summary).unwrap()
+    );
 }

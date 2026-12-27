@@ -1905,6 +1905,306 @@ async fn fast_domestic_primary_cancels_slow_fallback_without_health_penalty() {
     assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
 }
 
+async fn spawn_blackhole_udp_dns() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while sock.recv_from(&mut buf).await.is_ok() {}
+    });
+    addr
+}
+
+#[tokio::test]
+async fn dns_bootstrap_race_group_failover_latency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_addr = spawn_custom_udp_dns(Duration::ZERO, upstream_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 10), 60)
+    })
+    .await;
+
+    let blackhole_addr = spawn_blackhole_udp_dns().await;
+    let boot_hits = Arc::new(AtomicUsize::new(0));
+    let healthy_boot_addr = spawn_custom_udp_dns(Duration::ZERO, boot_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![
+            format!("udp://{blackhole_addr}"),
+            format!("udp://{healthy_boot_addr}"),
+        ],
+        nameserver: vec![format!(
+            "udp://upstream.boot-race.invalid:{}",
+            upstream_addr.port()
+        )],
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    let t0 = Instant::now();
+    let ips = resolver.resolve("app.boot-race.invalid").await.unwrap();
+    let elapsed = t0.elapsed();
+
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]);
+    assert_eq!(boot_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+    eprintln!("bootstrap failover elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "bootstrap failover with dead primary took {elapsed:?} (expected < 300ms via race_group)"
+    );
+}
+
+#[tokio::test]
+async fn dns_bootstrap_inflight_coalescing_deduplicates_concurrent_misses() {
+    const CONCURRENCY: usize = 32;
+
+    for (ipv6, expected_boot_queries) in [(false, 1usize), (true, 2usize)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream_addr = spawn_custom_udp_dns(Duration::ZERO, upstream_hits.clone(), |_| {
+            MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 20), 60)
+        })
+        .await;
+
+        let boot_hits = Arc::new(AtomicUsize::new(0));
+        let boot_addr = spawn_custom_udp_dns(Duration::from_millis(80), boot_hits.clone(), |_| {
+            MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+        })
+        .await;
+
+        let cfg = DnsConfig {
+            enable: true,
+            ipv6,
+            default_nameserver: vec![format!("udp://{boot_addr}")],
+            nameserver: vec![format!(
+                "udp://upstream.coalesce.invalid:{}",
+                upstream_addr.port()
+            )],
+            ..Default::default()
+        };
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+        // Distinct query domains bypass resolve_scope coalescing so all callers enter bootstrap concurrently.
+        let mut handles = Vec::with_capacity(CONCURRENCY);
+        for i in 0..CONCURRENCY {
+            let r = resolver.clone();
+            handles.push(tokio::spawn(async move {
+                r.resolve(&format!("q{i}.coalesce.invalid")).await
+            }));
+        }
+
+        for h in handles {
+            let ips = h.await.unwrap().unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))]);
+        }
+
+        assert_eq!(
+            boot_hits.load(Ordering::SeqCst),
+            expected_boot_queries,
+            "ipv6={ipv6}: expected {expected_boot_queries} coalesced bootstrap query/queries for {CONCURRENCY} concurrent misses"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dns_bootstrap_leader_cancellation_recovers_waiters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_addr = spawn_custom_udp_dns(Duration::ZERO, upstream_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 30), 60)
+    })
+    .await;
+
+    let boot_hits = Arc::new(AtomicUsize::new(0));
+    let first_hit = Arc::new(tokio::sync::Notify::new());
+    let first_hit_srv = first_hit.clone();
+    let boot_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let boot_addr = boot_sock.local_addr().unwrap();
+    let boot_hits_srv = boot_hits.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = boot_sock.recv_from(&mut buf).await {
+            let req_bytes = buf[..n].to_vec();
+            let sock_c = boot_sock.clone();
+            let hit_num = boot_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit_num == 1 {
+                first_hit_srv.notify_waiters();
+            }
+            tokio::spawn(async move {
+                // Delay the first (leader) request so waiters attach before the leader is dropped.
+                if hit_num == 1 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let Ok(req) = Message::from_vec(&req_bytes) else {
+                    return;
+                };
+                let Some(q) = req.queries().first().cloned() else {
+                    return;
+                };
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_op_code(OpCode::Query);
+                resp.set_recursion_desired(true);
+                resp.set_recursion_available(true);
+                resp.add_query(q.clone());
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::LOCALHOST)),
+                ));
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = sock_c.send_to(&wire, peer).await;
+                }
+            });
+        }
+    });
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![format!("udp://{boot_addr}")],
+        nameserver: vec![format!(
+            "udp://upstream.cancel.invalid:{}",
+            upstream_addr.port()
+        )],
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    // Spawn leader and wait until its bootstrap query reaches the mock server.
+    let leader_r = resolver.clone();
+    let leader = tokio::spawn(async move { leader_r.resolve("leader.cancel.invalid").await });
+    tokio::time::timeout(Duration::from_secs(2), first_hit.notified())
+        .await
+        .expect("leader did not reach mock bootstrap server");
+
+    // Spawn waiters targeting distinct domains so they attach to the leader's bootstrap inflight slot.
+    let mut waiters = Vec::new();
+    for i in 0..8 {
+        let r = resolver.clone();
+        waiters.push(tokio::spawn(async move {
+            r.resolve(&format!("waiter-{i}.cancel.invalid")).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Cancel the leader mid-flight; waiters must recover via Fg::drop and complete without hanging.
+    leader.abort();
+    let _ = leader.await;
+
+    for w in waiters {
+        let ips = tokio::time::timeout(Duration::from_secs(2), w)
+            .await
+            .expect("waiter hung after leader cancellation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30))]);
+    }
+    assert_eq!(
+        boot_hits.load(Ordering::SeqCst),
+        2,
+        "expected 1 cancelled leader query + 1 coalesced recovered leader query"
+    );
+}
+
+#[tokio::test]
+async fn dns_bootstrap_nested_recursion_and_depth_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let p0_hits = Arc::new(AtomicUsize::new(0));
+    let p0 = spawn_custom_udp_dns(Duration::ZERO, p0_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 42), 60)
+    })
+    .await;
+
+    let p1_hits = Arc::new(AtomicUsize::new(0));
+    let p1 = spawn_custom_udp_dns(Duration::ZERO, p1_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    let p2_hits = Arc::new(AtomicUsize::new(0));
+    let p2 = spawn_custom_udp_dns(Duration::ZERO, p2_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    let proot_hits = Arc::new(AtomicUsize::new(0));
+    let proot = spawn_custom_udp_dns(Duration::ZERO, proot_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::LOCALHOST, 60)
+    })
+    .await;
+
+    // Depth chain 0 -> 1 -> 2:
+    // app.depth.invalid -> hop0 (depth 0) -> hop1 (depth 1) -> hop2 (depth 2) -> proot (IP literal)
+    let mut pol = HashMap::new();
+    pol.insert(
+        "hop0.depth.invalid".to_string(),
+        StringOrVec::One(format!("udp://hop1.depth.invalid:{}", p1.port())),
+    );
+    pol.insert(
+        "hop1.depth.invalid".to_string(),
+        StringOrVec::One(format!("udp://hop2.depth.invalid:{}", p2.port())),
+    );
+    let cfg_ok = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![format!("udp://{proot}")],
+        nameserver: vec![format!("udp://hop0.depth.invalid:{}", p0.port())],
+        nameserver_policy: pol.clone(),
+        ..Default::default()
+    };
+    let resolver_ok = DnsResolver::new(&cfg_ok, &HashMap::new(), geo.clone(), false);
+    let ips = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver_ok.resolve("app.depth.invalid"),
+    )
+    .await
+    .expect("nested bootstrap depth 0->1->2 deadlocked")
+    .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
+    assert_eq!(proot_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(p2_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(p1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(p0_hits.load(Ordering::SeqCst), 1);
+
+    // Depth > 2 must be rejected cleanly without deadlocking:
+    // Making default-nameserver itself a hostname triggers depth 3 (> 2).
+    let cfg_too_deep = DnsConfig {
+        enable: true,
+        ipv6: false,
+        default_nameserver: vec![format!("udp://hop3.depth.invalid:{}", proot.port())],
+        nameserver: vec![format!("udp://hop0.depth.invalid:{}", p0.port())],
+        nameserver_policy: pol,
+        ..Default::default()
+    };
+    let resolver_too_deep = DnsResolver::new(&cfg_too_deep, &HashMap::new(), geo, false);
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver_too_deep.resolve("app.depth.invalid"),
+    )
+    .await
+    .expect("depth > 2 check deadlocked");
+    assert!(
+        res.is_err(),
+        "bootstrap chain exceeding depth 2 must fail, got {res:?}"
+    );
+}
+
 #[test]
 fn private_ip_and_egress_filter_cover_iana_special_use_and_ipv6_transition_ranges() {
     use fletch::geodata::is_private_ip;
@@ -2778,6 +3078,971 @@ async fn process_snapshot_cache_panic_in_refresh_releases_in_flight_guard() {
     .expect("second refresh should succeed");
     assert_eq!(recovered.pid, 7777);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn nameserver_policy_index_precedence_exact_plus_dot_star_and_globs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        ..Default::default()
+    };
+    cfg.nameserver_policy.insert(
+        "api.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.1:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "+.sub.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.2:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "+.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.3:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        ".dotonly.example".to_string(),
+        StringOrVec::One("udp://10.0.0.4:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "*.staronly.example".to_string(),
+        StringOrVec::One("udp://10.0.0.5:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "api-*.svc.example.com".to_string(),
+        StringOrVec::One("udp://10.0.0.6:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "+.edge-*.cdn.example".to_string(),
+        StringOrVec::One("udp://10.0.0.7:53".to_string()),
+    );
+    cfg.nameserver_policy.insert(
+        "*.*.two.example".to_string(),
+        StringOrVec::One("udp://10.0.0.8:53".to_string()),
+    );
+
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+    let pick =
+        |dom: &str| resolver.match_nameserver_policy_with(dom, true, |srvs| srvs[0].raw.clone());
+
+    // Exact beats +. / *. / complex globs, case-insensitive and trailing-dot normalized
+    assert_eq!(
+        pick("api.example.com").as_deref(),
+        Some("udp://10.0.0.1:53")
+    );
+    assert_eq!(
+        pick("API.Example.COM.").as_deref(),
+        Some("udp://10.0.0.1:53")
+    );
+
+    // Longer +. suffix beats shorter +. suffix
+    assert_eq!(
+        pick("sub.example.com").as_deref(),
+        Some("udp://10.0.0.2:53")
+    );
+    assert_eq!(
+        pick("deep.sub.example.com").as_deref(),
+        Some("udp://10.0.0.2:53")
+    );
+
+    // +. matches both apex and arbitrary subdomains
+    assert_eq!(pick("example.com").as_deref(), Some("udp://10.0.0.3:53"));
+    assert_eq!(
+        pick("other.example.com").as_deref(),
+        Some("udp://10.0.0.3:53")
+    );
+    assert_eq!(
+        pick("a.b.other.example.com").as_deref(),
+        Some("udp://10.0.0.3:53")
+    );
+
+    // . matches subdomains only, never apex
+    assert_eq!(pick("dotonly.example"), None);
+    assert_eq!(
+        pick("a.dotonly.example").as_deref(),
+        Some("udp://10.0.0.4:53")
+    );
+    assert_eq!(
+        pick("a.b.dotonly.example").as_deref(),
+        Some("udp://10.0.0.4:53")
+    );
+
+    // *. matches single-label subdomains only
+    assert_eq!(pick("staronly.example"), None);
+    assert_eq!(
+        pick("one.staronly.example").as_deref(),
+        Some("udp://10.0.0.5:53")
+    );
+    assert_eq!(pick("one.two.staronly.example"), None);
+
+    // Longer complex glob beats shorter +.example.com
+    assert_eq!(
+        pick("api-v2.svc.example.com").as_deref(),
+        Some("udp://10.0.0.6:53")
+    );
+    // +. glob matches both apex-glob and sub-glob
+    assert_eq!(
+        pick("edge-1.cdn.example").as_deref(),
+        Some("udp://10.0.0.7:53")
+    );
+    assert_eq!(
+        pick("a.edge-1.cdn.example").as_deref(),
+        Some("udp://10.0.0.7:53")
+    );
+    // Multi-star glob matches exact 2-label prefix only
+    assert_eq!(pick("a.two.example"), None);
+    assert_eq!(
+        pick("a.b.two.example").as_deref(),
+        Some("udp://10.0.0.8:53")
+    );
+    assert_eq!(pick("a.b.c.two.example"), None);
+}
+
+#[test]
+fn nameserver_policy_index_comma_separated_mixed_and_duplicate_patterns() {
+    struct MockRuleSetLookup {
+        calls: AtomicUsize,
+        match_empty: bool,
+    }
+    impl fletch::rules::RuleSetLookup for MockRuleSetLookup {
+        fn matches_rule_set(&self, name: &str, meta: &fletch::common::Metadata) -> bool {
+            self.matches_rule_set_pre_dns(name, meta) == Some(true)
+        }
+        fn matches_rule_set_pre_dns(
+            &self,
+            name: &str,
+            meta: &fletch::common::Metadata,
+        ) -> Option<bool> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let host = meta.dst_host.as_str();
+            Some(
+                name == "custom"
+                    && (host == "ruleset-hit.example" || (self.match_empty && host.is_empty())),
+            )
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        ..Default::default()
+    };
+    // Tier 0 (because of exact-anchor.example): shares priority across exact, +.shared.example, and rule-set:custom
+    cfg.nameserver_policy.insert(
+        "exact-anchor.example, +.shared.example, rule-set:custom".to_string(),
+        StringOrVec::One("udp://10.1.0.1:53".to_string()),
+    );
+    // Duplicate pattern +.shared.example at lower priority (tier 1)
+    cfg.nameserver_policy.insert(
+        "+.shared.example".to_string(),
+        StringOrVec::One("udp://10.1.0.2:53".to_string()),
+    );
+    // Standalone rule-set:custom at lower priority (tier 2)
+    cfg.nameserver_policy.insert(
+        "rule-set:custom".to_string(),
+        StringOrVec::One("udp://10.1.0.3:53".to_string()),
+    );
+
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+    let rs = Arc::new(MockRuleSetLookup {
+        calls: AtomicUsize::new(0),
+        match_empty: true,
+    });
+    resolver.set_rule_sets(Some(rs.clone()));
+
+    let pick = |dom: &str, allow_geo: bool| {
+        resolver.match_nameserver_policy_with(dom, allow_geo, |srvs| srvs[0].raw.clone())
+    };
+
+    // Duplicate pattern +.shared.example must resolve to the higher-precedence (tier 0) policy
+    assert_eq!(
+        pick("sub.shared.example", true).as_deref(),
+        Some("udp://10.1.0.1:53")
+    );
+    assert_eq!(
+        pick("shared.example", true).as_deref(),
+        Some("udp://10.1.0.1:53")
+    );
+    // Domain match already won at pol_idx=0, so rule_sets lookup must be completely skipped!
+    assert_eq!(rs.calls.load(Ordering::SeqCst), 0);
+
+    // Dynamic rule-set match works when allow_geo=true, and is suppressed when allow_geo=false
+    assert_eq!(pick("ruleset-hit.example", false), None);
+    assert_eq!(rs.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        pick("ruleset-hit.example", true).as_deref(),
+        Some("udp://10.1.0.1:53")
+    );
+    assert!(rs.calls.load(Ordering::SeqCst) >= 1);
+
+    // Empty domain skips domain/glob tables but preserves geo=true dynamic evaluation
+    assert_eq!(pick("", false), None);
+    assert_eq!(pick("", true).as_deref(), Some("udp://10.1.0.1:53"));
+}
+
+#[test]
+fn nameserver_policy_index_geo_false_catchall_suppression_and_empty_domain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    for catch_all in ["*", "+.*", ".*"] {
+        let mut cfg = DnsConfig {
+            enable: true,
+            ..Default::default()
+        };
+        cfg.nameserver_policy.insert(
+            catch_all.to_string(),
+            StringOrVec::One("udp://10.2.0.1:53".to_string()),
+        );
+        cfg.nameserver_policy.insert(
+            "exact.example".to_string(),
+            StringOrVec::One("udp://10.2.0.2:53".to_string()),
+        );
+        cfg.nameserver_policy.insert(
+            "+.sub.example".to_string(),
+            StringOrVec::One("udp://10.2.0.3:53".to_string()),
+        );
+
+        let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo.clone(), false);
+        let pick = |dom: &str, allow_geo: bool| {
+            resolver.match_nameserver_policy_with(dom, allow_geo, |srvs| srvs[0].raw.clone())
+        };
+
+        // Catch-all is suppressed when geo=false, active when geo=true
+        let probe = if catch_all == "*" {
+            "localhost"
+        } else {
+            "unmatched.example"
+        };
+        assert_eq!(
+            pick(probe, false),
+            None,
+            "catch-all {catch_all} must be suppressed when geo=false"
+        );
+        assert_eq!(
+            pick(probe, true).as_deref(),
+            Some("udp://10.2.0.1:53"),
+            "catch-all {catch_all} must match {probe} when geo=true"
+        );
+        if catch_all == "*" {
+            assert_eq!(pick("unmatched.example", true), None);
+        } else if catch_all == "+.*" {
+            assert_eq!(
+                pick("localhost", true).as_deref(),
+                Some("udp://10.2.0.1:53")
+            );
+        } else {
+            assert_eq!(pick("localhost", true), None);
+        }
+
+        // Non-catch-all rules still match when geo=false and beat catch-all when geo=true
+        assert_eq!(
+            pick("exact.example", false).as_deref(),
+            Some("udp://10.2.0.2:53")
+        );
+        assert_eq!(
+            pick("a.sub.example", false).as_deref(),
+            Some("udp://10.2.0.3:53")
+        );
+        assert_eq!(
+            pick("a.sub.example", true).as_deref(),
+            Some("udp://10.2.0.3:53")
+        );
+
+        // Empty domain and lone dot return None even with catch-all and geo=true
+        assert_eq!(pick("", true), None);
+        assert_eq!(pick(".", true), None);
+        assert_eq!(pick("", false), None);
+    }
+}
+
+#[test]
+fn proxy_ip_version_parsing_and_filtering() {
+    use fletch::config::ProxyIpVersion;
+    use std::net::Ipv6Addr;
+
+    assert_eq!(ProxyIpVersion::parse(None), ProxyIpVersion::Dual);
+    assert_eq!(ProxyIpVersion::parse(Some("")), ProxyIpVersion::Dual);
+    assert_eq!(ProxyIpVersion::parse(Some("dual")), ProxyIpVersion::Dual);
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv4")),
+        ProxyIpVersion::Ipv4Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv4_only")),
+        ProxyIpVersion::Ipv4Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv6")),
+        ProxyIpVersion::Ipv6Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv6_only")),
+        ProxyIpVersion::Ipv6Only
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv4-prefer")),
+        ProxyIpVersion::PreferIpv4
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("prefer_ipv4")),
+        ProxyIpVersion::PreferIpv4
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("ipv6-prefer")),
+        ProxyIpVersion::PreferIpv6
+    );
+    assert_eq!(
+        ProxyIpVersion::parse(Some("prefer_ipv6")),
+        ProxyIpVersion::PreferIpv6
+    );
+
+    let v4_a = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    let v4_b = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    let v6_a = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+    let v6_b = IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
+    let mixed = vec![v6_a, v4_a, v6_b, v4_b];
+
+    assert_eq!(ProxyIpVersion::Dual.apply(mixed.clone()), mixed);
+    assert_eq!(
+        ProxyIpVersion::Ipv4Only.apply(mixed.clone()),
+        vec![v4_a, v4_b]
+    );
+    assert_eq!(
+        ProxyIpVersion::Ipv6Only.apply(mixed.clone()),
+        vec![v6_a, v6_b]
+    );
+    assert_eq!(
+        ProxyIpVersion::PreferIpv4.apply(mixed.clone()),
+        vec![v4_a, v4_b, v6_a, v6_b]
+    );
+    assert_eq!(
+        ProxyIpVersion::PreferIpv6.apply(mixed),
+        vec![v6_a, v6_b, v4_a, v4_b]
+    );
+
+    let yaml = r#"
+name: v6-pref-node
+type: socks5
+server: proxy.example.com
+port: 1080
+ip-version: ipv6-prefer
+"#;
+    let parsed: ProxyConfig = serde_yaml::from_str(yaml).expect("valid proxy yaml");
+    assert_eq!(parsed.ip_version.as_deref(), Some("ipv6-prefer"));
+    assert_eq!(parsed.effective_ip_version(), ProxyIpVersion::PreferIpv6);
+    assert!(!parsed.extra.contains_key("ip-version"));
+}
+
+#[tokio::test]
+async fn dial_proxy_tcp_with_ip_version_filters_and_orders_resolved_ips() {
+    use fletch::config::ProxyIpVersion;
+    use fletch::transport::dial_proxy_tcp_with_ip_version;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        let mut accepted = 0usize;
+        while let Ok((_s, _)) = listener.accept().await {
+            accepted += 1;
+            if accepted >= 2 {
+                break;
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "dual.proxy.test".to_string(),
+        StringOrVec::Many(vec!["::1".to_string(), "127.0.0.1".to_string()]),
+    );
+    hosts.insert(
+        "v4only.proxy.test".to_string(),
+        StringOrVec::One("127.0.0.1".to_string()),
+    );
+    hosts.insert(
+        "v6only.proxy.test".to_string(),
+        StringOrVec::One("::1".to_string()),
+    );
+    let dns = DnsResolver::new(&DnsConfig::default(), &hosts, geo, true);
+
+    // Ipv6Only against a v4-only host must fail with no matching IPv6 address.
+    let err_v6 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "v4only.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::Ipv6Only,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_v6.to_string().contains("no ipv6 IP address"),
+        "unexpected error: {err_v6:#}"
+    );
+
+    // Ipv4Only against a v6-only host must fail with no matching IPv4 address.
+    let err_v4 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "v6only.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::Ipv4Only,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_v4.to_string().contains("no ipv4 IP address"),
+        "unexpected error: {err_v4:#}"
+    );
+
+    // Ipv4Only against dual-stack host connects directly to 127.0.0.1.
+    let s1 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "dual.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::Ipv4Only,
+    )
+    .await
+    .expect("ipv4-only dial should succeed");
+    assert!(s1.peer_addr().unwrap().is_ipv4());
+
+    // PreferIpv4 against dual-stack host tries 127.0.0.1 first even though ::1 came first in hosts.
+    let s2 = dial_proxy_tcp_with_ip_version(
+        &dns,
+        "dual.proxy.test",
+        port,
+        false,
+        Duration::from_secs(2),
+        ProxyIpVersion::PreferIpv4,
+    )
+    .await
+    .expect("prefer-ipv4 dial should succeed");
+    assert!(s2.peer_addr().unwrap().is_ipv4());
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+}
+
+#[test]
+fn win_tun_route_plan_respects_strict_route_and_auto_detect_interface() {
+    use fletch::inbound::tun::win_route::plan_win_tun_routes;
+    use std::net::Ipv6Addr;
+
+    // 1. Default strict_route=true, auto_detect_interface=true -> /1 split routes + watcher
+    let strict = plan_win_tun_routes(true, true, true, true);
+    assert_eq!(strict.interface_metric, Some(5));
+    assert_eq!(strict.v4_routes.len(), 2);
+    assert_eq!(
+        strict.v4_routes[0].prefix,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    assert_eq!(strict.v4_routes[0].prefix_len, 1);
+    assert_eq!(
+        strict.v4_routes[1].prefix,
+        IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0))
+    );
+    assert_eq!(strict.v4_routes[1].prefix_len, 1);
+    assert_eq!(strict.v6_routes.len(), 2);
+    assert_eq!(
+        strict.v6_routes[0].prefix,
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    );
+    assert_eq!(strict.v6_routes[0].prefix_len, 1);
+    assert_eq!(strict.v6_routes[1].prefix_len, 1);
+    assert!(strict.detect_egress);
+    assert!(strict.start_watcher);
+    assert!(!strict.warn_no_auto_detect_with_auto_route);
+
+    // 2. strict_route=false -> relaxed /0 default routes instead of /1 split takeover
+    let relaxed = plan_win_tun_routes(true, false, true, true);
+    assert_eq!(relaxed.interface_metric, Some(5));
+    assert_eq!(relaxed.v4_routes.len(), 1);
+    assert_eq!(
+        relaxed.v4_routes[0].prefix,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    assert_eq!(relaxed.v4_routes[0].prefix_len, 0);
+    assert_eq!(relaxed.v6_routes.len(), 1);
+    assert_eq!(
+        relaxed.v6_routes[0].prefix,
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    );
+    assert_eq!(relaxed.v6_routes[0].prefix_len, 0);
+    assert!(relaxed.detect_egress);
+    assert!(relaxed.start_watcher);
+    assert!(!relaxed.warn_no_auto_detect_with_auto_route);
+
+    // 3. auto_detect_interface=false with auto_route=true -> skips egress detection/watcher & warns
+    let no_detect = plan_win_tun_routes(true, true, false, false);
+    assert_eq!(no_detect.v4_routes.len(), 2);
+    assert!(no_detect.v6_routes.is_empty());
+    assert!(!no_detect.detect_egress);
+    assert!(!no_detect.start_watcher);
+    assert!(no_detect.warn_no_auto_detect_with_auto_route);
+
+    // 4. auto_route=false -> no routes, no metric, no loop warning
+    let manual = plan_win_tun_routes(false, false, false, true);
+    assert_eq!(manual.interface_metric, None);
+    assert!(manual.v4_routes.is_empty());
+    assert!(manual.v6_routes.is_empty());
+    assert!(!manual.detect_egress);
+    assert!(!manual.start_watcher);
+    assert!(!manual.warn_no_auto_detect_with_auto_route);
+}
+
+#[test]
+fn dry_run_outbound_protocols_match_runtime_and_reject_dns() {
+    use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
+
+    // reject-drop, direct, and reject are valid local pseudo-types without server/port
+    let ok_yaml = r#"
+proxies:
+  - name: local-direct
+    type: direct
+  - name: local-reject
+    type: reject
+  - name: local-drop
+    type: reject-drop
+rules:
+  - MATCH,local-drop
+"#;
+    let res = parse_and_validate_yaml_with_report(ok_yaml, &ValidationOptions::default());
+    assert!(
+        res.is_ok(),
+        "direct/reject/reject-drop must pass validation: {:?}",
+        res.err()
+    );
+
+    // type: dns, unknown protocol, and invalid protocol fields must all fail in one report
+    let bad_yaml = r#"
+proxies:
+  - name: bad-dns
+    type: dns
+  - name: bad-unknown
+    type: nonexistent-proto
+    server: 1.2.3.4
+    port: 443
+  - name: bad-vless
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: not-a-uuid
+  - name: bad-halo
+    type: halo
+    server: 1.2.3.4
+    port: 443
+"#;
+    let err = parse_and_validate_yaml_with_report(bad_yaml, &ValidationOptions::default())
+        .expect_err(
+            "dns, unknown protocol, invalid vless uuid, and halo without password must fail",
+        );
+    let text = err.format_human();
+    assert!(
+        text.contains("unsupported protocol type 'dns'"),
+        "expected dns protocol error, got:\n{text}"
+    );
+    assert!(
+        text.contains("unsupported protocol type 'nonexistent-proto'"),
+        "expected unknown protocol error, got:\n{text}"
+    );
+    assert!(
+        text.contains("invalid VLESS UUID"),
+        "expected VLESS UUID error, got:\n{text}"
+    );
+    assert!(
+        text.contains("requires password"),
+        "expected HALO password error, got:\n{text}"
+    );
+    assert!(
+        err.error_count() >= 4,
+        "must collect all 4 outbound errors in one run, got {}:\n{text}",
+        err.error_count()
+    );
+}
+
+#[test]
+fn dry_run_addresses_reject_invalid_and_normalize_colon_port() {
+    use fletch::config::{
+        parse_and_validate_yaml_with_report, parse_bind_ip_address, parse_listen_socket_addr,
+        ValidationOptions,
+    };
+    use fletch::inbound::mixed::try_resolve_inbound_bind_ips;
+
+    // :port normalization is consistent for both external-controller and dns.listen
+    assert_eq!(
+        parse_listen_socket_addr(":9090").unwrap(),
+        "0.0.0.0:9090".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        parse_listen_socket_addr(":53").unwrap(),
+        "0.0.0.0:53".parse::<SocketAddr>().unwrap()
+    );
+    assert!(parse_listen_socket_addr("localhost:9090").is_err());
+    assert!(parse_bind_ip_address("localhost").is_err());
+    assert!(parse_bind_ip_address("127.0.0.999").is_err());
+    assert!(parse_bind_ip_address("[]").is_err());
+    assert!(parse_bind_ip_address("[*]").is_err());
+    assert!(parse_bind_ip_address("*").unwrap().is_none());
+    assert!(parse_bind_ip_address("[::1]").unwrap().is_some());
+
+    // try_resolve_inbound_bind_ips rejects invalid bind-address when allow-lan is true (no 0.0.0.0 fallback)
+    assert!(try_resolve_inbound_bind_ips(true, "localhost", false).is_err());
+
+    // Valid :port in both external-controller and dns.listen passes
+    let colon_yaml = r#"
+external-controller: ":9090"
+dns:
+  enable: true
+  listen: ":5353"
+"#;
+    assert!(parse_and_validate_yaml_with_report(colon_yaml, &ValidationOptions::default()).is_ok());
+
+    // Invalid bind-address, listeners[].listen, dns.listen, and --controller override all fail together
+    let bad_yaml = r#"
+bind-address: "not-an-ip"
+dns:
+  enable: true
+  listen: "localhost:53"
+listeners:
+  - name: l1
+    type: mixed
+    listen: "typo-host"
+    port: 7890
+"#;
+    let opts = ValidationOptions::default().with_controller_override(Some("bad-controller:9090"));
+    let err = parse_and_validate_yaml_with_report(bad_yaml, &opts)
+        .expect_err("invalid addresses must fail validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("bind-address"),
+        "missing bind-address error:\n{text}"
+    );
+    assert!(
+        text.contains("external-controller"),
+        "missing external-controller error:\n{text}"
+    );
+    assert!(
+        text.contains("dns.listen"),
+        "missing dns.listen error:\n{text}"
+    );
+    assert!(
+        text.contains("listeners[0].listen"),
+        "missing listeners[0].listen error:\n{text}"
+    );
+}
+
+#[test]
+fn dry_run_listener_tls_pem_checks_missing_corrupt_and_valid_files() {
+    use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = ValidationOptions::for_workdir(dir.path());
+
+    // 1. Missing PEM files fail with file path
+    let missing_yaml = r#"
+listeners:
+  - name: tls-missing
+    type: trojan
+    listen: 127.0.0.1
+    port: 8443
+    password: secret
+    certificate: missing-cert.pem
+    private-key: missing-key.pem
+"#;
+    let err = parse_and_validate_yaml_with_report(missing_yaml, &opts)
+        .expect_err("missing PEM files must fail dry-run validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("missing-cert.pem"),
+        "error should name missing cert path:\n{text}"
+    );
+
+    // 2. Corrupt PEM files fail with file path and parse reason
+    let bad_cert = dir.path().join("corrupt.crt");
+    let bad_key = dir.path().join("corrupt.key");
+    std::fs::write(&bad_cert, "not a valid pem certificate").unwrap();
+    std::fs::write(&bad_key, "not a valid pem key").unwrap();
+    let corrupt_yaml = r#"
+listeners:
+  - name: tls-corrupt
+    type: trojan
+    listen: 127.0.0.1
+    port: 8443
+    password: secret
+    certificate: corrupt.crt
+    private-key: corrupt.key
+"#;
+    let err = parse_and_validate_yaml_with_report(corrupt_yaml, &opts)
+        .expect_err("corrupt PEM files must fail dry-run validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("corrupt.crt"),
+        "error should name corrupt cert path:\n{text}"
+    );
+    assert!(
+        text.contains("PEM") || text.contains("certificate"),
+        "error should include parse reason:\n{text}"
+    );
+
+    // 3. Valid PEM files succeed
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(dir.path().join("ok.crt"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.path().join("ok.key"), cert.key_pair.serialize_pem()).unwrap();
+    let ok_yaml = r#"
+listeners:
+  - name: tls-ok
+    type: trojan
+    listen: 127.0.0.1
+    port: 8443
+    password: secret
+    certificate: ok.crt
+    private-key: ok.key
+"#;
+    let res = parse_and_validate_yaml_with_report(ok_yaml, &opts);
+    assert!(res.is_ok(), "valid PEM files must pass: {:?}", res.err());
+}
+
+#[test]
+fn dry_run_references_validate_rule_targets_rule_sets_and_dialer_proxy() {
+    use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
+
+    let bad_yaml = r#"
+proxies:
+  - name: hop-a
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    dialer-proxy: missing-dialer
+rules:
+  - DOMAIN,example.com,MISSING_TARGET
+  - RULE-SET,missing-provider,DIRECT
+  - AND,((DOMAIN,foo.com),(RULE-SET,nested-missing-provider)),DIRECT
+  - MATCH,DIRECT
+"#;
+    let err = parse_and_validate_yaml_with_report(bad_yaml, &ValidationOptions::strict())
+        .expect_err("missing references must fail validation");
+    let text = err.format_human();
+    assert!(
+        text.contains("missing-dialer"),
+        "missing dialer-proxy error:\n{text}"
+    );
+    assert!(
+        text.contains("MISSING_TARGET"),
+        "missing rule target error:\n{text}"
+    );
+    assert!(
+        text.contains("missing-provider"),
+        "missing RULE-SET provider error:\n{text}"
+    );
+    assert!(
+        text.contains("nested-missing-provider"),
+        "missing nested RULE-SET provider error:\n{text}"
+    );
+    assert!(
+        err.error_count() >= 4,
+        "expected all 4 reference errors in one report, got {}:\n{text}",
+        err.error_count()
+    );
+}
+
+#[test]
+fn dry_run_yaml_errors_preserve_location_and_lenient_fields_emit_warnings() {
+    use fletch::config::{
+        parse_and_validate_yaml_with_report, DiagnosticSeverity, ValidationOptions,
+    };
+
+    // 1. YAML type error includes field path and line/column
+    let type_err_yaml = "mixed-port: 7890\nproxies:\n  - name: p1\n    type: socks5\n    server: 127.0.0.1\n    port: not-a-port\n";
+    let err = parse_and_validate_yaml_with_report(type_err_yaml, &ValidationOptions::default())
+        .expect_err("invalid port must fail");
+    let first = err.errors().next().unwrap();
+    assert_eq!(first.path.as_deref(), Some("proxies[0].port"));
+    assert!(
+        first.line.is_some() && first.column.is_some(),
+        "diagnostic must carry YAML line and column: {first:?}"
+    );
+
+    // 2. Top-level type error includes field path and line/column
+    let top_err_yaml = "mode: rule\nmixed-port: \"bad-port\"\n";
+    let err2 = parse_and_validate_yaml_with_report(top_err_yaml, &ValidationOptions::default())
+        .expect_err("invalid mixed-port must fail");
+    let d2 = err2.errors().next().unwrap();
+    assert_eq!(d2.path.as_deref(), Some("mixed-port"));
+    assert_eq!(d2.line, Some(2));
+
+    // 3. Invalid optional lenient fields emit warnings instead of disappearing silently
+    let warn_yaml = r#"
+proxies:
+  - name: p1
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    udp: "maybe"
+    alterId: "not-a-number"
+listeners:
+  - name: l1
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    tls: "invalid-bool"
+"#;
+    let validated = parse_and_validate_yaml_with_report(warn_yaml, &ValidationOptions::default())
+        .expect("config with only invalid optional lenient fields should succeed with warnings");
+    let warnings: Vec<_> = validated.report.warnings().collect();
+    assert_eq!(
+        warnings.len(),
+        3,
+        "expected exactly 3 lenient warnings (no duplicates), got {:?}",
+        warnings
+    );
+    assert!(warnings
+        .iter()
+        .all(|w| w.severity == DiagnosticSeverity::Warning));
+    let warn_text = validated.report.format_human();
+    assert!(
+        warn_text.contains("proxies[0].udp"),
+        "expected warning for proxies[0].udp:\n{warn_text}"
+    );
+    assert!(
+        warn_text.contains("proxies[0].alterId"),
+        "expected warning for proxies[0].alterId:\n{warn_text}"
+    );
+    assert!(
+        warn_text.contains("listeners[0].tls"),
+        "expected warning for listeners[0].tls:\n{warn_text}"
+    );
+}
+
+#[test]
+fn dry_run_cli_test_flag_prints_regardless_of_silent_log_level() {
+    let bin = env!("CARGO_BIN_EXE_fletch");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Valid config with log-level: silent prints Config OK to stdout and exits 0
+    let ok_path = dir.path().join("ok.yaml");
+    std::fs::write(
+        &ok_path,
+        "log-level: silent\nproxies:\n  - name: drop\n    type: reject-drop\nrules:\n  - MATCH,drop\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin)
+        .args(["-t", "-f", ok_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fletch -t should succeed on valid silent config; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Config OK"),
+        "fletch -t must print Config OK even under log-level: silent, got stdout={stdout:?}"
+    );
+
+    // 2. Invalid config with log-level: silent and --controller override prints all diagnostics to stderr
+    let bad_path = dir.path().join("bad.yaml");
+    std::fs::write(
+        &bad_path,
+        "log-level: silent\nbind-address: bad-host\nproxies:\n  - name: p1\n    type: dns\n",
+    )
+    .unwrap();
+    let out_bad = std::process::Command::new(bin)
+        .args([
+            "-t",
+            "-f",
+            bad_path.to_str().unwrap(),
+            "--controller",
+            "localhost:9090",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_bad.status.success(),
+        "fletch -t must exit non-zero on invalid config"
+    );
+    let stderr = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        stderr.contains("bind-address"),
+        "missing bind-address:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("external-controller"),
+        "missing external-controller:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("unsupported protocol type 'dns'"),
+        "missing dns protocol error:\n{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dry_run_http_put_configs_returns_400_with_actionable_diagnostics() {
+    use fletch::config::parse_and_validate_yaml;
+    use fletch::hub::start_controller;
+    use fletch::tunnel::Tunnel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let init_cfg =
+        parse_and_validate_yaml("mode: rule\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n")
+            .unwrap();
+    let tun = Tunnel::from_config(init_cfg, dir.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tun,
+        None,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+
+    let bad_payload = serde_json::json!({
+        "payload": "bind-address: bad-ip\nproxies:\n  - name: x\n    type: dns\nrules:\n  - DOMAIN,example.com,NO_SUCH_PROXY\n"
+    })
+    .to_string();
+    let req = format!(
+        "PUT /configs HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_payload}",
+        bad_payload.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    cancel.cancel();
+
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "expected HTTP 400 on invalid PUT /configs payload, got:\n{resp}"
+    );
+    assert!(
+        resp.contains("bind-address"),
+        "HTTP 400 body should include bind-address diagnostic:\n{resp}"
+    );
+    assert!(
+        resp.contains("unsupported protocol type 'dns'"),
+        "HTTP 400 body should include protocol diagnostic:\n{resp}"
+    );
+    assert!(
+        resp.contains("NO_SUCH_PROXY"),
+        "HTTP 400 body should include missing rule target diagnostic:\n{resp}"
+    );
 }
 
 // ============================================================================
