@@ -211,46 +211,13 @@ pub(super) async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -
         return Ok(ip);
     }
     let fk = format!("{}:{}:bootstrap:{depth}:{qh}", c.gen, epoch0);
-    for _ in 0..4 {
-        let slot = {
-            let mut m = r.inflight.lock();
-            if let Some(rx) = m.get(&fk) {
-                Err(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                m.insert(fk.clone(), rx);
-                Ok(Fg(&r.inflight, fk.clone(), Some(tx)))
-            }
-        };
-        let mut g = match slot {
-            Ok(g) => g,
-            Err(mut rx) => {
-                if let Some(v) = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| (*v).clone())
-                {
-                    return v
-                        .map_err(|m| anyhow!(m))
-                        .and_then(|o| o.ips.first().copied().ok_or_else(|| anyhow!("empty")));
-                }
-                continue;
-            }
-        };
-        let res = match check() {
-            Some(o) => Ok(o),
-            None => compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth).await,
-        };
-        g.done(res.as_ref().map(Clone::clone).map_err(|e| format!("{e:#}")));
-        return res.and_then(|o| o.ips.first().copied().ok_or_else(|| anyhow!("empty")));
-    }
-    if let Some(ip) = check().and_then(|o| o.ips.first().copied()) {
-        return Ok(ip);
-    }
-    compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth)
-        .await
-        .and_then(|o| o.ips.first().copied().ok_or_else(|| anyhow!("empty")))
+    r.run_inflight(
+        fk,
+        || Ok(check()),
+        || compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth),
+    )
+    .await
+    .and_then(|(o, _)| o.ips.first().copied().ok_or_else(|| anyhow!("empty")))
 }
 async fn compute_bootstrap(
     r: &DnsResolver,
@@ -443,7 +410,7 @@ impl DnsMuxClient {
                     break;
                 }
                 let rlen = u16::from_be_bytes(len_buf) as usize;
-                if rlen < 2 {
+                if rlen < 12 {
                     rd_shared.fail_all(format!("short DNS frame ({rlen}B)"));
                     break;
                 }
@@ -594,12 +561,6 @@ pub(super) async fn stream_dns_pooled<
     lbl: &str,
     dial: F,
 ) -> Result<(Vec<u8>, Message)> {
-    enum StreamSlot<'a> {
-        Pooled(DnsMuxClient, u64),
-        Wait(tokio::sync::watch::Receiver<Option<StreamDialRes>>),
-        Lead(Option<DialGuard<'a, PooledDnsStream, StreamDialRes>>),
-    }
-
     let mut dial = Some(dial);
     let mut failed_pooled_id: Option<u64> = None;
 
@@ -609,38 +570,15 @@ pub(super) async fn stream_dns_pooled<
         let fresh =
             |e: &PooledDnsStream, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
 
-        let slot = if use_pool {
-            let mut pool = r.stream_pool.lock();
-            if let Some(e) = pool.entries.get_mut(&key) {
-                if fresh(e, now) && failed_pooled_id != Some(e.id) {
-                    e.idle = now + DOH_IDLE;
-                    StreamSlot::Pooled(e.conn.clone(), e.id)
-                } else {
-                    let dial_key = (gen, key.clone());
-                    if let Some(rx) = pool.inflight.get(&dial_key) {
-                        StreamSlot::Wait(rx.clone())
-                    } else {
-                        let (tx, rx) = tokio::sync::watch::channel(None);
-                        pool.inflight.insert(dial_key.clone(), rx);
-                        StreamSlot::Lead(Some(DialGuard::new(&r.stream_pool, dial_key, tx)))
-                    }
-                }
-            } else {
-                let dial_key = (gen, key.clone());
-                if let Some(rx) = pool.inflight.get(&dial_key) {
-                    StreamSlot::Wait(rx.clone())
-                } else {
-                    let (tx, rx) = tokio::sync::watch::channel(None);
-                    pool.inflight.insert(dial_key.clone(), rx);
-                    StreamSlot::Lead(Some(DialGuard::new(&r.stream_pool, dial_key, tx)))
-                }
-            }
-        } else {
-            StreamSlot::Lead(None)
-        };
+        let slot = PoolState::acquire_slot(&r.stream_pool, use_pool, gen, &key, now, |e, n| {
+            (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
+                e.idle = n + DOH_IDLE;
+                (e.conn.clone(), e.id)
+            })
+        });
 
         match slot {
-            StreamSlot::Pooled(conn, pooled_id) => match conn.exchange(req, lbl).await {
+            PoolSlot::Pooled((conn, pooled_id)) => match conn.exchange(req, lbl).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
                     let evicted = {
@@ -663,7 +601,7 @@ pub(super) async fn stream_dns_pooled<
                     continue;
                 }
             },
-            StreamSlot::Wait(mut rx) => {
+            PoolSlot::Wait(mut rx) => {
                 if let Some(res) = rx
                     .wait_for(Option::is_some)
                     .await
@@ -677,7 +615,7 @@ pub(super) async fn stream_dns_pooled<
                 }
                 continue;
             }
-            StreamSlot::Lead(mut guard) => {
+            PoolSlot::Lead(mut guard) => {
                 let dial_fn = dial.take().ok_or_else(|| anyhow!("{lbl} dial consumed"))?;
                 if guard.is_none() {
                     let stream = dial_fn().await?;
@@ -715,29 +653,7 @@ pub(super) async fn stream_dns_pooled<
                         let (n, mut pool) = (Instant::now(), r.stream_pool.lock());
                         let cur_gen = r.current_doh_gen();
                         if !conn.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
-                            let stale_keys: Vec<String> = pool
-                                .entries
-                                .iter()
-                                .filter(|(_, e)| !fresh(e, n))
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            for k in stale_keys {
-                                if let Some(old) = pool.entries.remove(&k) {
-                                    to_drop.push(old);
-                                }
-                            }
-                            if pool.entries.len() >= DOH_MAX && !pool.entries.contains_key(&key) {
-                                if let Some(k) = pool
-                                    .entries
-                                    .iter()
-                                    .min_by_key(|x| x.1.idle)
-                                    .map(|x| x.0.clone())
-                                {
-                                    if let Some(old) = pool.entries.remove(&k) {
-                                        to_drop.push(old);
-                                    }
-                                }
-                            }
+                            pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
                             let id = pool.alloc_id();
                             if let Some(old) = pool.entries.insert(
                                 key.clone(),
@@ -802,11 +718,6 @@ pub(super) async fn doh_pooled<
     req: &[u8],
     dial: F,
 ) -> Result<(Vec<u8>, Message)> {
-    enum DohSlot<'a> {
-        Pooled(DohH2, u64),
-        Wait(tokio::sync::watch::Receiver<Option<DohDialRes>>),
-        Lead(Option<DialGuard<'a, PooledDoh, DohDialRes>>),
-    }
     let bare = strip_b(h);
     let hh = match (bare.contains(':'), p == 443) {
         (true, true) => format!("[{bare}]"),
@@ -823,50 +734,30 @@ pub(super) async fn doh_pooled<
         let use_pool = !force_direct && view_gen == gen.1;
         let fresh = |e: &PooledDoh, n| !e.s.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
 
-        let slot = if use_pool {
-            let mut pool = r.doh_pool.lock();
-            if let Some(e) = pool.entries.get_mut(&key) {
-                if fresh(e, now) && failed_pooled_id != Some(e.id) {
-                    e.idle = now + DOH_IDLE;
-                    DohSlot::Pooled(e.s.clone(), e.id)
-                } else {
-                    let dial_key = (gen, key.clone());
-                    if let Some(rx) = pool.inflight.get(&dial_key) {
-                        DohSlot::Wait(rx.clone())
-                    } else {
-                        let (tx, rx) = tokio::sync::watch::channel(None);
-                        pool.inflight.insert(dial_key.clone(), rx);
-                        DohSlot::Lead(Some(DialGuard::new(&r.doh_pool, dial_key, tx)))
-                    }
-                }
-            } else {
-                let dial_key = (gen, key.clone());
-                if let Some(rx) = pool.inflight.get(&dial_key) {
-                    DohSlot::Wait(rx.clone())
-                } else {
-                    let (tx, rx) = tokio::sync::watch::channel(None);
-                    pool.inflight.insert(dial_key.clone(), rx);
-                    DohSlot::Lead(Some(DialGuard::new(&r.doh_pool, dial_key, tx)))
-                }
-            }
-        } else {
-            DohSlot::Lead(None)
-        };
+        let slot = PoolState::acquire_slot(&r.doh_pool, use_pool, gen, &key, now, |e, n| {
+            (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
+                e.idle = n + DOH_IDLE;
+                (e.s.clone(), e.id)
+            })
+        });
 
         match slot {
-            DohSlot::Pooled(mut s, pooled_id) => match doh_h2(&mut s, &hh, path, req).await {
+            PoolSlot::Pooled((mut s, pooled_id)) => match doh_h2(&mut s, &hh, path, req).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
-                    {
+                    let evicted = {
                         let mut pool = r.doh_pool.lock();
                         if pool
                             .entries
                             .get(&key)
                             .is_some_and(|ent| ent.id == pooled_id || ent.s.is_closed())
                         {
-                            pool.entries.remove(&key);
+                            pool.entries.remove(&key)
+                        } else {
+                            None
                         }
-                    }
+                    };
+                    drop(evicted);
                     if failed_pooled_id.is_some() {
                         return Err(e);
                     }
@@ -874,7 +765,7 @@ pub(super) async fn doh_pooled<
                     continue;
                 }
             },
-            DohSlot::Wait(mut rx) => {
+            PoolSlot::Wait(mut rx) => {
                 if let Some(res) = rx
                     .wait_for(Option::is_some)
                     .await
@@ -894,7 +785,7 @@ pub(super) async fn doh_pooled<
                 }
                 continue;
             }
-            DohSlot::Lead(mut guard) => {
+            PoolSlot::Lead(mut guard) => {
                 let dial_fn = dial.take().ok_or_else(|| anyhow!("DoH dial consumed"))?;
                 let tls_cfg = r.client_tls(DnsTlsKind::Doh, skip_cert_verify);
                 let tls_res = async {
@@ -942,23 +833,14 @@ pub(super) async fn doh_pooled<
                 });
                 let mut inserted_id: Option<u64> = None;
                 if let Some(mut g) = guard.take() {
+                    let mut to_drop = Vec::new();
                     let tx = {
                         let (n, mut pool) = (Instant::now(), r.doh_pool.lock());
                         let cur_gen = r.current_doh_gen();
                         if !s.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
-                            pool.entries.retain(|_, e| fresh(e, n));
-                            if pool.entries.len() >= DOH_MAX && !pool.entries.contains_key(&key) {
-                                if let Some(k) = pool
-                                    .entries
-                                    .iter()
-                                    .min_by_key(|x| x.1.idle)
-                                    .map(|x| x.0.clone())
-                                {
-                                    pool.entries.remove(&k);
-                                }
-                            }
+                            pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
                             let id = pool.alloc_id();
-                            pool.entries.insert(
+                            if let Some(old) = pool.entries.insert(
                                 key.clone(),
                                 PooledDoh {
                                     id,
@@ -967,7 +849,9 @@ pub(super) async fn doh_pooled<
                                     idle: n + DOH_IDLE,
                                     g: gen,
                                 },
-                            );
+                            ) {
+                                to_drop.push(old);
+                            }
                             inserted_id = Some(id);
                         }
                         g.take_for_locked_publish(&mut pool)
@@ -975,6 +859,7 @@ pub(super) async fn doh_pooled<
                     if let Some(tx) = tx {
                         let _ = tx.send(Some(Ok(DohDialOut::H2(s.clone()))));
                     }
+                    drop(to_drop);
                 }
                 match doh_h2(&mut s, &hh, path, req).await {
                     Ok(resp) => return Ok(resp),
@@ -1084,12 +969,6 @@ async fn dial_dns_quic_conn(
     is_h3: bool,
     timeout_ms: u64,
 ) -> Result<(Arc<DnsQuicSession>, bool)> {
-    enum QuicSlot<'a> {
-        Pooled(Arc<DnsQuicSession>),
-        Wait(tokio::sync::watch::Receiver<Option<QuicDialRes>>),
-        Lead(Option<DialGuard<'a, PooledDnsQuic, QuicDialRes>>),
-    }
-
     loop {
         let (gen, now) = (r.current_doh_gen(), Instant::now());
         let use_pool = view_gen == gen.1;
@@ -1097,39 +976,16 @@ async fn dial_dns_quic_conn(
             e.sess.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
         };
 
-        let slot = if use_pool {
-            let mut pool = r.quic_pool.lock();
-            if let Some(e) = pool.entries.get_mut(key) {
-                if fresh(e, now) {
-                    e.idle = now + DOH_IDLE;
-                    QuicSlot::Pooled(e.sess.clone())
-                } else {
-                    let dial_key = (gen, key.to_string());
-                    if let Some(rx) = pool.inflight.get(&dial_key) {
-                        QuicSlot::Wait(rx.clone())
-                    } else {
-                        let (tx, rx) = tokio::sync::watch::channel(None);
-                        pool.inflight.insert(dial_key.clone(), rx);
-                        QuicSlot::Lead(Some(DialGuard::new(&r.quic_pool, dial_key, tx)))
-                    }
-                }
-            } else {
-                let dial_key = (gen, key.to_string());
-                if let Some(rx) = pool.inflight.get(&dial_key) {
-                    QuicSlot::Wait(rx.clone())
-                } else {
-                    let (tx, rx) = tokio::sync::watch::channel(None);
-                    pool.inflight.insert(dial_key.clone(), rx);
-                    QuicSlot::Lead(Some(DialGuard::new(&r.quic_pool, dial_key, tx)))
-                }
-            }
-        } else {
-            QuicSlot::Lead(None)
-        };
+        let slot = PoolState::acquire_slot(&r.quic_pool, use_pool, gen, key, now, |e, n| {
+            fresh(e, n).then(|| {
+                e.idle = n + DOH_IDLE;
+                e.sess.clone()
+            })
+        });
 
         match slot {
-            QuicSlot::Pooled(sess) => return Ok((sess, true)),
-            QuicSlot::Wait(mut rx) => {
+            PoolSlot::Pooled(sess) => return Ok((sess, true)),
+            PoolSlot::Wait(mut rx) => {
                 if let Some(res) = rx
                     .wait_for(Option::is_some)
                     .await
@@ -1140,7 +996,7 @@ async fn dial_dns_quic_conn(
                 }
                 continue;
             }
-            QuicSlot::Lead(mut guard) => {
+            PoolSlot::Lead(mut guard) => {
                 let dial_res: Result<Arc<DnsQuicSession>> = async {
                     let tls_cfg = r.client_tls(
                         if is_h3 {
@@ -1235,32 +1091,10 @@ async fn dial_dns_quic_conn(
                         let (n, mut p) = (Instant::now(), r.quic_pool.lock());
                         let cur_gen = r.current_doh_gen();
                         if gen == cur_gen && view_gen == cur_gen.1 {
-                            let stale_keys: Vec<String> = p
-                                .entries
-                                .iter()
-                                .filter(|(_, e)| !fresh(e, n))
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            for k in stale_keys {
-                                if let Some(old) = p.entries.remove(&k) {
-                                    to_drop.push(old);
-                                }
-                            }
+                            p.prune_for_insert(key, n, fresh, |e| e.idle, &mut to_drop);
                             if let Some(existing) = p.entries.get_mut(key) {
                                 existing.idle = n + DOH_IDLE;
                             } else {
-                                if p.entries.len() >= DOH_MAX {
-                                    if let Some(ev) = p
-                                        .entries
-                                        .iter()
-                                        .min_by_key(|x| x.1.idle)
-                                        .map(|x| x.0.clone())
-                                    {
-                                        if let Some(old) = p.entries.remove(&ev) {
-                                            to_drop.push(old);
-                                        }
-                                    }
-                                }
                                 p.entries.insert(
                                     key.to_string(),
                                     PooledDnsQuic {

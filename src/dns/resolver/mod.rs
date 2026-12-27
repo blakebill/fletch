@@ -223,10 +223,75 @@ impl<E, R> Default for PoolState<E, R> {
         }
     }
 }
+pub(super) enum PoolSlot<'a, P, E, R> {
+    Pooled(P),
+    Wait(watch::Receiver<Option<R>>),
+    Lead(Option<DialGuard<'a, E, R>>),
+}
 impl<E, R> PoolState<E, R> {
     pub(super) fn alloc_id(&mut self) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         self.next_id
+    }
+    pub(super) fn drain_all(&mut self) -> HashMap<String, E> {
+        self.inflight.clear();
+        std::mem::take(&mut self.entries)
+    }
+    pub(super) fn acquire_slot<'a, P>(
+        pool_lock: &'a Mutex<Self>,
+        use_pool: bool,
+        gen: DohGen,
+        key: &str,
+        now: Instant,
+        try_reuse: impl FnOnce(&mut E, Instant) -> Option<P>,
+    ) -> PoolSlot<'a, P, E, R> {
+        if !use_pool {
+            return PoolSlot::Lead(None);
+        }
+        let mut pool = pool_lock.lock();
+        if let Some(p) = pool.entries.get_mut(key).and_then(|e| try_reuse(e, now)) {
+            return PoolSlot::Pooled(p);
+        }
+        let dial_key = (gen, key.to_string());
+        if let Some(rx) = pool.inflight.get(&dial_key) {
+            PoolSlot::Wait(rx.clone())
+        } else {
+            let (tx, rx) = watch::channel(None);
+            pool.inflight.insert(dial_key.clone(), rx);
+            PoolSlot::Lead(Some(DialGuard::new(pool_lock, dial_key, tx)))
+        }
+    }
+    pub(super) fn prune_for_insert(
+        &mut self,
+        key: &str,
+        now: Instant,
+        is_fresh: impl Fn(&E, Instant) -> bool,
+        idle_of: impl Fn(&E) -> Instant,
+        to_drop: &mut Vec<E>,
+    ) {
+        let stale_keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !is_fresh(e, now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale_keys {
+            if let Some(old) = self.entries.remove(&k) {
+                to_drop.push(old);
+            }
+        }
+        if self.entries.len() >= DOH_MAX && !self.entries.contains_key(key) {
+            if let Some(ev) = self
+                .entries
+                .iter()
+                .min_by_key(|x| idle_of(x.1))
+                .map(|x| x.0.clone())
+            {
+                if let Some(old) = self.entries.remove(&ev) {
+                    to_drop.push(old);
+                }
+            }
+        }
     }
 }
 pub(super) struct DialGuard<'a, E, R> {
@@ -496,6 +561,15 @@ impl DnsResolver {
     ) -> Arc<DnsConfigView> {
         build_cfg(cfg, hosts, &self.geo, gen)
     }
+    fn clear_runtime_state(&self) {
+        self.inflight.lock().clear();
+        self.health.lock().clear();
+        let evicted_doh = self.doh_pool.lock().drain_all();
+        let evicted_quic = self.quic_pool.lock().drain_all();
+        let evicted_streams = self.stream_pool.lock().drain_all();
+        self.h3_cooldown.lock().clear();
+        drop((evicted_doh, evicted_quic, evicted_streams));
+    }
     pub(crate) fn commit_config_view(&self, cfg: &DnsConfig, view: Arc<DnsConfigView>, st: bool) {
         let v6 =
             (cfg.ipv6 && !cfg.fake_ip_range6.is_empty()).then_some(cfg.fake_ip_range6.as_str());
@@ -514,26 +588,7 @@ impl DnsResolver {
             self.cache_epoch.fetch_add(1, AcqRel);
             cache.clear();
         }
-        self.inflight.lock().clear();
-        self.health.lock().clear();
-        {
-            let mut doh = self.doh_pool.lock();
-            doh.entries.clear();
-            doh.inflight.clear();
-        }
-        let evicted_quic = {
-            let mut quic = self.quic_pool.lock();
-            quic.inflight.clear();
-            std::mem::take(&mut quic.entries)
-        };
-        let evicted_streams = {
-            let mut sp = self.stream_pool.lock();
-            sp.inflight.clear();
-            std::mem::take(&mut sp.entries)
-        };
-        self.h3_cooldown.lock().clear();
-        drop(evicted_quic);
-        drop(evicted_streams);
+        self.clear_runtime_state();
     }
     pub fn reload_from_config(
         &self,
@@ -743,26 +798,7 @@ impl DnsResolver {
             self.cache_epoch.fetch_add(1, AcqRel);
             cache.clear();
         }
-        self.inflight.lock().clear();
-        self.health.lock().clear();
-        {
-            let mut doh = self.doh_pool.lock();
-            doh.entries.clear();
-            doh.inflight.clear();
-        }
-        let evicted_quic = {
-            let mut quic = self.quic_pool.lock();
-            quic.inflight.clear();
-            std::mem::take(&mut quic.entries)
-        };
-        let evicted_streams = {
-            let mut sp = self.stream_pool.lock();
-            sp.inflight.clear();
-            std::mem::take(&mut sp.entries)
-        };
-        self.h3_cooldown.lock().clear();
-        drop(evicted_quic);
-        drop(evicted_streams);
+        self.clear_runtime_state();
     }
     #[doc(hidden)]
     pub fn backdate_stream_pool_for_test(
@@ -1395,6 +1431,59 @@ impl DnsResolver {
         self.rec_err(dom, qt, srvs, t0);
         rep(ServFail, 0, &[])
     }
+    async fn run_inflight<Check, Comp, Fut>(
+        &self,
+        fk: String,
+        mut check: Check,
+        compute: Comp,
+    ) -> Result<(FOut, u8)>
+    where
+        Check: FnMut() -> Result<Option<FOut>>,
+        Comp: FnOnce() -> Fut,
+        Fut: Future<Output = Result<FOut>>,
+    {
+        for _ in 0..4 {
+            let slot = {
+                let mut m = self.inflight.lock();
+                if let Some(rx) = m.get(&fk) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    m.insert(fk.clone(), rx);
+                    Ok(Fg(&self.inflight, fk.clone(), Some(tx)))
+                }
+            };
+            let mut g = match slot {
+                Ok(g) => g,
+                Err(mut rx) => {
+                    if let Some(v) = rx
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|v| (*v).clone())
+                    {
+                        return v.map(|o| (o, 2)).map_err(|m| anyhow!(m));
+                    }
+                    continue;
+                }
+            };
+            let res = match check() {
+                Ok(Some(o)) => Ok((o, 1)),
+                Err(e) => Err(e),
+                Ok(None) => compute().await.map(|o| (o, 0)),
+            };
+            g.done(
+                res.as_ref()
+                    .map(|x| x.0.clone())
+                    .map_err(|e| format!("{e:#}")),
+            );
+            return res;
+        }
+        if let Some(o) = check()? {
+            return Ok((o, 1));
+        }
+        compute().await.map(|o| (o, 0))
+    }
 }
 async fn resolve_scope(
     r: &DnsResolver,
@@ -1429,51 +1518,10 @@ async fn resolve_scope(
         ck.as_ref().to_string()
     };
     let fk = format!("{}:{}:{fk_base}", cfg.gen, epoch0);
-    for _ in 0..4 {
-        let slot = {
-            let mut m = r.inflight.lock();
-            if let Some(rx) = m.get(&fk) {
-                Err(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                m.insert(fk.clone(), rx);
-                Ok(Fg(&r.inflight, fk.clone(), Some(tx)))
-            }
-        };
-        let mut g = match slot {
-            Ok(g) => g,
-            Err(mut rx) => {
-                if let Some(v) = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| (*v).clone())
-                {
-                    return v.map(|o| (o, 2)).map_err(|m| anyhow!(m));
-                }
-                continue;
-            }
-        };
-        let res = match check() {
-            Ok(Some(o)) => Ok((o, 1)),
-            Err(e) => Err(e),
-            Ok(None) => compute_scope(r, cfg, epoch0, h, &ck, sc, rs_override)
-                .await
-                .map(|o| (o, 0)),
-        };
-        g.done(
-            res.as_ref()
-                .map(|x| x.0.clone())
-                .map_err(|e| format!("{e:#}")),
-        );
-        return res;
-    }
-    if let Some(o) = check()? {
-        return Ok((o, 1));
-    }
-    compute_scope(r, cfg, epoch0, h, &ck, sc, rs_override)
-        .await
-        .map(|o| (o, 0))
+    r.run_inflight(fk, check, || {
+        compute_scope(r, cfg, epoch0, h, &ck, sc, rs_override)
+    })
+    .await
 }
 async fn compute_scope(
     r: &DnsResolver,

@@ -110,7 +110,7 @@ On success, Fletch stages providers, builds a new `RoutingSnapshot`, increments 
 
 | Method & Path | Query / Behavior | Response |
 | :--- | :--- | :--- |
-| `GET /fletch/info` | — | Engine capabilities, active TUN/MTU/stack, `configGeneration`, `smartModes` (`["balanced","latency","stable"]`), and GeoData `.fgd` backend summary (`geodataBackend`, `fgdGeositeCategories`, `fgdGeoipCategories`, `fgdHasAsn`, `fgdAsnRanges`) |
+| `GET /fletch/info` | — | Engine capabilities, active TUN/MTU/stack, `configGeneration`, `smartModes` (`["balanced","latency","stable"]`), GeoData `.fgd` backend summary (`geodataBackend`, `fgdGeositeCategories`, `fgdGeoipCategories`, `fgdHasAsn`, `fgdAsnRanges`), and geodata dependency diagnostics (`geodataDegraded`, `geodataDegradedRules`, `geodataDegradedDnsPolicies`, `geodataDependencies`) |
 | `GET /fletch/dns/records` | `Cache-Control: no-store` | `DnsRecordsSnapshot`: `fakeIpEnabled`, `cacheCount`, `fakeIpCount`, `totalQueries`, `cacheHits`, `fakeIpHits`, `errorCount`, and recent `records` (`id`, `time`, `domain`, `qtype`, `source`, `answers`, `upstream`, `latencyMs`, `cached`) |
 | `DELETE /fletch/dns/records` | — | Clears in-memory DNS query history ring (`204`) |
 | `POST /cache/dns/flush` | — | Clears DNS response cache, in-flight deduplication table, upstream health scores, and DoH pool (`204`) |

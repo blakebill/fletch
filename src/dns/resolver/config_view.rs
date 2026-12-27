@@ -439,40 +439,28 @@ pub(super) fn build_cfg(
         let mut out: Vec<_> = raw
             .iter()
             .filter_map(|(k, v)| {
-                let (servers, mut pref, mut ms) = (pl(&v.as_vec()), None, Vec::new());
-                for p in k.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
-                        (Some(true), r)
-                    } else if let Some(r) = strip_ci(p, "geosite:") {
-                        (Some(false), r)
-                    } else if !is_wc(p) && pref.is_some() {
-                        (pref, p)
-                    } else {
-                        (None, p)
-                    };
-                    pref = rs;
-                    match rs {
-                        Some(true) => {
-                            if !r.is_empty() {
-                                ms.push(Mat::Rule(r.into()));
-                            }
-                        }
-                        Some(false) => {
-                            if !r.is_empty() {
-                                let g = r.to_ascii_lowercase();
-                                let b = CachedGeoSiteBinding::new(g.contains('@'));
-                                geo.bind_geosite_into(&g, &b);
-                                ms.push(Mat::Geo(g, b));
-                            }
-                        }
-                        None => {
-                            let d = norm_dom(r);
-                            if !d.is_empty() {
-                                ms.push(Mat::Dom(d));
-                            }
+                let (servers, mut ms) = (pl(&v.as_vec()), Vec::new());
+                for_each_policy_token(k, |rs, r| match rs {
+                    Some(true) => {
+                        if !r.is_empty() {
+                            ms.push(Mat::Rule(r.into()));
                         }
                     }
-                }
+                    Some(false) => {
+                        if !r.is_empty() {
+                            let g = r.to_ascii_lowercase();
+                            let b = CachedGeoSiteBinding::new(g.contains('@'));
+                            geo.bind_geosite_into(&g, &b);
+                            ms.push(Mat::Geo(g, b));
+                        }
+                    }
+                    None => {
+                        let d = norm_dom(r);
+                        if !d.is_empty() {
+                            ms.push(Mat::Dom(d));
+                        }
+                    }
+                });
                 (!servers.is_empty() && !ms.is_empty()).then_some(Pol { ms, servers })
             })
             .collect();
@@ -553,33 +541,44 @@ pub(super) fn build_cfg(
     })
 }
 
+fn for_each_policy_token<'a>(key: &'a str, mut f: impl FnMut(Option<bool>, &'a str)) {
+    let mut pref = None;
+    for p in key
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
+            (Some(true), r)
+        } else if let Some(r) = strip_ci(p, "geosite:") {
+            (Some(false), r)
+        } else if !is_wc(p) && pref.is_some() {
+            (pref, p)
+        } else {
+            (None, p)
+        };
+        pref = rs;
+        f(rs, r);
+    }
+}
+
 pub(crate) fn count_dns_geodata_dependencies(cfg: &DnsConfig) -> (usize, bool, usize) {
     let count_policy = |raw: &HashMap<String, StringOrVec>| -> usize {
         let mut count = 0usize;
         for (k, v) in raw {
-            let has_servers = v
+            if !v
                 .as_vec()
                 .iter()
-                .any(|s| Spec::parse_with_prefer_h3(s, cfg.prefer_h3).is_some());
-            if !has_servers {
+                .any(|s| Spec::parse_with_prefer_h3(s, cfg.prefer_h3).is_some())
+            {
                 continue;
             }
-            let mut pref = None;
-            for p in k.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
-                    (Some(true), r)
-                } else if let Some(r) = strip_ci(p, "geosite:") {
-                    (Some(false), r)
-                } else if !is_wc(p) && pref.is_some() {
-                    (pref, p)
-                } else {
-                    (None, p)
-                };
-                pref = rs;
+            for_each_policy_token(k, |rs, r| {
                 if rs == Some(false) && !r.is_empty() {
                     count += 1;
                 }
-            }
+            });
         }
         count
     };

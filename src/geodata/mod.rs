@@ -181,65 +181,61 @@ impl GeoDependencyAudit {
         if !self.is_degraded() {
             return None;
         }
-        let mut missing_caps = Vec::new();
-        let mut legacy_files = Vec::new();
-        let mut details = Vec::new();
+        let cap_rows = [
+            (
+                "GeoSite",
+                "geosite.dat",
+                self.degraded_geosite_rules > 0
+                    || self.degraded_dns_nameserver_policy_geosite > 0
+                    || self.degraded_dns_fake_ip_filter_geosite > 0,
+            ),
+            (
+                "GeoIP",
+                "geoip.dat/country.mmdb",
+                self.degraded_geoip_rules > 0 || self.degraded_dns_fallback_filter_geoip,
+            ),
+            (
+                "ASN",
+                "ASN.mmdb/GeoLite2-ASN.mmdb",
+                self.degraded_asn_rules > 0,
+            ),
+        ];
+        let missing_caps: Vec<&str> = cap_rows
+            .iter()
+            .filter_map(|&(c, _, m)| m.then_some(c))
+            .collect();
+        let legacy_files: Vec<&str> = cap_rows
+            .iter()
+            .filter_map(|&(_, f, m)| m.then_some(f))
+            .collect();
+        let details: Vec<String> = [
+            ("GEOSITE rules", self.degraded_geosite_rules),
+            ("GEOIP rules", self.degraded_geoip_rules),
+            ("IP-ASN/SRC-IP-ASN rules", self.degraded_asn_rules),
+            (
+                "DNS nameserver-policy geosite",
+                self.degraded_dns_nameserver_policy_geosite,
+            ),
+            (
+                "DNS fallback-filter.geoip",
+                usize::from(self.degraded_dns_fallback_filter_geoip),
+            ),
+            (
+                "DNS fake-ip-filter geosite",
+                self.degraded_dns_fake_ip_filter_geosite,
+            ),
+        ]
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(lbl, n)| format!("{lbl}={n}"))
+        .collect();
 
-        let missing_gs = self.degraded_geosite_rules > 0
-            || self.degraded_dns_nameserver_policy_geosite > 0
-            || self.degraded_dns_fake_ip_filter_geosite > 0;
-        let missing_gi = self.degraded_geoip_rules > 0 || self.degraded_dns_fallback_filter_geoip;
-        let missing_asn = self.degraded_asn_rules > 0;
-
-        if missing_gs {
-            missing_caps.push("GeoSite");
-            legacy_files.push("geosite.dat");
-        }
-        if missing_gi {
-            missing_caps.push("GeoIP");
-            legacy_files.push("geoip.dat/country.mmdb");
-        }
-        if missing_asn {
-            missing_caps.push("ASN");
-            legacy_files.push("ASN.mmdb/GeoLite2-ASN.mmdb");
-        }
-
-        if self.degraded_geosite_rules > 0 {
-            details.push(format!("GEOSITE rules={}", self.degraded_geosite_rules));
-        }
-        if self.degraded_geoip_rules > 0 {
-            details.push(format!("GEOIP rules={}", self.degraded_geoip_rules));
-        }
-        if self.degraded_asn_rules > 0 {
-            details.push(format!(
-                "IP-ASN/SRC-IP-ASN rules={}",
-                self.degraded_asn_rules
-            ));
-        }
-        if self.degraded_dns_nameserver_policy_geosite > 0 {
-            details.push(format!(
-                "DNS nameserver-policy geosite={}",
-                self.degraded_dns_nameserver_policy_geosite
-            ));
-        }
-        if self.degraded_dns_fallback_filter_geoip {
-            details.push("DNS fallback-filter.geoip=1".to_string());
-        }
-        if self.degraded_dns_fake_ip_filter_geosite > 0 {
-            details.push(format!(
-                "DNS fake-ip-filter geosite={}",
-                self.degraded_dns_fake_ip_filter_geosite
-            ));
-        }
-
-        let rules_n = self.degraded_rule_count();
-        let dns_n = self.degraded_dns_policy_count();
         Some(format!(
             "Geodata backend '{}' is missing required capabilities ({}); {} rule(s) and {} DNS policy/filter(s) are inactive ({}). Place fletch.fgd (or legacy {}) in {}.",
             self.backend,
             missing_caps.join(", "),
-            rules_n,
-            dns_n,
+            self.degraded_rule_count(),
+            self.degraded_dns_policy_count(),
             details.join(", "),
             legacy_files.join(", "),
             self.workdir.display(),
@@ -343,38 +339,25 @@ impl GeoDatabase {
     pub fn audit(&self, dependencies: GeoDependencyCounts) -> GeoDependencyAudit {
         let capabilities = self.capabilities();
         let (backend, _, _) = self.backend_info();
+        let gate = |ok: bool, n: usize| if ok { 0 } else { n };
         GeoDependencyAudit {
             backend,
             workdir: self.workdir.clone(),
             capabilities,
             dependencies,
-            degraded_geosite_rules: if capabilities.geosite {
-                0
-            } else {
-                dependencies.geosite_rules
-            },
-            degraded_geoip_rules: if capabilities.geoip {
-                0
-            } else {
-                dependencies.geoip_rules
-            },
-            degraded_asn_rules: if capabilities.asn {
-                0
-            } else {
-                dependencies.asn_rules
-            },
-            degraded_dns_nameserver_policy_geosite: if capabilities.geosite {
-                0
-            } else {
-                dependencies.dns_nameserver_policy_geosite
-            },
+            degraded_geosite_rules: gate(capabilities.geosite, dependencies.geosite_rules),
+            degraded_geoip_rules: gate(capabilities.geoip, dependencies.geoip_rules),
+            degraded_asn_rules: gate(capabilities.asn, dependencies.asn_rules),
+            degraded_dns_nameserver_policy_geosite: gate(
+                capabilities.geosite,
+                dependencies.dns_nameserver_policy_geosite,
+            ),
             degraded_dns_fallback_filter_geoip: !capabilities.geoip
                 && dependencies.dns_fallback_filter_geoip,
-            degraded_dns_fake_ip_filter_geosite: if capabilities.geosite {
-                0
-            } else {
-                dependencies.dns_fake_ip_filter_geosite
-            },
+            degraded_dns_fake_ip_filter_geosite: gate(
+                capabilities.geosite,
+                dependencies.dns_fake_ip_filter_geosite,
+            ),
         }
     }
     fn get_mmdb(&self, slot: &LazyMmdb, a: &str, b: &str, lbl: &str) -> Option<Arc<Mmdb>> {
