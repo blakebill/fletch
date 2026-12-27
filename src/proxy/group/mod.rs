@@ -711,6 +711,96 @@ impl PolicyGroup {
             None
         }
     }
+    fn store_selection_cache(
+        &self,
+        res: &ResolvedMembers,
+        ver_before: u64,
+        bumped_ver: Option<u64>,
+        data: SelectionCacheData,
+    ) -> Arc<SelectionCache> {
+        let (store_ver, can_store) = match bumped_ver {
+            Some(v) => (v, v == ver_before.wrapping_add(1)),
+            None => (
+                ver_before,
+                crate::proxy::proxy_state_version() == ver_before,
+            ),
+        };
+        let entry = Arc::new(SelectionCache {
+            key: SelectionCacheKey::from_resolved(res, store_ver),
+            data,
+        });
+        if can_store {
+            self.selection_cache.store(Some(Arc::clone(&entry)));
+        }
+        entry
+    }
+    #[inline]
+    fn with_selector_cache<R>(
+        &self,
+        res: &ResolvedMembers,
+        sel: &Arc<RwLock<String>>,
+        f: impl Fn(&Handler, &str) -> R,
+    ) -> R {
+        if let Some(v) = self.fast_selection_cache(res, |d| match d {
+            SelectionCacheData::Selector {
+                chosen,
+                selected_name,
+            } => Some(f(chosen, selected_name)),
+            _ => None,
+        }) {
+            return v;
+        }
+        let entry = self.rebuild_selector(res, sel);
+        match &entry.data {
+            SelectionCacheData::Selector {
+                chosen,
+                selected_name,
+            } => f(chosen, selected_name),
+            _ => unreachable!(),
+        }
+    }
+    #[inline]
+    fn with_url_test_cache<R>(
+        &self,
+        res: &ResolvedMembers,
+        url: &str,
+        tolerance: u16,
+        current: &Arc<RwLock<String>>,
+        udp: bool,
+        f: impl Fn(&UrlTestSelection) -> Option<R>,
+    ) -> R {
+        if let Some(v) = self.fast_selection_cache(res, |d| match d {
+            SelectionCacheData::UrlTest(ut) => f(ut),
+            _ => None,
+        }) {
+            return v;
+        }
+        let entry = self.rebuild_url_test(res, url, tolerance, current, udp);
+        match &entry.data {
+            SelectionCacheData::UrlTest(ut) => f(ut).expect("url-test rebuild populates field"),
+            _ => unreachable!(),
+        }
+    }
+    #[inline]
+    fn with_fallback_cache<R>(
+        &self,
+        res: &ResolvedMembers,
+        url: &str,
+        current: &Arc<RwLock<String>>,
+        f: impl Fn(&FallbackSelection) -> R,
+    ) -> R {
+        if let Some(v) = self.fast_selection_cache(res, |d| match d {
+            SelectionCacheData::Fallback(fb) => Some(f(fb)),
+            _ => None,
+        }) {
+            return v;
+        }
+        let entry = self.rebuild_fallback(res, url, current);
+        match &entry.data {
+            SelectionCacheData::Fallback(fb) => f(fb),
+            _ => unreachable!(),
+        }
+    }
     fn rebuild_selector(
         &self,
         res: &ResolvedMembers,
@@ -739,24 +829,15 @@ impl PolicyGroup {
             }
         };
         let selected_name = chosen.name().to_string();
-        let (store_ver, can_store) = match bumped_ver {
-            Some(v) => (v, v == ver_before.wrapping_add(1)),
-            None => (
-                ver_before,
-                crate::proxy::proxy_state_version() == ver_before,
-            ),
-        };
-        let entry = Arc::new(SelectionCache {
-            key: SelectionCacheKey::from_resolved(res, store_ver),
-            data: SelectionCacheData::Selector {
+        self.store_selection_cache(
+            res,
+            ver_before,
+            bumped_ver,
+            SelectionCacheData::Selector {
                 chosen,
                 selected_name,
             },
-        });
-        if can_store {
-            self.selection_cache.store(Some(Arc::clone(&entry)));
-        }
-        entry
+        )
     }
     fn rebuild_url_test(
         &self,
@@ -875,21 +956,7 @@ impl PolicyGroup {
             }
         };
 
-        let (store_ver, can_store) = match bumped_ver {
-            Some(v) => (v, v == ver_before.wrapping_add(1)),
-            None => (
-                ver_before,
-                crate::proxy::proxy_state_version() == ver_before,
-            ),
-        };
-        let entry = Arc::new(SelectionCache {
-            key: SelectionCacheKey::from_resolved(res, store_ver),
-            data: SelectionCacheData::UrlTest(ut),
-        });
-        if can_store {
-            self.selection_cache.store(Some(Arc::clone(&entry)));
-        }
-        entry
+        self.store_selection_cache(res, ver_before, bumped_ver, SelectionCacheData::UrlTest(ut))
     }
     fn rebuild_fallback(
         &self,
@@ -946,20 +1013,18 @@ impl PolicyGroup {
         } else {
             primary.name().to_string()
         };
-        let entry = Arc::new(SelectionCache {
-            key: SelectionCacheKey::from_resolved(res, ver_before),
-            data: SelectionCacheData::Fallback(FallbackSelection {
+        self.store_selection_cache(
+            res,
+            ver_before,
+            None,
+            SelectionCacheData::Fallback(FallbackSelection {
                 primary,
                 tcp_candidates: Arc::from(live_tcp),
                 udp_candidates: Arc::from(live_udp),
                 selected_name,
                 primary_delay,
             }),
-        });
-        if crate::proxy::proxy_state_version() == ver_before {
-            self.selection_cache.store(Some(Arc::clone(&entry)));
-        }
-        entry
+        )
     }
     fn rebuild_load_balance_udp(&self, res: &ResolvedMembers) -> Arc<[Handler]> {
         let ver_before = crate::proxy::proxy_state_version();
@@ -969,14 +1034,14 @@ impl PolicyGroup {
             .filter(|p| p.support_udp())
             .cloned()
             .collect();
-        if crate::proxy::proxy_state_version() == ver_before {
-            self.selection_cache.store(Some(Arc::new(SelectionCache {
-                key: SelectionCacheKey::from_resolved(res, ver_before),
-                data: SelectionCacheData::LoadBalance {
-                    udp_members: Arc::clone(&udp_members),
-                },
-            })));
-        }
+        self.store_selection_cache(
+            res,
+            ver_before,
+            None,
+            SelectionCacheData::LoadBalance {
+                udp_members: Arc::clone(&udp_members),
+            },
+        );
         udp_members
     }
     #[inline]
@@ -1008,60 +1073,20 @@ impl PolicyGroup {
     fn pick(&self, meta: Option<&Metadata>, udp: bool) -> Handler {
         let res = self.base.source.resolve_cached();
         match &self.kind {
-            GroupKind::Selector(sel) => {
-                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
-                    SelectionCacheData::Selector { chosen, .. } => Some(chosen.clone()),
-                    _ => None,
-                }) {
-                    return h;
-                }
-                let entry = self.rebuild_selector(&res, sel);
-                match &entry.data {
-                    SelectionCacheData::Selector { chosen, .. } => chosen.clone(),
-                    _ => unreachable!(),
-                }
-            }
+            GroupKind::Selector(sel) => self.with_selector_cache(&res, sel, |h, _| h.clone()),
             GroupKind::UrlTest {
                 url,
                 tolerance,
                 current,
-            } => {
-                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
-                    SelectionCacheData::UrlTest(ut) => {
-                        if udp {
-                            Some(ut.udp.clone())
-                        } else {
-                            ut.tcp.clone()
-                        }
-                    }
-                    _ => None,
-                }) {
-                    return h;
+            } => self.with_url_test_cache(&res, url, *tolerance, current, udp, |ut| {
+                if udp {
+                    Some(ut.udp.clone())
+                } else {
+                    ut.tcp.clone()
                 }
-                let entry = self.rebuild_url_test(&res, url, *tolerance, current, udp);
-                match &entry.data {
-                    SelectionCacheData::UrlTest(ut) => {
-                        if udp {
-                            ut.udp.clone()
-                        } else {
-                            ut.tcp.clone().expect("non-UDP url-test rebuild sets tcp")
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            }),
             GroupKind::Fallback { url, current } => {
-                if let Some(h) = self.fast_selection_cache(&res, |d| match d {
-                    SelectionCacheData::Fallback(fb) => Some(fb.primary.clone()),
-                    _ => None,
-                }) {
-                    return h;
-                }
-                let entry = self.rebuild_fallback(&res, url, current);
-                match &entry.data {
-                    SelectionCacheData::Fallback(fb) => fb.primary.clone(),
-                    _ => unreachable!(),
-                }
+                self.with_fallback_cache(&res, url, current, |fb| fb.primary.clone())
             }
             GroupKind::LoadBalance { round_robin, rr } => {
                 if !udp {
@@ -1092,32 +1117,16 @@ impl PolicyGroup {
             if let GroupKind::Fallback { url, current } = &self.kind {
                 let (is_empty, candidates) = {
                     let res = self.base.source.resolve_cached();
-                    if let Some(pair) = self.fast_selection_cache(&res, |d| match d {
-                        SelectionCacheData::Fallback(fb) => Some((
+                    self.with_fallback_cache(&res, url, current, |fb| {
+                        (
                             fb.tcp_candidates.is_empty(),
                             if udp {
                                 Arc::clone(&fb.udp_candidates)
                             } else {
                                 Arc::clone(&fb.tcp_candidates)
                             },
-                        )),
-                        _ => None,
-                    }) {
-                        pair
-                    } else {
-                        let entry = self.rebuild_fallback(&res, url, current);
-                        match &entry.data {
-                            SelectionCacheData::Fallback(fb) => (
-                                fb.tcp_candidates.is_empty(),
-                                if udp {
-                                    Arc::clone(&fb.udp_candidates)
-                                } else {
-                                    Arc::clone(&fb.tcp_candidates)
-                                },
-                            ),
-                            _ => unreachable!(),
-                        }
-                    }
+                        )
+                    })
                 };
                 if is_empty {
                     return dial(self.base.fallback.clone()).await;
@@ -1126,7 +1135,8 @@ impl PolicyGroup {
                 for p in candidates.iter() {
                     match dial(p.clone()).await {
                         Ok(mut r) => {
-                            if *current.read() != p.name() {
+                            let cur_changed = *current.read() != p.name();
+                            if cur_changed {
                                 let mut w = current.write();
                                 if *w != p.name() {
                                     *w = p.name().into();
@@ -1443,20 +1453,9 @@ impl OutboundHandler for PolicyGroup {
                     enter_sync_group_depth()
                         .and_then(|_g| {
                             let res = self.base.source.resolve_cached();
-                            if let Some(d) = self.fast_selection_cache(&res, |d| match d {
-                                SelectionCacheData::UrlTest(ut) if ut.tcp.is_some() => {
-                                    Some(ut.primary_delay)
-                                }
-                                _ => None,
-                            }) {
-                                return d;
-                            }
-                            let entry =
-                                self.rebuild_url_test(&res, url, *tolerance, current, false);
-                            match &entry.data {
-                                SelectionCacheData::UrlTest(ut) => ut.primary_delay,
-                                _ => unreachable!(),
-                            }
+                            self.with_url_test_cache(&res, url, *tolerance, current, false, |ut| {
+                                ut.tcp.as_ref().map(|_| ut.primary_delay)
+                            })
                         })
                         .or_else(|| self.base.history.last_delay(u))
                 } else {
@@ -1469,17 +1468,7 @@ impl OutboundHandler for PolicyGroup {
                     enter_sync_group_depth()
                         .and_then(|_g| {
                             let res = self.base.source.resolve_cached();
-                            if let Some(d) = self.fast_selection_cache(&res, |d| match d {
-                                SelectionCacheData::Fallback(fb) => Some(fb.primary_delay),
-                                _ => None,
-                            }) {
-                                return d;
-                            }
-                            let entry = self.rebuild_fallback(&res, url, current);
-                            match &entry.data {
-                                SelectionCacheData::Fallback(fb) => fb.primary_delay,
-                                _ => unreachable!(),
-                            }
+                            self.with_fallback_cache(&res, url, current, |fb| fb.primary_delay)
                         })
                         .or_else(|| self.base.history.last_delay(u))
                 } else {
@@ -1519,21 +1508,7 @@ impl OutboundHandler for PolicyGroup {
             GroupKind::Relay => self.base.source.resolve_cached().tags.last().cloned(),
             GroupKind::Selector(sel) => {
                 let res = self.base.source.resolve_cached();
-                if let Some(name) = self.fast_selection_cache(&res, |d| match d {
-                    SelectionCacheData::Selector { selected_name, .. } => {
-                        Some(selected_name.clone())
-                    }
-                    _ => None,
-                }) {
-                    return Some(name);
-                }
-                let entry = self.rebuild_selector(&res, sel);
-                match &entry.data {
-                    SelectionCacheData::Selector { selected_name, .. } => {
-                        Some(selected_name.clone())
-                    }
-                    _ => unreachable!(),
-                }
+                Some(self.with_selector_cache(&res, sel, |_, n| n.to_string()))
             }
             GroupKind::UrlTest {
                 url,
@@ -1541,31 +1516,15 @@ impl OutboundHandler for PolicyGroup {
                 current,
             } => {
                 let res = self.base.source.resolve_cached();
-                if let Some(name) = self.fast_selection_cache(&res, |d| match d {
-                    SelectionCacheData::UrlTest(ut) => ut.selected_name.clone(),
-                    _ => None,
-                }) {
-                    return Some(name);
-                }
-                let entry = self.rebuild_url_test(&res, url, *tolerance, current, false);
-                match &entry.data {
-                    SelectionCacheData::UrlTest(ut) => ut.selected_name.clone(),
-                    _ => unreachable!(),
-                }
+                Some(
+                    self.with_url_test_cache(&res, url, *tolerance, current, false, |ut| {
+                        ut.selected_name.clone()
+                    }),
+                )
             }
             GroupKind::Fallback { url, current } => {
                 let res = self.base.source.resolve_cached();
-                if let Some(name) = self.fast_selection_cache(&res, |d| match d {
-                    SelectionCacheData::Fallback(fb) => Some(fb.selected_name.clone()),
-                    _ => None,
-                }) {
-                    return Some(name);
-                }
-                let entry = self.rebuild_fallback(&res, url, current);
-                match &entry.data {
-                    SelectionCacheData::Fallback(fb) => Some(fb.selected_name.clone()),
-                    _ => unreachable!(),
-                }
+                Some(self.with_fallback_cache(&res, url, current, |fb| fb.selected_name.clone()))
             }
         }
     }
