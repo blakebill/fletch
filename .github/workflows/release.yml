@@ -346,7 +346,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate packaging scripts
-        run: bash -n scripts/install.sh scripts/package-deb.sh
+        run: bash scripts/lint-shell.sh
 
       - name: Install musl-tools
         run: |
