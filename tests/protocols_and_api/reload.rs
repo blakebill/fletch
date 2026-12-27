@@ -5944,3 +5944,800 @@ async fn quality_v0190_scale_10k_reloads_10k_providers_100_egress_and_ab_consist
         bg_sd.cancel();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reload_h1() {
+    use bytes::Bytes;
+    use fletch::config::DnsConfig;
+    use fletch::transport::tls::{build_rustls_client_config, TlsOptions};
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record, RecordType};
+    use http_body_util::{BodyExt, Full};
+    use hyper::header::CONTENT_TYPE;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    fn build_dns_resp(body: &[u8], ip: Ipv4Addr) -> Vec<u8> {
+        let qmsg = Message::from_vec(body).unwrap();
+        let mut resp = Message::new();
+        resp.set_id(qmsg.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(ResponseCode::NoError);
+        if let Some(q) = qmsg.queries().first().cloned() {
+            resp.add_query(q.clone());
+            if q.query_type() == RecordType::A {
+                resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
+            }
+        }
+        resp.to_vec().unwrap()
+    }
+
+    // 1. Gated DoH H2 server for burst coalescing, leader cancellation, and reload isolation
+    let (cert, key) = generate_self_signed_tls();
+    let mut srv_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    srv_tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(srv_tls));
+
+    let client_tls = build_rustls_client_config(&TlsOptions {
+        sni: String::new(),
+        alpn: vec!["h2".into(), "http/1.1".into()],
+        skip_cert_verify: true,
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = ln.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let hold_tls = Arc::new(AtomicBool::new(true));
+    let tcp_arrived = Arc::new(Notify::new());
+    let tls_release = Arc::new(Notify::new());
+    {
+        let (acc, accepted_c, hold_c, arrived_c, release_c, sd) = (
+            acceptor,
+            accepted.clone(),
+            hold_tls.clone(),
+            tcp_arrived.clone(),
+            tls_release.clone(),
+            bg_sd.clone(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                let (acc_t, hold_t, arrived_t, release_t) = (
+                    acc.clone(),
+                    hold_c.clone(),
+                    arrived_c.clone(),
+                    release_c.clone(),
+                );
+                tokio::spawn(async move {
+                    if hold_t.load(Ordering::Acquire) {
+                        let fut = release_t.notified();
+                        tokio::pin!(fut);
+                        fut.as_mut().enable();
+                        arrived_t.notify_waiters();
+                        if hold_t.load(Ordering::Acquire) {
+                            fut.await;
+                        }
+                    }
+                    let Ok(tls) = acc_t.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let wire = build_dns_resp(&body, Ipv4Addr::new(198, 51, 100, 91));
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(CONTENT_TYPE, "application/dns-message")
+                                    .body(Full::new(Bytes::from(wire)))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: true,
+        nameserver: vec![format!("https://127.0.0.1:{doh_port}/dns-query")],
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new_with_doh_tls(
+        &cfg,
+        &HashMap::new(),
+        geo.clone(),
+        false,
+        Some(client_tls.clone()),
+    );
+
+    // 1a. Concurrent burst of 8 distinct domains with IPv6 enabled (16 A+AAAA queries) -> 1 handshake
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let r = resolver.clone();
+        handles.push(tokio::spawn(async move {
+            r.resolve(&format!("burst-{i}.doh.coalesce.test")).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+        .await
+        .expect("leader DoH dial must reach server");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "all 8 distinct domains (16 A+AAAA queries) must coalesce onto 1 inflight DoH dial"
+    );
+    hold_tls.store(false, Ordering::Release);
+    tls_release.notify_waiters();
+    for h in handles {
+        assert_eq!(
+            h.await.unwrap().unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91))]
+        );
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "post-burst DoH handshake count must remain 1"
+    );
+
+    // 1b. Follower recovery on leader cancellation
+    resolver.flush_cache();
+    let before_cancel = accepted.load(Ordering::SeqCst);
+    hold_tls.store(true, Ordering::Release);
+    let leader = tokio::spawn({
+        let r = resolver.clone();
+        async move { r.resolve("cancel-leader.doh.coalesce.test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+        .await
+        .expect("cancel leader must reach server");
+    let follower = tokio::spawn({
+        let r = resolver.clone();
+        async move { r.resolve("cancel-follower.doh.coalesce.test").await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        before_cancel + 1,
+        "follower must wait on leader's inflight DoH dial"
+    );
+    leader.abort();
+    let _ = leader.await;
+    hold_tls.store(false, Ordering::Release);
+    tls_release.notify_waiters();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), follower)
+            .await
+            .expect("follower must recover after leader cancellation")
+            .unwrap()
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91))]
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        before_cancel + 2,
+        "cancelled leader + recovered follower must total 2 handshakes"
+    );
+
+    // 1c. Generation isolation across config reload
+    resolver.flush_cache();
+    let before_reload = accepted.load(Ordering::SeqCst);
+    hold_tls.store(true, Ordering::Release);
+    let old_gen_q = tokio::spawn({
+        let r = resolver.clone();
+        async move { r.resolve("gen1.doh.coalesce.test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), tcp_arrived.notified())
+        .await
+        .expect("gen1 DoH dial must reach server");
+
+    // Reload resolver while gen1 dial is still blocked in TLS handshake
+    resolver.reload_from_config(&cfg, &HashMap::new(), false);
+    hold_tls.store(false, Ordering::Release);
+    // Launch 4 distinct-domain queries on gen2; they must coalesce onto 1 fresh gen2 handshake
+    // without waiting on gen1 (note: gen1's TLS task is still paused on tls_release until we notify).
+    let gen2_futs = (0..4).map(|i| {
+        let r = resolver.clone();
+        async move { r.resolve(&format!("gen2-{i}.doh.coalesce.test")).await }
+    });
+    for res in futures_util::future::join_all(gen2_futs).await {
+        assert_eq!(
+            res.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91))]
+        );
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        before_reload + 2,
+        "gen2 burst must dial exactly 1 fresh connection isolated from gen1"
+    );
+    // Now release gen1 and confirm it completes without poisoning gen2's pooled connection
+    tls_release.notify_waiters();
+    assert_eq!(
+        old_gen_q.await.unwrap().unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91))]
+    );
+    assert_eq!(
+        resolver
+            .resolve("gen2-reuse.doh.coalesce.test")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91))]
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        before_reload + 2,
+        "gen1 completion must not evict or overwrite gen2's pooled DoH connection"
+    );
+
+    // 2. HTTP/1.1 non-poolable fallback notifies followers so each dials its own HTTP/1.1 connection
+    let (h1_cert, h1_key) = generate_self_signed_tls();
+    let mut h1_tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![h1_cert], h1_key)
+        .unwrap();
+    h1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let h1_acceptor = TlsAcceptor::from(Arc::new(h1_tls));
+    let h1_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_port = h1_ln.local_addr().unwrap().port();
+    let h1_accepted = Arc::new(AtomicUsize::new(0));
+    let h1_hold_first = Arc::new(AtomicBool::new(true));
+    let h1_arrived = Arc::new(Notify::new());
+    let h1_release = Arc::new(Notify::new());
+    {
+        let (acc, cnt, hold, arrived, release, sd) = (
+            h1_acceptor,
+            h1_accepted.clone(),
+            h1_hold_first.clone(),
+            h1_arrived.clone(),
+            h1_release.clone(),
+            bg_sd.clone(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    r = h1_ln.accept() => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let seq = cnt.fetch_add(1, Ordering::SeqCst);
+                let (acc_t, hold_t, arrived_t, release_t) =
+                    (acc.clone(), hold.clone(), arrived.clone(), release.clone());
+                tokio::spawn(async move {
+                    if seq == 0 && hold_t.load(Ordering::Acquire) {
+                        let fut = release_t.notified();
+                        tokio::pin!(fut);
+                        fut.as_mut().enable();
+                        arrived_t.notify_waiters();
+                        if hold_t.load(Ordering::Acquire) {
+                            fut.await;
+                        }
+                    }
+                    let Ok(tls) = acc_t.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let wire = build_dns_resp(&body, Ipv4Addr::new(198, 51, 100, 92));
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(CONTENT_TYPE, "application/dns-message")
+                                    .body(Full::new(Bytes::from(wire)))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+    }
+    let h1_cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("https://127.0.0.1:{h1_port}/dns-query")],
+        ..Default::default()
+    };
+    let h1_resolver =
+        DnsResolver::new_with_doh_tls(&h1_cfg, &HashMap::new(), geo, false, Some(client_tls));
+    let mut h1_handles = Vec::new();
+    for i in 0..3 {
+        let r = h1_resolver.clone();
+        h1_handles.push(tokio::spawn(async move {
+            r.resolve(&format!("h1-{i}.doh.coalesce.test")).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), h1_arrived.notified())
+        .await
+        .expect("HTTP/1.1 leader must reach server");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        h1_accepted.load(Ordering::SeqCst),
+        1,
+        "waiters must coalesce until ALPN negotiates HTTP/1.1"
+    );
+    h1_hold_first.store(false, Ordering::Release);
+    h1_release.notify_waiters();
+    for h in h1_handles {
+        assert_eq!(
+            h.await.unwrap().unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 92))]
+        );
+    }
+    assert_eq!(
+        h1_accepted.load(Ordering::SeqCst),
+        3,
+        "after HTTP/1.1 ALPN notification, each waiter must dial its own HTTP/1.1 connection"
+    );
+
+    bg_sd.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
+    use fletch::config::DnsConfig;
+    use fletch::transport::h3::{
+        encode_h3_data_frame, encode_h3_response_headers, read_h3_headers_map,
+        read_quic_varint_async,
+    };
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record, RecordType};
+    use quinn::{
+        crypto::rustls::QuicServerConfig, Endpoint, EndpointConfig,
+        ServerConfig as QuinnServerConfig,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+    let bg_sd = CancellationToken::new();
+
+    fn make_dns_answer(req: &[u8], ip: Ipv4Addr) -> Vec<u8> {
+        let qmsg = Message::from_vec(req).unwrap();
+        let mut resp = Message::new();
+        resp.set_id(qmsg.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(ResponseCode::NoError);
+        if let Some(q) = qmsg.queries().first().cloned() {
+            resp.add_query(q.clone());
+            if q.query_type() == RecordType::A {
+                resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
+            }
+        }
+        resp.to_vec().unwrap()
+    }
+
+    // 1. In-process DoQ server counting accepted QUIC handshakes
+    let doq_conns = Arc::new(AtomicUsize::new(0));
+    let doq_addr = {
+        let (cert, key) = generate_self_signed_tls();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"doq".to_vec()];
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        let ep = Endpoint::new(
+            EndpointConfig::default(),
+            Some(qsrv),
+            udp,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let (conns_c, sd) = (doq_conns.clone(), bg_sd.clone());
+        tokio::spawn(async move {
+            loop {
+                let inc = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    opt = ep.accept() => match opt {
+                        Some(v) => v,
+                        None => break,
+                    }
+                };
+                let cc = conns_c.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else {
+                        return;
+                    };
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let mut lb = [0u8; 2];
+                            if recv.read_exact(&mut lb).await.is_err() {
+                                return;
+                            }
+                            let n = u16::from_be_bytes(lb) as usize;
+                            let mut q = vec![0u8; n];
+                            if recv.read_exact(&mut q).await.is_err() {
+                                return;
+                            }
+                            let resp = make_dns_answer(&q, Ipv4Addr::new(203, 0, 113, 81));
+                            let mut frame = Vec::with_capacity(2 + resp.len());
+                            frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                            frame.extend_from_slice(&resp);
+                            let _ = send.write_all(&frame).await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    // 2. In-process DoH3 server counting accepted QUIC handshakes
+    let doh3_conns = Arc::new(AtomicUsize::new(0));
+    let doh3_addr = {
+        let (cert, key) = generate_self_signed_tls();
+        let mut srv_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qsrv =
+            QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        let ep = Endpoint::new(
+            EndpointConfig::default(),
+            Some(qsrv),
+            udp,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let (conns_c, sd) = (doh3_conns.clone(), bg_sd.clone());
+        tokio::spawn(async move {
+            loop {
+                let inc = tokio::select! {
+                    _ = sd.cancelled() => break,
+                    opt = ep.accept() => match opt {
+                        Some(v) => v,
+                        None => break,
+                    }
+                };
+                let cc = conns_c.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else {
+                        return;
+                    };
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let Ok(_hdrs) = read_h3_headers_map(&mut recv, "test-doh3").await
+                            else {
+                                return;
+                            };
+                            let Ok(ft) = read_quic_varint_async(&mut recv).await else {
+                                return;
+                            };
+                            assert_eq!(ft, 0);
+                            let Ok(fl) = read_quic_varint_async(&mut recv).await else {
+                                return;
+                            };
+                            let mut q = vec![0u8; fl as usize];
+                            if recv.read_exact(&mut q).await.is_err() {
+                                return;
+                            }
+                            let resp = make_dns_answer(&q, Ipv4Addr::new(198, 51, 100, 82));
+                            let rh = encode_h3_response_headers(
+                                "200",
+                                &[("content-type", "application/dns-message")],
+                            );
+                            let rd = encode_h3_data_frame(&resp);
+                            let _ = send.write_all(&rh).await;
+                            let _ = send.write_all(&rd).await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    // 2a. Direct DoQ burst of 8 distinct domains with IPv6 enabled (16 A+AAAA queries) -> 1 handshake
+    let cfg_doq = DnsConfig {
+        enable: true,
+        ipv6: true,
+        nameserver: vec![format!(
+            "quic://127.0.0.1:{}#sni=localhost&skip-cert-verify=true",
+            doq_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_doq = DnsResolver::new(&cfg_doq, &HashMap::new(), geo.clone(), false);
+    let doq_futs = (0..8).map(|i| {
+        let r = r_doq.clone();
+        async move { r.resolve(&format!("direct-{i}.doq.coalesce.test")).await }
+    });
+    for res in futures_util::future::join_all(doq_futs).await {
+        assert_eq!(
+            res.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81))]
+        );
+    }
+    assert_eq!(
+        doq_conns.load(Ordering::SeqCst),
+        1,
+        "8 concurrent distinct-domain DoQ queries (IPv6 enabled) must coalesce into 1 QUIC handshake"
+    );
+
+    // 2b. Direct DoH3 burst of 8 distinct domains with IPv6 enabled (16 A+AAAA queries) -> 1 handshake
+    let cfg_h3 = DnsConfig {
+        enable: true,
+        ipv6: true,
+        nameserver: vec![format!(
+            "h3://127.0.0.1:{}/dns-query#sni=localhost&skip-cert-verify=true",
+            doh3_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_h3 = DnsResolver::new(&cfg_h3, &HashMap::new(), geo.clone(), false);
+    let h3_futs = (0..8).map(|i| {
+        let r = r_h3.clone();
+        async move { r.resolve(&format!("direct-{i}.h3.coalesce.test")).await }
+    });
+    for res in futures_util::future::join_all(h3_futs).await {
+        assert_eq!(
+            res.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 82))]
+        );
+    }
+    assert_eq!(
+        doh3_conns.load(Ordering::SeqCst),
+        1,
+        "8 concurrent distinct-domain DoH3 queries (IPv6 enabled) must coalesce into 1 QUIC handshake"
+    );
+
+    // 3. Deterministic gated detoured DoQ: burst coalescing, leader cancellation, and reload isolation
+    struct MockUdpRelay {
+        sock: tokio::net::UdpSocket,
+    }
+    #[async_trait::async_trait]
+    impl fletch::proxy::PacketRelay for MockUdpRelay {
+        async fn send_to(&self, payload: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
+            let TargetAddr::Ip(sa) = target else {
+                anyhow::bail!("mock relay expects IP");
+            };
+            Ok(self.sock.send_to(payload, *sa).await?)
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            let (n, sa) = self.sock.recv_from(buf).await?;
+            Ok((n, TargetAddr::Ip(sa)))
+        }
+    }
+    struct GatedDetourDialer {
+        udp_dials: AtomicUsize,
+        hold: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl fletch::dns::DnsDetourDialer for GatedDetourDialer {
+        async fn dial_dns_tcp(
+            &self,
+            _proxy_name: &str,
+            host: &str,
+            port: u16,
+        ) -> anyhow::Result<fletch::common::stream::BoxedStream> {
+            Ok(Box::new(TcpStream::connect((host, port)).await?))
+        }
+        async fn dial_dns_udp(
+            &self,
+            _proxy: &str,
+            _host: &str,
+            _port: u16,
+        ) -> anyhow::Result<Arc<dyn fletch::proxy::PacketRelay>> {
+            self.udp_dials.fetch_add(1, Ordering::SeqCst);
+            if self.hold.load(Ordering::Acquire) {
+                let fut = self.release.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                self.entered.notify_waiters();
+                if self.hold.load(Ordering::Acquire) {
+                    fut.await;
+                }
+            }
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            Ok(Arc::new(MockUdpRelay { sock }))
+        }
+    }
+
+    let dialer = Arc::new(GatedDetourDialer {
+        udp_dials: AtomicUsize::new(0),
+        hold: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let cfg_det = DnsConfig {
+        enable: true,
+        ipv6: true,
+        nameserver: vec![format!(
+            "quic://127.0.0.1:{}#PROXY&sni=localhost&skip-cert-verify=true",
+            doq_addr.port()
+        )],
+        ..Default::default()
+    };
+    let r_det = DnsResolver::new(&cfg_det, &HashMap::new(), geo, false);
+    let dialer_dyn: Arc<dyn fletch::dns::DnsDetourDialer> = dialer.clone();
+    r_det.set_detour_dialer(Arc::downgrade(&dialer_dyn));
+
+    // 3a. Gated burst of 6 distinct domains (12 A+AAAA queries) -> 1 detour UDP dial & 1 QUIC conn
+    let conns_before_det = doq_conns.load(Ordering::SeqCst);
+    let mut det_handles = Vec::new();
+    for i in 0..6 {
+        let r = r_det.clone();
+        det_handles.push(tokio::spawn(async move {
+            r.resolve(&format!("det-burst-{i}.doq.coalesce.test")).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+        .await
+        .expect("detour DoQ leader must enter dial_dns_udp");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        1,
+        "all 6 distinct domains (12 A+AAAA queries) must coalesce onto 1 detour QUIC dial"
+    );
+    dialer.hold.store(false, Ordering::Release);
+    dialer.release.notify_waiters();
+    for h in det_handles {
+        assert_eq!(
+            h.await.unwrap().unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81))]
+        );
+    }
+    assert_eq!(dialer.udp_dials.load(Ordering::SeqCst), 1);
+    assert_eq!(doq_conns.load(Ordering::SeqCst), conns_before_det + 1);
+
+    // 3b. Follower recovery when QUIC leader is cancelled mid-dial
+    r_det.flush_cache();
+    let dials_before_cancel = dialer.udp_dials.load(Ordering::SeqCst);
+    let conns_before_cancel = doq_conns.load(Ordering::SeqCst);
+    dialer.hold.store(true, Ordering::Release);
+    let q_leader = tokio::spawn({
+        let r = r_det.clone();
+        async move { r.resolve("det-cancel-leader.doq.coalesce.test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+        .await
+        .expect("QUIC cancel leader must enter dial_dns_udp");
+    let q_follower = tokio::spawn({
+        let r = r_det.clone();
+        async move { r.resolve("det-cancel-follower.doq.coalesce.test").await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        dials_before_cancel + 1,
+        "QUIC follower must wait on leader's inflight dial"
+    );
+    q_leader.abort();
+    let _ = q_leader.await;
+    dialer.hold.store(false, Ordering::Release);
+    dialer.release.notify_waiters();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), q_follower)
+            .await
+            .expect("QUIC follower must recover after leader cancellation")
+            .unwrap()
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81))]
+    );
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        dials_before_cancel + 2,
+        "aborted leader + recovered follower must total 2 detour dials"
+    );
+    assert_eq!(
+        doq_conns.load(Ordering::SeqCst),
+        conns_before_cancel + 1,
+        "only the recovered follower must complete a QUIC handshake"
+    );
+
+    // 3c. Generation isolation across reload for QUIC pool
+    r_det.flush_cache();
+    let dials_before_reload = dialer.udp_dials.load(Ordering::SeqCst);
+    let conns_before_reload = doq_conns.load(Ordering::SeqCst);
+    dialer.hold.store(true, Ordering::Release);
+    let q_gen1 = tokio::spawn({
+        let r = r_det.clone();
+        async move { r.resolve("det-gen1.doq.coalesce.test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), dialer.entered.notified())
+        .await
+        .expect("gen1 QUIC leader must enter dial_dns_udp");
+    r_det.reload_from_config(&cfg_det, &HashMap::new(), false);
+    dialer.hold.store(false, Ordering::Release);
+
+    // gen2 burst must coalesce into 1 fresh dial without waiting on gen1
+    let gen2_futs = (0..4).map(|i| {
+        let r = r_det.clone();
+        async move { r.resolve(&format!("det-gen2-{i}.doq.coalesce.test")).await }
+    });
+    for res in futures_util::future::join_all(gen2_futs).await {
+        assert_eq!(
+            res.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81))]
+        );
+    }
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        dials_before_reload + 2,
+        "gen2 QUIC burst must dial once independently of gen1"
+    );
+    assert_eq!(
+        doq_conns.load(Ordering::SeqCst),
+        conns_before_reload + 1,
+        "gen2 QUIC burst must complete 1 handshake before gen1 is released"
+    );
+
+    // Release gen1 and ensure it does not poison gen2's pooled QUIC session
+    dialer.release.notify_waiters();
+    assert_eq!(
+        q_gen1.await.unwrap().unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81))]
+    );
+    assert_eq!(
+        r_det
+            .resolve("det-gen2-reuse.doq.coalesce.test")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81))]
+    );
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        dials_before_reload + 2,
+        "gen1 completion must not evict gen2's pooled QUIC session"
+    );
+
+    bg_sd.cancel();
+}
