@@ -1,5 +1,8 @@
 use crate::common::{
-    process_win::find_process_for_socket,
+    process_win::{
+        find_process_for_socket, find_process_for_socket_async, try_find_process_for_socket,
+        ProcessLookup,
+    },
     stream::{
         relay_bidirectional_managed, set_tcp_keepalive_config, AbortOnDropTcpStream, BoxedStream,
         ConnCounters, PrefixedStream, TrackedStream, TrafficCounters,
@@ -926,7 +929,7 @@ impl Tunnel {
         let d = self.resolve_route_decision(&snap, meta).await;
         (d.handler, d.rule_type, d.rule_payload)
     }
-    fn enrich_metadata(&self, snap: &RoutingSnapshot, m: &mut Metadata) {
+    fn normalize_and_resolve_fake_ip(snap: &RoutingSnapshot, m: &mut Metadata) {
         if m.dst_ip.is_none() && !m.dst_host.is_empty() {
             if let Ok(ip) = strip_brackets(&m.dst_host).parse::<IpAddr>() {
                 (m.dst_ip, m.dst_host) = (Some(ip), String::new());
@@ -935,6 +938,9 @@ impl Tunnel {
         if let Some(host) = m.dst_ip.and_then(|ip| snap.dns_cfg.lookup_fake_ip(ip)) {
             (m.dst_host, m.is_fake_ip, m.dst_ip) = (host, true, None);
         }
+    }
+    fn enrich_metadata(&self, snap: &RoutingSnapshot, m: &mut Metadata) {
+        Self::normalize_and_resolve_fake_ip(snap, m);
         if snap.find_process && m.process_name.is_none() {
             if let Some(p) = m
                 .src_addr
@@ -943,6 +949,32 @@ impl Tunnel {
                 (m.process_name, m.process_path) = (Some(p.name.clone()), Some(p.path.clone()));
             }
         }
+    }
+    async fn enrich_metadata_async(&self, snap: &RoutingSnapshot, m: &mut Metadata) {
+        Self::normalize_and_resolve_fake_ip(snap, m);
+        if snap.find_process && m.process_name.is_none() {
+            if let Some(s) = m.src_addr {
+                if let Some(p) = find_process_for_socket_async(m.network, s).await {
+                    (m.process_name, m.process_path) = (Some(p.name.clone()), Some(p.path.clone()));
+                }
+            }
+        }
+    }
+    fn try_enrich_metadata_fast(&self, snap: &RoutingSnapshot, m: &mut Metadata) -> bool {
+        Self::normalize_and_resolve_fake_ip(snap, m);
+        if snap.find_process && m.process_name.is_none() {
+            if let Some(s) = m.src_addr {
+                match try_find_process_for_socket(m.network, s) {
+                    ProcessLookup::Ready(Some(p)) => {
+                        (m.process_name, m.process_path) =
+                            (Some(p.name.clone()), Some(p.path.clone()));
+                    }
+                    ProcessLookup::Ready(None) => {}
+                    ProcessLookup::NeedRefresh => return false,
+                }
+            }
+        }
+        true
     }
     pub fn is_self_loop_ip(ports: &HashSet<u16>, ip: IpAddr, port: u16) -> bool {
         let c = normalize_ip(ip);
@@ -964,13 +996,12 @@ impl Tunnel {
             || h.eq_ignore_ascii_case("localhost")
             || h.eq_ignore_ascii_case("ip6-localhost")
     }
-    fn pre_route(
+    fn pre_route_after_enrich(
         &self,
         snap: &RoutingSnapshot,
-        m: &mut Metadata,
+        m: &Metadata,
         proto: &str,
     ) -> Result<(bool, bool)> {
-        self.enrich_metadata(snap, m);
         if self.is_self_loop_target(m) {
             crate::klog_debug!(
                 "[{proto}] blocked loopback self-dial to port {}",
@@ -987,6 +1018,35 @@ impl Tunnel {
             && (!(m.dst_host.is_empty() && !in_fake) || sn.parse_pure_ip)
             && (m.dst_host.is_empty() || m.is_fake_ip || in_fake || sn.force_dns_mapping);
         Ok((in_fake, can))
+    }
+    fn pre_route(
+        &self,
+        snap: &RoutingSnapshot,
+        m: &mut Metadata,
+        proto: &str,
+    ) -> Result<(bool, bool)> {
+        self.enrich_metadata(snap, m);
+        self.pre_route_after_enrich(snap, m, proto)
+    }
+    async fn pre_route_async(
+        &self,
+        snap: &RoutingSnapshot,
+        m: &mut Metadata,
+        proto: &str,
+    ) -> Result<(bool, bool)> {
+        self.enrich_metadata_async(snap, m).await;
+        self.pre_route_after_enrich(snap, m, proto)
+    }
+    fn try_pre_route_fast(
+        &self,
+        snap: &RoutingSnapshot,
+        m: &mut Metadata,
+        proto: &str,
+    ) -> Result<Option<(bool, bool)>> {
+        if !self.try_enrich_metadata_fast(snap, m) {
+            return Ok(None);
+        }
+        self.pre_route_after_enrich(snap, m, proto).map(Some)
     }
     fn apply_sniffed(tag: &str, m: &mut Metadata, in_fake: bool, host: String, ovr: bool) {
         crate::klog_debug!(
@@ -1129,7 +1189,7 @@ impl Tunnel {
     ) -> Result<()> {
         let raw_meta = meta.clone();
         let mut snap = self.routing_snapshot();
-        let (mut in_fake, can_sniff) = match self.pre_route(&snap, &mut meta, "TCP") {
+        let (mut in_fake, can_sniff) = match self.pre_route_async(&snap, &mut meta, "TCP").await {
             Ok(v) => v,
             Err(e) => {
                 write_proxy_err(&mut client, hs, "").await;
@@ -1189,7 +1249,7 @@ impl Tunnel {
             if re_eval || self.config_generation() != snap.generation {
                 snap = self.routing_snapshot();
                 meta = raw_meta.clone();
-                let (inf, can) = match self.pre_route(&snap, &mut meta, "TCP") {
+                let (inf, can) = match self.pre_route_async(&snap, &mut meta, "TCP").await {
                     Ok(v) => v,
                     Err(e) => {
                         if !ack_sent {
@@ -1304,7 +1364,7 @@ impl Tunnel {
     ) -> Result<()> {
         let raw_meta = meta.clone();
         let mut snap = self.routing_snapshot();
-        let (mut in_fake, can_sniff) = self.pre_route(&snap, &mut meta, "TCP")?;
+        let (mut in_fake, can_sniff) = self.pre_route_async(&snap, &mut meta, "TCP").await?;
         let mut peek = Vec::new();
         if can_sniff && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
             peek.reserve(2048);
@@ -1339,7 +1399,7 @@ impl Tunnel {
             if re_eval || self.config_generation() != snap.generation {
                 snap = self.routing_snapshot();
                 meta = raw_meta.clone();
-                let (inf, can) = self.pre_route(&snap, &mut meta, "TCP")?;
+                let (inf, can) = self.pre_route_async(&snap, &mut meta, "TCP").await?;
                 in_fake = inf;
                 if can && !peek.is_empty() && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
                     if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
@@ -1374,13 +1434,13 @@ impl Tunnel {
         self.relay_dialed_tcp(client, dialed, &meta, rt, rp, decision.generation, abort)
             .await
     }
-    pub fn prepare_udp_meta_with_snap(
-        &self,
+    fn finish_udp_meta(
         snap: &RoutingSnapshot,
         meta: &mut Metadata,
         first_pkt: Option<&[u8]>,
+        in_fake: bool,
+        can: bool,
     ) -> Result<()> {
-        let (in_fake, can) = self.pre_route(snap, meta, "UDP")?;
         let sn = &snap.sniffer;
         if let Some((h, o)) = first_pkt
             .filter(|_| can && sn.should_sniff_quic_port(meta.dst_port))
@@ -1389,6 +1449,36 @@ impl Tunnel {
             Self::apply_sniffed("QUIC", meta, in_fake, h, o);
         }
         Self::finalize_fake_ip(meta, in_fake, "UDP")
+    }
+    pub fn prepare_udp_meta_with_snap(
+        &self,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+        first_pkt: Option<&[u8]>,
+    ) -> Result<()> {
+        let (in_fake, can) = self.pre_route(snap, meta, "UDP")?;
+        Self::finish_udp_meta(snap, meta, first_pkt, in_fake, can)
+    }
+    pub async fn prepare_udp_meta_with_snap_async(
+        &self,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+        first_pkt: Option<&[u8]>,
+    ) -> Result<()> {
+        let (in_fake, can) = self.pre_route_async(snap, meta, "UDP").await?;
+        Self::finish_udp_meta(snap, meta, first_pkt, in_fake, can)
+    }
+    pub fn try_prepare_udp_meta_with_snap_fast(
+        &self,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+        first_pkt: Option<&[u8]>,
+    ) -> Result<Option<()>> {
+        let Some((in_fake, can)) = self.try_pre_route_fast(snap, meta, "UDP")? else {
+            return Ok(None);
+        };
+        Self::finish_udp_meta(snap, meta, first_pkt, in_fake, can)?;
+        Ok(Some(()))
     }
     pub fn prepare_udp_meta(&self, meta: &mut Metadata, first_pkt: Option<&[u8]>) -> Result<()> {
         let snap = self.routing_snapshot();
@@ -1404,7 +1494,8 @@ impl Tunnel {
         let decision = loop {
             let snap = self.routing_snapshot();
             *meta = raw_meta.clone();
-            self.prepare_udp_meta_with_snap(&snap, meta, first_pkt)?;
+            self.prepare_udp_meta_with_snap_async(&snap, meta, first_pkt)
+                .await?;
             let decision = self.resolve_route_decision(&snap, meta).await;
             if self.config_generation() == decision.generation {
                 break decision;

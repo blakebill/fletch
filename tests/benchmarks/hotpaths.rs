@@ -1292,6 +1292,140 @@ async fn bench_v0140_hundred_x_hotpaths() {
         cold_ns / hot_ns.max(1.0)
     );
 
+    // 4b. Multi-Task Tokio Worker Timer Jitter & Single-Flight Burst Throughput
+    //     Compares blocking lookup_sync on Tokio workers vs async single-flight lookup_async
+    //     on spawn_blocking during repeated 2ms cache-miss bursts.
+    {
+        use fletch::common::process_win::{ProcessInfo, ProcessSnapshotCache, SnapTables};
+        use std::sync::atomic::AtomicUsize;
+
+        const SIM_SCAN_MS: u64 = 4;
+        const BURST_ROUNDS: usize = 8;
+        const CONCURRENCY: usize = 16;
+
+        fn make_sim_cache(builds: Arc<AtomicUsize>) -> Arc<ProcessSnapshotCache> {
+            let epoch = Instant::now();
+            ProcessSnapshotCache::new(
+                move || epoch.elapsed().as_millis() as u64 + 1,
+                move |_buf, _now| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(SIM_SCAN_MS));
+                    let mut t = SnapTables::default();
+                    for i in 0..CONCURRENCY as u16 {
+                        t.insert_tcp4(
+                            Ipv4Addr::new(127, 0, 0, 1),
+                            60_000 + i,
+                            Arc::new(ProcessInfo {
+                                pid: 2000 + i as u32,
+                                name: format!("burst{i}.exe"),
+                                path: format!(r"C:\Apps\burst{i}.exe"),
+                            }),
+                        );
+                    }
+                    t
+                },
+            )
+        }
+
+        async fn run_jitter_bench(use_async: bool) -> (f64, f64, f64, usize, f64) {
+            let builds = Arc::new(AtomicUsize::new(0));
+            let cache = make_sim_cache(builds.clone());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+
+            // Concurrent 1ms timer task measuring Tokio worker wake-up jitter.
+            let timer_task = tokio::spawn(async move {
+                let mut jitter_us = Vec::with_capacity(256);
+                let mut next = Instant::now() + Duration::from_millis(1);
+                while !stop_c.load(Ordering::Relaxed) {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(next)).await;
+                    let now = Instant::now();
+                    let late = now.saturating_duration_since(next).as_micros() as u64;
+                    jitter_us.push(late);
+                    next = now + Duration::from_millis(1);
+                }
+                jitter_us
+            });
+
+            let t0 = Instant::now();
+            let mut total_lookups = 0usize;
+            for round in 0..BURST_ROUNDS {
+                let mut handles = Vec::with_capacity(CONCURRENCY);
+                for i in 0..CONCURRENCY as u16 {
+                    let c = cache.clone();
+                    // Alternate between uncached ephemeral ports (miss -> refresh after 2ms)
+                    // and known ports so every round exercises fresh misses.
+                    let port = 61_000 + (round as u16) * 32 + i;
+                    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
+                    handles.push(tokio::spawn(async move {
+                        if use_async {
+                            black_box(c.lookup_async(Network::Tcp, addr).await);
+                        } else {
+                            black_box(c.lookup_sync(Network::Tcp, addr));
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.await.unwrap();
+                }
+                total_lookups += CONCURRENCY;
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            let burst_secs = t0.elapsed().as_secs_f64().max(1e-6);
+            stop.store(true, Ordering::Relaxed);
+            let mut jitter_us = timer_task.await.unwrap();
+            jitter_us.sort_unstable();
+            let p50_ms = percentile_us(&jitter_us, 0.50);
+            let p99_ms = percentile_us(&jitter_us, 0.99);
+            let ops_per_sec = total_lookups as f64 / burst_secs;
+
+            // Warm cache hit speed on populated entry.
+            let warm_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 60_000);
+            let _ = cache.lookup_async(Network::Tcp, warm_addr).await;
+            let tw = Instant::now();
+            for _ in 0..10_000 {
+                black_box(cache.try_lookup(Network::Tcp, black_box(warm_addr)));
+            }
+            let warm_ns = tw.elapsed().as_nanos() as f64 / 10_000.0;
+
+            (
+                p50_ms,
+                p99_ms,
+                ops_per_sec,
+                builds.load(Ordering::SeqCst),
+                warm_ns,
+            )
+        }
+
+        let (
+            (sync_p50, sync_p99, sync_ops, sync_builds, _),
+            (async_p50, async_p99, async_ops, async_builds, warm_ns),
+        ) = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let sync_res = rt.block_on(run_jitter_bench(false));
+            let async_res = rt.block_on(run_jitter_bench(true));
+            (sync_res, async_res)
+        })
+        .join()
+        .unwrap();
+
+        println!(
+            "[4b. Process Lookup Miss-Burst Jitter ({BURST_ROUNDS}x{CONCURRENCY} misses, {SIM_SCAN_MS}ms scan, 2 workers)]\n  Sync on worker (before)     : timer p50={sync_p50:.2}ms p99={sync_p99:.2}ms | {sync_ops:.0} lookups/s | {sync_builds} scans\n  Async single-flight (after) : timer p50={async_p50:.2}ms p99={async_p99:.2}ms | {async_ops:.0} lookups/s | {async_builds} scans | warm={warm_ns:.1} ns/op"
+        );
+        assert!(
+            async_builds <= BURST_ROUNDS + 1,
+            "single-flight should trigger at most ~1 scan per round, got {async_builds}"
+        );
+        assert!(
+            warm_ns < 500.0,
+            "warm try_lookup regressed: got {warm_ns:.1} ns/op"
+        );
+    }
+
     // 5. VMess KDF Precomputed Sha256 Midstate (0 heap allocs)
     let key = [0x42u8; 16];
     const KDF_ITERS: usize = 50_000;

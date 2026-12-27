@@ -2508,3 +2508,274 @@ fn ss2022_replay_cache_decouples_from_peer_and_respects_ttl_and_key_id() {
     cache.sweep_expired(1010 + SS2022_UDP_REPLAY_TTL_SECS + 1);
     assert!(cache.check_at(key_a, csid, 0, 1010 + SS2022_UDP_REPLAY_TTL_SECS + 1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_snapshot_cache_try_lookup_nonblocking_and_ttl_semantics() {
+    use fletch::common::process_win::{
+        ProcessInfo, ProcessLookup, ProcessSnapshotCache, SnapTables,
+    };
+    use std::net::Ipv6Addr;
+    use std::sync::atomic::AtomicU64;
+
+    let clock_ms = Arc::new(AtomicU64::new(1_000));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let tcp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 40_001);
+    let tcp_mapped_v6 = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped()),
+        40_001,
+    );
+    let udp_wild_query = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 53_001);
+    let missing_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49_999);
+
+    let clock_c = clock_ms.clone();
+    let builds_c = builds.clone();
+    let cache = ProcessSnapshotCache::new(
+        move || clock_c.load(Ordering::Acquire),
+        move |buf, _now| {
+            let call = builds_c.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                buf.resize(64, 0xAA);
+            } else {
+                // Scratch buffer is reused across refreshes.
+                assert!(buf.len() >= 64);
+            }
+            let mut t = SnapTables::default();
+            t.insert_tcp4(
+                Ipv4Addr::new(127, 0, 0, 1),
+                40_001,
+                Arc::new(ProcessInfo {
+                    pid: 4242,
+                    name: "browser.exe".to_string(),
+                    path: r"C:\Apps\browser.exe".to_string(),
+                }),
+            );
+            t.insert_udp4(
+                Ipv4Addr::UNSPECIFIED,
+                53_001,
+                Arc::new(ProcessInfo {
+                    pid: 5151,
+                    name: "dns.exe".to_string(),
+                    path: r"C:\Apps\dns.exe".to_string(),
+                }),
+            );
+            t.insert_tcp6(
+                Ipv6Addr::LOCALHOST,
+                40_002,
+                Arc::new(ProcessInfo {
+                    pid: 6161,
+                    name: "v6app.exe".to_string(),
+                    path: r"C:\Apps\v6app.exe".to_string(),
+                }),
+            );
+            t
+        },
+    );
+
+    // Cold cache: try_lookup never blocks or invokes builder.
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, tcp_addr),
+        ProcessLookup::NeedRefresh
+    ));
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+
+    // Populate via async lookup.
+    let info = cache
+        .lookup_async(Network::Tcp, tcp_addr)
+        .await
+        .expect("tcp4 socket should resolve");
+    assert_eq!(info.pid, 4242);
+    assert_eq!(info.name, "browser.exe");
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    // Positive hit via IPv4-mapped IPv6 fallback and UDP wildcard fallback.
+    match cache.try_lookup(Network::Tcp, tcp_mapped_v6) {
+        ProcessLookup::Ready(Some(p)) => assert_eq!(p.pid, 4242),
+        other => panic!("expected ipv4-mapped v6 hit, got {other:?}"),
+    }
+    match cache.try_lookup(Network::Udp, udp_wild_query) {
+        ProcessLookup::Ready(Some(p)) => assert_eq!(p.pid, 5151),
+        other => panic!("expected udp wildcard hit, got {other:?}"),
+    }
+
+    // Negative miss within 2ms window returns Ready(None) without refresh.
+    clock_ms.store(1_001, Ordering::Release);
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, missing_addr),
+        ProcessLookup::Ready(None)
+    ));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    // At age == 2ms: positive hit still valid (<= 50ms), negative miss needs refresh.
+    clock_ms.store(1_002, Ordering::Release);
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, tcp_addr),
+        ProcessLookup::Ready(Some(_))
+    ));
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, missing_addr),
+        ProcessLookup::NeedRefresh
+    ));
+
+    // At age == 50ms: positive hit still valid; at age == 51ms: expired -> NeedRefresh.
+    clock_ms.store(1_050, Ordering::Release);
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, tcp_addr),
+        ProcessLookup::Ready(Some(_))
+    ));
+    clock_ms.store(1_051, Ordering::Release);
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, tcp_addr),
+        ProcessLookup::NeedRefresh
+    ));
+
+    // Triggering a second refresh reuses the scratch buffer.
+    let info2 = cache
+        .lookup_async(Network::Tcp, tcp_addr)
+        .await
+        .expect("second refresh should resolve");
+    assert_eq!(info2.pid, 4242);
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn process_snapshot_cache_async_single_flight_coalesces_concurrent_misses() {
+    use fletch::common::process_win::{
+        ProcessInfo, ProcessLookup, ProcessSnapshotCache, SnapTables,
+    };
+
+    let start = Instant::now();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(std::sync::Barrier::new(2));
+
+    let builds_c = builds.clone();
+    let entered_c = entered.clone();
+    let release_c = release.clone();
+    let cache = ProcessSnapshotCache::new(
+        move || start.elapsed().as_millis() as u64 + 1,
+        move |_buf, _now| {
+            builds_c.fetch_add(1, Ordering::SeqCst);
+            entered_c.notify_one();
+            release_c.wait();
+            let mut t = SnapTables::default();
+            for i in 0..32u16 {
+                t.insert_tcp4(
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    50_000 + i,
+                    Arc::new(ProcessInfo {
+                        pid: 1000 + i as u32,
+                        name: format!("app{i}.exe"),
+                        path: format!(r"C:\Apps\app{i}.exe"),
+                    }),
+                );
+            }
+            t
+        },
+    );
+
+    let mut handles = Vec::with_capacity(32);
+    for i in 0..32u16 {
+        let c = cache.clone();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 50_000 + i);
+        handles.push(tokio::spawn(async move {
+            (i, c.lookup_async(Network::Tcp, addr).await)
+        }));
+    }
+
+    // Wait until the single-flight leader has entered the blocking builder.
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("leader should start refresh");
+
+    // While refresh is blocked, try_lookup must return NeedRefresh immediately without blocking.
+    let probe_t0 = Instant::now();
+    let probe_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 50_000);
+    assert!(matches!(
+        cache.try_lookup(Network::Tcp, probe_addr),
+        ProcessLookup::NeedRefresh
+    ));
+    assert!(
+        probe_t0.elapsed() < Duration::from_millis(5),
+        "try_lookup must never block while refresh is in flight"
+    );
+
+    // Give remaining tasks a moment to queue behind the single-flight watch channel.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    // Release the single blocking refresh; all 32 waiters should receive their ProcessInfo.
+    release.wait();
+    for h in handles {
+        let (i, res) = tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("waiter should not hang")
+            .unwrap();
+        let info = res.expect("every coalesced waiter should resolve its port");
+        assert_eq!(info.pid, 1000 + i as u32);
+        assert_eq!(info.name, format!("app{i}.exe"));
+    }
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        1,
+        "all 32 concurrent misses must coalesce into exactly 1 refresh"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_snapshot_cache_panic_in_refresh_releases_in_flight_guard() {
+    use fletch::common::process_win::{ProcessInfo, ProcessSnapshotCache, SnapTables};
+
+    let start = Instant::now();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 55_555);
+
+    let calls_c = calls.clone();
+    let cache = ProcessSnapshotCache::new(
+        move || start.elapsed().as_millis() as u64 + 1,
+        move |_buf, _now| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+                panic!("simulated Win32 scan panic");
+            }
+            let mut t = SnapTables::default();
+            t.insert_tcp4(
+                Ipv4Addr::new(127, 0, 0, 1),
+                55_555,
+                Arc::new(ProcessInfo {
+                    pid: 7777,
+                    name: "recovered.exe".to_string(),
+                    path: r"C:\Apps\recovered.exe".to_string(),
+                }),
+            );
+            t
+        },
+    );
+
+    let mut waiters = Vec::new();
+    for _ in 0..8 {
+        let c = cache.clone();
+        waiters.push(tokio::spawn(async move {
+            c.lookup_async(Network::Tcp, addr).await
+        }));
+    }
+    for w in waiters {
+        let res = tokio::time::timeout(Duration::from_secs(2), w)
+            .await
+            .expect("waiters must not hang if refresh panics")
+            .unwrap();
+        assert!(res.is_none());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent lookup must succeed because InFlightGuard cleared in_flight on unwind.
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(2),
+        cache.lookup_async(Network::Tcp, addr),
+    )
+    .await
+    .expect("subsequent lookup after panic should not hang")
+    .expect("second refresh should succeed");
+    assert_eq!(recovered.pid, 7777);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
