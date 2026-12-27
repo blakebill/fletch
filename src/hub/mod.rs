@@ -404,12 +404,17 @@ async fn auth_middleware(State(s): S, req: Request, next: Next) -> Response {
 async fn fletch_info(State(s): S) -> impl IntoResponse {
     let ((be, gs, gi), (has_asn, asn_r)) =
         (s.tunnel.geo.backend_info(), s.tunnel.geo.backend_asn_info());
+    let audit = s.tunnel.routing_snapshot().geo_deps.audit(&s.tunnel.geo);
     Json(
         json!({ "engine": "fletch", "version": FLETCH_VERSION, "smart": true, "tun": true, "mrs": true, "fgd": true,
         "smartModes": ["balanced", "latency", "stable"], "tunActive": s.tunnel.tun_active.load(Ordering::Relaxed),
         "tunMtu": s.tunnel.get_tun_mtu(), "tunStack": s.tunnel.get_tun_stack(),
         "configGeneration": s.tunnel.config_generation(), "geodataBackend": be,
-        "fgdGeositeCategories": gs, "fgdGeoipCategories": gi, "fgdHasAsn": has_asn, "fgdAsnRanges": asn_r }),
+        "fgdGeositeCategories": gs, "fgdGeoipCategories": gi, "fgdHasAsn": has_asn, "fgdAsnRanges": asn_r,
+        "geodataDegraded": audit.is_degraded(),
+        "geodataDegradedRules": audit.degraded_rule_count(),
+        "geodataDegradedDnsPolicies": audit.degraded_dns_policy_count(),
+        "geodataDependencies": audit.dependencies }),
     )
 }
 async fn geo_op(s: HubState, compile: bool) -> Response {

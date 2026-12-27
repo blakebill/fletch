@@ -180,6 +180,10 @@ async fn main() {
     }
     LogHub::global().set_level(LogLevel::parse(&cfg.log_level));
     if args.test_config {
+        let geo = fletch::geodata::GeoDatabase::open(&workdir);
+        if let Some(warn) = fletch::geodata::audit_config(&cfg, &geo).format_warning() {
+            fletch::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
+        }
         fletch::flog_event!(
             LogLevel::Info,
             "config",

@@ -439,40 +439,28 @@ pub(super) fn build_cfg(
         let mut out: Vec<_> = raw
             .iter()
             .filter_map(|(k, v)| {
-                let (servers, mut pref, mut ms) = (pl(&v.as_vec()), None, Vec::new());
-                for p in k.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
-                        (Some(true), r)
-                    } else if let Some(r) = strip_ci(p, "geosite:") {
-                        (Some(false), r)
-                    } else if !is_wc(p) && pref.is_some() {
-                        (pref, p)
-                    } else {
-                        (None, p)
-                    };
-                    pref = rs;
-                    match rs {
-                        Some(true) => {
-                            if !r.is_empty() {
-                                ms.push(Mat::Rule(r.into()));
-                            }
-                        }
-                        Some(false) => {
-                            if !r.is_empty() {
-                                let g = r.to_ascii_lowercase();
-                                let b = CachedGeoSiteBinding::new(g.contains('@'));
-                                geo.bind_geosite_into(&g, &b);
-                                ms.push(Mat::Geo(g, b));
-                            }
-                        }
-                        None => {
-                            let d = norm_dom(r);
-                            if !d.is_empty() {
-                                ms.push(Mat::Dom(d));
-                            }
+                let (servers, mut ms) = (pl(&v.as_vec()), Vec::new());
+                for_each_policy_token(k, |rs, r| match rs {
+                    Some(true) => {
+                        if !r.is_empty() {
+                            ms.push(Mat::Rule(r.into()));
                         }
                     }
-                }
+                    Some(false) => {
+                        if !r.is_empty() {
+                            let g = r.to_ascii_lowercase();
+                            let b = CachedGeoSiteBinding::new(g.contains('@'));
+                            geo.bind_geosite_into(&g, &b);
+                            ms.push(Mat::Geo(g, b));
+                        }
+                    }
+                    None => {
+                        let d = norm_dom(r);
+                        if !d.is_empty() {
+                            ms.push(Mat::Dom(d));
+                        }
+                    }
+                });
                 (!servers.is_empty() && !ms.is_empty()).then_some(Pol { ms, servers })
             })
             .collect();
@@ -551,4 +539,78 @@ pub(super) fn build_cfg(
             .collect(),
         fakeip_state,
     })
+}
+
+fn for_each_policy_token<'a>(key: &'a str, mut f: impl FnMut(Option<bool>, &'a str)) {
+    let mut pref = None;
+    for p in key
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (rs, r) = if let Some(r) = strip_ci(p, "rule-set:") {
+            (Some(true), r)
+        } else if let Some(r) = strip_ci(p, "geosite:") {
+            (Some(false), r)
+        } else if !is_wc(p) && pref.is_some() {
+            (pref, p)
+        } else {
+            (None, p)
+        };
+        pref = rs;
+        f(rs, r);
+    }
+}
+
+pub(crate) fn count_dns_geodata_dependencies(cfg: &DnsConfig) -> (usize, bool, usize) {
+    let count_policy = |raw: &HashMap<String, StringOrVec>| -> usize {
+        let mut count = 0usize;
+        for (k, v) in raw {
+            if !v
+                .as_vec()
+                .iter()
+                .any(|s| Spec::parse_with_prefer_h3(s, cfg.prefer_h3).is_some())
+            {
+                continue;
+            }
+            for_each_policy_token(k, |rs, r| {
+                if rs == Some(false) && !r.is_empty() {
+                    count += 1;
+                }
+            });
+        }
+        count
+    };
+    let nameserver_policy_geosite =
+        count_policy(&cfg.nameserver_policy) + count_policy(&cfg.proxy_server_nameserver_policy);
+    let fb_code = if cfg.fallback_filter.geoip_code.is_empty() {
+        "CN"
+    } else {
+        cfg.fallback_filter.geoip_code.as_str()
+    };
+    let fallback_filter_geoip =
+        cfg.fallback_filter.geoip && !fb_code.eq_ignore_ascii_case("PRIVATE");
+    let fake_ip_filter_geosite = if cfg.enable && cfg.enhanced_mode.eq_ignore_ascii_case("fake-ip")
+    {
+        cfg.fake_ip_filter
+            .iter()
+            .map(|raw| {
+                let t = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                t.strip_prefix("geosite:").map_or(0, |s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .count()
+                })
+            })
+            .sum()
+    } else {
+        0
+    };
+    (
+        nameserver_policy_geosite,
+        fallback_filter_geoip,
+        fake_ip_filter_geosite,
+    )
 }
