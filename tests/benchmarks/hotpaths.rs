@@ -1025,6 +1025,41 @@ async fn bench_v0140_hundred_x_hotpaths() {
         "TUN DNS wire fast-path regressed: got {fast_ns:.1} ns"
     );
 
+    // 1b. TUN DNS Wire Fast-Path under concurrent records_snapshot() polling
+    let snap_stop = Arc::new(AtomicBool::new(false));
+    let snap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dns_snap = dns.clone();
+    let snap_stop_bg = snap_stop.clone();
+    let snap_count_bg = snap_count.clone();
+    let snap_thread = std::thread::spawn(move || {
+        while !snap_stop_bg.load(Ordering::Relaxed) {
+            let s = dns_snap.records_snapshot();
+            black_box(s.records.len());
+            snap_count_bg.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    while snap_count.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
+    let t_contended = Instant::now();
+    for _ in 0..DNS_FAST_ITERS {
+        let n = dns.try_handle_dns_wire_fast(black_box(&wire_req), black_box(&mut out));
+        black_box(n);
+    }
+    let contended_ns = t_contended.elapsed().as_nanos() as f64 / DNS_FAST_ITERS as f64;
+    snap_stop.store(true, Ordering::Relaxed);
+    snap_thread.join().unwrap();
+    let snaps_taken = snap_count.load(Ordering::Relaxed);
+    println!(
+        "[1b. TUN DNS Wire Fast-Path under Concurrent records_snapshot()]\n  Contended fast-path         : {contended_ns:.1} ns/op ({:.2} M qps)\n  Concurrent snapshots taken  : {snaps_taken}",
+        1000.0 / contended_ns
+    );
+    assert!(snaps_taken > 0);
+    assert!(
+        contended_ns < 5_000.0,
+        "TUN DNS wire fast-path under snapshot contention regressed: got {contended_ns:.1} ns"
+    );
+
     // 2. RuleEngine 50,000-rule Full Indexing (IP-CIDR resolving, IP-CIDR6, DST-PORT, PROCESS-NAME)
     let mut rules = Vec::with_capacity(50_005);
     for i in 0..20_000u32 {

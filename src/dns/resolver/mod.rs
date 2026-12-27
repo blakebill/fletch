@@ -140,6 +140,7 @@ pub struct DnsRecordsSnapshot {
     pub error_count: u64,
     pub records: Vec<DnsQueryRecord>,
 }
+#[derive(Clone)]
 enum Ans {
     Empty,
     One(IpAddr),
@@ -159,6 +160,7 @@ impl Ans {
         }
     }
 }
+#[derive(Clone)]
 struct Rec {
     id: u64,
     unix_ms: i64,
@@ -174,11 +176,6 @@ struct Rec {
 }
 #[derive(Default)]
 struct History {
-    next_id: u64,
-    total: u64,
-    cache_hits: u64,
-    fake_hits: u64,
-    errors: u64,
     ring: Vec<Rec>,
     head: usize,
     len: usize,
@@ -264,6 +261,11 @@ pub struct DnsResolver {
     next_view_gen: AtomicU64,
     cache_epoch: AtomicU64,
     cached_unix_ms: AtomicI64,
+    hist_next_id: AtomicU64,
+    hist_total: AtomicU64,
+    hist_cache_hits: AtomicU64,
+    hist_fake_hits: AtomicU64,
+    hist_errors: AtomicU64,
     cfg: ArcSwap<Cfg>,
     geo: Arc<GeoDatabase>,
     rule_sets: RwLock<Option<Arc<dyn RuleSetLookup>>>,
@@ -324,7 +326,12 @@ impl DnsResolver {
                 geo.clone(),
                 None,
             )),
-            cached_unix_ms: 0.into(),
+            cached_unix_ms: crate::common::unix_ms().into(),
+            hist_next_id: AtomicU64::new(0),
+            hist_total: AtomicU64::new(0),
+            hist_cache_hits: AtomicU64::new(0),
+            hist_fake_hits: AtomicU64::new(0),
+            hist_errors: AtomicU64::new(0),
             cfg: ArcSwap::from_pointee(Cfg::default()),
             geo,
             rule_sets: d(),
@@ -614,27 +621,39 @@ impl DnsResolver {
         h.len = 0;
     }
     pub fn records_snapshot(&self) -> DnsRecordsSnapshot {
-        let (cache_count, fake_ip_count, h) = (
-            self.cache.lock().len(),
-            self.fakeip.len(),
-            self.history.lock(),
-        );
-        let records = (0..h.len)
-            .rev()
-            .map(|k| {
-                let r = &h.ring[(h.head + k) % MAX_REC];
-                let dom = r.dom_heap.as_deref().unwrap_or_else(|| unsafe {
-                    std::str::from_utf8_unchecked(&r.dom_buf[..r.dom_len as usize])
-                });
-                let answers = match &r.answers {
+        let cache_count = self.cache.lock().len();
+        let fake_ip_count = self.fakeip.len();
+        let snapshot_recs: Vec<Rec> = {
+            let h = self.history.lock();
+            let mut v = Vec::with_capacity(h.len);
+            for k in (0..h.len).rev() {
+                v.push(h.ring[(h.head + k) % MAX_REC].clone());
+            }
+            v
+        };
+        let total_queries = self.hist_total.load(Relaxed);
+        let cache_hits = self.hist_cache_hits.load(Relaxed);
+        let fake_ip_hits = self.hist_fake_hits.load(Relaxed);
+        let error_count = self.hist_errors.load(Relaxed);
+        let records = snapshot_recs
+            .into_iter()
+            .map(|r| {
+                let domain = match r.dom_heap {
+                    Some(b) => b.into(),
+                    None => {
+                        unsafe { std::str::from_utf8_unchecked(&r.dom_buf[..r.dom_len as usize]) }
+                            .to_owned()
+                    }
+                };
+                let answers = match r.answers {
                     Ans::Empty => vec![],
                     Ans::One(i) => vec![i.to_string()],
-                    Ans::Strs(s) => s.clone(),
+                    Ans::Strs(s) => s,
                     Ans::Ips(v) => v.iter().map(ToString::to_string).collect(),
                 };
                 DnsQueryRecord {
                     id: r.id,
-                    domain: dom.into(),
+                    domain,
                     source: r.source.into(),
                     answers,
                     qtype: match r.qtype {
@@ -648,7 +667,7 @@ impl DnsResolver {
                     time: chrono::DateTime::from_timestamp_millis(r.unix_ms)
                         .unwrap_or(chrono::DateTime::UNIX_EPOCH)
                         .to_rfc3339(),
-                    upstream: r.up.to_string(),
+                    upstream: r.up.into_owned(),
                     latency_ms: r.lat_ms as u64,
                     cached: r.cached,
                 }
@@ -658,10 +677,10 @@ impl DnsResolver {
             fake_ip_enabled: self.fakeip.is_enabled(),
             cache_count,
             fake_ip_count,
-            total_queries: h.total,
-            cache_hits: h.cache_hits,
-            fake_ip_hits: h.fake_hits,
-            error_count: h.errors,
+            total_queries,
+            cache_hits,
+            fake_ip_hits,
+            error_count,
             records,
         }
     }
@@ -677,13 +696,17 @@ impl DnsResolver {
         lat: u64,
         cached: bool,
     ) {
-        let mut h = self.history.lock();
-        let id = h.next_id.wrapping_add(1);
-        h.next_id = id;
-        h.total += 1;
-        h.cache_hits += cached as u64;
-        h.fake_hits += (src == "fake-ip") as u64;
-        h.errors += (src == "error") as u64;
+        let id = self.hist_next_id.fetch_add(1, Relaxed).wrapping_add(1);
+        self.hist_total.fetch_add(1, Relaxed);
+        if cached {
+            self.hist_cache_hits.fetch_add(1, Relaxed);
+        }
+        if src == "fake-ip" {
+            self.hist_fake_hits.fetch_add(1, Relaxed);
+        }
+        if src == "error" {
+            self.hist_errors.fetch_add(1, Relaxed);
+        }
         let unix_ms = if (id & 63) == 1 {
             let m = crate::common::unix_ms();
             self.cached_unix_ms.store(m, Relaxed);
@@ -691,35 +714,45 @@ impl DnsResolver {
         } else {
             self.cached_unix_ms.load(Relaxed)
         };
-        let idx = if h.len < MAX_REC {
-            let i = (h.head + h.len) % MAX_REC;
-            h.len += 1;
-            i
-        } else {
-            let i = h.head;
-            h.head = if i + 1 == MAX_REC { 0 } else { i + 1 };
-            i
-        };
-        let s = &mut h.ring[idx];
-        s.id = id;
-        s.unix_ms = unix_ms;
-        s.qtype = qt;
-        s.source = src;
-        s.answers = ans;
-        s.up = up.into();
-        s.cached = cached;
-        s.lat_ms = lat.min(u32::MAX as u64) as u32;
+        let up_cow = up.into();
+        let lat_ms = lat.min(u32::MAX as u64) as u32;
         let db = dom.as_bytes();
-        if db.len() <= 64 {
-            s.dom_buf[..db.len()].copy_from_slice(db);
-            s.dom_len = db.len() as u8;
-            if s.dom_heap.is_some() {
-                s.dom_heap = None;
-            }
+        let dom_heap = if db.len() > 64 {
+            Some(Box::<str>::from(dom))
         } else {
-            s.dom_len = 0;
-            s.dom_heap = Some(dom.into());
-        }
+            None
+        };
+        let evicted = {
+            let mut h = self.history.lock();
+            let idx = if h.len < MAX_REC {
+                let i = (h.head + h.len) % MAX_REC;
+                h.len += 1;
+                i
+            } else {
+                let i = h.head;
+                h.head = if i + 1 == MAX_REC { 0 } else { i + 1 };
+                i
+            };
+            let s = &mut h.ring[idx];
+            s.id = id;
+            s.unix_ms = unix_ms;
+            s.qtype = qt;
+            s.source = src;
+            s.cached = cached;
+            s.lat_ms = lat_ms;
+            let old_ans = std::mem::replace(&mut s.answers, ans);
+            let old_up = std::mem::replace(&mut s.up, up_cow);
+            let old_dom = if db.len() <= 64 {
+                s.dom_buf[..db.len()].copy_from_slice(db);
+                s.dom_len = db.len() as u8;
+                s.dom_heap.take()
+            } else {
+                s.dom_len = 0;
+                std::mem::replace(&mut s.dom_heap, dom_heap)
+            };
+            (old_ans, old_up, old_dom)
+        };
+        drop(evicted);
     }
     #[allow(clippy::too_many_arguments)]
     fn rec_ips(

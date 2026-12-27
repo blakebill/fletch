@@ -399,6 +399,226 @@ async fn doh_h2_connection_reused_across_queries() {
     );
 }
 
+fn make_wire_query(domain: &str, qtype: hickory_proto::rr::RecordType) -> Vec<u8> {
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::Name;
+    use std::str::FromStr;
+
+    let mut qmsg = Message::new();
+    qmsg.set_id(0x1337);
+    qmsg.set_message_type(MessageType::Query);
+    qmsg.set_op_code(OpCode::Query);
+    qmsg.set_recursion_desired(true);
+    let fqdn = if domain.ends_with('.') {
+        domain.to_string()
+    } else {
+        format!("{domain}.")
+    };
+    qmsg.add_query(Query::query(Name::from_str(&fqdn).unwrap(), qtype));
+    qmsg.to_vec().expect("encode dns query")
+}
+
+#[test]
+fn dns_records_snapshot_clear_wraparound_and_long_domains() {
+    use hickory_proto::rr::RecordType;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let cfg = DnsConfig {
+        enable: true,
+        enhanced_mode: "fake-ip".to_string(),
+        ipv6: false,
+        ..Default::default()
+    };
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "pinned.hosts.test".to_string(),
+        StringOrVec::One("10.20.30.40".to_string()),
+    );
+    let resolver = DnsResolver::new(&cfg, &hosts, geo, false);
+    let mut out = [0u8; 512];
+
+    let q_host = make_wire_query("pinned.hosts.test", RecordType::A);
+    assert!(resolver
+        .try_handle_dns_wire_fast(&q_host, &mut out)
+        .is_some());
+
+    let q_short = make_wire_query("short.example.com", RecordType::A);
+    assert!(resolver
+        .try_handle_dns_wire_fast(&q_short, &mut out)
+        .is_some());
+
+    let long_domain =
+        "label01.label02.label03.label04.label05.label06.label07.label08.long-domain.example.com";
+    assert!(long_domain.len() > 64);
+    let q_long = make_wire_query(long_domain, RecordType::A);
+    assert!(resolver
+        .try_handle_dns_wire_fast(&q_long, &mut out)
+        .is_some());
+
+    let snap = resolver.records_snapshot();
+    assert_eq!(snap.total_queries, 3);
+    assert_eq!(snap.fake_ip_hits, 2);
+    assert_eq!(snap.cache_hits, 0);
+    assert_eq!(snap.error_count, 0);
+    assert_eq!(snap.records.len(), 3);
+    assert_eq!(snap.records[0].id, 3);
+    assert_eq!(snap.records[0].domain, long_domain);
+    assert_eq!(snap.records[0].source, "fake-ip");
+    assert_eq!(snap.records[0].qtype, "A");
+    assert!(chrono::DateTime::parse_from_rfc3339(&snap.records[0].time).is_ok());
+    assert_eq!(snap.records[1].id, 2);
+    assert_eq!(snap.records[1].domain, "short.example.com");
+    assert_eq!(snap.records[2].id, 1);
+    assert_eq!(snap.records[2].domain, "pinned.hosts.test");
+    assert_eq!(snap.records[2].source, "hosts");
+    assert_eq!(snap.records[2].answers, vec!["10.20.30.40".to_string()]);
+
+    // Wrap past MAX_REC (500) while mixing >64-byte and short domains so dom_heap slots get overwritten.
+    for i in 0..550usize {
+        let dom = if i % 50 == 0 {
+            format!("seg01.seg02.seg03.seg04.seg05.seg06.seg07.seg08.wrap-{i:03}.example.com")
+        } else {
+            format!("wrap-{i:03}.example.com")
+        };
+        let q = make_wire_query(&dom, RecordType::A);
+        assert!(resolver.try_handle_dns_wire_fast(&q, &mut out).is_some());
+    }
+
+    let wrapped = resolver.records_snapshot();
+    assert_eq!(wrapped.total_queries, 553);
+    assert_eq!(wrapped.fake_ip_hits, 552);
+    assert_eq!(wrapped.records.len(), 500);
+    assert_eq!(wrapped.records[0].id, 553);
+    assert_eq!(wrapped.records[0].domain, "wrap-549.example.com");
+    assert_eq!(wrapped.records[499].id, 54);
+    assert_eq!(
+        wrapped.records[499].domain,
+        "wrap-050.example.com".replace(
+            "wrap-050",
+            "seg01.seg02.seg03.seg04.seg05.seg06.seg07.seg08.wrap-050"
+        )
+    );
+    for pair in wrapped.records.windows(2) {
+        assert_eq!(pair[0].id, pair[1].id + 1);
+    }
+    // Slot overwritten by wrap-500 (long) -> wrap-501 (short) must not retain stale dom_heap.
+    assert_eq!(wrapped.records[48].domain, "wrap-501.example.com");
+    assert_eq!(
+        wrapped.records[49].domain,
+        "seg01.seg02.seg03.seg04.seg05.seg06.seg07.seg08.wrap-500.example.com"
+    );
+
+    // clear_records resets ring contents while preserving cumulative counters and id sequence.
+    resolver.clear_records();
+    let cleared = resolver.records_snapshot();
+    assert!(cleared.records.is_empty());
+    assert_eq!(cleared.total_queries, 553);
+    assert_eq!(cleared.fake_ip_hits, 552);
+
+    let q_after_1 = make_wire_query("after-clear-1.example.com", RecordType::A);
+    let q_after_2 = make_wire_query("after-clear-2.example.com", RecordType::A);
+    assert!(resolver
+        .try_handle_dns_wire_fast(&q_after_1, &mut out)
+        .is_some());
+    assert!(resolver
+        .try_handle_dns_wire_fast(&q_after_2, &mut out)
+        .is_some());
+
+    let after = resolver.records_snapshot();
+    assert_eq!(after.total_queries, 555);
+    assert_eq!(after.records.len(), 2);
+    assert_eq!(after.records[0].id, 555);
+    assert_eq!(after.records[0].domain, "after-clear-2.example.com");
+    assert_eq!(after.records[1].id, 554);
+    assert_eq!(after.records[1].domain, "after-clear-1.example.com");
+}
+
+#[test]
+fn dns_records_snapshot_concurrent_with_fast_path() {
+    use hickory_proto::rr::RecordType;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let cfg = DnsConfig {
+        enable: true,
+        enhanced_mode: "fake-ip".to_string(),
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    let short_q = Arc::new(make_wire_query(
+        "concurrent-short.example.com",
+        RecordType::A,
+    ));
+    let long_dom = "aa01.bb02.cc03.dd04.ee05.ff06.gg07.hh08.ii09.concurrent-long.example.com";
+    assert!(long_dom.len() > 64);
+    let long_q = Arc::new(make_wire_query(long_dom, RecordType::A));
+
+    // Pre-fill ring to capacity (500).
+    let mut out = [0u8; 512];
+    for i in 0..500usize {
+        let q = if i % 2 == 0 { &short_q } else { &long_q };
+        assert!(resolver.try_handle_dns_wire_fast(q, &mut out).is_some());
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut reader_handles = Vec::new();
+    for _ in 0..2 {
+        let r = resolver.clone();
+        let stop_c = stop.clone();
+        reader_handles.push(std::thread::spawn(move || {
+            let mut prev_total = 0u64;
+            let mut snaps = 0usize;
+            while !stop_c.load(Ordering::Relaxed) || snaps < 10 {
+                let snap = r.records_snapshot();
+                assert!(snap.records.len() <= 500);
+                assert!(snap.total_queries >= prev_total);
+                prev_total = snap.total_queries;
+                for rec in &snap.records {
+                    assert!(
+                        rec.domain == "concurrent-short.example.com" || rec.domain == long_dom,
+                        "unexpected domain in snapshot: {}",
+                        rec.domain
+                    );
+                    assert!(chrono::DateTime::parse_from_rfc3339(&rec.time).is_ok());
+                }
+                snaps += 1;
+            }
+            snaps
+        }));
+    }
+
+    const PER_WRITER: usize = 5_000;
+    let mut writer_handles = Vec::new();
+    for t in 0..2usize {
+        let r = resolver.clone();
+        let sq = short_q.clone();
+        let lq = long_q.clone();
+        writer_handles.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            for i in 0..PER_WRITER {
+                let q = if (i + t) % 4 == 0 { &lq } else { &sq };
+                assert!(r.try_handle_dns_wire_fast(q, &mut buf).is_some());
+            }
+        }));
+    }
+
+    for h in writer_handles {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in reader_handles {
+        assert!(h.join().unwrap() >= 10);
+    }
+
+    let final_snap = resolver.records_snapshot();
+    assert_eq!(final_snap.total_queries, (500 + 2 * PER_WRITER) as u64);
+    assert_eq!(final_snap.fake_ip_hits, (500 + 2 * PER_WRITER) as u64);
+    assert_eq!(final_snap.records.len(), 500);
+}
+
 // =========================================================================
 // Relocated AnyTLS Session-Liveness Unit Tests (3 tests)
 // =========================================================================
