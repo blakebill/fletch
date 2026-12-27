@@ -80,7 +80,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 anyhow = "1"
 
 # Userspace TCP/IP stack for TUN
-smoltcp = { version = "0.12", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
+smoltcp = { version = "0.14", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
