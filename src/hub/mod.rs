@@ -208,6 +208,10 @@ pub async fn start_controller_with_options(
         .route("/connections", get(h!(s => Json(s.tunnel.connections.snapshot())))
             .delete(h!(s => { s.tunnel.connections.close_all(); NC })))
         .route("/connections/{id}", delete(h!(s, id => { let _ = s.tunnel.connections.close_one(&id); NC })))
+        .route(
+            "/fletch/connections/summary",
+            get(h!(s => json_no_store(s.tunnel.connections.summary()))),
+        )
         .route("/traffic", get(get_traffic)).route("/logs", get(get_logs)).route("/fletch/info", get(fletch_info))
         .route("/rules", get(h!(s => Json(json!({ "rules": s.tunnel.rules_summary() })))))
         .route("/cache/dns/flush", post(h!(s => { s.tunnel.dns.flush_cache(); NC })))
