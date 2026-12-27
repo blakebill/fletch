@@ -199,11 +199,79 @@ struct UpHealth {
 }
 type DohH2 = http2::SendRequest<Full<Bytes>>;
 type DohGen = (u64, u64, u64);
-struct PooledDoh {
-    s: DohH2,
-    exp: Instant,
-    idle: Instant,
-    g: DohGen,
+pub(super) type DialKey = (DohGen, String);
+#[derive(Clone)]
+pub(super) enum DohDialOut {
+    H2(DohH2),
+    Http1,
+}
+pub(super) type DohDialRes = std::result::Result<DohDialOut, String>;
+pub(super) type QuicDialRes = std::result::Result<Arc<DnsQuicSession>, String>;
+pub(super) struct PoolState<E, R> {
+    pub(super) entries: HashMap<String, E>,
+    pub(super) inflight: HashMap<DialKey, watch::Receiver<Option<R>>>,
+    pub(super) next_id: u64,
+}
+impl<E, R> Default for PoolState<E, R> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            inflight: HashMap::new(),
+            next_id: 0,
+        }
+    }
+}
+impl<E, R> PoolState<E, R> {
+    pub(super) fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+    }
+}
+pub(super) struct DialGuard<'a, E, R> {
+    pool: &'a Mutex<PoolState<E, R>>,
+    key: DialKey,
+    tx: Option<watch::Sender<Option<R>>>,
+}
+impl<'a, E, R> DialGuard<'a, E, R> {
+    pub(super) fn new(
+        pool: &'a Mutex<PoolState<E, R>>,
+        key: DialKey,
+        tx: watch::Sender<Option<R>>,
+    ) -> Self {
+        Self {
+            pool,
+            key,
+            tx: Some(tx),
+        }
+    }
+    pub(super) fn take_for_locked_publish(
+        &mut self,
+        state: &mut PoolState<E, R>,
+    ) -> Option<watch::Sender<Option<R>>> {
+        let tx = self.tx.take()?;
+        state.inflight.remove(&self.key);
+        Some(tx)
+    }
+    pub(super) fn done(&mut self, res: R) {
+        if let Some(tx) = self.tx.take() {
+            self.pool.lock().inflight.remove(&self.key);
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+impl<E, R> Drop for DialGuard<'_, E, R> {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.pool.lock().inflight.remove(&self.key);
+        }
+    }
+}
+pub(super) struct PooledDoh {
+    pub(super) id: u64,
+    pub(super) s: DohH2,
+    pub(super) exp: Instant,
+    pub(super) idle: Instant,
+    pub(super) g: DohGen,
 }
 pub(super) struct DnsQuicSession {
     pub(super) ep: quinn::Endpoint,
@@ -272,8 +340,8 @@ pub struct DnsResolver {
     cache: Mutex<LruCache<String, CacheEnt>>,
     inflight: FMap,
     health: Mutex<HashMap<String, UpHealth>>,
-    doh_pool: Mutex<HashMap<String, PooledDoh>>,
-    quic_pool: Mutex<HashMap<String, PooledDnsQuic>>,
+    doh_pool: Mutex<PoolState<PooledDoh, DohDialRes>>,
+    quic_pool: Mutex<PoolState<PooledDnsQuic, QuicDialRes>>,
     history: Mutex<History>,
     doh_tls_override: Option<Arc<rustls::ClientConfig>>,
 }
@@ -419,8 +487,16 @@ impl DnsResolver {
         }
         self.inflight.lock().clear();
         self.health.lock().clear();
-        self.doh_pool.lock().clear();
-        let evicted_quic = std::mem::take(&mut *self.quic_pool.lock());
+        {
+            let mut doh = self.doh_pool.lock();
+            doh.entries.clear();
+            doh.inflight.clear();
+        }
+        let evicted_quic = {
+            let mut quic = self.quic_pool.lock();
+            quic.inflight.clear();
+            std::mem::take(&mut quic.entries)
+        };
         drop(evicted_quic);
     }
     pub fn reload_from_config(
@@ -543,8 +619,16 @@ impl DnsResolver {
         }
         self.inflight.lock().clear();
         self.health.lock().clear();
-        self.doh_pool.lock().clear();
-        let evicted_quic = std::mem::take(&mut *self.quic_pool.lock());
+        {
+            let mut doh = self.doh_pool.lock();
+            doh.entries.clear();
+            doh.inflight.clear();
+        }
+        let evicted_quic = {
+            let mut quic = self.quic_pool.lock();
+            quic.inflight.clear();
+            std::mem::take(&mut quic.entries)
+        };
         drop(evicted_quic);
     }
     fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {

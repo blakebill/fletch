@@ -252,75 +252,199 @@ pub(super) async fn doh_pooled<
     req: &[u8],
     dial: F,
 ) -> Result<(Vec<u8>, Message)> {
-    let (bare, gen, now) = (strip_b(h), r.current_doh_gen(), Instant::now());
-    let use_pool = view_gen == gen.1;
-    let fresh = |e: &PooledDoh, n| !e.s.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
+    enum DohSlot<'a> {
+        Pooled(DohH2, u64),
+        Wait(tokio::sync::watch::Receiver<Option<DohDialRes>>),
+        Lead(Option<DialGuard<'a, PooledDoh, DohDialRes>>),
+    }
+    let bare = strip_b(h);
     let hh = match (bare.contains(':'), p == 443) {
         (true, true) => format!("[{bare}]"),
         (true, false) => format!("[{bare}]:{p}"),
         (false, true) => bare.into(),
         (false, false) => format!("{bare}:{p}"),
     };
-    let pooled = use_pool
-        .then(|| {
-            r.doh_pool.lock().get_mut(&key).and_then(|e| {
-                fresh(e, now).then(|| {
+    let mut dial = Some(dial);
+    let mut failed_pooled_id: Option<u64> = None;
+    let mut force_direct = false;
+
+    loop {
+        let (gen, now) = (r.current_doh_gen(), Instant::now());
+        let use_pool = !force_direct && view_gen == gen.1;
+        let fresh = |e: &PooledDoh, n| !e.s.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
+
+        let slot = if use_pool {
+            let mut pool = r.doh_pool.lock();
+            if let Some(e) = pool.entries.get_mut(&key) {
+                if fresh(e, now) && failed_pooled_id != Some(e.id) {
                     e.idle = now + DOH_IDLE;
-                    e.s.clone()
-                })
-            })
-        })
-        .flatten();
-    if let Some(mut s) = pooled {
-        if let Ok(v) = doh_h2(&mut s, &hh, path, req).await {
-            return Ok(v);
-        }
-        let mut p = r.doh_pool.lock();
-        if p.get(&key).is_some_and(|e| e.g == gen || e.s.is_closed()) {
-            p.remove(&key);
-        }
-    }
-    let tls_cfg = r.client_tls(DnsTlsKind::Doh, skip_cert_verify);
-    let tls = tls_conn(&tls_cfg, bare, dial().await?).await?;
-    let (h2, io) = (
-        tls.get_ref().1.alpn_protocol() == Some(b"h2"),
-        TokioIo::new(tls),
-    );
-    if !h2 {
-        let (mut s, c) = timed(3000, "DoH H1", http1::handshake(io)).await?;
-        tokio::spawn(async move {
-            let _ = c.await;
-        });
-        let q = doh_req(path, Some(&hh), req)?;
-        return doh_resp(timed(3000, "DoH H1", s.send_request(q)).await?, req).await;
-    }
-    let (mut s, c) = timed(3000, "DoH H2", http2::handshake(TokioExecutor::new(), io)).await?;
-    tokio::spawn(async move {
-        let _ = c.await;
-    });
-    let resp = doh_h2(&mut s, &hh, path, req).await?;
-    if use_pool && !s.is_closed() {
-        let (n, mut p) = (Instant::now(), r.doh_pool.lock());
-        let cur_gen = r.current_doh_gen();
-        if gen == cur_gen && view_gen == cur_gen.1 {
-            p.retain(|_, e| fresh(e, n));
-            if p.len() >= DOH_MAX && !p.contains_key(&key) {
-                if let Some(k) = p.iter().min_by_key(|x| x.1.idle).map(|x| x.0.clone()) {
-                    p.remove(&k);
+                    DohSlot::Pooled(e.s.clone(), e.id)
+                } else {
+                    let dial_key = (gen, key.clone());
+                    if let Some(rx) = pool.inflight.get(&dial_key) {
+                        DohSlot::Wait(rx.clone())
+                    } else {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        pool.inflight.insert(dial_key.clone(), rx);
+                        DohSlot::Lead(Some(DialGuard::new(&r.doh_pool, dial_key, tx)))
+                    }
+                }
+            } else {
+                let dial_key = (gen, key.clone());
+                if let Some(rx) = pool.inflight.get(&dial_key) {
+                    DohSlot::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    pool.inflight.insert(dial_key.clone(), rx);
+                    DohSlot::Lead(Some(DialGuard::new(&r.doh_pool, dial_key, tx)))
                 }
             }
-            p.insert(
-                key,
-                PooledDoh {
-                    s,
-                    exp: n + DOH_AGE,
-                    idle: n + DOH_IDLE,
-                    g: gen,
-                },
-            );
+        } else {
+            DohSlot::Lead(None)
+        };
+
+        match slot {
+            DohSlot::Pooled(mut s, pooled_id) => match doh_h2(&mut s, &hh, path, req).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    {
+                        let mut pool = r.doh_pool.lock();
+                        if pool
+                            .entries
+                            .get(&key)
+                            .is_some_and(|ent| ent.id == pooled_id || ent.s.is_closed())
+                        {
+                            pool.entries.remove(&key);
+                        }
+                    }
+                    if failed_pooled_id.is_some() {
+                        return Err(e);
+                    }
+                    failed_pooled_id = Some(pooled_id);
+                    continue;
+                }
+            },
+            DohSlot::Wait(mut rx) => {
+                if let Some(res) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    match res {
+                        Ok(DohDialOut::H2(mut s)) => {
+                            return doh_h2(&mut s, &hh, path, req).await;
+                        }
+                        Ok(DohDialOut::Http1) => {
+                            force_direct = true;
+                            continue;
+                        }
+                        Err(e) => return Err(anyhow!(e)),
+                    }
+                }
+                continue;
+            }
+            DohSlot::Lead(mut guard) => {
+                let dial_fn = dial.take().ok_or_else(|| anyhow!("DoH dial consumed"))?;
+                let tls_cfg = r.client_tls(DnsTlsKind::Doh, skip_cert_verify);
+                let tls_res = async {
+                    let stream = dial_fn().await?;
+                    tls_conn(&tls_cfg, bare, stream).await
+                }
+                .await;
+                let tls = match tls_res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if let Some(mut g) = guard.take() {
+                            g.done(Err(format!("{e:#}")));
+                        }
+                        return Err(e);
+                    }
+                };
+                let (h2, io) = (
+                    tls.get_ref().1.alpn_protocol() == Some(b"h2"),
+                    TokioIo::new(tls),
+                );
+                if !h2 {
+                    if let Some(mut g) = guard.take() {
+                        g.done(Ok(DohDialOut::Http1));
+                    }
+                    let (mut s, c) = timed(3000, "DoH H1", http1::handshake(io)).await?;
+                    tokio::spawn(async move {
+                        let _ = c.await;
+                    });
+                    let q = doh_req(path, Some(&hh), req)?;
+                    return doh_resp(timed(3000, "DoH H1", s.send_request(q)).await?, req).await;
+                }
+                let h2_res =
+                    timed(3000, "DoH H2", http2::handshake(TokioExecutor::new(), io)).await;
+                let (mut s, c) = match h2_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(mut g) = guard.take() {
+                            g.done(Err(format!("{e:#}")));
+                        }
+                        return Err(e);
+                    }
+                };
+                tokio::spawn(async move {
+                    let _ = c.await;
+                });
+                let mut inserted_id: Option<u64> = None;
+                if let Some(mut g) = guard.take() {
+                    let tx = {
+                        let (n, mut pool) = (Instant::now(), r.doh_pool.lock());
+                        let cur_gen = r.current_doh_gen();
+                        if !s.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
+                            pool.entries.retain(|_, e| fresh(e, n));
+                            if pool.entries.len() >= DOH_MAX && !pool.entries.contains_key(&key) {
+                                if let Some(k) = pool
+                                    .entries
+                                    .iter()
+                                    .min_by_key(|x| x.1.idle)
+                                    .map(|x| x.0.clone())
+                                {
+                                    pool.entries.remove(&k);
+                                }
+                            }
+                            let id = pool.alloc_id();
+                            pool.entries.insert(
+                                key.clone(),
+                                PooledDoh {
+                                    id,
+                                    s: s.clone(),
+                                    exp: n + DOH_AGE,
+                                    idle: n + DOH_IDLE,
+                                    g: gen,
+                                },
+                            );
+                            inserted_id = Some(id);
+                        }
+                        g.take_for_locked_publish(&mut pool)
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Some(Ok(DohDialOut::H2(s.clone()))));
+                    }
+                }
+                match doh_h2(&mut s, &hh, path, req).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) => {
+                        if let Some(id) = inserted_id {
+                            let mut pool = r.doh_pool.lock();
+                            if pool
+                                .entries
+                                .get(&key)
+                                .is_some_and(|ent| ent.id == id || ent.s.is_closed())
+                            {
+                                pool.entries.remove(&key);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
     }
-    Ok(resp)
 }
 struct CancelOnDrop(Option<CancellationToken>);
 impl Drop for CancelOnDrop {
@@ -402,132 +526,203 @@ async fn dial_dns_quic_conn(
     is_h3: bool,
     timeout_ms: u64,
 ) -> Result<(Arc<DnsQuicSession>, bool)> {
-    let (gen, now) = (r.current_doh_gen(), Instant::now());
-    let use_pool = view_gen == gen.1;
-    let fresh = |e: &PooledDnsQuic, n| {
-        e.sess.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
-    };
-    if use_pool {
-        let mut pool = r.quic_pool.lock();
-        if let Some(e) = pool.get_mut(key) {
-            if fresh(e, now) {
-                e.idle = now + DOH_IDLE;
-                return Ok((e.sess.clone(), true));
-            }
-        }
+    enum QuicSlot<'a> {
+        Pooled(Arc<DnsQuicSession>),
+        Wait(tokio::sync::watch::Receiver<Option<QuicDialRes>>),
+        Lead(Option<DialGuard<'a, PooledDnsQuic, QuicDialRes>>),
     }
-    let tls_cfg = r.client_tls(
-        if is_h3 {
-            DnsTlsKind::Doh3
-        } else {
-            DnsTlsKind::Doq
-        },
-        skip_cert_verify,
-    );
-    let mut tr = TransportConfig::default();
-    tr.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
-    tr.keep_alive_interval(Some(Duration::from_secs(10)));
-    let mut qcfg = quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls_cfg).map_err(|e| anyhow!("DNS QUIC TLS: {e}"))?,
-    ));
-    qcfg.transport_config(Arc::new(tr));
 
-    let (remote, relay_cancel) = match target {
-        QuicTargetSpec::Direct(sa) => (*sa, None),
-        QuicTargetSpec::Detour {
-            dl,
-            proxy,
-            host,
-            port,
-            dial_timeout_ms,
-        } => {
-            let rel = timed(
-                *dial_timeout_ms,
-                if is_h3 {
-                    "detour DoH3 UDP"
+    loop {
+        let (gen, now) = (r.current_doh_gen(), Instant::now());
+        let use_pool = view_gen == gen.1;
+        let fresh = |e: &PooledDnsQuic, n| {
+            e.sess.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
+        };
+
+        let slot = if use_pool {
+            let mut pool = r.quic_pool.lock();
+            if let Some(e) = pool.entries.get_mut(key) {
+                if fresh(e, now) {
+                    e.idle = now + DOH_IDLE;
+                    QuicSlot::Pooled(e.sess.clone())
                 } else {
-                    "detour DoQ UDP"
-                },
-                dl.dial_dns_udp(proxy, host, *port),
-            )
-            .await?;
-            let tgt = dns_target_addr(host, *port);
-            let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
-            (addr, Some(cancel))
-        }
-    };
-    let mut cancel_guard = CancelOnDrop(relay_cancel);
-    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
-    cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
-    let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
-    let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
-    ep.set_default_client_config(qcfg);
-    let clean_sni = strip_b(sni);
-    let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
-        "localhost"
-    } else {
-        clean_sni
-    };
-    let connecting = ep
-        .connect(remote, tls_name)
-        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))
-        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
-    let conn = timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting)
-        .await
-        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
-    let h3_ctrl = if is_h3 {
-        crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
-    } else {
-        None
-    };
-    let sess = Arc::new(DnsQuicSession {
-        ep,
-        conn,
-        _h3_ctrl: h3_ctrl,
-        relay_cancel: cancel_guard.0.take(),
-    });
-    if use_pool {
-        let mut to_drop = Vec::new();
-        {
-            let (n, mut p) = (Instant::now(), r.quic_pool.lock());
-            let cur_gen = r.current_doh_gen();
-            if gen == cur_gen && view_gen == cur_gen.1 {
-                let stale_keys: Vec<String> = p
-                    .iter()
-                    .filter(|(_, e)| !fresh(e, n))
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in stale_keys {
-                    if let Some(old) = p.remove(&k) {
-                        to_drop.push(old);
+                    let dial_key = (gen, key.to_string());
+                    if let Some(rx) = pool.inflight.get(&dial_key) {
+                        QuicSlot::Wait(rx.clone())
+                    } else {
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        pool.inflight.insert(dial_key.clone(), rx);
+                        QuicSlot::Lead(Some(DialGuard::new(&r.quic_pool, dial_key, tx)))
                     }
                 }
-                if let Some(existing) = p.get_mut(key) {
-                    // Another concurrent query populated a fresh session first; keep it intact.
-                    existing.idle = n + DOH_IDLE;
+            } else {
+                let dial_key = (gen, key.to_string());
+                if let Some(rx) = pool.inflight.get(&dial_key) {
+                    QuicSlot::Wait(rx.clone())
                 } else {
-                    if p.len() >= DOH_MAX {
-                        if let Some(ev) = p.iter().min_by_key(|x| x.1.idle).map(|x| x.0.clone()) {
-                            if let Some(old) = p.remove(&ev) {
-                                to_drop.push(old);
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    pool.inflight.insert(dial_key.clone(), rx);
+                    QuicSlot::Lead(Some(DialGuard::new(&r.quic_pool, dial_key, tx)))
+                }
+            }
+        } else {
+            QuicSlot::Lead(None)
+        };
+
+        match slot {
+            QuicSlot::Pooled(sess) => return Ok((sess, true)),
+            QuicSlot::Wait(mut rx) => {
+                if let Some(res) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    return res.map(|sess| (sess, false)).map_err(|e| anyhow!(e));
+                }
+                continue;
+            }
+            QuicSlot::Lead(mut guard) => {
+                let dial_res: Result<Arc<DnsQuicSession>> = async {
+                    let tls_cfg = r.client_tls(
+                        if is_h3 {
+                            DnsTlsKind::Doh3
+                        } else {
+                            DnsTlsKind::Doq
+                        },
+                        skip_cert_verify,
+                    );
+                    let mut tr = TransportConfig::default();
+                    tr.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
+                    tr.keep_alive_interval(Some(Duration::from_secs(10)));
+                    let mut qcfg = quinn::ClientConfig::new(Arc::new(
+                        QuicClientConfig::try_from(tls_cfg)
+                            .map_err(|e| anyhow!("DNS QUIC TLS: {e}"))?,
+                    ));
+                    qcfg.transport_config(Arc::new(tr));
+
+                    let (remote, relay_cancel) = match target {
+                        QuicTargetSpec::Direct(sa) => (*sa, None),
+                        QuicTargetSpec::Detour {
+                            dl,
+                            proxy,
+                            host,
+                            port,
+                            dial_timeout_ms,
+                        } => {
+                            let rel = timed(
+                                *dial_timeout_ms,
+                                if is_h3 {
+                                    "detour DoH3 UDP"
+                                } else {
+                                    "detour DoQ UDP"
+                                },
+                                dl.dial_dns_udp(proxy, host, *port),
+                            )
+                            .await?;
+                            let tgt = dns_target_addr(host, *port);
+                            let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
+                            (addr, Some(cancel))
+                        }
+                    };
+                    let mut cancel_guard = CancelOnDrop(relay_cancel);
+                    let udp =
+                        create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+                    cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
+                    let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+                    let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
+                    ep.set_default_client_config(qcfg);
+                    let clean_sni = strip_b(sni);
+                    let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
+                        "localhost"
+                    } else {
+                        clean_sni
+                    };
+                    let connecting = ep
+                        .connect(remote, tls_name)
+                        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))
+                        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
+                    let conn = timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting)
+                        .await
+                        .inspect_err(|_| ep.close(0u32.into(), b"fail"))?;
+                    let h3_ctrl = if is_h3 {
+                        crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
+                    } else {
+                        None
+                    };
+                    Ok(Arc::new(DnsQuicSession {
+                        ep,
+                        conn,
+                        _h3_ctrl: h3_ctrl,
+                        relay_cancel: cancel_guard.0.take(),
+                    }))
+                }
+                .await;
+
+                let sess = match dial_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(mut g) = guard.take() {
+                            g.done(Err(format!("{e:#}")));
+                        }
+                        return Err(e);
+                    }
+                };
+
+                if let Some(mut g) = guard.take() {
+                    let mut to_drop = Vec::new();
+                    let tx = {
+                        let (n, mut p) = (Instant::now(), r.quic_pool.lock());
+                        let cur_gen = r.current_doh_gen();
+                        if gen == cur_gen && view_gen == cur_gen.1 {
+                            let stale_keys: Vec<String> = p
+                                .entries
+                                .iter()
+                                .filter(|(_, e)| !fresh(e, n))
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for k in stale_keys {
+                                if let Some(old) = p.entries.remove(&k) {
+                                    to_drop.push(old);
+                                }
+                            }
+                            if let Some(existing) = p.entries.get_mut(key) {
+                                existing.idle = n + DOH_IDLE;
+                            } else {
+                                if p.entries.len() >= DOH_MAX {
+                                    if let Some(ev) = p
+                                        .entries
+                                        .iter()
+                                        .min_by_key(|x| x.1.idle)
+                                        .map(|x| x.0.clone())
+                                    {
+                                        if let Some(old) = p.entries.remove(&ev) {
+                                            to_drop.push(old);
+                                        }
+                                    }
+                                }
+                                p.entries.insert(
+                                    key.to_string(),
+                                    PooledDnsQuic {
+                                        sess: sess.clone(),
+                                        exp: n + DOH_AGE,
+                                        idle: n + DOH_IDLE,
+                                        g: gen,
+                                    },
+                                );
                             }
                         }
+                        g.take_for_locked_publish(&mut p)
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Some(Ok(sess.clone())));
                     }
-                    p.insert(
-                        key.to_string(),
-                        PooledDnsQuic {
-                            sess: sess.clone(),
-                            exp: n + DOH_AGE,
-                            idle: n + DOH_IDLE,
-                            g: gen,
-                        },
-                    );
+                    drop(to_drop);
                 }
+                return Ok((sess, false));
             }
         }
-        drop(to_drop);
     }
-    Ok((sess, false))
 }
 
 async fn doq_exchange(conn: &quinn::Connection, req: &[u8]) -> Result<(Vec<u8>, Message)> {
@@ -664,8 +859,11 @@ async fn quic_dns_pooled(
             Err(e) => {
                 let evicted = {
                     let mut p = r.quic_pool.lock();
-                    if p.get(&key).is_some_and(|ent| Arc::ptr_eq(&ent.sess, &sess)) {
-                        p.remove(&key)
+                    if p.entries
+                        .get(&key)
+                        .is_some_and(|ent| Arc::ptr_eq(&ent.sess, &sess))
+                    {
+                        p.entries.remove(&key)
                     } else {
                         None
                     }
