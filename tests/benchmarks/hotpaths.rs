@@ -2611,3 +2611,256 @@ async fn policy_group_selection_cache_benchmark() {
     );
     println!("======================================================\n");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn log_hub_async_stdout_benchmark() {
+    use fletch::log_store::{LogFormat, LogHub, LogLevel};
+    use std::io::Write;
+
+    struct CountingSlowSink {
+        writes: Arc<AtomicUsize>,
+        bytes: Arc<AtomicUsize>,
+        per_write_delay: Duration,
+        sink: Option<std::fs::File>,
+    }
+
+    impl Write for CountingSlowSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
+            if !self.per_write_delay.is_zero() {
+                std::thread::sleep(self.per_write_delay);
+            }
+            if let Some(f) = self.sink.as_mut() {
+                f.write(buf)
+            } else {
+                Ok(buf.len())
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let open_null = || {
+        #[cfg(unix)]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .ok()
+        }
+        #[cfg(windows)]
+        {
+            std::fs::OpenOptions::new().write(true).open("NUL").ok()
+        }
+    };
+
+    // ---- Part 1: Fast OS sink concurrent burst throughput & write() syscall count ----
+    const WORKERS: usize = 4;
+    const LINES_PER_WORKER: usize = 5_000;
+    const TOTAL_FAST_LINES: usize = WORKERS * LINES_PER_WORKER;
+
+    let base_writes = Arc::new(AtomicUsize::new(0));
+    let base_bytes = Arc::new(AtomicUsize::new(0));
+    let base_sink = Arc::new(std::sync::Mutex::new(CountingSlowSink {
+        writes: base_writes.clone(),
+        bytes: base_bytes.clone(),
+        per_write_delay: Duration::ZERO,
+        sink: open_null(),
+    }));
+    let t_base_fast = Instant::now();
+    let mut handles = Vec::new();
+    for w in 0..WORKERS {
+        let s = Arc::clone(&base_sink);
+        handles.push(tokio::spawn(async move {
+            for i in 0..LINES_PER_WORKER {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let line = format!(
+                    "{ts} INFO  [TCP] 127.0.0.1:50000 --> example-{w}-{i}.com:443 match Rule --> DIRECT"
+                );
+                let _ = writeln!(s.lock().unwrap(), "{line}");
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let base_fast_dur = t_base_fast.elapsed();
+    let base_fast_rate = TOTAL_FAST_LINES as f64 / base_fast_dur.as_secs_f64();
+    let base_fast_writes = base_writes.load(Ordering::Relaxed);
+
+    let async_writes = Arc::new(AtomicUsize::new(0));
+    let async_bytes = Arc::new(AtomicUsize::new(0));
+    let hub_fast = Arc::new(LogHub::with_writer(
+        CountingSlowSink {
+            writes: async_writes.clone(),
+            bytes: async_bytes.clone(),
+            per_write_delay: Duration::ZERO,
+            sink: open_null(),
+        },
+        4096,
+    ));
+    hub_fast.set_level(LogLevel::Info);
+    hub_fast.set_format(LogFormat::Text);
+
+    let t_async_fast = Instant::now();
+    let mut handles = Vec::new();
+    for w in 0..WORKERS {
+        let h = Arc::clone(&hub_fast);
+        handles.push(tokio::spawn(async move {
+            for i in 0..LINES_PER_WORKER {
+                h.emit(
+                    LogLevel::Info,
+                    "TCP",
+                    "dial",
+                    format!("127.0.0.1:50000 --> example-{w}-{i}.com:443 match Rule --> DIRECT"),
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let async_emit_dur = t_async_fast.elapsed();
+    assert!(hub_fast.flush(Duration::from_secs(5)));
+    let async_total_dur = t_async_fast.elapsed();
+    let async_emit_rate = TOTAL_FAST_LINES as f64 / async_emit_dur.as_secs_f64();
+    let async_fast_writes = async_writes.load(Ordering::Relaxed);
+
+    // ---- Part 2: Slow sink backpressure (200us/write) -> Tokio p99 scheduling latency ----
+    const SLOW_PRODUCERS: usize = 8;
+    const SLOW_LINES_PER_PRODUCER: usize = 125;
+    const TOTAL_SLOW_LINES: usize = SLOW_PRODUCERS * SLOW_LINES_PER_PRODUCER;
+    const SLOW_DELAY: Duration = Duration::from_micros(200);
+
+    async fn measure_sched_jitter<F, Fut>(work: F) -> (Duration, Vec<u64>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_p = Arc::clone(&stop);
+        let probe = tokio::spawn(async move {
+            let mut jitters_ns = Vec::with_capacity(512);
+            let tick = Duration::from_millis(1);
+            while !stop_p.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                tokio::time::sleep(tick).await;
+                let elapsed = start.elapsed();
+                let jitter = elapsed.saturating_sub(tick).as_nanos() as u64;
+                jitters_ns.push(jitter);
+            }
+            jitters_ns.sort_unstable();
+            jitters_ns
+        });
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let t0 = Instant::now();
+        work().await;
+        let dur = t0.elapsed();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        stop.store(true, Ordering::Relaxed);
+        let jitters = probe.await.unwrap();
+        (dur, jitters)
+    }
+
+    let base_slow_writes = Arc::new(AtomicUsize::new(0));
+    let base_slow_sink = Arc::new(std::sync::Mutex::new(CountingSlowSink {
+        writes: base_slow_writes.clone(),
+        bytes: Arc::new(AtomicUsize::new(0)),
+        per_write_delay: SLOW_DELAY,
+        sink: None,
+    }));
+    let (base_slow_dur, base_jitters) = measure_sched_jitter(|| async {
+        let mut hs = Vec::new();
+        for w in 0..SLOW_PRODUCERS {
+            let s = Arc::clone(&base_slow_sink);
+            hs.push(tokio::spawn(async move {
+                for i in 0..SLOW_LINES_PER_PRODUCER {
+                    let line =
+                        format!("2026-12-28 00:00:00.000 INFO  [TCP] slow-{w}-{i} --> DIRECT");
+                    let _ = writeln!(s.lock().unwrap(), "{line}");
+                }
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+    })
+    .await;
+
+    let async_slow_writes = Arc::new(AtomicUsize::new(0));
+    let hub_slow = Arc::new(LogHub::with_writer(
+        CountingSlowSink {
+            writes: async_slow_writes.clone(),
+            bytes: Arc::new(AtomicUsize::new(0)),
+            per_write_delay: SLOW_DELAY,
+            sink: None,
+        },
+        4096,
+    ));
+    hub_slow.set_level(LogLevel::Info);
+    hub_slow.set_format(LogFormat::Text);
+    let (async_slow_dur, async_jitters) = measure_sched_jitter(|| async {
+        let mut hs = Vec::new();
+        for w in 0..SLOW_PRODUCERS {
+            let h = Arc::clone(&hub_slow);
+            hs.push(tokio::spawn(async move {
+                for i in 0..SLOW_LINES_PER_PRODUCER {
+                    h.emit(
+                        LogLevel::Info,
+                        "TCP",
+                        "dial",
+                        format!("slow-{w}-{i} --> DIRECT"),
+                    );
+                }
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+    })
+    .await;
+    assert!(hub_slow.flush(Duration::from_secs(5)));
+
+    let base_p50 = percentile_us(&base_jitters, 0.50);
+    let base_p99 = percentile_us(&base_jitters, 0.99);
+    let async_p50 = percentile_us(&async_jitters, 0.50);
+    let async_p99 = percentile_us(&async_jitters, 0.99);
+
+    println!("\n========== LOGHUB ASYNC STDOUT BENCHMARK ==========");
+    println!("--- Fast Sink ({TOTAL_FAST_LINES} lines, {WORKERS} Tokio workers) ---");
+    println!(
+        "Baseline sync lock : {:7.2} ms | {:10.0} lines/s | {:6} write() calls",
+        base_fast_dur.as_secs_f64() * 1000.0,
+        base_fast_rate,
+        base_fast_writes
+    );
+    println!(
+        "Post-fix async     : {:7.2} ms (emit) / {:7.2} ms (+flush) | {:10.0} lines/s | {:6} write() calls | {} dropped",
+        async_emit_dur.as_secs_f64() * 1000.0,
+        async_total_dur.as_secs_f64() * 1000.0,
+        async_emit_rate,
+        async_fast_writes,
+        hub_fast.dropped_stdout_lines()
+    );
+    println!("--- Slow Sink ({TOTAL_SLOW_LINES} lines, 200us/write, {WORKERS} Tokio workers) ---");
+    println!(
+        "Baseline sync lock : {:7.2} ms | {:10.0} lines/s | sched jitter p50={base_p50:7.1} us p99={base_p99:8.1} us | {} writes",
+        base_slow_dur.as_secs_f64() * 1000.0,
+        TOTAL_SLOW_LINES as f64 / base_slow_dur.as_secs_f64(),
+        base_slow_writes.load(Ordering::Relaxed)
+    );
+    println!(
+        "Post-fix async     : {:7.2} ms | {:10.0} lines/s | sched jitter p50={async_p50:7.1} us p99={async_p99:8.1} us | {} writes | {} dropped",
+        async_slow_dur.as_secs_f64() * 1000.0,
+        TOTAL_SLOW_LINES as f64 / async_slow_dur.as_secs_f64(),
+        async_slow_writes.load(Ordering::Relaxed),
+        hub_slow.dropped_stdout_lines()
+    );
+    println!("===================================================\n");
+}

@@ -21,8 +21,11 @@ use {
     tokio_util::sync::CancellationToken,
 };
 
+const LOG_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
 fn fatal(comp: &str, msg: impl std::fmt::Display) -> ! {
     fletch::flog_event!(LogLevel::Error, comp, "fatal", "{msg}");
+    LogHub::global().flush(LOG_FLUSH_TIMEOUT);
     std::process::exit(1);
 }
 fn print_json_or_exit<T: serde::Serialize>(label: &str, res: anyhow::Result<T>) -> T {
@@ -211,6 +214,7 @@ async fn main() {
             "Config OK: {}",
             cfg_path.display()
         );
+        LogHub::global().flush(LOG_FLUSH_TIMEOUT);
         return;
     }
     LogHub::global().set_level(LogLevel::parse(&cfg.log_level));
@@ -310,6 +314,7 @@ async fn main() {
         tunnel.dns.fakeip.persist();
     }
     fletch::flog_event!(LogLevel::Info, "core", "stopped", "Fletch stopped cleanly");
+    LogHub::global().flush(LOG_FLUSH_TIMEOUT);
 }
 
 enum StdinCmd {

@@ -4831,3 +4831,309 @@ fn ring_tls_builders_negotiate_x25519_in_single_flight_without_p384_hrr() {
         rustls::NamedGroup::X25519
     );
 }
+
+// =========================================================================
+// LogHub Async Writer Thread, Drop Accounting & Bounded Flush Tests
+// =========================================================================
+
+struct SharedCapture {
+    buf: parking_lot::Mutex<Vec<u8>>,
+    writes: AtomicUsize,
+}
+
+impl SharedCapture {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: parking_lot::Mutex::new(Vec::new()),
+            writes: AtomicUsize::new(0),
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.lock()).into_owned()
+    }
+
+    fn clear(&self) {
+        self.buf.lock().clear();
+    }
+
+    fn write_calls(&self) -> usize {
+        self.writes.load(Ordering::Relaxed)
+    }
+}
+
+struct CaptureWriter(Arc<SharedCapture>);
+
+impl io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.writes.fetch_add(1, Ordering::Relaxed);
+        self.0.buf.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct GatedState {
+    gate: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    entered: std::sync::atomic::AtomicBool,
+    capture: Arc<SharedCapture>,
+}
+
+impl GatedState {
+    fn new(paused: bool) -> Arc<Self> {
+        Arc::new(Self {
+            gate: std::sync::Mutex::new(paused),
+            cv: std::sync::Condvar::new(),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            capture: SharedCapture::new(),
+        })
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut g = self.gate.lock().unwrap();
+        *g = paused;
+        if !paused {
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.entered.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+}
+
+struct GatedWriter(Arc<GatedState>);
+
+impl io::Write for GatedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.entered.store(true, Ordering::Release);
+        let mut paused = self.0.gate.lock().unwrap();
+        while *paused {
+            paused = self.0.cv.wait(paused).unwrap();
+        }
+        drop(paused);
+        self.0.capture.writes.fetch_add(1, Ordering::Relaxed);
+        self.0.capture.buf.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn log_hub_formats_text_json_and_silent_fatal() {
+    use fletch::log_store::{LogFormat, LogHub, LogLevel};
+
+    let cap = SharedCapture::new();
+    let hub = LogHub::with_writer(CaptureWriter(cap.clone()), 64);
+    hub.set_level(LogLevel::Info);
+    hub.set_format(LogFormat::Text);
+
+    hub.emit(LogLevel::Info, "tunnel", "dial", "  connected to target  ");
+    hub.emit(LogLevel::Warning, "", "", "[dns] cache miss");
+    hub.emit(LogLevel::Info, "", "", "plain message");
+    assert!(hub.flush(Duration::from_secs(2)));
+
+    let text_out = cap.text();
+    let lines: Vec<&str> = text_out.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected text lines: {lines:?}");
+    assert!(lines[0].contains("INFO  [tunnel] connected to target"));
+    assert!(lines[1].contains("WARN  [dns] cache miss"));
+    assert!(lines[2].ends_with("INFO  plain message"));
+
+    cap.clear();
+    hub.set_format(LogFormat::Json);
+    hub.emit(LogLevel::Error, "config", "bad_yaml", "parse error");
+    assert!(hub.flush(Duration::from_secs(2)));
+    let json_line = cap.text();
+    let v: serde_json::Value = serde_json::from_str(json_line.trim()).expect("valid json log");
+    assert_eq!(v["level"], "error");
+    assert_eq!(v["component"], "config");
+    assert_eq!(v["event"], "bad_yaml");
+    assert_eq!(v["msg"], "parse error");
+    assert!(v["ts"].as_i64().is_some());
+
+    // LogLevel::Silent drops normal logs, passes fatal, and delivers broadcast immediately.
+    hub.set_level(LogLevel::Silent);
+    let mut rx = hub.subscribe();
+    hub.emit(LogLevel::Error, "test", "normal_err", "dropped");
+    hub.emit(LogLevel::Info, "test", "normal_info", "dropped");
+    hub.emit(LogLevel::Error, "runtime", "fatal", "fatal crash");
+    let ev = rx
+        .try_recv()
+        .expect("fatal event must arrive synchronously");
+    assert_eq!(ev.level, "error");
+    assert_eq!(ev.payload, "[runtime] fatal crash");
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_hub_slow_sink_does_not_block_tokio_and_reports_drops() {
+    use fletch::log_store::{LogFormat, LogHub, LogLevel};
+
+    let state = GatedState::new(true);
+    let hub = Arc::new(LogHub::with_writer(GatedWriter(state.clone()), 16));
+    hub.set_level(LogLevel::Info);
+    hub.set_format(LogFormat::Text);
+
+    // Trigger one line so the writer thread enters and blocks inside GatedWriter::write.
+    hub.emit(LogLevel::Info, "test", "warmup", "block writer");
+    assert!(
+        state.wait_entered(Duration::from_secs(2)),
+        "writer thread did not reach GatedWriter::write"
+    );
+
+    let mut rx = hub.subscribe();
+    let t0 = Instant::now();
+    let mut handles = Vec::new();
+    for worker in 0..8usize {
+        let h = Arc::clone(&hub);
+        handles.push(tokio::spawn(async move {
+            for seq in 0..50usize {
+                h.emit(
+                    LogLevel::Info,
+                    "burst",
+                    "line",
+                    format!("w={worker} seq={seq}"),
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let burst_elapsed = t0.elapsed();
+    assert!(
+        burst_elapsed < Duration::from_millis(500),
+        "Tokio callers stalled on blocked log sink: {burst_elapsed:?}"
+    );
+
+    // Broadcast subscribers still receive events synchronously even while stdout is stalled.
+    assert!(rx.try_recv().is_ok());
+
+    let dropped_text = hub.dropped_stdout_lines();
+    assert!(
+        dropped_text > 0,
+        "expected dropped lines when burst exceeds queue capacity"
+    );
+
+    // Unblock sink and verify drop notice is emitted in Text format.
+    state.set_paused(false);
+    assert!(hub.flush(Duration::from_secs(2)));
+    let out_text = state.capture.text();
+    let expected_text_notice = format!("WARN  [log] dropped {dropped_text} stdout log");
+    assert!(
+        out_text.contains(&expected_text_notice),
+        "missing text drop notice '{expected_text_notice}' in output"
+    );
+
+    // Repeat drop accounting verification in Json format.
+    state.capture.clear();
+    state.entered.store(false, Ordering::Release);
+    state.set_paused(true);
+    hub.set_format(LogFormat::Json);
+    hub.emit(LogLevel::Info, "test", "warmup_json", "block writer json");
+    assert!(state.wait_entered(Duration::from_secs(2)));
+
+    for i in 0..100usize {
+        hub.emit(LogLevel::Info, "burst", "json", format!("json-{i}"));
+    }
+    let dropped_json = hub.dropped_stdout_lines() - dropped_text;
+    assert!(dropped_json > 0);
+
+    state.set_paused(false);
+    assert!(hub.flush(Duration::from_secs(2)));
+    let out_json = state.capture.text();
+    let drop_json_line = out_json
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["event"] == "stdout_dropped")
+        .expect("missing JSON stdout_dropped notice");
+    assert_eq!(drop_json_line["level"], "warning");
+    assert_eq!(drop_json_line["component"], "log");
+    assert!(
+        drop_json_line["msg"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("dropped {dropped_json} stdout log")),
+        "unexpected json drop msg: {drop_json_line}"
+    );
+}
+
+#[test]
+fn log_hub_flush_drains_and_respects_timeout_when_stalled() {
+    use fletch::log_store::{LogFormat, LogHub, LogLevel};
+
+    // 1. Healthy sink: flush drains all queued lines and batches write calls.
+    let cap = SharedCapture::new();
+    let hub = LogHub::with_writer(CaptureWriter(cap.clone()), 512);
+    hub.set_level(LogLevel::Info);
+    hub.set_format(LogFormat::Text);
+    for i in 0..300usize {
+        hub.emit(LogLevel::Info, "shutdown", "msg", format!("line-{i}"));
+    }
+    assert!(hub.flush(Duration::from_secs(2)));
+    let text = cap.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 300);
+    assert!(lines[299].contains("line-299"));
+    assert!(
+        cap.write_calls() < 300,
+        "expected batched writes, got {} write calls for 300 lines",
+        cap.write_calls()
+    );
+
+    // 2. Stalled sink: flush returns false within bounded timeout (both partially full and full queue).
+    let state = GatedState::new(true);
+    let stalled_hub = LogHub::with_writer(GatedWriter(state.clone()), 16);
+    stalled_hub.set_level(LogLevel::Info);
+    stalled_hub.emit(LogLevel::Info, "test", "stall", "hold writer");
+    assert!(state.wait_entered(Duration::from_secs(2)));
+
+    // Partially full queue
+    for i in 0..4usize {
+        stalled_hub.emit(LogLevel::Info, "test", "queued", format!("q-{i}"));
+    }
+    let t1 = Instant::now();
+    let ok_partial = stalled_hub.flush(Duration::from_millis(60));
+    let elapsed_partial = t1.elapsed();
+    assert!(!ok_partial, "flush must report timeout on stalled sink");
+    assert!(
+        elapsed_partial >= Duration::from_millis(45)
+            && elapsed_partial < Duration::from_millis(500),
+        "partial-queue flush timeout out of bounds: {elapsed_partial:?}"
+    );
+
+    // Completely full queue
+    for i in 0..64usize {
+        stalled_hub.emit(LogLevel::Info, "test", "overflow", format!("o-{i}"));
+    }
+    let t2 = Instant::now();
+    let ok_full = stalled_hub.flush(Duration::from_millis(60));
+    let elapsed_full = t2.elapsed();
+    assert!(
+        !ok_full,
+        "flush must report timeout when queue is full and sink is stalled"
+    );
+    assert!(
+        elapsed_full >= Duration::from_millis(45) && elapsed_full < Duration::from_millis(500),
+        "full-queue flush timeout out of bounds: {elapsed_full:?}"
+    );
+
+    // Unblock so writer thread exits cleanly on drop.
+    state.set_paused(false);
+    assert!(stalled_hub.flush(Duration::from_secs(2)));
+}
