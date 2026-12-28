@@ -71,7 +71,7 @@ ipnet = { version = "2", features = ["serde"] }
 regex = "1"
 maxminddb = "0.34"
 ruzstd = "0.9.1"
-hickory-proto = { version = "0.24", default-features = false }
+hickory-proto = { version = "0.26", default-features = false }
 parking_lot = "0.12"
 dashmap = "6"
 arc-swap = "1"
