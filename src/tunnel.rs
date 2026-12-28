@@ -848,7 +848,7 @@ impl Tunnel {
         self.hc_ms
             .store(t.as_millis().clamp(1, u64::MAX as u128) as u64, Relaxed);
     }
-    pub fn set_tun_mtu(&self, raw: u32) -> u32 {
+    pub async fn set_tun_mtu(&self, raw: u32) -> u32 {
         let mtu = normalize_tun_mtu(raw);
         let prev = {
             self.config.write().tun.mtu = mtu;
@@ -866,9 +866,10 @@ impl Tunnel {
         if prev != mtu {
             let dev = self.linux_tun_dev.read().clone();
             if let Some(dev) = dev {
-                let _ = std::process::Command::new("ip")
+                let _ = tokio::process::Command::new("ip")
                     .args(["link", "set", "dev", &dev, "mtu", &mtu.to_string()])
-                    .status();
+                    .status()
+                    .await;
             }
         }
         if prev != mtu {
@@ -922,9 +923,7 @@ impl Tunnel {
         }
         let prev_snap = self.routing_snapshot();
         let next_gen = prev_snap.generation + 1;
-        let dns_view =
-            self.dns
-                .build_config_view(&cfg.dns, &cfg.hosts, self.dns.allocate_view_gen());
+        let view_gen = self.dns.allocate_view_gen();
         let (has_staged_providers, staged_dp, staged_rp) = match staged_providers {
             Some((pp, rp)) => (true, Some(pp), Some(rp)),
             None => (
@@ -933,16 +932,25 @@ impl Tunnel {
                 prev_snap.rule_providers.clone(),
             ),
         };
-        let next_snap = Arc::new(RoutingSnapshot::from_config_with_dns_view(
-            next_gen,
-            &cfg,
-            self.geo.clone(),
-            self.dns.clone(),
-            dns_view.clone(),
-            self.local_ports.clone(),
-            staged_dp,
-            staged_rp.clone(),
-        ));
+        let dns = self.dns.clone();
+        let geo = self.geo.clone();
+        let local_ports = self.local_ports.clone();
+        let staged_rp_build = staged_rp.clone();
+        let (mut cfg, dns_view, next_snap) = crate::provider::run_provider_blocking(move || {
+            let dns_view = dns.build_config_view(&cfg.dns, &cfg.hosts, view_gen);
+            let next_snap = Arc::new(RoutingSnapshot::from_config_with_dns_view(
+                next_gen,
+                &cfg,
+                geo,
+                dns,
+                dns_view.clone(),
+                local_ports,
+                staged_dp,
+                staged_rp_build,
+            ));
+            (cfg, dns_view, next_snap)
+        })
+        .await?;
         cfg.rules.clear();
         let (log, np, pp) = (
             LogLevel::parse(&cfg.log_level),
@@ -968,7 +976,12 @@ impl Tunnel {
         if has_staged_providers {
             self.dns.set_rule_sets(staged_rp);
         }
-        self.dns.commit_config_view(&cfg.dns, dns_view, store_fake);
+        let dns_commit = self.dns.clone();
+        let dns_cfg = cfg.dns.clone();
+        crate::provider::run_provider_blocking(move || {
+            dns_commit.commit_config_view(&dns_cfg, dns_view, store_fake);
+        })
+        .await?;
         LogHub::global().set_level(log);
         let (mtu, stack, groups) = (
             cfg.tun.mtu,
@@ -1036,7 +1049,7 @@ impl Tunnel {
         });
         self.proxies.set(&self.routing_snapshot().proxies);
         self.bump_proxy_state_version();
-        self.set_tun_mtu(mtu);
+        self.set_tun_mtu(mtu).await;
         self.probe_recent_ms.lock().clear();
         self.restart_health_checks(&groups);
         if let Some(warn) = next_snap.geo_deps.audit(&self.geo).format_warning() {

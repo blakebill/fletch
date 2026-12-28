@@ -7513,3 +7513,315 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
 
     bg_sd.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn config_reload_offloads_blocking_work_low_worker_jitter() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let prev_log = fletch::log_store::LogHub::global().level();
+
+    // Build a config with 10,000 rules (mix of DOMAIN-SUFFIX, IP-CIDR, DOMAIN-KEYWORD)
+    let mut yaml = String::with_capacity(512 * 1024);
+    yaml.push_str(
+        "mode: rule\nlog-level: warning\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:53\nrules:\n",
+    );
+    for i in 0..10_000usize {
+        match i % 3 {
+            0 => yaml.push_str(&format!(
+                "  - DOMAIN-SUFFIX,rule-{i}.bench.example,DIRECT\n"
+            )),
+            1 => yaml.push_str(&format!(
+                "  - IP-CIDR,10.{}.{}.0/24,DIRECT,no-resolve\n",
+                (i / 256) % 256,
+                i % 256
+            )),
+            _ => yaml.push_str(&format!("  - DOMAIN-KEYWORD,kw-{i}-bench,DIRECT\n")),
+        }
+    }
+    yaml.push_str("  - MATCH,DIRECT\n");
+
+    let base_cfg =
+        parse_and_validate_yaml("mode: rule\nlog-level: warning\nrules:\n  - MATCH,DIRECT\n")
+            .unwrap();
+    let large_cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tun = Tunnel::from_config(base_cfg, tmp.path()).unwrap();
+
+    // Warm up Tokio's blocking pool so thread creation time doesn't skew jitter measurement.
+    fletch::provider::run_provider_blocking(|| {})
+        .await
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_probe = stop.clone();
+    let probe = tokio::spawn(async move {
+        let tick = Duration::from_millis(2);
+        let mut interval = tokio::time::interval(tick);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        let mut last = Instant::now();
+        let mut max_lag = Duration::ZERO;
+        let mut ticks = 0usize;
+        while !stop_probe.load(Ordering::Acquire) {
+            interval.tick().await;
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(last);
+            let lag = elapsed.saturating_sub(tick);
+            if lag > max_lag {
+                max_lag = lag;
+            }
+            last = now;
+            ticks += 1;
+        }
+        (ticks, max_lag)
+    });
+
+    // Let the timer probe start ticking before triggering reloads.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let tun_reload = tun.clone();
+    let reload_elapsed = tokio::spawn(async move {
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            tun_reload.reload_config(large_cfg.clone()).await.unwrap();
+        }
+        t0.elapsed()
+    })
+    .await
+    .unwrap();
+
+    stop.store(true, Ordering::Release);
+    let (ticks, max_lag) = probe.await.unwrap();
+    fletch::log_store::LogHub::global().set_level(prev_log);
+
+    eprintln!(
+        "[reload_jitter] 3x 10,000-rule reloads took {:?}, probe ticks={}, max_tick_lag={:?}",
+        reload_elapsed, ticks, max_lag
+    );
+    assert!(
+        ticks >= 5,
+        "timer probe should tick concurrently during 10,000-rule reload (got {ticks} ticks)"
+    );
+    assert!(
+        max_lag < Duration::from_millis(40),
+        "single-worker Tokio timer lag during 10,000-rule reload too high: {:?} (reload took {:?}, ticks={})",
+        max_lag,
+        reload_elapsed,
+        ticks
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_reload_rollback_local_ports_egress_fakeip_and_mtu_order() {
+    use fletch::config::RawConfig;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let prev_log = fletch::log_store::LogHub::global().level();
+    let prev_mark = fletch::dns::ROUTING_MARK.load(Ordering::Relaxed);
+    let prev_iface = fletch::dns::current_egress_iface().unwrap_or_default();
+
+    // ---- 1. Rollback of local_ports and egress options on sync_runtime_services failure ----
+    {
+        struct FailSyncRebinder {
+            fail: AtomicBool,
+            mtu_events: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl fletch::tunnel::InboundRebinder for FailSyncRebinder {
+            async fn rebind(&self, _: bool, _: String, _: bool, _: Vec<u16>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn sync_runtime_services(&self, _: &RawConfig) -> anyhow::Result<()> {
+                if self.fail.load(Ordering::Acquire) {
+                    anyhow::bail!("forced sync_runtime_services failure");
+                }
+                Ok(())
+            }
+            fn sync_tun_mtu(&self, mtu: u32) {
+                self.mtu_events.lock().push(format!("rebinder:{mtu}"));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let initial_yaml = concat!(
+            "mixed-port: 17890\n",
+            "mode: rule\n",
+            "log-level: warning\n",
+            "routing-mark: 111\n",
+            "interface-name: eth-init0\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+        let next_yaml = concat!(
+            "mixed-port: 18890\n",
+            "mode: rule\n",
+            "log-level: warning\n",
+            "routing-mark: 222\n",
+            "interface-name: eth-next1\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+
+        let tun = Tunnel::from_config(parse_and_validate_yaml(initial_yaml).unwrap(), tmp.path())
+            .unwrap();
+        let rb = Arc::new(FailSyncRebinder {
+            fail: AtomicBool::new(true),
+            mtu_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        });
+        tun.set_inbound_rebinder(rb.clone());
+
+        assert!(tun.local_inbound_ports().read().contains(&17890));
+        assert_eq!(fletch::dns::ROUTING_MARK.load(Ordering::Relaxed), 111);
+        assert_eq!(
+            fletch::dns::current_egress_iface().as_deref(),
+            Some("eth-init0")
+        );
+
+        let gen_before = tun.config_generation();
+        let snap_before = tun.routing_snapshot();
+        let err = tun
+            .reload_config(parse_and_validate_yaml(next_yaml).unwrap())
+            .await;
+        assert!(
+            err.is_err(),
+            "failing sync_runtime_services must return Err"
+        );
+        assert_eq!(tun.config_generation(), gen_before);
+        assert!(Arc::ptr_eq(&snap_before, &tun.routing_snapshot()));
+        {
+            let ports = tun.local_inbound_ports();
+            let guard = ports.read();
+            assert!(
+                guard.contains(&17890) && !guard.contains(&18890),
+                "failed reload must roll back local_ports, got: {:?}",
+                *guard
+            );
+        }
+        assert_eq!(
+            fletch::dns::ROUTING_MARK.load(Ordering::Relaxed),
+            111,
+            "failed reload must roll back routing_mark"
+        );
+        assert_eq!(
+            fletch::dns::current_egress_iface().as_deref(),
+            Some("eth-init0"),
+            "failed reload must roll back egress interface_name"
+        );
+
+        // ---- 2. Async MTU update notification order ----
+        let (waker_tx, mut waker_rx) = tokio::sync::mpsc::unbounded_channel();
+        tun.add_tun_stack_waker(waker_tx);
+        #[cfg(target_os = "linux")]
+        tun.register_linux_tun_device("fletch-nonexistent-tun0");
+
+        let events = rb.mtu_events.clone();
+        let waker_done = tokio::spawn(async move {
+            let mut count = 0usize;
+            if waker_rx.recv().await.is_some() {
+                events.lock().push("waker".to_string());
+                count += 1;
+            }
+            // Give a brief window to ensure no spurious second wake arrives on no-op MTU.
+            if tokio::time::timeout(Duration::from_millis(50), waker_rx.recv())
+                .await
+                .is_ok()
+            {
+                count += 1;
+            }
+            count
+        });
+
+        let applied = tun.set_tun_mtu(1400).await;
+        assert_eq!(applied, 1400);
+        assert_eq!(tun.get_tun_mtu(), 1400);
+        // No-op MTU update should not fire waker again.
+        let noop = tun.set_tun_mtu(1400).await;
+        assert_eq!(noop, 1400);
+
+        let wake_count = waker_done.await.unwrap();
+        assert_eq!(wake_count, 1, "waker must fire once only when MTU changes");
+        let recorded = rb.mtu_events.lock().clone();
+        assert!(
+            recorded.len() >= 2 && recorded[0] == "rebinder:1400" && recorded[1] == "waker",
+            "rebinder.sync_tun_mtu must run before waker notification, got: {recorded:?}"
+        );
+    }
+
+    // ---- 3. Fake-IP cache reload behavior through offloaded commit_config_view ----
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let fakeip_yaml = concat!(
+            "mode: rule\n",
+            "log-level: warning\n",
+            "profile:\n",
+            "  store-fake-ip: true\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 198.18.0.1/16\n",
+            "  nameserver:\n",
+            "    - 127.0.0.1:53\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+        let redir_yaml = concat!(
+            "mode: rule\n",
+            "log-level: warning\n",
+            "profile:\n",
+            "  store-fake-ip: true\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  enhanced-mode: redir-host\n",
+            "  nameserver:\n",
+            "    - 127.0.0.1:53\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+
+        let tun =
+            Tunnel::from_config(parse_and_validate_yaml(fakeip_yaml).unwrap(), tmp.path()).unwrap();
+        let ip1 = tun.dns.fakeip.allocate_v4("persisted.fakeip.test");
+        assert_eq!(
+            tun.dns.fakeip.lookup(IpAddr::V4(ip1)).as_deref(),
+            Some("persisted.fakeip.test")
+        );
+
+        // Retire Fake-IP pool via reload -> persists fake-ip-cache.json on blocking pool.
+        tun.reload_config(parse_and_validate_yaml(redir_yaml).unwrap())
+            .await
+            .unwrap();
+        assert!(!tun.dns.fakeip.is_enabled());
+        let cache_path = tmp.path().join("fake-ip-cache.json");
+        assert!(
+            cache_path.exists(),
+            "retiring fake-ip pool with store-fake-ip=true must persist fake-ip-cache.json"
+        );
+        let persisted_json = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(
+            persisted_json.contains("persisted.fakeip.test"),
+            "persisted fake-ip-cache.json must contain allocated domain"
+        );
+
+        // Re-enable Fake-IP via reload -> loads persisted fake-ip-cache.json on blocking pool.
+        tun.reload_config(parse_and_validate_yaml(fakeip_yaml).unwrap())
+            .await
+            .unwrap();
+        assert!(tun.dns.fakeip.is_enabled());
+        assert_eq!(
+            tun.dns.fakeip.lookup(IpAddr::V4(ip1)).as_deref(),
+            Some("persisted.fakeip.test"),
+            "reloaded Fake-IP pool must restore persisted reverse mapping from fake-ip-cache.json"
+        );
+        assert_eq!(
+            tun.dns.fakeip.allocate_v4("persisted.fakeip.test"),
+            ip1,
+            "reloaded Fake-IP pool must return the same IP for persisted domain"
+        );
+    }
+
+    // Restore global process state so subsequent tests in --test-threads=1 are unaffected.
+    fletch::dns::set_linux_egress_options(prev_mark, &prev_iface);
+    fletch::log_store::LogHub::global().set_level(prev_log);
+}

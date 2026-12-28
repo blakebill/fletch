@@ -645,7 +645,7 @@ async fn patch_configs(State(s): S, raw: Bytes) -> Response {
         }
     }
     if let Some(mtu) = mtu_opt {
-        s.tunnel.set_tun_mtu(mtu);
+        s.tunnel.set_tun_mtu(mtu).await;
     }
     if stack_chg && !s.tunnel.tun_active.load(Ordering::Acquire) {
         s.tunnel.set_tun_stack(next_stack);
