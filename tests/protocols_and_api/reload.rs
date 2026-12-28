@@ -7715,35 +7715,36 @@ async fn config_reload_rollback_local_ports_egress_fakeip_and_mtu_order() {
         tun.register_linux_tun_device("fletch-nonexistent-tun0");
 
         let events = rb.mtu_events.clone();
-        let waker_done = tokio::spawn(async move {
-            let mut count = 0usize;
-            if waker_rx.recv().await.is_some() {
+        let first_wake = tokio::spawn(async move {
+            let got = waker_rx.recv().await.is_some();
+            if got {
                 events.lock().push("waker".to_string());
-                count += 1;
             }
-            // Give a brief window to ensure no spurious second wake arrives on no-op MTU.
-            if tokio::time::timeout(Duration::from_millis(50), waker_rx.recv())
-                .await
-                .is_ok()
-            {
-                count += 1;
-            }
-            count
+            (got, waker_rx)
         });
 
         let applied = tun.set_tun_mtu(1400).await;
         assert_eq!(applied, 1400);
         assert_eq!(tun.get_tun_mtu(), 1400);
-        // No-op MTU update should not fire waker again.
+
+        let (got_first, mut waker_rx) = tokio::time::timeout(Duration::from_secs(2), first_wake)
+            .await
+            .expect("MTU waker must fire")
+            .unwrap();
+        assert!(got_first, "waker channel must receive initial MTU update");
+        let recorded = rb.mtu_events.lock().clone();
+        assert_eq!(
+            recorded,
+            vec!["rebinder:1400".to_string(), "waker".to_string()],
+            "rebinder.sync_tun_mtu must run before waker notification"
+        );
+
+        // No-op MTU update must not fire waker again.
         let noop = tun.set_tun_mtu(1400).await;
         assert_eq!(noop, 1400);
-
-        let wake_count = waker_done.await.unwrap();
-        assert_eq!(wake_count, 1, "waker must fire once only when MTU changes");
-        let recorded = rb.mtu_events.lock().clone();
         assert!(
-            recorded.len() >= 2 && recorded[0] == "rebinder:1400" && recorded[1] == "waker",
-            "rebinder.sync_tun_mtu must run before waker notification, got: {recorded:?}"
+            waker_rx.try_recv().is_err(),
+            "waker must not fire on no-op MTU update"
         );
     }
 
