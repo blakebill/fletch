@@ -15,6 +15,6 @@ pub use rebinder::{
     bind_mixed_listeners, should_use_system_tcp, tun_same_cfg, LiveInboundRebinder,
 };
 pub use udp_pool::UdpPoolStatsSnapshot;
-pub(crate) use udp_pool::{
-    FastDispatchOutcome, PreRoutedUdp, UdpPoolStats, UdpRelayPool, UdpRelayPoolHandle,
-};
+pub(crate) use udp_pool::{FastDispatchOutcome, PreRoutedUdp, UdpPoolStats};
+#[doc(hidden)]
+pub use udp_pool::{UdpRelayPool, UdpRelayPoolHandle, MAX_UDP_RELAYS};

@@ -2611,3 +2611,235 @@ async fn policy_group_selection_cache_benchmark() {
     );
     println!("======================================================\n");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_pool_cold_dial_and_warm_contention_benchmark() {
+    use fletch::inbound::{UdpRelayPool, UdpSlotKey};
+    use fletch::log_store::{LogHub, LogLevel};
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+
+    struct LogLevelGuard(LogLevel);
+    impl Drop for LogLevelGuard {
+        fn drop(&mut self) {
+            LogHub::global().set_level(self.0);
+        }
+    }
+    let _log_guard = LogLevelGuard(LogHub::global().level());
+    LogHub::global().set_level(LogLevel::Silent);
+
+    struct IdleRelay {
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl PacketRelay for IdleRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            self.gate.notified().await;
+            anyhow::bail!("closed")
+        }
+    }
+
+    struct BenchUdpOutbound {
+        name: String,
+        fail_dial: AtomicBool,
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for BenchUdpOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "BenchUdp"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<DialedTcp> {
+            anyhow::bail!("tcp unused")
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+            if self.fail_dial.load(Ordering::Relaxed) {
+                anyhow::bail!("cold probe")
+            }
+            Ok(DialedUdp::simple(
+                Arc::new(IdleRelay {
+                    gate: self.gate.clone(),
+                }),
+                &self.name,
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+proxies:
+  - { name: BenchOb, type: direct }
+rules:
+  - MATCH,BenchOb
+"#,
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let route_gen = tun.config_generation();
+    let cancel = CancellationToken::new();
+    let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+    let handle = pool.handle();
+
+    let gate = Arc::new(Notify::new());
+    let ob_concrete = Arc::new(BenchUdpOutbound {
+        name: "BenchOb".to_string(),
+        fail_dial: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let ob: Arc<dyn OutboundHandler> = ob_concrete.clone();
+    let ob_arc: Arc<str> = Arc::from("BenchOb");
+
+    let meta = Metadata::from_target(
+        Network::Udp,
+        "Bench",
+        None,
+        TargetAddr::Ip("198.18.0.1:443".parse().unwrap()),
+    );
+
+    // Pre-populate 60 active relays (below MAX_UDP_RELAYS = 64).
+    const ACTIVE_RELAYS: u8 = 60;
+    for i in 1..=ACTIVE_RELAYS {
+        let key = UdpSlotKey::PinnedFake(ob_arc.clone(), IpAddr::V4(Ipv4Addr::new(198, 18, 0, i)));
+        let res = handle
+            .get_or_dial(
+                key,
+                ob.clone(),
+                "MATCH".to_string(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                |_, _| async { true },
+            )
+            .await
+            .unwrap();
+        assert!(res.is_some());
+    }
+    assert_eq!(tun.udp_pool_stats().active_relays, ACTIVE_RELAYS as u64);
+
+    // Switch outbound to fast-fail so cold get_or_dial exercises lookup + lock path without inserting.
+    ob_concrete.fail_dial.store(true, Ordering::Release);
+    let cold_key = UdpSlotKey::PinnedFake(ob_arc.clone(), IpAddr::V4(Ipv4Addr::new(198, 18, 1, 1)));
+    let warm_key = UdpSlotKey::PinnedFake(ob_arc.clone(), IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)));
+
+    // Warmup
+    for _ in 0..500 {
+        let _ = handle
+            .get_or_dial(
+                cold_key.clone(),
+                ob.clone(),
+                "MATCH".to_string(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                |_, _| async { true },
+            )
+            .await;
+        black_box(pool.try_get_warm(&warm_key, route_gen, &ob));
+    }
+
+    // 1. Single-threaded cold-flow get_or_dial cost with 60 active relays.
+    const COLD_ITERS: usize = 20_000;
+    let (a0, b0) = alloc_stats();
+    let t0 = Instant::now();
+    for _ in 0..COLD_ITERS {
+        let _ = black_box(
+            handle
+                .get_or_dial(
+                    cold_key.clone(),
+                    ob.clone(),
+                    "MATCH".to_string(),
+                    String::new(),
+                    route_gen,
+                    &meta,
+                    None,
+                    |_, _| async { true },
+                )
+                .await,
+        );
+    }
+    let cold_ns = t0.elapsed().as_nanos() as f64 / COLD_ITERS as f64;
+    let (a1, b1) = alloc_stats();
+    let cold_allocs = a1.saturating_sub(a0) as f64 / COLD_ITERS as f64;
+    let cold_bytes = b1.saturating_sub(b0) as f64 / COLD_ITERS as f64;
+
+    // 2. Concurrent warm-path try_get_warm latency under cold-flow get_or_dial churn (60 active relays).
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let h_c = handle.clone();
+    let ob_c = ob.clone();
+    let ck_c = cold_key.clone();
+    let meta_c = meta.clone();
+    let churn_task = tokio::spawn(async move {
+        let mut ops = 0u64;
+        while !stop_c.load(Ordering::Relaxed) {
+            let _ = h_c
+                .get_or_dial(
+                    ck_c.clone(),
+                    ob_c.clone(),
+                    "MATCH".to_string(),
+                    String::new(),
+                    route_gen,
+                    &meta_c,
+                    None,
+                    |_, _| async { true },
+                )
+                .await;
+            ops += 1;
+        }
+        ops
+    });
+
+    // Give churn task a moment to start contending on self.relays.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    const WARM_ITERS: usize = 50_000;
+    let mut warm_samples_ns = Vec::with_capacity(WARM_ITERS);
+    let tw_all = Instant::now();
+    for _ in 0..WARM_ITERS {
+        let ts = Instant::now();
+        let hit = black_box(pool.try_get_warm(&warm_key, route_gen, &ob));
+        let dt = ts.elapsed().as_nanos() as u64;
+        debug_assert!(hit.is_some());
+        warm_samples_ns.push(dt);
+    }
+    let warm_mean_ns = tw_all.elapsed().as_nanos() as f64 / WARM_ITERS as f64;
+
+    stop.store(true, Ordering::Release);
+    let churn_ops = churn_task.await.unwrap();
+
+    warm_samples_ns.sort_unstable();
+    let p50_ns = warm_samples_ns[(WARM_ITERS * 50) / 100];
+    let p95_ns = warm_samples_ns[(WARM_ITERS * 95) / 100];
+    let p99_ns = warm_samples_ns[(WARM_ITERS * 99) / 100];
+
+    println!("\n========== UDP POOL COLD-DIAL & WARM CONTENTION BENCHMARK (60 relays) ==========");
+    println!(
+        "Cold get_or_dial (60 active)     : {cold_ns:8.1} ns/op | {cold_allocs:5.2} allocs | {cold_bytes:7.1} B"
+    );
+    println!(
+        "Warm try_get_warm under churn    : mean={warm_mean_ns:7.1} ns | p50={p50_ns} ns | p95={p95_ns} ns | p99={p99_ns} ns | churn_ops={churn_ops}"
+    );
+    println!("================================================================================\n");
+
+    cancel.cancel();
+    gate.notify_waiters();
+    pool.teardown();
+}
