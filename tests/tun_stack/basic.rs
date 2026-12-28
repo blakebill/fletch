@@ -1600,7 +1600,7 @@ rules:
         );
 
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_cfg = rustls::ServerConfig::builder()
+        let mut srv_cfg = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();

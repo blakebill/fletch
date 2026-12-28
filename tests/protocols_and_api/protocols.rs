@@ -183,7 +183,7 @@ fn extract_client_x25519_key_share(ch: &[u8]) -> [u8; 32] {
 fn self_signed_server_config() -> Arc<rustls::ServerConfig> {
     let (cert, key) = generate_self_signed_tls();
     Arc::new(
-        rustls::ServerConfig::builder()
+        fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap(),
@@ -1493,7 +1493,7 @@ async fn regression_v0161_anytls_fin_order_http_uri_hub_host_relay_lb_and_smart(
     {
         let (cert, key) = generate_self_signed_tls();
         let srv_tls = Arc::new(
-            rustls::ServerConfig::builder()
+            fletch::ring_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),

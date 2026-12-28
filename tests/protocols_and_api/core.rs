@@ -586,7 +586,7 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
     {
         let (cert, key) = generate_self_signed_tls();
         let server_cfg = Arc::new(
-            rustls::ServerConfig::builder()
+            fletch::ring_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),
@@ -815,7 +815,7 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
     {
         let (cert, key) = generate_self_signed_tls();
         let server_cfg = Arc::new(
-            rustls::ServerConfig::builder()
+            fletch::ring_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),
@@ -887,7 +887,7 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
     // 7) Hysteria2 QUIC + Brutal + Salamander loopback server + client roundtrip
     {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -966,7 +966,7 @@ async fn tier1_protocols_roundtrip_shadowsocks_trojan_vless_vmess_anytls_hy2_tui
     // 8) TUIC v5 QUIC loopback server + client roundtrip
     {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -1046,7 +1046,7 @@ async fn multi_session_concurrent_udp_demux_hy2_and_tuic() {
     // --- A) Hysteria2 8 concurrent UDP sessions on 1 shared QUIC connection ---
     {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -1165,7 +1165,7 @@ async fn multi_session_concurrent_udp_demux_hy2_and_tuic() {
     // --- B) TUIC v5 8 concurrent UDP sessions on 1 shared QUIC connection ---
     {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -1329,7 +1329,7 @@ async fn aead_in_place_and_server_first_protocol_stress() {
     {
         let (cert, key) = generate_self_signed_tls();
         let server_cfg = Arc::new(
-            rustls::ServerConfig::builder()
+            fletch::ring_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),
@@ -2260,7 +2260,7 @@ proxy-groups:
 
         // Live QUIC check: H3 control uni-stream stays open (no FIN) & Huffman 233 auth succeeds
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -2369,7 +2369,7 @@ proxy-groups:
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let srv_cfg = Arc::new(
-            rustls::ServerConfig::builder()
+            fletch::ring_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.cert.der().clone()],
@@ -4309,7 +4309,7 @@ rules:
     // 5. Dropping TuicUdpRelay outside a Tokio runtime (plain std::thread::spawn) must NOT panic/abort!
     {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -4488,7 +4488,7 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
     let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
 
     let (cert, key) = generate_self_signed_tls();
-    let mut tuic_tls = rustls::ServerConfig::builder()
+    let mut tuic_tls = fletch::ring_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key.clone_key())
         .unwrap();
@@ -4549,7 +4549,7 @@ async fn regression_egress_generation_evicts_pooled_tuic_and_anytls() {
     });
 
     let any_tls_cfg = Arc::new(
-        rustls::ServerConfig::builder()
+        fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap(),
@@ -5038,7 +5038,7 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     let doq_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let doq_addr = {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -5097,7 +5097,7 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     let doh3_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let doh3_addr = {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -5158,7 +5158,7 @@ async fn private_dns_doq_and_doh3_and_sni_override_roundtrip() {
     // 3. In-process TCP DoH (HTTP/1.1+TLS) server without UDP QUIC to verify prefer-h3 fallback
     let doh_tcp_addr = {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();

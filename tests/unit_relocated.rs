@@ -332,7 +332,7 @@ async fn doh_h2_connection_reused_across_queries() {
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
     );
 
-    let mut server_tls = rustls::ServerConfig::builder()
+    let mut server_tls = fletch::ring_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .unwrap();
@@ -643,7 +643,7 @@ fn make_self_signed_acceptor() -> TlsAcceptor {
     fletch::init_crypto_provider();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let srv_cfg = Arc::new(
-        rustls::ServerConfig::builder()
+        fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -4772,4 +4772,62 @@ async fn policy_group_selection_cache_fallback_load_balance_fork_and_cycle_guard
     assert_eq!(cyc_a.last_delay(url), None);
     let cyc_err = cyc_a.dial_tcp(&meta_tcp).await;
     assert!(cyc_err.is_err());
+}
+
+#[test]
+fn ring_tls_builders_negotiate_x25519_in_single_flight_without_p384_hrr() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+    let server_cfg = Arc::new(
+        fletch::ring_server_config_builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+    );
+    let client_cfg = build_rustls_client_config(&TlsOptions {
+        sni: "localhost".to_string(),
+        alpn: Vec::new(),
+        skip_cert_verify: true,
+    });
+
+    let mut client = rustls::ClientConnection::new(
+        client_cfg,
+        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+
+    let mut ch_flight = Vec::new();
+    client.write_tls(&mut ch_flight).unwrap();
+    assert!(
+        ch_flight.windows(4).any(|w| w == [0x00, 0x1d, 0x00, 0x20]),
+        "ClientHello must send 32-byte X25519 initial key_share"
+    );
+    assert!(
+        !ch_flight.windows(4).any(|w| w == [0x00, 0x18, 0x00, 0x61]),
+        "ClientHello must not send 97-byte secp384r1 initial key_share"
+    );
+
+    server
+        .read_tls(&mut std::io::Cursor::new(&ch_flight))
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut sh_flight = Vec::new();
+    server.write_tls(&mut sh_flight).unwrap();
+
+    client
+        .read_tls(&mut std::io::Cursor::new(&sh_flight))
+        .unwrap();
+    client.process_new_packets().unwrap();
+    assert!(
+        !client.is_handshaking(),
+        "Server must complete TLS 1.3 handshake in 1-RTT without HelloRetryRequest"
+    );
+    assert_eq!(
+        client.negotiated_key_exchange_group().unwrap().name(),
+        rustls::NamedGroup::X25519
+    );
 }

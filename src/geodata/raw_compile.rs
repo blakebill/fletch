@@ -506,11 +506,7 @@ pub fn verify_asn_mmdb(path: &Path) -> Result<serde_json::Value> {
     } else {
         let r =
             Reader::from_source(MmapBuf::open(path)?).map_err(|e| anyhow!("invalid MMDB: {e}"))?;
-        let g = |ip| {
-            r.lookup::<maxminddb::geoip2::Asn>(ip)
-                .ok()
-                .and_then(|a| a.autonomous_system_number)
-        };
+        let g = |ip| super::mmdb_lookup_asn(&r, ip);
         ("mmdb", None, g(cf_ip), g(gg_ip))
     };
     if cf.unwrap_or(0) == 0 && gg.unwrap_or(0) == 0 {

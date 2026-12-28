@@ -2904,7 +2904,7 @@ async fn regression_v0190_doh_pool_generation_no_stale_reinsert_across_reload() 
     let bg_sd = CancellationToken::new();
 
     let (cert, key) = generate_self_signed_tls();
-    let mut srv_tls = rustls::ServerConfig::builder()
+    let mut srv_tls = fletch::ring_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
@@ -5309,7 +5309,7 @@ async fn quality_v0190_scale_10k_reloads_10k_providers_100_egress_and_ab_consist
             "127.0.0.1".to_string(),
         ])
         .unwrap();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -5993,7 +5993,7 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
 
     // 1. Gated DoH H2 server for burst coalescing, leader cancellation, and reload isolation
     let (cert, key) = generate_self_signed_tls();
-    let mut srv_tls = rustls::ServerConfig::builder()
+    let mut srv_tls = fletch::ring_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
@@ -6216,7 +6216,7 @@ async fn regression_doh_pool_coalesces_concurrent_dials_and_handles_cancel_reloa
 
     // 2. HTTP/1.1 non-poolable fallback notifies followers so each dials its own HTTP/1.1 connection
     let (h1_cert, h1_key) = generate_self_signed_tls();
-    let mut h1_tls = rustls::ServerConfig::builder()
+    let mut h1_tls = fletch::ring_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![h1_cert], h1_key)
         .unwrap();
@@ -6368,7 +6368,7 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
     let doq_conns = Arc::new(AtomicUsize::new(0));
     let doq_addr = {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -6429,7 +6429,7 @@ async fn regression_quic_pool_coalesces_concurrent_doq_and_doh3_dials() {
     let doh3_conns = Arc::new(AtomicUsize::new(0));
     let doh3_addr = {
         let (cert, key) = generate_self_signed_tls();
-        let mut srv_tls = rustls::ServerConfig::builder()
+        let mut srv_tls = fletch::ring_server_config_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -6870,7 +6870,7 @@ async fn bench_dot_and_tcp_dns_dual_stack_workload() {
 
     // 2. Local loopback DoT server with simulated RTT
     let (cert, key) = generate_self_signed_tls();
-    let srv_tls = rustls::ServerConfig::builder()
+    let srv_tls = fletch::ring_server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
@@ -7090,7 +7090,7 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
         let mode = if is_dot { "DoT" } else { "TCP" };
         let acceptor = if is_dot {
             let (cert, key) = generate_self_signed_tls();
-            let srv_tls = rustls::ServerConfig::builder()
+            let srv_tls = fletch::ring_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap();

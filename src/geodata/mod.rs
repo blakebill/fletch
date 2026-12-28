@@ -651,9 +651,11 @@ impl GeoDatabase {
             "country.mmdb",
         )
         .is_some_and(|r| {
-            r.lookup::<maxminddb::geoip2::Country>(normalize_ip(ip))
+            r.lookup(normalize_ip(ip))
+                .and_then(|res| res.decode::<maxminddb::geoip2::Country>())
                 .ok()
-                .and_then(|c| c.country.and_then(|x| x.iso_code))
+                .flatten()
+                .and_then(|c| c.country.iso_code)
                 .is_some_and(|i| i.eq_ignore_ascii_case(&key))
         })
     }
@@ -664,10 +666,15 @@ impl GeoDatabase {
             }
         }
         let r = self.get_mmdb(&self.asn_mmdb, "ASN.mmdb", "GeoLite2-ASN.mmdb", "ASN.mmdb")?;
-        r.lookup::<maxminddb::geoip2::Asn>(normalize_ip(ip))
-            .ok()?
-            .autonomous_system_number
+        mmdb_lookup_asn(&r, ip)
     }
+}
+pub(crate) fn mmdb_lookup_asn(r: &Mmdb, ip: IpAddr) -> Option<u32> {
+    r.lookup(normalize_ip(ip))
+        .and_then(|res| res.decode::<maxminddb::geoip2::Asn>())
+        .ok()
+        .flatten()
+        .and_then(|a| a.autonomous_system_number)
 }
 fn load_mmdb(p: &Path) -> Option<Mmdb> {
     p.exists()

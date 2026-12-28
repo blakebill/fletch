@@ -1468,7 +1468,7 @@ listeners:
 
     // 1. Hysteria2 RFC 7541 Huffman-encoded QPACK /auth (matching quic-go/http3 wire output)
     {
-        let mut tls = rustls::ClientConfig::builder()
+        let mut tls = fletch::ring_client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(TestSkipCertVerify))
             .with_no_client_auth();

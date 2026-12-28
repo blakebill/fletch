@@ -63,9 +63,8 @@ impl ServerCertVerifier for NoVerify {
     fn verify_tls13_signature(&self, _: &[u8], _: &Cert<'_>, _: &Dss) -> R<Hsv> {
         Ok(Hsv::assertion())
     }
-    #[allow(deprecated)] // Strictly pinned to ring crypto provider.
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -100,7 +99,7 @@ fn build_client_config_cached(opts: &TlsOptions, enable_early_data: bool) -> Arc
     }
     let alpn: Vec<Vec<u8>> = opts.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     let mut cfg = if opts.skip_cert_verify {
-        ClientConfig::builder()
+        crate::ring_client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify))
             .with_no_client_auth()
@@ -110,7 +109,7 @@ fn build_client_config_cached(opts: &TlsOptions, enable_early_data: bool) -> Arc
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             })
         });
-        ClientConfig::builder()
+        crate::ring_client_config_builder()
             .with_root_certificates(r.clone())
             .with_no_client_auth()
     };
@@ -586,7 +585,7 @@ fn build_server_config_inner(
 ) -> Result<Arc<ServerConfig>> {
     crate::init_crypto_provider();
     let resolver = Arc::new(HotReloadCertResolver::from_options(opts)?);
-    let mut cfg = ServerConfig::builder()
+    let mut cfg = crate::ring_server_config_builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(2048);
