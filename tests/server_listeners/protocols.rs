@@ -652,6 +652,274 @@ listeners:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadowsocks_classic_udp_cached_peer_key_and_switching() {
+    use fletch::inbound::server::shadowsocks::ClassicSsUdpBenchHarness;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UdpSocket;
+
+    // 1. Direct unit checks on decrypt_ss_udp_req via ClassicSsUdpBenchHarness
+    {
+        let mut yaml = String::from(
+            "mode: rule\nlog-level: silent\nlisteners:\n  - name: ss-unit\n    type: ss\n    listen: 127.0.0.1\n    port: 19999\n    cipher: aes-128-gcm\n    users:\n",
+        );
+        for i in 0..8 {
+            yaml.push_str(&format!(
+                "      - username: user-{i}\n        password: pw-unit-{i}\n"
+            ));
+        }
+        let cfg = parse_and_validate_yaml(&yaml).unwrap();
+        let lcfg = cfg.listeners[0].clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+        let mut harness = ClassicSsUdpBenchHarness::new(&lcfg).unwrap();
+        let peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let target = TargetAddr::Ip("127.0.0.1:5353".parse().unwrap());
+        harness.cache_peer(tun, &lcfg, peer, 7).unwrap();
+
+        // Cached fast-path hit for last user (user-7)
+        let pkt_u7 = harness
+            .encrypt_for_user(7, &target, b"cached-hit-payload")
+            .unwrap();
+        let mut pkt_u7_try = pkt_u7.clone();
+        let (u, addr, pl) = harness
+            .decrypt_cached_reused_scratch(peer, &mut pkt_u7_try)
+            .expect("cached hit must decrypt");
+        assert_eq!(u.as_deref(), Some("user-7"));
+        assert_eq!(addr, target);
+        assert_eq!(pl, b"cached-hit-payload");
+
+        // Replay of the exact same salt on cached hit must fail immediately
+        let mut pkt_u7_replay = pkt_u7;
+        assert!(
+            harness
+                .decrypt_cached_reused_scratch(peer, &mut pkt_u7_replay)
+                .is_err(),
+            "replayed salt on cached hit must be rejected"
+        );
+
+        // Invalid packet from cached peer must fail without corrupting state
+        let mut garbage = vec![0xAAu8; 96];
+        assert!(harness
+            .decrypt_cached_reused_scratch(peer, &mut garbage)
+            .is_err());
+
+        // Fallback to another user (user-2) from the same cached peer must succeed
+        // (verifying failed cached trial did not mutate `rest`)
+        let mut pkt_u2 = harness
+            .encrypt_for_user(2, &target, b"fallback-user-2")
+            .unwrap();
+        let (u2, addr2, pl2) = harness
+            .decrypt_cached_reused_scratch(peer, &mut pkt_u2)
+            .expect("fallback scan must succeed when peer switches key");
+        assert_eq!(u2.as_deref(), Some("user-2"));
+        assert_eq!(addr2, target);
+        assert_eq!(pl2, b"fallback-user-2");
+
+        // Subsequent cached-key packet still succeeds
+        let mut pkt_u7_fresh = harness
+            .encrypt_for_user(7, &target, b"still-cached")
+            .unwrap();
+        let (u7b, _, pl7b) = harness
+            .decrypt_cached_reused_scratch(peer, &mut pkt_u7_fresh)
+            .expect("cached key must still work after invalid/fallback packets");
+        assert_eq!(u7b.as_deref(), Some("user-7"));
+        assert_eq!(pl7b, b"still-cached");
+    }
+
+    // 2. End-to-end Classic multi-user UDP listener tests:
+    //    cached hits, replay rejection, invalid packets, same-peer key switch & IN-USER routing.
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_hits = Arc::new(AtomicUsize::new(0));
+    let echo_stop = CancellationToken::new();
+    {
+        let hits = echo_hits.clone();
+        let stop = echo_stop.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65535];
+            loop {
+                let (n, peer) = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    r = echo_sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = echo_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+    }
+
+    let port = free_port();
+    let listener_yaml = format!(
+        r#"
+listeners:
+  - name: ss-classic-cache
+    type: ss
+    listen: 127.0.0.1
+    port: {port}
+    cipher: aes-128-gcm
+    users:
+      - username: alice
+        password: pw-alice-cache
+      - username: bob
+        password: pw-bob-cache
+      - username: charlie
+        password: pw-charlie-cache
+rules:
+  - IN-USER,charlie,REJECT
+  - MATCH,DIRECT
+"#
+    );
+    let h = ServerTestHarness::start(&listener_yaml).await;
+    let parsed_cfg = parse_and_validate_yaml(&listener_yaml).unwrap();
+    let lcfg = parsed_cfg.listeners[0].clone();
+    let codec = ClassicSsUdpBenchHarness::new(&lcfg).unwrap();
+
+    // Per-user single-key decoders to verify which key encrypted the server response
+    let single_user_decoder = |uname: &str, pw: &str| {
+        let y = format!(
+            "listeners:\n  - name: dec-{uname}\n    type: ss\n    listen: 127.0.0.1\n    port: 1\n    cipher: aes-128-gcm\n    users:\n      - username: {uname}\n        password: {pw}\n"
+        );
+        let c = parse_and_validate_yaml(&y).unwrap();
+        ClassicSsUdpBenchHarness::new(&c.listeners[0]).unwrap()
+    };
+    let dec_alice = single_user_decoder("alice", "pw-alice-cache");
+    let dec_bob = single_user_decoder("bob", "pw-bob-cache");
+
+    let srv: SocketAddr = ([127, 0, 0, 1], port).into();
+    let target = TargetAddr::Ip(echo_addr);
+    let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dummy_peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let mut rbuf = [0u8; 4096];
+
+    // Step A: Multiple packets from the same peer using alice (index 0) -> cached fast-path hits
+    let alice_pkt1 = codec.encrypt_for_user(0, &target, b"alice-msg-1").unwrap();
+    for (idx, payload) in [
+        (1usize, b"alice-msg-1".as_slice()),
+        (2, b"alice-msg-2".as_slice()),
+        (3, b"alice-msg-3".as_slice()),
+    ] {
+        let pkt = if idx == 1 {
+            alice_pkt1.clone()
+        } else {
+            codec.encrypt_for_user(0, &target, payload).unwrap()
+        };
+        cli.send_to(&pkt, srv).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut rbuf))
+            .await
+            .expect("alice echo timeout")
+            .unwrap();
+        let mut resp_for_bob = rbuf[..n].to_vec();
+        assert!(
+            dec_bob
+                .decrypt_uncached_fresh_scratch(dummy_peer, &mut resp_for_bob)
+                .is_err(),
+            "alice response must not decrypt with bob's key"
+        );
+        let mut resp_for_alice = rbuf[..n].to_vec();
+        let (_, _, dec_pl) = dec_alice
+            .decrypt_uncached_fresh_scratch(dummy_peer, &mut resp_for_alice)
+            .expect("alice response must decrypt with alice's key");
+        assert_eq!(dec_pl, payload);
+        assert_eq!(echo_hits.load(Ordering::SeqCst), idx);
+    }
+
+    // Step B: Replay salt on cached hit must be rejected
+    cli.send_to(&alice_pkt1, srv).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), cli.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "replayed packet on cached peer must be dropped"
+    );
+    assert_eq!(echo_hits.load(Ordering::SeqCst), 3);
+
+    // Step C: Invalid packet from cached peer must be dropped and leave session intact
+    cli.send_to(&[0xDEu8; 64], srv).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), cli.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "invalid packet must be dropped"
+    );
+    assert_eq!(echo_hits.load(Ordering::SeqCst), 3);
+
+    let alice_pkt4 = codec
+        .encrypt_for_user(0, &target, b"alice-after-bad")
+        .unwrap();
+    cli.send_to(&alice_pkt4, srv).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut rbuf))
+        .await
+        .expect("alice echo after invalid packet")
+        .unwrap();
+    let mut resp = rbuf[..n].to_vec();
+    let (_, _, dec_pl) = dec_alice
+        .decrypt_uncached_fresh_scratch(dummy_peer, &mut resp)
+        .expect("alice cached session must remain intact");
+    assert_eq!(dec_pl, b"alice-after-bad");
+    assert_eq!(echo_hits.load(Ordering::SeqCst), 4);
+
+    // Step D: Same-peer key switch from alice -> bob (index 1) refreshes session and response key
+    for (expected_hits, payload) in [
+        (5usize, b"bob-switch-1".as_slice()),
+        (6, b"bob-cached-2".as_slice()),
+    ] {
+        let pkt = codec.encrypt_for_user(1, &target, payload).unwrap();
+        cli.send_to(&pkt, srv).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut rbuf))
+            .await
+            .expect("bob echo timeout after key switch")
+            .unwrap();
+        let mut resp_alice = rbuf[..n].to_vec();
+        assert!(
+            dec_alice
+                .decrypt_uncached_fresh_scratch(dummy_peer, &mut resp_alice)
+                .is_err(),
+            "bob response must not decrypt with old alice key"
+        );
+        let mut resp_bob = rbuf[..n].to_vec();
+        let (_, _, dec_pl) = dec_bob
+            .decrypt_uncached_fresh_scratch(dummy_peer, &mut resp_bob)
+            .expect("bob response must decrypt with new bob key");
+        assert_eq!(dec_pl, payload);
+        assert_eq!(echo_hits.load(Ordering::SeqCst), expected_hits);
+    }
+
+    // Step E: Same-peer key switch to charlie (index 2, blocked by IN-USER,charlie,REJECT)
+    let charlie_pkt = codec
+        .encrypt_for_user(2, &target, b"charlie-blocked")
+        .unwrap();
+    cli.send_to(&charlie_pkt, srv).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), cli.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "charlie must be rejected by IN-USER rule after same-peer key switch"
+    );
+    assert_eq!(echo_hits.load(Ordering::SeqCst), 6);
+
+    // Switching back from charlie -> alice on the same peer works again
+    let alice_back = codec.encrypt_for_user(0, &target, b"alice-back").unwrap();
+    cli.send_to(&alice_back, srv).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli.recv_from(&mut rbuf))
+        .await
+        .expect("alice echo after switching back from charlie")
+        .unwrap();
+    let mut resp_back = rbuf[..n].to_vec();
+    let (_, _, dec_pl) = dec_alice
+        .decrypt_uncached_fresh_scratch(dummy_peer, &mut resp_back)
+        .expect("alice response after switching back");
+    assert_eq!(dec_pl, b"alice-back");
+    assert_eq!(echo_hits.load(Ordering::SeqCst), 7);
+
+    echo_stop.cancel();
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trojan_server_tls_ws_grpc_udp_and_fallback() {
     let (tcp_echo, udp_echo) = (start_tcp_echo_server().await, start_udp_echo_server().await);
 
