@@ -2069,9 +2069,11 @@ fn controller_polling_cache_and_connections_benchmark() {
     init_crypto_provider();
     let tmp = tempfile::tempdir().unwrap();
 
-    // Build config with 5,000 rules and 200 proxies
+    // Build config with 5,000 rules, 200 proxies, and fake-ip DNS enabled
     let mut yaml = String::with_capacity(512 * 1024);
-    yaml.push_str("mode: rule\nlog-level: silent\nproxies:\n");
+    yaml.push_str(
+        "mode: rule\nlog-level: silent\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\nproxies:\n",
+    );
     for i in 0..200 {
         yaml.push_str(&format!(
             "  - name: NODE_{i:03}\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n",
@@ -2092,7 +2094,33 @@ fn controller_polling_cache_and_connections_benchmark() {
     let cfg = parse_and_validate_yaml(&yaml).unwrap();
     let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
 
+    // Populate 500 DNS history records via wire fast-path
+    {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        use hickory_proto::rr::{Name, RecordType};
+        use std::str::FromStr;
+
+        let mut out = [0u8; 512];
+        for i in 0..500usize {
+            let mut qmsg = Message::new();
+            qmsg.set_id(i as u16);
+            qmsg.set_message_type(MessageType::Query);
+            qmsg.set_op_code(OpCode::Query);
+            qmsg.set_recursion_desired(true);
+            qmsg.add_query(Query::query(
+                Name::from_str(&format!("dns-{i:03}.service.example.com.")).unwrap(),
+                RecordType::A,
+            ));
+            let wire = qmsg.to_vec().unwrap();
+            assert!(tunnel
+                .dns
+                .try_handle_dns_wire_fast(&wire, &mut out)
+                .is_some());
+        }
+    }
+
     // Register 500 active connections
+    let mut conns = Vec::with_capacity(500);
     for i in 0..500u16 {
         let mut meta = Metadata::from_target(
             Network::Tcp,
@@ -2112,6 +2140,7 @@ fn controller_polling_cache_and_connections_benchmark() {
         );
         c.stats.upload.fetch_add(1024, Ordering::Relaxed);
         c.stats.download.fetch_add(4096, Ordering::Relaxed);
+        conns.push(c);
     }
 
     fn bench_loop<T>(iters: usize, mut f: impl FnMut() -> T) -> (f64, f64, f64) {
@@ -2130,8 +2159,18 @@ fn controller_polling_cache_and_connections_benchmark() {
     // Warm up caches once
     let r_cached = tunnel.rules_json_bytes();
     let p_cached = tunnel.proxies_json_bytes();
+    let c_cached = tunnel.connections.snapshot_json_bytes(false, 0, None);
+    let d_cached = tunnel.dns.records_json_bytes();
     assert_eq!(r_cached.as_ptr(), tunnel.rules_json_bytes().as_ptr());
     assert_eq!(p_cached.as_ptr(), tunnel.proxies_json_bytes().as_ptr());
+    assert_eq!(
+        c_cached.as_ptr(),
+        tunnel
+            .connections
+            .snapshot_json_bytes(false, 0, None)
+            .as_ptr()
+    );
+    assert_eq!(d_cached.as_ptr(), tunnel.dns.records_json_bytes().as_ptr());
 
     // 1. /rules: Legacy uncached vs Cached Bytes
     let (rules_old_us, rules_old_allocs, rules_old_bytes) = bench_loop(50, || {
@@ -2147,11 +2186,15 @@ fn controller_polling_cache_and_connections_benchmark() {
     let (proxies_new_us, proxies_new_allocs, proxies_new_bytes) =
         bench_loop(5_000, || tunnel.proxies_json_bytes());
 
-    // 3. /connections: Legacy snapshot vs Compact full, Paginated (limit=50), and Summary (summary=1)
+    // 3. /connections: Legacy snapshot vs Cached full, Live-miss (pre-serialized fragments), Paginated (limit=50), and Summary (summary=1)
     let (conns_old_us, conns_old_allocs, conns_old_bytes) = bench_loop(100, || {
         serde_json::to_vec(&tunnel.connections.snapshot()).unwrap()
     });
-    let (conns_new_us, conns_new_allocs, conns_new_bytes) = bench_loop(200, || {
+    let (conns_new_us, conns_new_allocs, conns_new_bytes) = bench_loop(2_000, || {
+        tunnel.connections.snapshot_json_bytes(false, 0, None)
+    });
+    let (conns_miss_us, conns_miss_allocs, conns_miss_bytes) = bench_loop(200, || {
+        conns[0].stats.upload.fetch_add(1, Ordering::Relaxed);
         tunnel.connections.snapshot_json_bytes(false, 0, None)
     });
     let (conns_page_us, conns_page_allocs, conns_page_bytes) = bench_loop(500, || {
@@ -2161,40 +2204,58 @@ fn controller_polling_cache_and_connections_benchmark() {
         tunnel.connections.snapshot_json_bytes(true, 0, None)
     });
 
+    // 4. /fletch/dns/records: Legacy uncached vs Cached Bytes
+    let (dns_old_us, dns_old_allocs, dns_old_bytes) = bench_loop(100, || {
+        serde_json::to_vec(&tunnel.dns.records_snapshot()).unwrap()
+    });
+    let (dns_new_us, dns_new_allocs, dns_new_bytes) =
+        bench_loop(5_000, || tunnel.dns.records_json_bytes());
+
     println!(
-        "\n========== CONTROLLER POLLING BENCHMARK (5000 rules, 200 proxies, 500 conns) =========="
+        "\n========== CONTROLLER POLLING BENCHMARK (5000 rules, 200 proxies, 500 conns, 500 dns) =========="
     );
     println!(
-        "GET /rules       legacy : {rules_old_us:8.1} us/poll | {rules_old_allocs:8.1} allocs | {rules_old_bytes:10.0} B"
+        "GET /rules             legacy : {rules_old_us:8.1} us/poll | {rules_old_allocs:8.1} allocs | {rules_old_bytes:10.0} B"
     );
     println!(
-        "GET /rules       cached : {rules_new_us:8.3} us/poll | {rules_new_allocs:8.1} allocs | {rules_new_bytes:10.0} B  ({:.0}x faster)",
+        "GET /rules             cached : {rules_new_us:8.3} us/poll | {rules_new_allocs:8.1} allocs | {rules_new_bytes:10.0} B  ({:.0}x faster)",
         rules_old_us / rules_new_us.max(0.001)
     );
     println!(
-        "GET /proxies     legacy : {proxies_old_us:8.1} us/poll | {proxies_old_allocs:8.1} allocs | {proxies_old_bytes:10.0} B"
+        "GET /proxies           legacy : {proxies_old_us:8.1} us/poll | {proxies_old_allocs:8.1} allocs | {proxies_old_bytes:10.0} B"
     );
     println!(
-        "GET /proxies     cached : {proxies_new_us:8.3} us/poll | {proxies_new_allocs:8.1} allocs | {proxies_new_bytes:10.0} B  ({:.0}x faster)",
+        "GET /proxies           cached : {proxies_new_us:8.3} us/poll | {proxies_new_allocs:8.1} allocs | {proxies_new_bytes:10.0} B  ({:.0}x faster)",
         proxies_old_us / proxies_new_us.max(0.001)
     );
     println!(
-        "GET /connections legacy : {conns_old_us:8.1} us/poll | {conns_old_allocs:8.1} allocs | {conns_old_bytes:10.0} B"
+        "GET /connections       legacy : {conns_old_us:8.1} us/poll | {conns_old_allocs:8.1} allocs | {conns_old_bytes:10.0} B"
     );
     println!(
-        "GET /connections compact: {conns_new_us:8.1} us/poll | {conns_new_allocs:8.1} allocs | {conns_new_bytes:10.0} B  ({:.1}x faster)",
+        "GET /connections       cached : {conns_new_us:8.3} us/poll | {conns_new_allocs:8.1} allocs | {conns_new_bytes:10.0} B  ({:.1}x faster)",
         conns_old_us / conns_new_us.max(0.001)
     );
     println!(
-        "GET /connections limit50: {conns_page_us:8.1} us/poll | {conns_page_allocs:8.1} allocs | {conns_page_bytes:10.0} B  ({:.1}x faster)",
+        "GET /connections       miss   : {conns_miss_us:8.1} us/poll | {conns_miss_allocs:8.1} allocs | {conns_miss_bytes:10.0} B  ({:.1}x faster)",
+        conns_old_us / conns_miss_us.max(0.001)
+    );
+    println!(
+        "GET /connections       limit50: {conns_page_us:8.1} us/poll | {conns_page_allocs:8.1} allocs | {conns_page_bytes:10.0} B  ({:.1}x faster)",
         conns_old_us / conns_page_us.max(0.001)
     );
     println!(
-        "GET /connections summary: {conns_sum_us:8.3} us/poll | {conns_sum_allocs:8.1} allocs | {conns_sum_bytes:10.0} B  ({:.0}x faster)",
+        "GET /connections       summary: {conns_sum_us:8.3} us/poll | {conns_sum_allocs:8.1} allocs | {conns_sum_bytes:10.0} B  ({:.0}x faster)",
         conns_old_us / conns_sum_us.max(0.001)
     );
     println!(
-        "======================================================================================\n"
+        "GET /fletch/dns/records legacy: {dns_old_us:8.1} us/poll | {dns_old_allocs:8.1} allocs | {dns_old_bytes:10.0} B"
+    );
+    println!(
+        "GET /fletch/dns/records cached: {dns_new_us:8.3} us/poll | {dns_new_allocs:8.1} allocs | {dns_new_bytes:10.0} B  ({:.0}x faster)",
+        dns_old_us / dns_new_us.max(0.001)
+    );
+    println!(
+        "=================================================================================================\n"
     );
 
     assert_eq!(
@@ -2206,13 +2267,23 @@ fn controller_polling_cache_and_connections_benchmark() {
         "cached /proxies poll must do 0 allocations"
     );
     assert!(
-        conns_new_allocs < conns_old_allocs * 0.1,
-        "compact /connections must cut allocations by >90% (old={conns_old_allocs}, new={conns_new_allocs})"
+        conns_new_allocs < conns_old_allocs * 0.02 && conns_new_bytes < conns_old_bytes * 0.01,
+        "cached /connections poll must cut allocations by >98% and bytes by >99% (old={conns_old_allocs} allocs/{conns_old_bytes} B, cached={conns_new_allocs} allocs/{conns_new_bytes} B)"
+    );
+    assert_eq!(
+        dns_new_allocs, 0.0,
+        "cached /fletch/dns/records poll must do 0 allocations"
+    );
+    assert!(
+        conns_miss_allocs < conns_old_allocs * 0.1,
+        "uncached /connections miss with pre-serialized fragments must cut allocations by >90% (old={conns_old_allocs}, miss={conns_miss_allocs})"
     );
     assert!(rules_new_us < rules_old_us);
     assert!(proxies_new_us < proxies_old_us);
     assert!(conns_new_us < conns_old_us);
+    assert!(conns_miss_us < conns_old_us);
     assert!(conns_sum_us < conns_new_us);
+    assert!(dns_new_us < dns_old_us);
 }
 
 #[test]
