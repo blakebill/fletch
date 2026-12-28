@@ -3822,3 +3822,547 @@ rules:
     shard_sd.cancel();
     sd.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_udp_pool_cold_lookup_dead_reclaim_and_lru_eviction() {
+    use fletch::inbound::{UdpRelayPool, UdpSlotKey, MAX_UDP_RELAYS};
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Barrier, Notify};
+
+    init_crypto_provider();
+
+    struct ControllableRelay {
+        kill: Arc<Notify>,
+        killed: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl PacketRelay for ControllableRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            while !self.killed.load(Ordering::Acquire) {
+                let fut = self.kill.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                if self.killed.load(Ordering::Acquire) {
+                    break;
+                }
+                fut.await;
+            }
+            anyhow::bail!("relay closed")
+        }
+    }
+
+    struct ControllableOutbound {
+        name: String,
+        kills: parking_lot::Mutex<Vec<(Arc<AtomicBool>, Arc<Notify>)>>,
+        barrier: parking_lot::Mutex<Option<Arc<Barrier>>>,
+    }
+
+    impl ControllableOutbound {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                kills: parking_lot::Mutex::new(Vec::new()),
+                barrier: parking_lot::Mutex::new(None),
+            }
+        }
+
+        fn kill_idx(&self, idx: usize) {
+            let (flag, ntf) = self.kills.lock()[idx].clone();
+            flag.store(true, Ordering::Release);
+            ntf.notify_waiters();
+        }
+
+        fn set_barrier(&self, b: Option<Arc<Barrier>>) {
+            *self.barrier.lock() = b;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for ControllableOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "MockCtrlUdp"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<DialedTcp> {
+            anyhow::bail!("tcp unused")
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+            let b = self.barrier.lock().clone();
+            if let Some(barrier) = b {
+                barrier.wait().await;
+            }
+            let killed = Arc::new(AtomicBool::new(false));
+            let kill = Arc::new(Notify::new());
+            self.kills.lock().push((killed.clone(), kill.clone()));
+            Ok(DialedUdp::simple(
+                Arc::new(ControllableRelay { kill, killed }),
+                &self.name,
+            ))
+        }
+    }
+
+    let make_tun = || {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = parse_and_validate_yaml(
+            r#"
+mode: rule
+log-level: silent
+proxies:
+  - { name: CtrlOb, type: direct }
+rules:
+  - MATCH,CtrlOb
+"#,
+        )
+        .unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        (tmp, tun)
+    };
+
+    let slot_for = |ob_arc: &Arc<str>, idx: u16| {
+        let hi = ((idx >> 8) & 0xff) as u8;
+        let lo = (idx & 0xff) as u8;
+        UdpSlotKey::PinnedFake(ob_arc.clone(), IpAddr::V4(Ipv4Addr::new(198, 18, hi, lo)))
+    };
+
+    let meta = Metadata::from_target(
+        Network::Udp,
+        "Test",
+        None,
+        TargetAddr::Ip("198.18.0.1:443".parse().unwrap()),
+    );
+    let ob_arc: Arc<str> = Arc::from("CtrlOb");
+
+    let wait_warm_none = |pool: Arc<UdpRelayPool>,
+                          key: UdpSlotKey,
+                          route_gen: u64,
+                          ob: Arc<dyn OutboundHandler>| async move {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if pool.try_get_warm(&key, route_gen, &ob).is_none() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for killed relay to become dead"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Cold-flow lookup below capacity (no unconditional sweep of unrelated dead
+    //    entries; target dead slot is replaced in O(1)).
+    // -------------------------------------------------------------------------
+    {
+        let (_tmp, tun) = make_tun();
+        let route_gen = tun.config_generation();
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+        let handle = pool.handle();
+        let ob_ctrl = Arc::new(ControllableOutbound::new("CtrlOb"));
+        let ob: Arc<dyn OutboundHandler> = ob_ctrl.clone();
+
+        let mut act_ids = Vec::new();
+        for i in 0..4u16 {
+            let (_, _, act) = handle
+                .get_or_dial(
+                    slot_for(&ob_arc, i),
+                    ob.clone(),
+                    "MATCH".into(),
+                    String::new(),
+                    route_gen,
+                    &meta,
+                    None,
+                    |_, _| async { true },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            act_ids.push(act.id);
+        }
+        assert_eq!(tun.udp_pool_stats().active_relays, 4);
+
+        // Kill slot 1 (with on_dead: None so background sweep does not run).
+        ob_ctrl.kill_idx(1);
+        wait_warm_none(pool.clone(), slot_for(&ob_arc, 1), route_gen, ob.clone()).await;
+
+        // Cold-flow dial for an unrelated slot 4 below capacity must succeed without
+        // sweeping unrelated dead slot 1.
+        let (_, _, act4) = handle
+            .get_or_dial(
+                slot_for(&ob_arc, 4),
+                ob.clone(),
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                |_, _| async { true },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tun.udp_pool_stats().active_relays, 5);
+        let conns: Vec<String> = tun
+            .connections
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(
+            conns.contains(&act_ids[1].to_string()),
+            "unrelated dead slot 1 should not be swept on cold lookup below capacity"
+        );
+        assert!(conns.contains(&act4.id.to_string()));
+
+        // Cold-flow dial for dead slot 1 itself must replace it in O(1) and unregister old conn.
+        let (_, _, act1_new) = handle
+            .get_or_dial(
+                slot_for(&ob_arc, 1),
+                ob.clone(),
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                |_, _| async { true },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(act1_new.id, act_ids[1]);
+        assert_eq!(tun.udp_pool_stats().active_relays, 5);
+        let conns: Vec<String> = tun
+            .connections
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(
+            !conns.contains(&act_ids[1].to_string()),
+            "old dead slot 1 connection must be unregistered when replaced"
+        );
+        assert!(conns.contains(&act1_new.id.to_string()));
+        assert!(pool
+            .try_get_warm(&slot_for(&ob_arc, 1), route_gen, &ob)
+            .is_some());
+
+        cancel.cancel();
+        pool.teardown();
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Pre-dial dead-before-live reclamation at MAX_UDP_RELAYS + live LRU eviction.
+    // -------------------------------------------------------------------------
+    {
+        let (_tmp, tun) = make_tun();
+        let route_gen = tun.config_generation();
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+        let handle = pool.handle();
+        let ob_ctrl = Arc::new(ControllableOutbound::new("CtrlOb"));
+        let ob: Arc<dyn OutboundHandler> = ob_ctrl.clone();
+
+        let mut acts = Vec::new();
+        for i in 0..MAX_UDP_RELAYS as u16 {
+            let (_, _, act) = handle
+                .get_or_dial(
+                    slot_for(&ob_arc, i),
+                    ob.clone(),
+                    "MATCH".into(),
+                    String::new(),
+                    route_gen,
+                    &meta,
+                    None,
+                    |_, _| async { true },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            acts.push(act);
+        }
+        assert_eq!(tun.udp_pool_stats().active_relays, MAX_UDP_RELAYS as u64);
+
+        // Make slot 0 strictly the oldest live LRU entry.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for i in 1..MAX_UDP_RELAYS as u16 {
+            assert!(pool
+                .try_get_warm(&slot_for(&ob_arc, i), route_gen, &ob)
+                .is_some());
+        }
+
+        // Kill slot 50 (with on_dead: None so it stays in the map until capacity check).
+        ob_ctrl.kill_idx(50);
+        wait_warm_none(pool.clone(), slot_for(&ob_arc, 50), route_gen, ob.clone()).await;
+
+        // Dial slot 64 at capacity: dead slot 50 must be reclaimed BEFORE live LRU slot 0.
+        let (_, _, act64) = handle
+            .get_or_dial(
+                slot_for(&ob_arc, 64),
+                ob.clone(),
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                |_, _| async { true },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tun.udp_pool_stats().active_relays, MAX_UDP_RELAYS as u64);
+        assert_eq!(tun.connections.snapshot().connections.len(), MAX_UDP_RELAYS);
+
+        let (_, warm0) = pool
+            .try_get_warm(&slot_for(&ob_arc, 0), route_gen, &ob)
+            .expect("live LRU slot 0 must survive when dead slot 50 can be reclaimed");
+        assert_eq!(warm0.id, acts[0].id);
+        let conns: Vec<String> = tun
+            .connections
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(
+            !conns.contains(&acts[50].id.to_string()),
+            "dead slot 50 must be closed and unregistered on pre-dial capacity reclamation"
+        );
+        assert!(conns.contains(&act64.id.to_string()));
+
+        // Now all 64 relays are live. Make slot 0 oldest LRU again and dial slot 65.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for i in 1..=64u16 {
+            if i == 50 {
+                continue;
+            }
+            assert!(pool
+                .try_get_warm(&slot_for(&ob_arc, i), route_gen, &ob)
+                .is_some());
+        }
+        let (_, _, act65) = handle
+            .get_or_dial(
+                slot_for(&ob_arc, 65),
+                ob.clone(),
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                |_, _| async { true },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tun.udp_pool_stats().active_relays, MAX_UDP_RELAYS as u64);
+        assert_eq!(tun.connections.snapshot().connections.len(), MAX_UDP_RELAYS);
+        assert!(
+            pool.try_get_warm(&slot_for(&ob_arc, 0), route_gen, &ob)
+                .is_none(),
+            "oldest live LRU slot 0 must be evicted when pool is full of live relays"
+        );
+        assert!(acts[0].stats.cancel.is_cancelled());
+        let conns: Vec<String> = tun
+            .connections
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(!conns.contains(&acts[0].id.to_string()));
+        assert!(conns.contains(&act65.id.to_string()));
+
+        cancel.cancel();
+        pool.teardown();
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Post-dial dead-before-live reclamation under concurrent dials at capacity.
+    // -------------------------------------------------------------------------
+    {
+        let (_tmp, tun) = make_tun();
+        let route_gen = tun.config_generation();
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+        let handle = pool.handle();
+        let ob_ctrl = Arc::new(ControllableOutbound::new("CtrlOb"));
+        let ob: Arc<dyn OutboundHandler> = ob_ctrl.clone();
+
+        let mut acts = Vec::new();
+        for i in 0..(MAX_UDP_RELAYS - 1) as u16 {
+            let (_, _, act) = handle
+                .get_or_dial(
+                    slot_for(&ob_arc, i),
+                    ob.clone(),
+                    "MATCH".into(),
+                    String::new(),
+                    route_gen,
+                    &meta,
+                    None,
+                    |_, _| async { true },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            acts.push(act);
+        }
+        assert_eq!(
+            tun.udp_pool_stats().active_relays,
+            (MAX_UDP_RELAYS - 1) as u64
+        );
+
+        // Make slot 0 strictly oldest live LRU.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for i in 1..(MAX_UDP_RELAYS - 1) as u16 {
+            assert!(pool
+                .try_get_warm(&slot_for(&ob_arc, i), route_gen, &ob)
+                .is_some());
+        }
+
+        // Synchronize 2 concurrent dials + test task at a 3-way barrier inside dial_udp.
+        let barrier = Arc::new(Barrier::new(3));
+        ob_ctrl.set_barrier(Some(barrier.clone()));
+
+        let h1 = handle.clone();
+        let ob1 = ob.clone();
+        let k63 = slot_for(&ob_arc, 63);
+        let m1 = meta.clone();
+        let t1 = tokio::spawn(async move {
+            h1.get_or_dial(
+                k63,
+                ob1,
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &m1,
+                None,
+                |_, _| async { true },
+            )
+            .await
+        });
+
+        let h2 = handle.clone();
+        let ob2 = ob.clone();
+        let k64 = slot_for(&ob_arc, 64);
+        let m2 = meta.clone();
+        let t2 = tokio::spawn(async move {
+            h2.get_or_dial(
+                k64,
+                ob2,
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &m2,
+                None,
+                |_, _| async { true },
+            )
+            .await
+        });
+
+        // Wait until both dials are in flight (past pre-dial check, blocked at barrier).
+        // Kill slot 20 while both dials are in flight so post-dial insert must drain it first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        ob_ctrl.kill_idx(20);
+        wait_warm_none(pool.clone(), slot_for(&ob_arc, 20), route_gen, ob.clone()).await;
+
+        // Release both concurrent dials.
+        barrier.wait().await;
+        assert!(t1.await.unwrap().unwrap().is_some());
+        assert!(t2.await.unwrap().unwrap().is_some());
+
+        assert_eq!(tun.udp_pool_stats().active_relays, MAX_UDP_RELAYS as u64);
+        assert_eq!(tun.connections.snapshot().connections.len(), MAX_UDP_RELAYS);
+        assert!(
+            pool.try_get_warm(&slot_for(&ob_arc, 0), route_gen, &ob)
+                .is_some(),
+            "live LRU slot 0 must survive post-dial insert when dead slot 20 is present"
+        );
+        let conns: Vec<String> = tun
+            .connections
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert!(
+            !conns.contains(&acts[20].id.to_string()),
+            "dead slot 20 must be reclaimed during post-dial insert"
+        );
+        assert!(pool
+            .try_get_warm(&slot_for(&ob_arc, 63), route_gen, &ob)
+            .is_some());
+        assert!(pool
+            .try_get_warm(&slot_for(&ob_arc, 64), route_gen, &ob)
+            .is_some());
+
+        cancel.cancel();
+        pool.teardown();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. on_dead notification + sweep_dead cleanup.
+    // -------------------------------------------------------------------------
+    {
+        let (_tmp, tun) = make_tun();
+        let route_gen = tun.config_generation();
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+        let handle = pool.handle();
+        let ob_ctrl = Arc::new(ControllableOutbound::new("CtrlOb"));
+        let ob: Arc<dyn OutboundHandler> = ob_ctrl.clone();
+        let on_dead = Arc::new(Notify::new());
+
+        let key = slot_for(&ob_arc, 1);
+        let (_, _, act) = handle
+            .get_or_dial(
+                key.clone(),
+                ob.clone(),
+                "MATCH".into(),
+                String::new(),
+                route_gen,
+                &meta,
+                Some(on_dead.clone()),
+                |_, _| async { true },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tun.udp_pool_stats().active_relays, 1);
+
+        let notified = on_dead.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        ob_ctrl.kill_idx(0);
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("on_dead notify must fire when relay task exits");
+
+        pool.sweep_dead();
+        assert!(pool.try_get_warm(&key, route_gen, &ob).is_none());
+        assert_eq!(tun.udp_pool_stats().active_relays, 0);
+        let act_id_str = act.id.to_string();
+        assert!(
+            tun.connections
+                .snapshot()
+                .connections
+                .iter()
+                .all(|c| c.id != act_id_str),
+            "sweep_dead must unregister dead relay connection"
+        );
+
+        cancel.cancel();
+        pool.teardown();
+    }
+}

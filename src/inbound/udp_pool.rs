@@ -30,7 +30,8 @@ use {
 /// Minimum byte charge per queued UDP packet (bounds small-packet metadata/count DoS).
 const MIN_UDP_QUEUE_CHARGE_BYTES: usize = 256;
 /// Maximum concurrent UDP relays retained per `UdpRelayPool`.
-const MAX_UDP_RELAYS: usize = 64;
+#[doc(hidden)]
+pub const MAX_UDP_RELAYS: usize = 64;
 #[doc(hidden)]
 const MAX_POOL_OB_INTERN: usize = 64;
 /// Maximum distinct targets with active slow UDP worker queues per `UdpRelayPool`.
@@ -384,25 +385,33 @@ impl UdpRelayPoolInner {
         self.tun.connections.unregister(e.act.id);
     }
 
+    #[inline]
+    fn is_entry_dead(e: &UdpRelayEntry) -> bool {
+        e.dead.load(Acquire) || e.act.stats.cancel.is_cancelled() || e.task.is_finished()
+    }
+
+    fn drain_dead_locked(
+        relays: &mut HashMap<UdpSlotKey, UdpRelayEntry>,
+        stale: &mut Vec<UdpRelayEntry>,
+    ) {
+        let dead_keys: Vec<UdpSlotKey> = relays
+            .iter()
+            .filter(|(_, e)| Self::is_entry_dead(e))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in dead_keys {
+            if let Some(e) = relays.remove(&k) {
+                stale.push(e);
+            }
+        }
+    }
+
     fn sweep_dead(&self) {
         let mut stale = Vec::new();
         {
             let mut relays = self.relays.lock();
             let before = relays.len();
-            let dead_keys: Vec<UdpSlotKey> = relays
-                .iter()
-                .filter(|(_, e)| {
-                    e.dead.load(Acquire)
-                        || e.act.stats.cancel.is_cancelled()
-                        || e.task.is_finished()
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in dead_keys {
-                if let Some(e) = relays.remove(&k) {
-                    stale.push(e);
-                }
-            }
+            Self::drain_dead_locked(&mut relays, &mut stale);
             self.stats.record_relays_change(before, relays.len());
         }
         for e in stale {
@@ -423,12 +432,7 @@ impl UdpRelayPoolInner {
         let now_ms = inbound_mono_ms();
         let relays = self.relays.lock();
         let e = relays.get(slot_key)?;
-        if e.cfg_gen == route_gen
-            && e.selected == cur_sel
-            && !e.dead.load(Acquire)
-            && !e.act.stats.cancel.is_cancelled()
-            && !e.task.is_finished()
-        {
+        if e.cfg_gen == route_gen && e.selected == cur_sel && !Self::is_entry_dead(e) {
             e.last_used_ms.store(now_ms, Relaxed);
             return Some((e.relay.clone(), e.act.clone()));
         }
@@ -479,7 +483,6 @@ impl UdpRelayPoolInner {
             self.stats.inc_drop_stale_gen();
             return Ok(None);
         }
-        self.sweep_dead();
         if let Some((relay, act)) = self.try_get_warm(&slot_key, route_gen, &ob) {
             return Ok(Some((slot_key, relay, act)));
         }
@@ -512,12 +515,7 @@ impl UdpRelayPoolInner {
                 return Ok(None);
             }
             if let Some(e) = relays.get(&slot_key) {
-                if e.cfg_gen == route_gen
-                    && e.selected == cur_sel
-                    && !e.dead.load(Acquire)
-                    && !e.act.stats.cancel.is_cancelled()
-                    && !e.task.is_finished()
-                {
+                if e.cfg_gen == route_gen && e.selected == cur_sel && !Self::is_entry_dead(e) {
                     e.last_used_ms.store(now_ms, Relaxed);
                     return Ok(Some((slot_key, e.relay.clone(), e.act.clone())));
                 }
@@ -525,6 +523,9 @@ impl UdpRelayPoolInner {
             let before = relays.len();
             if let Some(stale) = relays.remove(&slot_key) {
                 evicted.push(stale);
+            }
+            if relays.len() >= MAX_UDP_RELAYS {
+                Self::drain_dead_locked(&mut relays, &mut evicted);
             }
             if relays.len() >= MAX_UDP_RELAYS {
                 if let Some(vk) = Self::pick_evict_victim(&relays) {
@@ -638,6 +639,9 @@ impl UdpRelayPoolInner {
             let before = relays.len();
             if let Some(old) = relays.remove(&slot_key) {
                 post_evicted.push(old);
+            }
+            if relays.len() >= MAX_UDP_RELAYS {
+                Self::drain_dead_locked(&mut relays, &mut post_evicted);
             }
             while relays.len() >= MAX_UDP_RELAYS {
                 let Some(vk) = Self::pick_evict_victim(&relays) else {
@@ -801,8 +805,9 @@ fn record_fake_post_send_inner(
     }
 }
 
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct UdpRelayPoolHandle(Arc<UdpRelayPoolInner>);
+pub struct UdpRelayPoolHandle(Arc<UdpRelayPoolInner>);
 
 impl UdpRelayPoolHandle {
     #[inline]
@@ -881,8 +886,9 @@ impl UdpRelayPoolHandle {
         );
     }
 
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn get_or_dial<F, Fut>(
+    pub async fn get_or_dial<F, Fut>(
         &self,
         slot_key: UdpSlotKey,
         ob: Arc<dyn OutboundHandler>,
@@ -914,14 +920,16 @@ impl UdpRelayPoolHandle {
     }
 }
 
-pub(crate) struct UdpRelayPool {
+#[doc(hidden)]
+pub struct UdpRelayPool {
     pub(crate) tun: Arc<Tunnel>,
     pub(crate) cancel: CancellationToken,
     inner: Arc<UdpRelayPoolInner>,
 }
 
 impl UdpRelayPool {
-    pub(crate) fn new(tun: Arc<Tunnel>, cancel: CancellationToken) -> Self {
+    #[doc(hidden)]
+    pub fn new(tun: Arc<Tunnel>, cancel: CancellationToken) -> Self {
         let stats = tun.udp_stats.clone();
         let inner = Arc::new(UdpRelayPoolInner {
             tun: tun.clone(),
@@ -937,15 +945,18 @@ impl UdpRelayPool {
         Self { tun, cancel, inner }
     }
 
-    pub(crate) fn handle(&self) -> UdpRelayPoolHandle {
+    #[doc(hidden)]
+    pub fn handle(&self) -> UdpRelayPoolHandle {
         UdpRelayPoolHandle(self.inner.clone())
     }
 
-    pub(crate) fn sweep_dead(&self) {
+    #[doc(hidden)]
+    pub fn sweep_dead(&self) {
         self.inner.sweep_dead();
     }
 
-    pub(crate) fn try_get_warm(
+    #[doc(hidden)]
+    pub fn try_get_warm(
         &self,
         slot_key: &UdpSlotKey,
         route_gen: u64,
@@ -1266,7 +1277,8 @@ impl UdpRelayPool {
         Self::spawn_slow_worker(self.inner.clone(), key, tx, rx, Some(item));
     }
 
-    pub(crate) fn teardown(&self) {
+    #[doc(hidden)]
+    pub fn teardown(&self) {
         self.inner.teardown();
     }
 }
