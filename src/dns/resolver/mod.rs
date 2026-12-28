@@ -408,12 +408,16 @@ impl Drop for Fg<'_> {
     }
 }
 
+type DnsRecordsCacheKey = (u64, u64, bool, usize, usize, u64, u64, u64, u64);
+
 pub struct DnsResolver {
     pub fakeip: Arc<FakeIpPool>,
     next_view_gen: AtomicU64,
     cache_epoch: AtomicU64,
     cached_unix_ms: AtomicI64,
     hist_next_id: AtomicU64,
+    hist_commit_id: AtomicU64,
+    hist_clear_gen: AtomicU64,
     hist_total: AtomicU64,
     hist_cache_hits: AtomicU64,
     hist_fake_hits: AtomicU64,
@@ -431,6 +435,7 @@ pub struct DnsResolver {
     stream_pool: Mutex<PoolState<PooledDnsStream, StreamDialRes>>,
     h3_cooldown: Mutex<HashMap<String, H3Cooldown>>,
     history: Mutex<History>,
+    records_json_cache: RwLock<Option<(DnsRecordsCacheKey, Bytes)>>,
     doh_tls_override: Option<Arc<rustls::ClientConfig>>,
 }
 impl DnsResolver {
@@ -482,6 +487,8 @@ impl DnsResolver {
             )),
             cached_unix_ms: crate::common::unix_ms().into(),
             hist_next_id: AtomicU64::new(0),
+            hist_commit_id: AtomicU64::new(0),
+            hist_clear_gen: AtomicU64::new(0),
             hist_total: AtomicU64::new(0),
             hist_cache_hits: AtomicU64::new(0),
             hist_fake_hits: AtomicU64::new(0),
@@ -500,6 +507,7 @@ impl DnsResolver {
             doh_tls_override: doh_tls,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             history: Mutex::new(History { ring, ..d() }),
+            records_json_cache: RwLock::new(None),
         });
         *r.self_weak.write() = Arc::downgrade(&r);
         r.reload_from_config(cfg, hosts, store);
@@ -883,6 +891,7 @@ impl DnsResolver {
         let mut h = self.history.lock();
         h.head = 0;
         h.len = 0;
+        self.hist_clear_gen.fetch_add(1, AcqRel);
     }
     pub fn records_snapshot(&self) -> DnsRecordsSnapshot {
         let cache_count = self.cache.lock().len();
@@ -947,6 +956,251 @@ impl DnsResolver {
             error_count,
             records,
         }
+    }
+    fn records_cache_key(&self) -> DnsRecordsCacheKey {
+        (
+            self.hist_next_id.load(Acquire),
+            self.hist_clear_gen.load(Acquire),
+            self.fakeip.is_enabled(),
+            self.cache.lock().len(),
+            self.fakeip.len(),
+            self.hist_total.load(Relaxed),
+            self.hist_cache_hits.load(Relaxed),
+            self.hist_fake_hits.load(Relaxed),
+            self.hist_errors.load(Relaxed),
+        )
+    }
+    pub fn records_json_bytes(&self) -> Bytes {
+        struct StackFmt<const N: usize> {
+            buf: [u8; N],
+            len: usize,
+        }
+        impl<const N: usize> StackFmt<N> {
+            fn new() -> Self {
+                Self {
+                    buf: [0; N],
+                    len: 0,
+                }
+            }
+            fn as_str(&self) -> &str {
+                // SAFETY: only valid UTF-8 is written via fmt::Write::write_str.
+                unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+            }
+        }
+        impl<const N: usize> std::fmt::Write for StackFmt<N> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let b = s.as_bytes();
+                if self.len + b.len() > N {
+                    return Err(std::fmt::Error);
+                }
+                self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+                self.len += b.len();
+                Ok(())
+            }
+        }
+        struct TimestampRef(i64);
+        impl Serialize for TimestampRef {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use chrono::{Datelike, Timelike};
+                use std::fmt::Write as _;
+                let dt = chrono::DateTime::from_timestamp_millis(self.0)
+                    .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+                let year = dt.year();
+                if (0..=9999).contains(&year) {
+                    let mut fmt = StackFmt::<40>::new();
+                    let sub_ms = dt.timestamp_subsec_millis();
+                    let ok = if sub_ms == 0 {
+                        write!(
+                            fmt,
+                            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+                            year,
+                            dt.month(),
+                            dt.day(),
+                            dt.hour(),
+                            dt.minute(),
+                            dt.second()
+                        )
+                        .is_ok()
+                    } else {
+                        write!(
+                            fmt,
+                            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}+00:00",
+                            year,
+                            dt.month(),
+                            dt.day(),
+                            dt.hour(),
+                            dt.minute(),
+                            dt.second(),
+                            sub_ms
+                        )
+                        .is_ok()
+                    };
+                    if ok {
+                        return serializer.serialize_str(fmt.as_str());
+                    }
+                }
+                serializer.serialize_str(&dt.to_rfc3339())
+            }
+        }
+        struct AnsRef<'a>(&'a Ans);
+        impl Serialize for AnsRef<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                use std::fmt::Write as _;
+                match self.0 {
+                    Ans::Empty => serializer.serialize_seq(Some(0))?.end(),
+                    Ans::One(ip) => {
+                        let mut seq = serializer.serialize_seq(Some(1))?;
+                        let mut fmt = StackFmt::<64>::new();
+                        let _ = write!(fmt, "{ip}");
+                        seq.serialize_element(fmt.as_str())?;
+                        seq.end()
+                    }
+                    Ans::Strs(s) => {
+                        let mut seq = serializer.serialize_seq(Some(s.len()))?;
+                        for item in s {
+                            seq.serialize_element(item.as_str())?;
+                        }
+                        seq.end()
+                    }
+                    Ans::Ips(v) => {
+                        let mut seq = serializer.serialize_seq(Some(v.len()))?;
+                        for ip in v {
+                            let mut fmt = StackFmt::<64>::new();
+                            let _ = write!(fmt, "{ip}");
+                            seq.serialize_element(fmt.as_str())?;
+                        }
+                        seq.end()
+                    }
+                }
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DnsQueryRecordRef<'a> {
+            id: u64,
+            time: TimestampRef,
+            domain: &'a str,
+            qtype: Cow<'static, str>,
+            source: &'a str,
+            answers: AnsRef<'a>,
+            upstream: &'a str,
+            latency_ms: u64,
+            cached: bool,
+        }
+        struct HistoryRef<'a>(&'a History);
+        impl Serialize for HistoryRef<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let h = self.0;
+                let mut seq = serializer.serialize_seq(Some(h.len))?;
+                for k in (0..h.len).rev() {
+                    let r = &h.ring[(h.head + k) % MAX_REC];
+                    let domain = match r.dom_heap.as_deref() {
+                        Some(s) => s,
+                        None => unsafe {
+                            std::str::from_utf8_unchecked(&r.dom_buf[..r.dom_len as usize])
+                        },
+                    };
+                    let qtype = match r.qtype {
+                        0 => Cow::Borrowed("HOST"),
+                        1 => Cow::Borrowed("A"),
+                        28 => Cow::Borrowed("AAAA"),
+                        64 => Cow::Borrowed("SVCB"),
+                        65 => Cow::Borrowed("HTTPS"),
+                        o => Cow::Owned(RT::from(o).to_string()),
+                    };
+                    seq.serialize_element(&DnsQueryRecordRef {
+                        id: r.id,
+                        time: TimestampRef(r.unix_ms),
+                        domain,
+                        qtype,
+                        source: r.source,
+                        answers: AnsRef(&r.answers),
+                        upstream: r.up.as_ref(),
+                        latency_ms: r.lat_ms as u64,
+                        cached: r.cached,
+                    })?;
+                }
+                seq.end()
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DnsRecordsSnapshotRef<'a> {
+            fake_ip_enabled: bool,
+            cache_count: usize,
+            fake_ip_count: usize,
+            total_queries: u64,
+            cache_hits: u64,
+            fake_ip_hits: u64,
+            error_count: u64,
+            records: HistoryRef<'a>,
+        }
+
+        let key_before = self.records_cache_key();
+        if let Some((cached_key, cached_bytes)) = self.records_json_cache.read().as_ref() {
+            if *cached_key == key_before {
+                return cached_bytes.clone();
+            }
+        }
+
+        let (
+            _,
+            _,
+            fake_ip_enabled,
+            cache_count,
+            fake_ip_count,
+            total_queries,
+            cache_hits,
+            fake_ip_hits,
+            error_count,
+        ) = key_before;
+        let bytes = {
+            let h = self.history.lock();
+            let mut buf = Vec::with_capacity(160 + h.len * 192);
+            let _ = serde_json::to_writer(
+                &mut buf,
+                &DnsRecordsSnapshotRef {
+                    fake_ip_enabled,
+                    cache_count,
+                    fake_ip_count,
+                    total_queries,
+                    cache_hits,
+                    fake_ip_hits,
+                    error_count,
+                    records: HistoryRef(&h),
+                },
+            );
+            if buf.is_empty() {
+                Bytes::from_static(
+                    b"{\"fakeIpEnabled\":false,\"cacheCount\":0,\"fakeIpCount\":0,\"totalQueries\":0,\"cacheHits\":0,\"fakeIpHits\":0,\"errorCount\":0,\"records\":[]}",
+                )
+            } else {
+                Bytes::from(buf)
+            }
+        };
+
+        let key_after = self.records_cache_key();
+        if key_after == key_before && self.hist_commit_id.load(Acquire) == key_before.0 {
+            let mut slot = self.records_json_cache.write();
+            if slot
+                .as_ref()
+                .is_none_or(|(k, _)| (k.0, k.1) <= (key_before.0, key_before.1))
+            {
+                *slot = Some((key_before, bytes.clone()));
+            }
+        }
+        bytes
     }
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1268,7 @@ impl DnsResolver {
                 s.dom_len = 0;
                 std::mem::replace(&mut s.dom_heap, dom_heap)
             };
+            self.hist_commit_id.fetch_add(1, Release);
             (old_ans, old_up, old_dom)
         };
         drop(evicted);

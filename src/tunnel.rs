@@ -36,7 +36,7 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -241,6 +241,24 @@ pub struct ConnectionsSummaryJson {
     pub active_connections: usize,
 }
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+type ConnSnapshotCacheKey = (u64, u64, u64, u64, u64);
+type ConnJsonFragments = (Box<[u8]>, Box<[u8]>);
+
+#[inline]
+fn write_u64_decimal(buf: &mut Vec<u8>, mut val: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
 pub struct ActiveConnection {
     pub id: u64,
     pub config_gen: u64,
@@ -251,6 +269,7 @@ pub struct ActiveConnection {
     id_str: String,
     start_rfc3339: String,
     metadata: ConnectionMetadataJson,
+    json_fragments: OnceLock<ConnJsonFragments>,
 }
 impl ActiveConnection {
     pub fn to_json(&self) -> ConnectionItemJson {
@@ -266,10 +285,55 @@ impl ActiveConnection {
             metadata: self.metadata.clone(),
         }
     }
+    fn json_fragments(&self) -> &ConnJsonFragments {
+        self.json_fragments.get_or_init(|| {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Suffix<'a> {
+                rule: &'a str,
+                rule_payload: &'a str,
+                chains: &'a [String],
+                config_generation: u64,
+                metadata: &'a ConnectionMetadataJson,
+            }
+            let mut prefix = Vec::with_capacity(64);
+            prefix.extend_from_slice(b"{\"id\":");
+            let _ = serde_json::to_writer(&mut prefix, &self.id_str);
+            prefix.extend_from_slice(b",\"start\":");
+            let _ = serde_json::to_writer(&mut prefix, &self.start_rfc3339);
+            prefix.extend_from_slice(b",\"upload\":");
+
+            let mut suffix = Vec::with_capacity(224);
+            let _ = serde_json::to_writer(
+                &mut suffix,
+                &Suffix {
+                    rule: &self.rule,
+                    rule_payload: &self.rule_payload,
+                    chains: &self.chains,
+                    config_generation: self.config_gen,
+                    metadata: &self.metadata,
+                },
+            );
+            if let Some(first) = suffix.first_mut() {
+                *first = b',';
+            }
+            (prefix.into_boxed_slice(), suffix.into_boxed_slice())
+        })
+    }
+    fn write_json_into(&self, buf: &mut Vec<u8>, upload: u64, download: u64) {
+        let (prefix, suffix) = self.json_fragments();
+        buf.extend_from_slice(prefix);
+        write_u64_decimal(buf, upload);
+        buf.extend_from_slice(b",\"download\":");
+        write_u64_decimal(buf, download);
+        buf.extend_from_slice(suffix);
+    }
 }
 pub struct ConnectionManager {
     pub traffic: Arc<TrafficCounters>,
     conns: DashMap<u64, Arc<ActiveConnection>>,
+    conn_gen: AtomicU64,
+    snapshot_json_cache: RwLock<Option<(ConnSnapshotCacheKey, Bytes)>>,
 }
 impl Default for ConnectionManager {
     fn default() -> Self {
@@ -281,6 +345,8 @@ impl ConnectionManager {
         Self {
             traffic: Arc::new(TrafficCounters::default()),
             conns: DashMap::new(),
+            conn_gen: AtomicU64::new(0),
+            snapshot_json_cache: RwLock::new(None),
         }
     }
     pub fn register(
@@ -325,25 +391,39 @@ impl ConnectionManager {
                 process: m.process_name.clone().unwrap_or_default(),
                 process_path: m.process_path.clone().unwrap_or_default(),
             },
+            json_fragments: OnceLock::new(),
         });
         self.conns.insert(id, conn.clone());
+        self.conn_gen.fetch_add(1, AcqRel);
         conn
     }
     pub fn unregister(&self, id: u64) {
-        self.conns.remove(&id);
+        if self.conns.remove(&id).is_some() {
+            self.conn_gen.fetch_add(1, AcqRel);
+        }
     }
     pub fn close_one(&self, id: &str) -> bool {
-        id.parse::<u64>()
+        let removed = id
+            .parse::<u64>()
             .ok()
             .and_then(|n| self.conns.remove(&n))
             .map(|(_, c)| c.stats.cancel.cancel())
-            .is_some()
+            .is_some();
+        if removed {
+            self.conn_gen.fetch_add(1, AcqRel);
+        }
+        removed
     }
     pub fn close_all(&self) {
+        let mut removed = false;
         self.conns.retain(|_, c| {
+            removed = true;
             c.stats.cancel.cancel();
             false
         });
+        if removed {
+            self.conn_gen.fetch_add(1, AcqRel);
+        }
     }
     pub fn snapshot(&self) -> ConnectionsSnapshotJson {
         let sum = self.summary();
@@ -362,89 +442,146 @@ impl ConnectionManager {
             active_connections: self.conns.len(),
         }
     }
+    fn write_snapshot_header(
+        buf: &mut Vec<u8>,
+        upload_total: u64,
+        download_total: u64,
+        active_connections: usize,
+    ) {
+        buf.extend_from_slice(b"{\"uploadTotal\":");
+        write_u64_decimal(buf, upload_total);
+        buf.extend_from_slice(b",\"downloadTotal\":");
+        write_u64_decimal(buf, download_total);
+        buf.extend_from_slice(b",\"activeConnections\":");
+        write_u64_decimal(buf, active_connections as u64);
+        buf.extend_from_slice(b",\"connections\":[");
+    }
     pub fn snapshot_json_bytes(
         &self,
         summary_only: bool,
         offset: usize,
         limit: Option<usize>,
     ) -> Bytes {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ConnectionItemRef<'a> {
-            id: &'a str,
-            start: &'a str,
-            upload: u64,
-            download: u64,
-            rule: &'a str,
-            rule_payload: &'a str,
-            chains: &'a [String],
-            config_generation: u64,
-            metadata: &'a ConnectionMetadataJson,
+        if summary_only || limit == Some(0) {
+            let sum = self.summary();
+            let mut buf = Vec::with_capacity(96);
+            Self::write_snapshot_header(
+                &mut buf,
+                sum.upload_total,
+                sum.download_total,
+                sum.active_connections,
+            );
+            buf.extend_from_slice(b"]}");
+            return Bytes::from(buf);
         }
-        struct ConnectionsSliceRef<'a>(&'a [Arc<ActiveConnection>]);
-        impl Serialize for ConnectionsSliceRef<'_> {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                use serde::ser::SerializeSeq;
-                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-                for c in self.0 {
-                    seq.serialize_element(&ConnectionItemRef {
-                        id: &c.id_str,
-                        start: &c.start_rfc3339,
-                        upload: c.stats.upload.load(Relaxed),
-                        download: c.stats.download.load(Relaxed),
-                        rule: &c.rule,
-                        rule_payload: &c.rule_payload,
-                        chains: &c.chains,
-                        config_generation: c.config_gen,
-                        metadata: &c.metadata,
-                    })?;
+
+        if offset == 0 && limit.is_none() {
+            let conn_gen_before = self.conn_gen.load(Acquire);
+            let (upload_total, download_total) = self.traffic.totals();
+            let mut conn_upload_sum = 0u64;
+            let mut conn_download_sum = 0u64;
+            let mut active_connections = 0usize;
+            for entry in self.conns.iter() {
+                let c = entry.value();
+                conn_upload_sum = conn_upload_sum.wrapping_add(c.stats.upload.load(Relaxed));
+                conn_download_sum = conn_download_sum.wrapping_add(c.stats.download.load(Relaxed));
+                active_connections += 1;
+            }
+            let key_before: ConnSnapshotCacheKey = (
+                conn_gen_before,
+                upload_total,
+                download_total,
+                conn_upload_sum,
+                conn_download_sum,
+            );
+            if let Some((cached_key, cached_bytes)) = self.snapshot_json_cache.read().as_ref() {
+                if *cached_key == key_before {
+                    return cached_bytes.clone();
                 }
-                seq.end()
             }
+
+            let mut buf = Vec::with_capacity(96 + active_connections * 256);
+            Self::write_snapshot_header(&mut buf, upload_total, download_total, active_connections);
+            let mut streamed_upload_sum = 0u64;
+            let mut streamed_download_sum = 0u64;
+            let mut streamed_count = 0usize;
+            for entry in self.conns.iter() {
+                if streamed_count > 0 {
+                    buf.push(b',');
+                }
+                let c = entry.value();
+                let up = c.stats.upload.load(Relaxed);
+                let down = c.stats.download.load(Relaxed);
+                streamed_upload_sum = streamed_upload_sum.wrapping_add(up);
+                streamed_download_sum = streamed_download_sum.wrapping_add(down);
+                c.write_json_into(&mut buf, up, down);
+                streamed_count += 1;
+            }
+            buf.extend_from_slice(b"]}");
+            let bytes = Bytes::from(buf);
+
+            let conn_gen_after = self.conn_gen.load(Acquire);
+            let (up_after, down_after) = self.traffic.totals();
+            if conn_gen_after == conn_gen_before
+                && up_after == upload_total
+                && down_after == download_total
+                && streamed_count == active_connections
+                && streamed_upload_sum == conn_upload_sum
+                && streamed_download_sum == conn_download_sum
+            {
+                let mut slot = self.snapshot_json_cache.write();
+                if slot.as_ref().is_none_or(|(k, _)| *k < key_before) {
+                    *slot = Some((key_before, bytes.clone()));
+                }
+            }
+            return bytes;
         }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ConnectionsSnapshotRef<'a> {
-            upload_total: u64,
-            download_total: u64,
-            active_connections: usize,
-            connections: ConnectionsSliceRef<'a>,
-        }
+
         let sum = self.summary();
-        let conns: Vec<Arc<ActiveConnection>> = if summary_only || limit == Some(0) {
-            Vec::new()
-        } else {
-            let cap = limit
-                .map(|l| l.min(sum.active_connections.saturating_sub(offset)))
-                .unwrap_or_else(|| sum.active_connections.saturating_sub(offset));
-            let mut out = Vec::with_capacity(cap);
-            let iter = self.conns.iter().skip(offset);
-            match limit {
-                Some(l) => out.extend(iter.take(l).map(|e| e.value().clone())),
-                None => out.extend(iter.map(|e| e.value().clone())),
-            }
-            out
-        };
-        let mut buf = Vec::with_capacity(96 + conns.len() * 256);
-        let _ = serde_json::to_writer(
+        let est = limit
+            .map(|l| l.min(sum.active_connections.saturating_sub(offset)))
+            .unwrap_or_else(|| sum.active_connections.saturating_sub(offset));
+        let mut buf = Vec::with_capacity(96 + est * 256);
+        Self::write_snapshot_header(
             &mut buf,
-            &ConnectionsSnapshotRef {
-                upload_total: sum.upload_total,
-                download_total: sum.download_total,
-                active_connections: sum.active_connections,
-                connections: ConnectionsSliceRef(&conns),
-            },
+            sum.upload_total,
+            sum.download_total,
+            sum.active_connections,
         );
-        if buf.is_empty() {
-            Bytes::from_static(
-                b"{\"uploadTotal\":0,\"downloadTotal\":0,\"activeConnections\":0,\"connections\":[]}",
-            )
-        } else {
-            Bytes::from(buf)
+        let mut first = true;
+        let iter = self.conns.iter().skip(offset);
+        match limit {
+            Some(l) => {
+                for entry in iter.take(l) {
+                    if !first {
+                        buf.push(b',');
+                    }
+                    first = false;
+                    let c = entry.value();
+                    c.write_json_into(
+                        &mut buf,
+                        c.stats.upload.load(Relaxed),
+                        c.stats.download.load(Relaxed),
+                    );
+                }
+            }
+            None => {
+                for entry in iter {
+                    if !first {
+                        buf.push(b',');
+                    }
+                    first = false;
+                    let c = entry.value();
+                    c.write_json_into(
+                        &mut buf,
+                        c.stats.upload.load(Relaxed),
+                        c.stats.download.load(Relaxed),
+                    );
+                }
+            }
         }
+        buf.extend_from_slice(b"]}");
+        Bytes::from(buf)
     }
 }
 pub struct ProxyRegistrySlot {

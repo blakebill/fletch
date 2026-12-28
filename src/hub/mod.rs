@@ -95,6 +95,16 @@ fn json_bytes_response(body: Bytes) -> Response {
     )
         .into_response()
 }
+fn json_bytes_no_store(body: Bytes) -> Response {
+    (
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
+}
 fn prov_json(s: &HubState, rules: bool) -> Json<serde_json::Value> {
     Json(
         s.provider_hook
@@ -237,7 +247,7 @@ pub async fn start_controller_with_options(
         .route("/rules", get(h!(s => json_bytes_response(s.tunnel.rules_json_bytes()))))
         .route("/cache/dns/flush", post(h!(s => { s.tunnel.dns.flush_cache(); NC })))
         .route("/cache/fakeip/flush", post(h!(s => { s.tunnel.dns.fakeip.flush(); NC })))
-        .route("/fletch/dns/records", get(h!(s => json_no_store(s.tunnel.dns.records_snapshot())))
+        .route("/fletch/dns/records", get(h!(s => json_bytes_no_store(s.tunnel.dns.records_json_bytes())))
             .delete(h!(s => { s.tunnel.dns.clear_records(); NC })))
         .route("/fletch/geodata/compile", post(h!(s => geo_op(s, true).await)))
         .route("/fletch/geodata/reload", post(h!(s => geo_op(s, false).await)))

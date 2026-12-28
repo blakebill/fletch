@@ -6530,4 +6530,373 @@ async fn test_controller_api_strict_validation_and_error_mapping() {
     sd.cancel();
 }
 
+#[test]
+fn test_connection_manager_snapshot_json_cache_and_equivalence() {
+    use fletch::tunnel::ConnectionManager;
+    use std::sync::atomic::Ordering;
+
+    let mgr = ConnectionManager::new();
+
+    // 1. Empty snapshot matches snapshot() byte-for-byte and reuses cached Bytes pointer
+    let empty_a = mgr.snapshot_json_bytes(false, 0, None);
+    let empty_b = mgr.snapshot_json_bytes(false, 0, None);
+    assert_eq!(empty_a.as_ptr(), empty_b.as_ptr());
+    assert_eq!(
+        empty_a.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+
+    // 2. Single connection with special characters: exact byte-for-byte equivalence with snapshot()
+    let mut meta1 = Metadata::from_target(
+        Network::Tcp,
+        "Mixed",
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41001)),
+        TargetAddr::Domain("a.example.com".into(), 443),
+    );
+    meta1.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+    meta1.process_name = Some("proc \"quoted\" \\ test".into());
+    meta1.process_path = Some("C:\\Program Files\\Fletch\\app.exe".into());
+    let c1 = mgr.register_with_gen(
+        &meta1,
+        "DOMAIN-SUFFIX".into(),
+        "example.com".into(),
+        vec!["PROXY".into(), "NODE \"1\"".into()],
+        7,
+    );
+    c1.stats.upload.fetch_add(123, Ordering::Relaxed);
+    c1.stats.download.fetch_add(456, Ordering::Relaxed);
+
+    let b1 = mgr.snapshot_json_bytes(false, 0, None);
+    let b2 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b1.as_ptr(), empty_a.as_ptr());
+    assert_eq!(
+        b1.as_ptr(),
+        b2.as_ptr(),
+        "repeated full polls must reuse cached Bytes pointer"
+    );
+    assert_eq!(
+        b1.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice(),
+        "pre-serialized connection JSON must match snapshot() byte-for-byte"
+    );
+
+    // 3. Direct atomic counter updates invalidate cache immediately
+    c1.stats.upload.fetch_add(1000, Ordering::Relaxed);
+    let b3 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b3.as_ptr(), b1.as_ptr());
+    assert_eq!(
+        b3.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+    assert_eq!(
+        b3.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr()
+    );
+
+    c1.stats.download.fetch_add(2000, Ordering::Relaxed);
+    let b4 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b4.as_ptr(), b3.as_ptr());
+    assert_eq!(
+        b4.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+
+    // 4. Global traffic totals invalidate cache immediately
+    mgr.traffic.add_upload(50);
+    let b5 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b5.as_ptr(), b4.as_ptr());
+    assert_eq!(
+        b5.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+    mgr.traffic.add_download(75);
+    let b6 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b6.as_ptr(), b5.as_ptr());
+    assert_eq!(
+        b6.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+
+    // 5. Connection churn (register, unregister, close_one, close_all) invalidates cache
+    let meta2 = Metadata::from_target(
+        Network::Udp,
+        "TUN",
+        None,
+        TargetAddr::Domain("b.example.com".into(), 53),
+    );
+    let c2 = mgr.register_with_gen(
+        &meta2,
+        "MATCH".into(),
+        String::new(),
+        vec!["DIRECT".into()],
+        8,
+    );
+    let c3 = mgr.register_with_gen(
+        &meta2,
+        "MATCH".into(),
+        String::new(),
+        vec!["DIRECT".into()],
+        9,
+    );
+    let b7 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b7.as_ptr(), b6.as_ptr());
+    let v7: serde_json::Value = serde_json::from_slice(&b7).unwrap();
+    let v7_expected: serde_json::Value = serde_json::to_value(mgr.snapshot()).unwrap();
+    assert_eq!(v7["uploadTotal"], v7_expected["uploadTotal"]);
+    assert_eq!(v7["downloadTotal"], v7_expected["downloadTotal"]);
+    assert_eq!(v7["activeConnections"], 3);
+    assert_eq!(v7["connections"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        b7.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr()
+    );
+
+    // Paginated and summary polls do not corrupt full cache
+    let page = mgr.snapshot_json_bytes(false, 1, Some(1));
+    let v_page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+    assert_eq!(v_page["activeConnections"], 3);
+    assert_eq!(v_page["connections"].as_array().unwrap().len(), 1);
+    let sum = mgr.snapshot_json_bytes(true, 0, None);
+    let v_sum: serde_json::Value = serde_json::from_slice(&sum).unwrap();
+    assert_eq!(v_sum["activeConnections"], 3);
+    assert_eq!(v_sum["connections"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        b7.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr()
+    );
+
+    // unregister invalidates
+    mgr.unregister(c3.id);
+    let b8 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b8.as_ptr(), b7.as_ptr());
+    let v8: serde_json::Value = serde_json::from_slice(&b8).unwrap();
+    assert_eq!(v8["activeConnections"], 2);
+
+    // close_one invalidates
+    assert!(mgr.close_one(&c2.id.to_string()));
+    let b9 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b9.as_ptr(), b8.as_ptr());
+    assert_eq!(
+        b9.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+
+    // close_all invalidates
+    mgr.close_all();
+    let b10 = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(b10.as_ptr(), b9.as_ptr());
+    assert_eq!(
+        b10.as_ref(),
+        serde_json::to_vec(&mgr.snapshot()).unwrap().as_slice()
+    );
+    assert_eq!(
+        b10.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr()
+    );
+}
+
+#[tokio::test]
+async fn test_dns_records_json_bytes_cache_equivalence_and_http_route() {
+    use fletch::hub::start_controller;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use std::str::FromStr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Start a tiny local UDP DNS responder so we can populate DnsResolver::cache and test flush_cache().
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = udp.local_addr().unwrap();
+    let udp_stop = CancellationToken::new();
+    let udp_stop_bg = udp_stop.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            tokio::select! {
+                _ = udp_stop_bg.cancelled() => break,
+                res = udp.recv_from(&mut buf) => {
+                    let Ok((n, peer)) = res else { break; };
+                    if let Ok(req) = Message::from_vec(&buf[..n]) {
+                        let mut resp = Message::new();
+                        resp.set_id(req.id());
+                        resp.set_message_type(MessageType::Response);
+                        resp.set_op_code(OpCode::Query);
+                        resp.set_recursion_desired(true);
+                        resp.set_recursion_available(true);
+                        resp.set_response_code(ResponseCode::NoError);
+                        if let Some(q) = req.queries().first() {
+                            resp.add_query(q.clone());
+                            if q.query_type() == RecordType::A {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name().clone(),
+                                    300,
+                                    RData::A(Ipv4Addr::new(93, 184, 216, 34).into()),
+                                ));
+                            }
+                        }
+                        if let Ok(wire) = resp.to_vec() {
+                            let _ = udp.send_to(&wire, peer).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let yaml = format!(
+        "mode: rule\nlog-level: silent\nhosts:\n  pinned.hosts.test: 10.20.30.40\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - cached.example.com\n  nameserver:\n    - {dns_addr}\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(&yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+    let make_wire = |dom: &str, rt: RecordType| -> Vec<u8> {
+        let mut qmsg = Message::new();
+        qmsg.set_id(0x1337);
+        qmsg.set_message_type(MessageType::Query);
+        qmsg.set_op_code(OpCode::Query);
+        qmsg.set_recursion_desired(true);
+        qmsg.add_query(Query::query(
+            Name::from_str(&format!("{dom}.")).unwrap(),
+            rt,
+        ));
+        qmsg.to_vec().unwrap()
+    };
+
+    // 1. Initial empty cache hit & exact equivalence
+    let b0 = tunnel.dns.records_json_bytes();
+    assert_eq!(b0.as_ptr(), tunnel.dns.records_json_bytes().as_ptr());
+    assert_eq!(
+        b0.as_ref(),
+        serde_json::to_vec(&tunnel.dns.records_snapshot())
+            .unwrap()
+            .as_slice()
+    );
+
+    // 2. Insert hosts, fake-ip short domain, and >64-byte dom_heap domain
+    let mut out = [0u8; 512];
+    assert!(tunnel
+        .dns
+        .try_handle_dns_wire_fast(&make_wire("pinned.hosts.test", RecordType::A), &mut out)
+        .is_some());
+    assert!(tunnel
+        .dns
+        .try_handle_dns_wire_fast(&make_wire("short.example.com", RecordType::A), &mut out)
+        .is_some());
+    let long_dom =
+        "label01.label02.label03.label04.label05.label06.label07.label08.long-domain.example.com";
+    assert!(long_dom.len() > 64);
+    assert!(tunnel
+        .dns
+        .try_handle_dns_wire_fast(&make_wire(long_dom, RecordType::A), &mut out)
+        .is_some());
+
+    let b1 = tunnel.dns.records_json_bytes();
+    assert_ne!(b1.as_ptr(), b0.as_ptr());
+    assert_eq!(
+        b1.as_ptr(),
+        tunnel.dns.records_json_bytes().as_ptr(),
+        "repeated DNS records polls must reuse cached Bytes pointer"
+    );
+    assert_eq!(
+        b1.as_ref(),
+        serde_json::to_vec(&tunnel.dns.records_snapshot())
+            .unwrap()
+            .as_slice(),
+        "records_json_bytes must match records_snapshot() byte-for-byte"
+    );
+
+    // 3. Populate DNS cache via upstream resolution and verify flush_cache() invalidates cached Bytes
+    let resolved = tunnel.dns.resolve("cached.example.com").await.unwrap();
+    assert_eq!(resolved, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let b2 = tunnel.dns.records_json_bytes();
+    assert_ne!(b2.as_ptr(), b1.as_ptr());
+    let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+    assert!(v2["cacheCount"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        b2.as_ref(),
+        serde_json::to_vec(&tunnel.dns.records_snapshot())
+            .unwrap()
+            .as_slice()
+    );
+
+    tunnel.dns.flush_cache();
+    let b3 = tunnel.dns.records_json_bytes();
+    assert_ne!(
+        b3.as_ptr(),
+        b2.as_ptr(),
+        "flush_cache() must invalidate cached DNS records JSON"
+    );
+    let v3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
+    assert_eq!(v3["cacheCount"], 0);
+    assert_eq!(
+        b3.as_ref(),
+        serde_json::to_vec(&tunnel.dns.records_snapshot())
+            .unwrap()
+            .as_slice()
+    );
+    assert_eq!(
+        b3.as_ptr(),
+        tunnel.dns.records_json_bytes().as_ptr(),
+        "post-flush snapshot must be cached and reused"
+    );
+
+    // 4. Verify HTTP GET /fletch/dns/records returns 200, application/json, Cache-Control: no-store, exact body
+    let sd = CancellationToken::new();
+    let addr = start_controller(
+        "127.0.0.1:0",
+        String::new(),
+        None,
+        tunnel.clone(),
+        None,
+        sd.clone(),
+    )
+    .await
+    .unwrap();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"GET /fletch/dns/records HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    let (hdrs, body) = resp_str.split_once("\r\n\r\n").unwrap();
+    assert!(hdrs.starts_with("HTTP/1.1 200"));
+    assert!(
+        hdrs.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "missing content-type header: {hdrs}"
+    );
+    assert!(
+        hdrs.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "missing cache-control: no-store header: {hdrs}"
+    );
+    assert_eq!(body.as_bytes(), b3.as_ref());
+
+    // 5. clear_records() invalidates cached Bytes while preserving cumulative counters
+    tunnel.dns.clear_records();
+    let b4 = tunnel.dns.records_json_bytes();
+    assert_ne!(
+        b4.as_ptr(),
+        b3.as_ptr(),
+        "clear_records() must invalidate cached DNS records JSON"
+    );
+    let v4: serde_json::Value = serde_json::from_slice(&b4).unwrap();
+    assert_eq!(v4["records"].as_array().unwrap().len(), 0);
+    assert_eq!(v4["totalQueries"], v3["totalQueries"]);
+    assert_eq!(
+        b4.as_ref(),
+        serde_json::to_vec(&tunnel.dns.records_snapshot())
+            .unwrap()
+            .as_slice()
+    );
+    assert_eq!(b4.as_ptr(), tunnel.dns.records_json_bytes().as_ptr());
+
+    sd.cancel();
+    udp_stop.cancel();
+}
+
 // ==================== VLESS REALITY + uTLS + XTLS-Vision + XUDP Tests ====================
