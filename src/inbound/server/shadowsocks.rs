@@ -499,6 +499,7 @@ type DecryptedSsUdpReq = (
 struct SsUdpSession {
     disp: ServerUdpDispatcher<SsUdpSessionKey>,
     peer: SocketAddr,
+    user: Option<String>,
     key: Arc<SsAeadKey>,
     crypto: SsUdpSessCrypto,
     srv_sid: u64,
@@ -575,7 +576,9 @@ fn encrypt_ss_udp_resp(
 fn decrypt_ss_udp_req(
     auth: &SsServerAuth,
     sessions: &HashMap<SsUdpSessionKey, SsUdpSession>,
+    peer: SocketAddr,
     pkt: &mut [u8],
+    scratch: &mut Vec<u8>,
 ) -> Result<DecryptedSsUdpReq> {
     match auth.kind {
         k if !k.is_2022() => {
@@ -585,14 +588,41 @@ fn decrypt_ss_udp_req(
             }
             let (salt, rest) = pkt.split_at_mut(sl);
             let single = auth.server_key.is_some() as usize + auth.users.len() == 1;
-            let mut scratch = Vec::new();
-            for (uname, key) in auth.candidate_keys() {
+            let cached = sessions.get(&SsUdpSessionKey::Classic(peer));
+            if let Some(sess) = cached {
                 let buf: &mut [u8] = if single {
                     rest
                 } else {
                     scratch.clear();
                     scratch.extend_from_slice(rest);
-                    &mut scratch
+                    scratch.as_mut_slice()
+                };
+                if let Ok(p) = sess.key.aead(salt)?.open_in_place([0u8; 12], &[], buf) {
+                    if !auth.record_udp_salt(salt) {
+                        bail!("replayed Shadowsocks UDP salt");
+                    }
+                    let (addr, c) = TargetAddr::parse_socks5_slice(p)?;
+                    return Ok((
+                        sess.user.clone(),
+                        sess.key.clone(),
+                        0,
+                        0,
+                        addr,
+                        p[c..].to_vec(),
+                    ));
+                }
+            }
+            let cached_key = cached.map(|s| &s.key);
+            for (uname, key) in auth.candidate_keys() {
+                if cached_key.is_some_and(|ck| Arc::ptr_eq(key, ck)) {
+                    continue;
+                }
+                let buf: &mut [u8] = if single {
+                    rest
+                } else {
+                    scratch.clear();
+                    scratch.extend_from_slice(rest);
+                    scratch.as_mut_slice()
                 };
                 if let Ok(p) = key.aead(salt)?.open_in_place([0u8; 12], &[], buf) {
                     if !auth.record_udp_salt(salt) {
@@ -692,6 +722,62 @@ fn decrypt_ss_udp_req(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_ss_udp_session(
+    tun: &Arc<Tunnel>,
+    cfg: &ListenerConfig,
+    peer: SocketAddr,
+    user: Option<String>,
+    key: Arc<SsAeadKey>,
+    csid: u64,
+    skey: SsUdpSessionKey,
+    resp_tx: &mpsc::Sender<(SsUdpSessionKey, Vec<u8>, TargetAddr)>,
+    cancel: &CancellationToken,
+) -> Option<SsUdpSession> {
+    let srv_sid: u64 = loop {
+        let s: u64 = rand::random();
+        if s != csid {
+            break s;
+        }
+    };
+    let crypto = match key.kind {
+        k if !k.is_2022() => SsUdpSessCrypto::Classic,
+        SsCipherKind::Ss2022ChaCha20Poly1305 => SsUdpSessCrypto::XChaCha,
+        k => {
+            let (Ok(tx_ecb), Ok(tx_body), Ok(rx_body)) = (
+                AesEcb::new(k, &key.master),
+                key.aead(&srv_sid.to_be_bytes()),
+                key.aead(&csid.to_be_bytes()),
+            ) else {
+                return None;
+            };
+            SsUdpSessCrypto::Aes2022(Box::new(Ss2022AesState {
+                tx_ecb,
+                tx_body,
+                rx_body,
+            }))
+        }
+    };
+    Some(SsUdpSession {
+        disp: ServerUdpDispatcher::with_tx(
+            tun.clone(),
+            cfg.clone(),
+            "Shadowsocks",
+            peer,
+            user.clone(),
+            skey,
+            resp_tx.clone(),
+            cancel.child_token(),
+        ),
+        peer,
+        user,
+        key,
+        crypto,
+        srv_sid,
+        srv_pid: 0,
+    })
+}
+
 pub async fn start_shadowsocks_listener(
     bind: SocketAddr,
     cfg: ListenerConfig,
@@ -727,6 +813,7 @@ pub async fn start_shadowsocks_listener(
                 SS2022_UDP_REPLAY_TTL_SECS,
             );
             let mut buf = vec![0u8; 65535];
+            let mut scratch = Vec::new();
             let mut sweep = tokio::time::interval(cfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -758,7 +845,7 @@ pub async fn start_shadowsocks_listener(
                     r = udp.recv_from(&mut buf) => {
                         let Ok((n, peer)) = r else { continue };
                         let Ok((user, key, csid, pid, target, payload)) =
-                            decrypt_ss_udp_req(&auth, &sessions, &mut buf[..n])
+                            decrypt_ss_udp_req(&auth, &sessions, peer, &mut buf[..n], &mut scratch)
                         else {
                             continue;
                         };
@@ -787,55 +874,32 @@ pub async fn start_shadowsocks_listener(
                             }
                         }
                         let entry = match sessions.entry(skey) {
-                            std::collections::hash_map::Entry::Occupied(e) => {
-                                let sess = e.into_mut();
-                                // Update reply target only after AEAD and replay checks pass,
-                                // preserving legitimate SS-2022 NAT rebinding.
-                                sess.peer = peer;
-                                sess
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                if matches!(skey, SsUdpSessionKey::Classic(_))
+                                    && !Arc::ptr_eq(&e.get().key, &key)
+                                {
+                                    let Some(new_sess) = build_ss_udp_session(
+                                        &tun, &cfg, peer, user, key, csid, skey, &resp_tx, &cancel,
+                                    ) else {
+                                        continue;
+                                    };
+                                    *e.get_mut() = new_sess;
+                                    e.into_mut()
+                                } else {
+                                    let sess = e.into_mut();
+                                    // Update reply target only after AEAD and replay checks pass,
+                                    // preserving legitimate SS-2022 NAT rebinding.
+                                    sess.peer = peer;
+                                    sess
+                                }
                             }
                             std::collections::hash_map::Entry::Vacant(v) => {
-                                let srv_sid: u64 = loop {
-                                    let s: u64 = rand::random();
-                                    if s != csid {
-                                        break s;
-                                    }
+                                let Some(new_sess) = build_ss_udp_session(
+                                    &tun, &cfg, peer, user, key, csid, skey, &resp_tx, &cancel,
+                                ) else {
+                                    continue;
                                 };
-                                let crypto = match key.kind {
-                                    k if !k.is_2022() => SsUdpSessCrypto::Classic,
-                                    SsCipherKind::Ss2022ChaCha20Poly1305 => SsUdpSessCrypto::XChaCha,
-                                    k => {
-                                        let (Ok(tx_ecb), Ok(tx_body), Ok(rx_body)) = (
-                                            AesEcb::new(k, &key.master),
-                                            key.aead(&srv_sid.to_be_bytes()),
-                                            key.aead(&csid.to_be_bytes()),
-                                        ) else {
-                                            continue;
-                                        };
-                                        SsUdpSessCrypto::Aes2022(Box::new(Ss2022AesState {
-                                            tx_ecb,
-                                            tx_body,
-                                            rx_body,
-                                        }))
-                                    }
-                                };
-                                v.insert(SsUdpSession {
-                                    disp: ServerUdpDispatcher::with_tx(
-                                        tun.clone(),
-                                        cfg.clone(),
-                                        "Shadowsocks",
-                                        peer,
-                                        user,
-                                        skey,
-                                        resp_tx.clone(),
-                                        cancel.child_token(),
-                                    ),
-                                    peer,
-                                    key,
-                                    crypto,
-                                    srv_sid,
-                                    srv_pid: 0,
-                                })
+                                v.insert(new_sess)
                             }
                         };
                         entry.disp.touch();
@@ -861,4 +925,92 @@ pub fn check_ss_salt_replay_for_test(
         auth.record_salt(salt),
         auth.record_salt(salt),
     ))
+}
+
+#[doc(hidden)]
+pub struct ClassicSsUdpBenchHarness {
+    auth: SsServerAuth,
+    sessions: HashMap<SsUdpSessionKey, SsUdpSession>,
+    empty_sessions: HashMap<SsUdpSessionKey, SsUdpSession>,
+    scratch: Vec<u8>,
+}
+
+#[doc(hidden)]
+impl ClassicSsUdpBenchHarness {
+    pub fn new(cfg: &ListenerConfig) -> Result<Self> {
+        Ok(Self {
+            auth: SsServerAuth::from_listener(cfg)?,
+            sessions: HashMap::new(),
+            empty_sessions: HashMap::new(),
+            scratch: Vec::new(),
+        })
+    }
+
+    pub fn encrypt_for_user(
+        &self,
+        user_idx: usize,
+        target: &TargetAddr,
+        payload: &[u8],
+    ) -> Result<Vec<u8>> {
+        let (_, key) = self
+            .auth
+            .users
+            .get(user_idx)
+            .ok_or_else(|| anyhow!("user_idx {user_idx} out of range"))?;
+        Ok(encrypt_classic_ss_udp(key, target, payload)?.to_vec())
+    }
+
+    pub fn cache_peer(
+        &mut self,
+        tun: Arc<Tunnel>,
+        cfg: &ListenerConfig,
+        peer: SocketAddr,
+        user_idx: usize,
+    ) -> Result<()> {
+        let (uname, key) = self
+            .auth
+            .users
+            .get(user_idx)
+            .ok_or_else(|| anyhow!("user_idx {user_idx} out of range"))?;
+        let (resp_tx, _resp_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let skey = SsUdpSessionKey::Classic(peer);
+        let sess = build_ss_udp_session(
+            &tun,
+            cfg,
+            peer,
+            Some(uname.clone()),
+            key.clone(),
+            0,
+            skey,
+            &resp_tx,
+            &cancel,
+        )
+        .ok_or_else(|| anyhow!("failed to build Classic SS UDP session"))?;
+        self.sessions.insert(skey, sess);
+        Ok(())
+    }
+
+    /// Baseline: uncached linear scan with a fresh per-packet scratch Vec.
+    pub fn decrypt_uncached_fresh_scratch(
+        &self,
+        peer: SocketAddr,
+        pkt: &mut [u8],
+    ) -> Result<(Option<String>, TargetAddr, Vec<u8>)> {
+        let mut scratch = Vec::new();
+        let (user, _, _, _, addr, payload) =
+            decrypt_ss_udp_req(&self.auth, &self.empty_sessions, peer, pkt, &mut scratch)?;
+        Ok((user, addr, payload))
+    }
+
+    /// Optimized: cached peer key fast-path with loop-scoped scratch buffer reuse.
+    pub fn decrypt_cached_reused_scratch(
+        &mut self,
+        peer: SocketAddr,
+        pkt: &mut [u8],
+    ) -> Result<(Option<String>, TargetAddr, Vec<u8>)> {
+        let (user, _, _, _, addr, payload) =
+            decrypt_ss_udp_req(&self.auth, &self.sessions, peer, pkt, &mut self.scratch)?;
+        Ok((user, addr, payload))
+    }
 }

@@ -2611,3 +2611,113 @@ async fn policy_group_selection_cache_benchmark() {
     );
     println!("======================================================\n");
 }
+
+#[test]
+fn shadowsocks_classic_udp_cached_peer_key_benchmark() {
+    use fletch::inbound::server::shadowsocks::ClassicSsUdpBenchHarness;
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    let target = TargetAddr::Ip("198.51.100.10:443".parse().unwrap());
+    let payload = vec![0x5Au8; 1200];
+
+    println!(
+        "\n========== CLASSIC SHADOWSOCKS UDP DECRYPT BENCHMARK (1200B, LAST USER) =========="
+    );
+    println!(
+        "{:>6} | {:>14} | {:>14} | {:>9} | {:>13} | {:>13}",
+        "Users", "Uncached us/op", "Cached us/op", "Speedup", "Uncached alloc", "Cached alloc"
+    );
+    println!("{}", "-".repeat(82));
+
+    for &n_users in &[1usize, 16, 64, 256] {
+        let mut yaml = String::from(
+            "mode: rule\nlog-level: silent\nlisteners:\n  - name: ss-bench\n    type: ss\n    listen: 127.0.0.1\n    port: 18388\n    cipher: aes-128-gcm\n    users:\n",
+        );
+        for i in 0..n_users {
+            yaml.push_str(&format!(
+                "      - username: user-{i:03}\n        password: bench-password-{i:03}\n"
+            ));
+        }
+        let cfg = parse_and_validate_yaml(&yaml).unwrap();
+        let lcfg = cfg.listeners[0].clone();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+        let last_user = n_users - 1;
+        let expected_user = format!("user-{last_user:03}");
+        let iters = if n_users >= 256 { 200 } else { 500 };
+
+        let mut harness_uncached = ClassicSsUdpBenchHarness::new(&lcfg).unwrap();
+        let mut harness_cached = ClassicSsUdpBenchHarness::new(&lcfg).unwrap();
+        harness_cached
+            .cache_peer(tun, &lcfg, peer, last_user)
+            .unwrap();
+
+        let mut pkts_uncached: Vec<Vec<u8>> = (0..iters)
+            .map(|_| {
+                harness_uncached
+                    .encrypt_for_user(last_user, &target, &payload)
+                    .unwrap()
+            })
+            .collect();
+        let mut pkts_cached: Vec<Vec<u8>> = (0..iters)
+            .map(|_| {
+                harness_cached
+                    .encrypt_for_user(last_user, &target, &payload)
+                    .unwrap()
+            })
+            .collect();
+
+        // Warm up loop-scoped scratch buffer once before timing cached path
+        let mut warm = harness_cached
+            .encrypt_for_user(last_user, &target, &payload)
+            .unwrap();
+        let (wu, _, _) = harness_cached
+            .decrypt_cached_reused_scratch(peer, &mut warm)
+            .unwrap();
+        assert_eq!(wu.as_deref(), Some(expected_user.as_str()));
+
+        let (a0, _) = alloc_stats();
+        let t0 = Instant::now();
+        for pkt in &mut pkts_uncached {
+            let res = harness_uncached
+                .decrypt_uncached_fresh_scratch(peer, black_box(pkt.as_mut_slice()))
+                .unwrap();
+            assert_eq!(res.0.as_deref(), Some(expected_user.as_str()));
+            black_box(res);
+        }
+        let uncached_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a1, _) = alloc_stats();
+        let uncached_allocs = a1.saturating_sub(a0) as f64 / iters as f64;
+
+        let (a2, _) = alloc_stats();
+        let t1 = Instant::now();
+        for pkt in &mut pkts_cached {
+            let res = harness_cached
+                .decrypt_cached_reused_scratch(peer, black_box(pkt.as_mut_slice()))
+                .unwrap();
+            assert_eq!(res.0.as_deref(), Some(expected_user.as_str()));
+            black_box(res);
+        }
+        let cached_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a3, _) = alloc_stats();
+        let cached_allocs = a3.saturating_sub(a2) as f64 / iters as f64;
+
+        let speedup = uncached_us / cached_us.max(0.001);
+        println!(
+            "{n_users:>6} | {uncached_us:>14.2} | {cached_us:>14.2} | {speedup:>8.2}x | {uncached_allocs:>13.2} | {cached_allocs:>13.2}"
+        );
+        if n_users >= 16 {
+            assert!(
+                cached_us < uncached_us,
+                "cached fast path ({cached_us:.2}us) must beat uncached scan ({uncached_us:.2}us) for {n_users} users"
+            );
+        }
+        // Keep harness_uncached mutability unused-free
+        let _ = &mut harness_uncached;
+    }
+    println!(
+        "==================================================================================\n"
+    );
+}
