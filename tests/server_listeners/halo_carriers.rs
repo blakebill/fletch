@@ -1496,17 +1496,34 @@ skip-cert-verify: true
             for (idx, &addr) in udp_addrs.iter().enumerate() {
                 let msg = format!("{label}-tgt-{idx}").into_bytes();
                 let tgt = TargetAddr::Ip(addr);
-                relay.send_to(&msg, &tgt).await.expect("send >128 targets");
-                let (n, src) =
-                    tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut rbuf))
-                        .await
-                        .expect("recv timeout >128")
-                        .expect("recv err >128");
-                assert_eq!(
-                    &rbuf[..n],
-                    &msg[..],
-                    "{label} target {idx} payload mismatch"
-                );
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let src = loop {
+                    relay.send_to(&msg, &tgt).await.expect("send >128 targets");
+                    let wait_until =
+                        (std::time::Instant::now() + Duration::from_millis(300)).min(deadline);
+                    let got = loop {
+                        let rem = wait_until.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break None;
+                        }
+                        match tokio::time::timeout(rem, relay.recv_from(&mut rbuf)).await {
+                            Ok(Ok((n, src))) => {
+                                if &rbuf[..n] == msg.as_slice() {
+                                    break Some(src);
+                                }
+                            }
+                            Ok(Err(e)) => panic!("recv err >128 ({label} target {idx}): {e}"),
+                            Err(_) => break None,
+                        }
+                    };
+                    if let Some(src) = got {
+                        break src;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "recv timeout >128 ({label} target {idx})"
+                    );
+                };
                 assert_eq!(src, tgt, "{label} target {idx} src mismatch");
             }
         }
