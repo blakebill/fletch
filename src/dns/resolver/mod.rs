@@ -179,6 +179,24 @@ struct Rec {
     lat_ms: u32,
     cached: bool,
 }
+impl Rec {
+    fn domain_str(&self) -> &str {
+        match self.dom_heap.as_deref() {
+            Some(s) => s,
+            None => std::str::from_utf8(&self.dom_buf[..self.dom_len as usize]).unwrap_or(""),
+        }
+    }
+    fn qtype_cow(&self) -> Cow<'static, str> {
+        match self.qtype {
+            0 => Cow::Borrowed("HOST"),
+            1 => Cow::Borrowed("A"),
+            28 => Cow::Borrowed("AAAA"),
+            64 => Cow::Borrowed("SVCB"),
+            65 => Cow::Borrowed("HTTPS"),
+            o => Cow::Owned(RT::from(o).to_string()),
+        }
+    }
+}
 #[derive(Default)]
 struct History {
     ring: Vec<Rec>,
@@ -911,13 +929,8 @@ impl DnsResolver {
         let records = snapshot_recs
             .into_iter()
             .map(|r| {
-                let domain = match r.dom_heap {
-                    Some(b) => b.into(),
-                    None => {
-                        unsafe { std::str::from_utf8_unchecked(&r.dom_buf[..r.dom_len as usize]) }
-                            .to_owned()
-                    }
-                };
+                let domain = r.domain_str().to_owned();
+                let qtype = r.qtype_cow().into_owned();
                 let answers = match r.answers {
                     Ans::Empty => vec![],
                     Ans::One(i) => vec![i.to_string()],
@@ -929,14 +942,7 @@ impl DnsResolver {
                     domain,
                     source: r.source.into(),
                     answers,
-                    qtype: match r.qtype {
-                        0 => "HOST".into(),
-                        1 => "A".into(),
-                        28 => "AAAA".into(),
-                        64 => "SVCB".into(),
-                        65 => "HTTPS".into(),
-                        o => RT::from(o).to_string(),
-                    },
+                    qtype,
                     time: chrono::DateTime::from_timestamp_millis(r.unix_ms)
                         .unwrap_or(chrono::DateTime::UNIX_EPOCH)
                         .to_rfc3339(),
@@ -971,31 +977,13 @@ impl DnsResolver {
         )
     }
     pub fn records_json_bytes(&self) -> Bytes {
-        struct StackFmt<const N: usize> {
-            buf: [u8; N],
-            len: usize,
-        }
-        impl<const N: usize> StackFmt<N> {
-            fn new() -> Self {
-                Self {
-                    buf: [0; N],
-                    len: 0,
-                }
-            }
-            fn as_str(&self) -> &str {
-                // SAFETY: only valid UTF-8 is written via fmt::Write::write_str.
-                unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
-            }
-        }
-        impl<const N: usize> std::fmt::Write for StackFmt<N> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                let b = s.as_bytes();
-                if self.len + b.len() > N {
-                    return Err(std::fmt::Error);
-                }
-                self.buf[self.len..self.len + b.len()].copy_from_slice(b);
-                self.len += b.len();
-                Ok(())
+        struct DisplayStr<'a, T>(&'a T);
+        impl<T: std::fmt::Display> Serialize for DisplayStr<'_, T> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.collect_str(self.0)
             }
         }
         struct TimestampRef(i64);
@@ -1005,44 +993,35 @@ impl DnsResolver {
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
                 use chrono::{Datelike, Timelike};
-                use std::fmt::Write as _;
                 let dt = chrono::DateTime::from_timestamp_millis(self.0)
                     .unwrap_or(chrono::DateTime::UNIX_EPOCH);
                 let year = dt.year();
-                if (0..=9999).contains(&year) {
-                    let mut fmt = StackFmt::<40>::new();
-                    let sub_ms = dt.timestamp_subsec_millis();
-                    let ok = if sub_ms == 0 {
-                        write!(
-                            fmt,
-                            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
-                            year,
-                            dt.month(),
-                            dt.day(),
-                            dt.hour(),
-                            dt.minute(),
-                            dt.second()
-                        )
-                        .is_ok()
-                    } else {
-                        write!(
-                            fmt,
-                            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}+00:00",
-                            year,
-                            dt.month(),
-                            dt.day(),
-                            dt.hour(),
-                            dt.minute(),
-                            dt.second(),
-                            sub_ms
-                        )
-                        .is_ok()
-                    };
-                    if ok {
-                        return serializer.serialize_str(fmt.as_str());
-                    }
+                if !(0..=9999).contains(&year) {
+                    return serializer.serialize_str(&dt.to_rfc3339());
                 }
-                serializer.serialize_str(&dt.to_rfc3339())
+                let sub_ms = dt.timestamp_subsec_millis();
+                if sub_ms == 0 {
+                    serializer.collect_str(&format_args!(
+                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+                        year,
+                        dt.month(),
+                        dt.day(),
+                        dt.hour(),
+                        dt.minute(),
+                        dt.second()
+                    ))
+                } else {
+                    serializer.collect_str(&format_args!(
+                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}+00:00",
+                        year,
+                        dt.month(),
+                        dt.day(),
+                        dt.hour(),
+                        dt.minute(),
+                        dt.second(),
+                        sub_ms
+                    ))
+                }
             }
         }
         struct AnsRef<'a>(&'a Ans);
@@ -1052,14 +1031,11 @@ impl DnsResolver {
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
                 use serde::ser::SerializeSeq;
-                use std::fmt::Write as _;
                 match self.0 {
                     Ans::Empty => serializer.serialize_seq(Some(0))?.end(),
                     Ans::One(ip) => {
                         let mut seq = serializer.serialize_seq(Some(1))?;
-                        let mut fmt = StackFmt::<64>::new();
-                        let _ = write!(fmt, "{ip}");
-                        seq.serialize_element(fmt.as_str())?;
+                        seq.serialize_element(&DisplayStr(ip))?;
                         seq.end()
                     }
                     Ans::Strs(s) => {
@@ -1072,9 +1048,7 @@ impl DnsResolver {
                     Ans::Ips(v) => {
                         let mut seq = serializer.serialize_seq(Some(v.len()))?;
                         for ip in v {
-                            let mut fmt = StackFmt::<64>::new();
-                            let _ = write!(fmt, "{ip}");
-                            seq.serialize_element(fmt.as_str())?;
+                            seq.serialize_element(&DisplayStr(ip))?;
                         }
                         seq.end()
                     }
@@ -1105,25 +1079,11 @@ impl DnsResolver {
                 let mut seq = serializer.serialize_seq(Some(h.len))?;
                 for k in (0..h.len).rev() {
                     let r = &h.ring[(h.head + k) % MAX_REC];
-                    let domain = match r.dom_heap.as_deref() {
-                        Some(s) => s,
-                        None => unsafe {
-                            std::str::from_utf8_unchecked(&r.dom_buf[..r.dom_len as usize])
-                        },
-                    };
-                    let qtype = match r.qtype {
-                        0 => Cow::Borrowed("HOST"),
-                        1 => Cow::Borrowed("A"),
-                        28 => Cow::Borrowed("AAAA"),
-                        64 => Cow::Borrowed("SVCB"),
-                        65 => Cow::Borrowed("HTTPS"),
-                        o => Cow::Owned(RT::from(o).to_string()),
-                    };
                     seq.serialize_element(&DnsQueryRecordRef {
                         id: r.id,
                         time: TimestampRef(r.unix_ms),
-                        domain,
-                        qtype,
+                        domain: r.domain_str(),
+                        qtype: r.qtype_cow(),
                         source: r.source,
                         answers: AnsRef(&r.answers),
                         upstream: r.up.as_ref(),

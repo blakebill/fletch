@@ -138,8 +138,10 @@ async fn main() {
         {
             if let Err(e) = fletch::bench::run_bench_cmd(cmd).await {
                 eprintln!("bench failed: {e:#}");
+                LogHub::global().flush(LOG_FLUSH_TIMEOUT);
                 std::process::exit(1);
             }
+            LogHub::global().flush(LOG_FLUSH_TIMEOUT);
             return;
         }
         #[cfg(not(feature = "bench"))]

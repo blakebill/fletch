@@ -1445,9 +1445,17 @@ proxy-groups:
     // 6. >128 distinct UDP destinations on a single PacketRelay (both HALO-QUIC and HALO-H2)
     {
         let mut udp_addrs = Vec::with_capacity(140);
-        for _ in 0..140 {
+        let mut _skipped_socks = Vec::new();
+        while udp_addrs.len() < 140 {
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = sock.local_addr().unwrap();
+            let probe = Metadata::from_target(Network::Udp, "Halo", None, TargetAddr::Ip(addr));
+            if [p_fb, p_cdn, p_h2_only, p_socks].contains(&addr.port())
+                || h.tun.is_self_loop_target(&probe)
+            {
+                _skipped_socks.push(sock);
+                continue;
+            }
             udp_addrs.push(addr);
             let uc = bg_cancel.clone();
             tokio::spawn(async move {

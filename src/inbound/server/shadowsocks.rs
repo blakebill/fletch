@@ -589,34 +589,15 @@ fn decrypt_ss_udp_req(
             let (salt, rest) = pkt.split_at_mut(sl);
             let single = auth.server_key.is_some() as usize + auth.users.len() == 1;
             let cached = sessions.get(&SsUdpSessionKey::Classic(peer));
-            if let Some(sess) = cached {
-                let buf: &mut [u8] = if single {
-                    rest
-                } else {
-                    scratch.clear();
-                    scratch.extend_from_slice(rest);
-                    scratch.as_mut_slice()
-                };
-                if let Ok(p) = sess.key.aead(salt)?.open_in_place([0u8; 12], &[], buf) {
-                    if !auth.record_udp_salt(salt) {
-                        bail!("replayed Shadowsocks UDP salt");
-                    }
-                    let (addr, c) = TargetAddr::parse_socks5_slice(p)?;
-                    return Ok((
-                        sess.user.clone(),
-                        sess.key.clone(),
-                        0,
-                        0,
-                        addr,
-                        p[c..].to_vec(),
-                    ));
-                }
-            }
             let cached_key = cached.map(|s| &s.key);
-            for (uname, key) in auth.candidate_keys() {
-                if cached_key.is_some_and(|ck| Arc::ptr_eq(key, ck)) {
-                    continue;
-                }
+            let candidates = cached
+                .into_iter()
+                .map(|s| (s.user.as_deref(), &s.key))
+                .chain(
+                    auth.candidate_keys()
+                        .filter(|(_, k)| !cached_key.is_some_and(|ck| Arc::ptr_eq(k, ck))),
+                );
+            for (uname, key) in candidates {
                 let buf: &mut [u8] = if single {
                     rest
                 } else {
@@ -931,7 +912,6 @@ pub fn check_ss_salt_replay_for_test(
 pub struct ClassicSsUdpBenchHarness {
     auth: SsServerAuth,
     sessions: HashMap<SsUdpSessionKey, SsUdpSession>,
-    empty_sessions: HashMap<SsUdpSessionKey, SsUdpSession>,
     scratch: Vec<u8>,
 }
 
@@ -941,7 +921,6 @@ impl ClassicSsUdpBenchHarness {
         Ok(Self {
             auth: SsServerAuth::from_listener(cfg)?,
             sessions: HashMap::new(),
-            empty_sessions: HashMap::new(),
             scratch: Vec::new(),
         })
     }
@@ -999,7 +978,7 @@ impl ClassicSsUdpBenchHarness {
     ) -> Result<(Option<String>, TargetAddr, Vec<u8>)> {
         let mut scratch = Vec::new();
         let (user, _, _, _, addr, payload) =
-            decrypt_ss_udp_req(&self.auth, &self.empty_sessions, peer, pkt, &mut scratch)?;
+            decrypt_ss_udp_req(&self.auth, &HashMap::new(), peer, pkt, &mut scratch)?;
         Ok((user, addr, payload))
     }
 

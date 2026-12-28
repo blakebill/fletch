@@ -548,37 +548,22 @@ impl ConnectionManager {
             sum.download_total,
             sum.active_connections,
         );
-        let mut first = true;
-        let iter = self.conns.iter().skip(offset);
-        match limit {
-            Some(l) => {
-                for entry in iter.take(l) {
-                    if !first {
-                        buf.push(b',');
-                    }
-                    first = false;
-                    let c = entry.value();
-                    c.write_json_into(
-                        &mut buf,
-                        c.stats.upload.load(Relaxed),
-                        c.stats.download.load(Relaxed),
-                    );
-                }
+        for (i, entry) in self
+            .conns
+            .iter()
+            .skip(offset)
+            .take(limit.unwrap_or(usize::MAX))
+            .enumerate()
+        {
+            if i > 0 {
+                buf.push(b',');
             }
-            None => {
-                for entry in iter {
-                    if !first {
-                        buf.push(b',');
-                    }
-                    first = false;
-                    let c = entry.value();
-                    c.write_json_into(
-                        &mut buf,
-                        c.stats.upload.load(Relaxed),
-                        c.stats.download.load(Relaxed),
-                    );
-                }
-            }
+            let c = entry.value();
+            c.write_json_into(
+                &mut buf,
+                c.stats.upload.load(Relaxed),
+                c.stats.download.load(Relaxed),
+            );
         }
         buf.extend_from_slice(b"]}");
         Bytes::from(buf)

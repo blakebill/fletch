@@ -394,16 +394,11 @@ impl UdpRelayPoolInner {
         relays: &mut HashMap<UdpSlotKey, UdpRelayEntry>,
         stale: &mut Vec<UdpRelayEntry>,
     ) {
-        let dead_keys: Vec<UdpSlotKey> = relays
-            .iter()
-            .filter(|(_, e)| Self::is_entry_dead(e))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in dead_keys {
-            if let Some(e) = relays.remove(&k) {
-                stale.push(e);
-            }
-        }
+        stale.extend(
+            relays
+                .extract_if(|_, e| Self::is_entry_dead(e))
+                .map(|(_, e)| e),
+        );
     }
 
     fn sweep_dead(&self) {
