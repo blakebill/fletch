@@ -27,7 +27,8 @@ pub(crate) use quic::{
 #[cfg(feature = "server")]
 pub(crate) use quic::{halo_quic_server_transport, parse_salamander_pw_opt};
 pub use quic::{QuicBiStream, SalamanderUdpSocket};
-pub(crate) use udp_relay::{
+#[doc(hidden)]
+pub use udp_relay::{
     FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,
 };
 pub(crate) mod prelude {

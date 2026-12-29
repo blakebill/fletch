@@ -11,6 +11,11 @@ use super::{inbound_mono_ms, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, Ud
 use crate::{
     common::{
         stream::{tune_quic_udp_socket, tune_tcp_stream, tune_udp_socket, BoxedStream},
+        udp_frame::{
+            encode_anytls_uot_frame, encode_trojan_udp_frame, encode_vless_udp_frame,
+            parse_anytls_uot_frame, parse_trojan_udp_frame, parse_vless_udp_frame, FrameParse,
+            UDP_STREAM_READ_CHUNK, UDP_STREAM_WRITE_BATCH_BYTES, UDP_STREAM_WRITE_BATCH_PKTS,
+        },
         Metadata, Network, TargetAddr,
     },
     config::ListenerConfig,
@@ -20,10 +25,7 @@ use crate::{
     },
     klog_debug, klog_warn,
     log_store::LogLevel::{Info, Warning},
-    proxy::outbound::{
-        anytls::{read_uot_addr, write_uot_addr},
-        SalamanderUdpSocket,
-    },
+    proxy::outbound::SalamanderUdpSocket,
     transport::{
         h2::{accept_h2_connection, accept_http_obfs, accept_http_upgrade},
         tls::{
@@ -35,7 +37,7 @@ use crate::{
     tunnel::Tunnel,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, EndpointConfig, ServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -894,16 +896,18 @@ impl<T: Copy + Send + 'static> ServerUdpDispatcher<T> {
     }
 }
 
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) enum ServerUdpStreamMode {
+pub enum ServerUdpStreamMode {
     Trojan,
     VlessStd(TargetAddr),
     VmessRaw(TargetAddr, usize),
     AnyTlsUot(Option<TargetAddr>),
 }
 
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_server_udp_stream(
+pub async fn run_server_udp_stream(
     stream: BoxedStream,
     mode: ServerUdpStreamMode,
     proto: &'static str,
@@ -919,111 +923,117 @@ pub(crate) async fn run_server_udp_stream(
         ServerUdpDispatcher::new(tun, cfg, proto, peer, user, child_cancel.clone());
     let read_mode = mode.clone();
     let read_fut = async {
-        let mut pbuf = if matches!(read_mode, ServerUdpStreamMode::VmessRaw(..)) {
-            vec![0u8; 65535]
-        } else {
-            Vec::new()
-        };
-        loop {
-            let (addr, n) = match &read_mode {
-                ServerUdpStreamMode::Trojan => {
-                    let Ok(a) = TargetAddr::read_socks5(&mut rd).await else {
-                        break;
-                    };
-                    let Ok(len) = rd.read_u16().await else {
-                        break;
-                    };
-                    let Ok(0x0d0a) = rd.read_u16().await else {
-                        break;
-                    };
-                    pbuf.resize(len as usize, 0);
-                    if rd.read_exact(&mut pbuf).await.is_err() {
-                        break;
-                    }
-                    (a, pbuf.len())
-                }
-                ServerUdpStreamMode::VlessStd(t) => {
-                    let Ok(len) = rd.read_u16().await else {
-                        break;
-                    };
-                    pbuf.resize(len as usize, 0);
-                    if rd.read_exact(&mut pbuf).await.is_err() {
-                        break;
-                    }
-                    (t.clone(), pbuf.len())
-                }
-                ServerUdpStreamMode::VmessRaw(t, _) => match rd.read(&mut pbuf).await {
+        if let ServerUdpStreamMode::VmessRaw(t, _) = &read_mode {
+            let mut pbuf = vec![0u8; 65535];
+            loop {
+                match rd.read(&mut pbuf).await {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => (t.clone(), n),
-                },
-                ServerUdpStreamMode::AnyTlsUot(fixed) => {
-                    let a = match fixed {
-                        Some(t) => t.clone(),
-                        None => match read_uot_addr(&mut rd).await {
-                            Ok(a) => a,
-                            Err(_) => break,
-                        },
-                    };
-                    let Ok(len) = rd.read_u16().await else {
-                        break;
-                    };
-                    pbuf.resize(len as usize, 0);
-                    if rd.read_exact(&mut pbuf).await.is_err() {
-                        break;
+                    Ok(n) => {
+                        let _ = disp.send(t.clone(), &pbuf[..n]).await;
                     }
-                    (a, pbuf.len())
                 }
-            };
-            let _ = disp.send(addr, &pbuf[..n]).await;
-            if !matches!(read_mode, ServerUdpStreamMode::VmessRaw(..))
-                && pbuf.capacity() > 8192
-                && n <= 2048
-            {
-                pbuf = Vec::with_capacity(2048);
+            }
+            return;
+        }
+        let mut rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
+        loop {
+            loop {
+                let parsed = match &read_mode {
+                    ServerUdpStreamMode::Trojan => parse_trojan_udp_frame(&rx_buf),
+                    ServerUdpStreamMode::VlessStd(_) => parse_vless_udp_frame(&rx_buf),
+                    ServerUdpStreamMode::AnyTlsUot(fixed) => {
+                        parse_anytls_uot_frame(&rx_buf, fixed.is_none())
+                    }
+                    ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
+                };
+                match parsed {
+                    FrameParse::Incomplete => break,
+                    FrameParse::Malformed(_) => return,
+                    FrameParse::Complete(frame) => {
+                        let addr = match (&read_mode, frame.addr) {
+                            (_, Some(a)) => a,
+                            (ServerUdpStreamMode::VlessStd(t), None) => t.clone(),
+                            (ServerUdpStreamMode::AnyTlsUot(Some(t)), None) => t.clone(),
+                            _ => return,
+                        };
+                        let (po, pe) = frame.payload_range;
+                        let _ = disp.send(addr, &rx_buf[po..pe]).await;
+                        rx_buf.advance(frame.total);
+                    }
+                }
+            }
+            if rx_buf.is_empty() {
+                if rx_buf.capacity() > 64 * 1024 {
+                    rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
+                } else {
+                    rx_buf.clear();
+                }
+            }
+            rx_buf.reserve(UDP_STREAM_READ_CHUNK);
+            match rd.read_buf(&mut rx_buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
         }
     };
     let write_fut = async {
-        let mut pkt = BytesMut::with_capacity(2048);
-        while let Some(((), data, src)) = resp_rx.recv().await {
+        let mut pkt = BytesMut::with_capacity(4096);
+        while let Some(first) = resp_rx.recv().await {
             if let ServerUdpStreamMode::VmessRaw(_, max_p) = &mode {
-                if data.len() > *max_p {
-                    klog_debug!(
-                        "[{proto}] dropping oversized VMess UDP reply ({}B > {}B)",
-                        data.len(),
-                        max_p
-                    );
-                    continue;
+                let mut batch_cnt = 0usize;
+                let mut batch_bytes = 0usize;
+                let mut wrote_any = false;
+                let mut cur = Some(first);
+                while let Some(((), data, _)) = cur.take() {
+                    if data.len() > *max_p {
+                        klog_debug!(
+                            "[{proto}] dropping oversized VMess UDP reply ({}B > {}B)",
+                            data.len(),
+                            max_p
+                        );
+                    } else {
+                        if wr.write_all(&data).await.is_err() {
+                            return;
+                        }
+                        wrote_any = true;
+                        batch_cnt += 1;
+                        batch_bytes += data.len();
+                    }
+                    if batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
+                        && batch_bytes < UDP_STREAM_WRITE_BATCH_BYTES
+                    {
+                        cur = resp_rx.try_recv().ok();
+                    }
                 }
-                if wr.write_all(&data).await.is_err() || wr.flush().await.is_err() {
+                if wrote_any && wr.flush().await.is_err() {
                     break;
                 }
                 continue;
             }
-            if data.len() > u16::MAX as usize {
+            pkt.clear();
+            let mut batch_cnt = 0usize;
+            let mut cur = Some(first);
+            while let Some(((), data, src)) = cur.take() {
+                let encoded = match &mode {
+                    ServerUdpStreamMode::Trojan => encode_trojan_udp_frame(&mut pkt, &src, &data),
+                    ServerUdpStreamMode::VlessStd(_) => encode_vless_udp_frame(&mut pkt, &data),
+                    ServerUdpStreamMode::AnyTlsUot(fixed) => {
+                        encode_anytls_uot_frame(&mut pkt, fixed.is_none().then_some(&src), &data)
+                    }
+                    ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
+                };
+                if encoded.is_ok() {
+                    batch_cnt += 1;
+                }
+                if batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
+                    && pkt.len() < UDP_STREAM_WRITE_BATCH_BYTES
+                {
+                    cur = resp_rx.try_recv().ok();
+                }
+            }
+            if pkt.is_empty() {
                 continue;
             }
-            pkt.clear();
-            match &mode {
-                ServerUdpStreamMode::Trojan => {
-                    if src.write_socks5(&mut pkt).is_err() {
-                        continue;
-                    }
-                    pkt.put_u16(data.len() as u16);
-                    pkt.put_u16(0x0d0a);
-                }
-                ServerUdpStreamMode::VlessStd(_) => {
-                    pkt.put_u16(data.len() as u16);
-                }
-                ServerUdpStreamMode::AnyTlsUot(fixed) => {
-                    if fixed.is_none() && write_uot_addr(&src, &mut pkt).is_err() {
-                        continue;
-                    }
-                    pkt.put_u16(data.len() as u16);
-                }
-                ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
-            }
-            pkt.put_slice(&data);
             if wr.write_all(&pkt).await.is_err() || wr.flush().await.is_err() {
                 break;
             }

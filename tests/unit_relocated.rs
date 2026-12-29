@@ -5137,3 +5137,681 @@ fn log_hub_flush_drains_and_respects_timeout_when_stalled() {
     state.set_paused(false);
     assert!(stalled_hub.flush(Duration::from_secs(2)));
 }
+
+// =========================================================================
+// Stream-Framed UDP Parser Unit Tests & Counting-Stream Regression Tests
+// =========================================================================
+
+#[test]
+fn udp_frame_parsers_partial_multiframe_invalid_and_oversized() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::udp_frame::{
+        encode_anytls_uot_frame, encode_trojan_udp_frame, encode_vless_udp_frame,
+        parse_anytls_uot_frame, parse_trojan_udp_frame, parse_vless_udp_frame, FrameParse,
+    };
+
+    let v4 = TargetAddr::Ip("1.2.3.4:5353".parse().unwrap());
+    let v6 = TargetAddr::Ip("[2001:db8::1]:443".parse().unwrap());
+    let dom = TargetAddr::Domain("udp.example.com".to_string(), 8080);
+
+    // 1. Trojan: partial reads, multi-frame chunk, zero-length payload, invalid headers, oversized drop
+    {
+        let cases: Vec<(TargetAddr, &[u8])> = vec![
+            (v4.clone(), b"trojan-v4"),
+            (v6.clone(), b"trojan-v6-payload"),
+            (dom.clone(), b""),
+        ];
+        let mut combined = BytesMut::new();
+        for (addr, payload) in &cases {
+            let mut one = BytesMut::new();
+            encode_trojan_udp_frame(&mut one, addr, payload).unwrap();
+            for cut in 0..one.len() {
+                assert_eq!(
+                    parse_trojan_udp_frame(&one[..cut]),
+                    FrameParse::Incomplete,
+                    "Trojan partial cut {cut}/{}",
+                    one.len()
+                );
+            }
+            match parse_trojan_udp_frame(&one) {
+                FrameParse::Complete(f) => {
+                    assert_eq!(f.addr.as_ref(), Some(addr));
+                    assert_eq!(&one[f.payload_range.0..f.payload_range.1], *payload);
+                    assert_eq!(f.total, one.len());
+                }
+                other => panic!("expected Complete Trojan frame, got {other:?}"),
+            }
+            combined.extend_from_slice(&one);
+        }
+        // Multi-frame chunk parsing
+        for (addr, payload) in &cases {
+            match parse_trojan_udp_frame(&combined) {
+                FrameParse::Complete(f) => {
+                    assert_eq!(f.addr.as_ref(), Some(addr));
+                    assert_eq!(&combined[f.payload_range.0..f.payload_range.1], *payload);
+                    combined.advance(f.total);
+                }
+                other => panic!("expected multi-frame Trojan Complete, got {other:?}"),
+            }
+        }
+        assert!(combined.is_empty());
+        assert_eq!(parse_trojan_udp_frame(&combined), FrameParse::Incomplete);
+
+        // Invalid headers
+        assert!(matches!(
+            parse_trojan_udp_frame(&[0x05, 1, 2, 3, 4]),
+            FrameParse::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_trojan_udp_frame(&[0x03, 0x00, 0x00, 0x50]),
+            FrameParse::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_trojan_udp_frame(&[0x03, 0x02, b' ', b' ', 0x00, 0x50]),
+            FrameParse::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_trojan_udp_frame(&[0x03, 0x02, 0xff, 0xfe, 0x00, 0x50]),
+            FrameParse::Malformed(_)
+        ));
+        // Bad CRLF
+        let mut bad_crlf = BytesMut::new();
+        encode_trojan_udp_frame(&mut bad_crlf, &v4, b"abc").unwrap();
+        bad_crlf[9] = 0x00;
+        bad_crlf[10] = 0x00;
+        assert!(matches!(
+            parse_trojan_udp_frame(&bad_crlf),
+            FrameParse::Malformed(_)
+        ));
+
+        // Oversized payload rejected without mutating buffer
+        let mut dst = BytesMut::from(&b"keep"[..]);
+        let oversized = vec![0xAAu8; u16::MAX as usize + 1];
+        assert!(encode_trojan_udp_frame(&mut dst, &v4, &oversized).is_err());
+        assert_eq!(&dst[..], b"keep");
+    }
+
+    // 2. VLESS standard UDP: partial reads, multi-frame chunk, zero-length payload, oversized drop
+    {
+        let payloads: &[&[u8]] = &[b"vless-one", b"", b"vless-three-payload"];
+        let mut combined = BytesMut::new();
+        for payload in payloads {
+            let mut one = BytesMut::new();
+            encode_vless_udp_frame(&mut one, payload).unwrap();
+            for cut in 0..one.len() {
+                assert_eq!(
+                    parse_vless_udp_frame(&one[..cut]),
+                    FrameParse::Incomplete,
+                    "VLESS partial cut {cut}/{}",
+                    one.len()
+                );
+            }
+            match parse_vless_udp_frame(&one) {
+                FrameParse::Complete(f) => {
+                    assert_eq!(f.addr, None);
+                    assert_eq!(&one[f.payload_range.0..f.payload_range.1], *payload);
+                    assert_eq!(f.total, one.len());
+                }
+                other => panic!("expected Complete VLESS frame, got {other:?}"),
+            }
+            combined.extend_from_slice(&one);
+        }
+        for payload in payloads {
+            match parse_vless_udp_frame(&combined) {
+                FrameParse::Complete(f) => {
+                    assert_eq!(&combined[f.payload_range.0..f.payload_range.1], *payload);
+                    combined.advance(f.total);
+                }
+                other => panic!("expected multi-frame VLESS Complete, got {other:?}"),
+            }
+        }
+        assert!(combined.is_empty());
+
+        let mut dst = BytesMut::from(&b"keep"[..]);
+        let oversized = vec![0xBBu8; u16::MAX as usize + 1];
+        assert!(encode_vless_udp_frame(&mut dst, &oversized).is_err());
+        assert_eq!(&dst[..], b"keep");
+    }
+
+    // 3. AnyTLS UoT: with_addr true & false, partial reads, multi-frame chunks, invalid headers, oversized drop
+    {
+        let cases: Vec<(TargetAddr, &[u8])> = vec![
+            (v4.clone(), b"uot-v4"),
+            (v6.clone(), b"uot-v6-data"),
+            (dom.clone(), b"uot-dom"),
+            (TargetAddr::Domain(String::new(), 53), b""),
+        ];
+        let mut combined = BytesMut::new();
+        for (addr, payload) in &cases {
+            let mut one = BytesMut::new();
+            encode_anytls_uot_frame(&mut one, Some(addr), payload).unwrap();
+            for cut in 0..one.len() {
+                assert_eq!(
+                    parse_anytls_uot_frame(&one[..cut], true),
+                    FrameParse::Incomplete,
+                    "UoT partial cut {cut}/{}",
+                    one.len()
+                );
+            }
+            match parse_anytls_uot_frame(&one, true) {
+                FrameParse::Complete(f) => {
+                    assert_eq!(f.addr.as_ref(), Some(addr));
+                    assert_eq!(&one[f.payload_range.0..f.payload_range.1], *payload);
+                    assert_eq!(f.total, one.len());
+                }
+                other => panic!("expected Complete UoT frame, got {other:?}"),
+            }
+            combined.extend_from_slice(&one);
+        }
+        for (addr, payload) in &cases {
+            match parse_anytls_uot_frame(&combined, true) {
+                FrameParse::Complete(f) => {
+                    assert_eq!(f.addr.as_ref(), Some(addr));
+                    assert_eq!(&combined[f.payload_range.0..f.payload_range.1], *payload);
+                    combined.advance(f.total);
+                }
+                other => panic!("expected multi-frame UoT Complete, got {other:?}"),
+            }
+        }
+        assert!(combined.is_empty());
+
+        // Fixed/connect mode (with_addr = false)
+        let mut fixed_buf = BytesMut::new();
+        encode_anytls_uot_frame(&mut fixed_buf, None, b"connect-mode").unwrap();
+        assert_eq!(
+            parse_anytls_uot_frame(&fixed_buf[..1], false),
+            FrameParse::Incomplete
+        );
+        match parse_anytls_uot_frame(&fixed_buf, false) {
+            FrameParse::Complete(f) => {
+                assert_eq!(f.addr, None);
+                assert_eq!(
+                    &fixed_buf[f.payload_range.0..f.payload_range.1],
+                    b"connect-mode"
+                );
+            }
+            other => panic!("expected Complete UoT connect frame, got {other:?}"),
+        }
+
+        // Invalid UoT headers
+        assert!(matches!(
+            parse_anytls_uot_frame(&[0x09, 1, 2, 3, 4], true),
+            FrameParse::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_anytls_uot_frame(&[0x02, 0x02, 0xff, 0xfe, 0x00, 0x50], true),
+            FrameParse::Malformed(_)
+        ));
+
+        // Oversized payload rejected without mutating buffer
+        let mut dst = BytesMut::from(&b"keep"[..]);
+        let oversized = vec![0xCCu8; u16::MAX as usize + 1];
+        assert!(encode_anytls_uot_frame(&mut dst, Some(&v4), &oversized).is_err());
+        assert_eq!(&dst[..], b"keep");
+    }
+}
+
+#[tokio::test]
+async fn udp_relays_counting_stream_burst_reads_flushes_and_errors() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::udp_frame::{
+        encode_anytls_uot_frame, encode_trojan_udp_frame, encode_vless_udp_frame,
+        parse_anytls_uot_frame, parse_trojan_udp_frame, parse_vless_udp_frame, FrameParse,
+    };
+    use fletch::config::{parse_and_validate_yaml, ListenerConfig};
+    use fletch::inbound::server::{run_server_udp_stream, ServerUdpStreamMode};
+    use fletch::proxy::outbound::{
+        FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+    #[derive(Clone, Default)]
+    struct IoCounts {
+        reads: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl IoCounts {
+        fn reset(&self) {
+            self.reads.store(0, Ordering::SeqCst);
+            self.writes.store(0, Ordering::SeqCst);
+            self.flushes.store(0, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingStream {
+        inner: DuplexStream,
+        counts: IoCounts,
+    }
+
+    impl CountingStream {
+        fn pair(max_buf: usize) -> (Self, DuplexStream, IoCounts) {
+            let (a, b) = tokio::io::duplex(max_buf);
+            let counts = IoCounts::default();
+            (
+                Self {
+                    inner: a,
+                    counts: counts.clone(),
+                },
+                b,
+                counts,
+            )
+        }
+    }
+
+    impl AsyncRead for CountingStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+                self.counts.reads.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+    }
+
+    impl AsyncWrite for CountingStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                if n > 0 {
+                    self.counts.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let poll = Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                self.counts.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    const BURST: usize = 16;
+    let target = TargetAddr::Ip("127.0.0.1:9999".parse().unwrap());
+
+    // 1. Client FramedStreamUdpRelay (Trojan & AnyTLS UoT)
+    for (name, codec) in [
+        ("Trojan", UdpStreamCodec::Trojan),
+        ("AnyTlsUot", UdpStreamCodec::AnyTlsUot),
+    ] {
+        let (counted, mut peer, counts) = CountingStream::pair(128 * 1024);
+        let relay = FramedStreamUdpRelay::spawn(Box::new(counted), codec);
+
+        // Read burst: write 16 frames in one chunk on peer, verify < 16 reads
+        let mut wire = BytesMut::new();
+        for i in 0..BURST {
+            let msg = format!("rx-{name}-{i:02}");
+            match codec {
+                UdpStreamCodec::Trojan => {
+                    encode_trojan_udp_frame(&mut wire, &target, msg.as_bytes()).unwrap()
+                }
+                UdpStreamCodec::AnyTlsUot => {
+                    encode_anytls_uot_frame(&mut wire, Some(&target), msg.as_bytes()).unwrap()
+                }
+            }
+        }
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+
+        let mut rbuf = [0u8; 256];
+        for i in 0..BURST {
+            let (n, src) = relay.recv_from(&mut rbuf).await.unwrap();
+            assert_eq!(src, target);
+            assert_eq!(&rbuf[..n], format!("rx-{name}-{i:02}").as_bytes());
+        }
+        let rd_cnt = counts.reads.load(Ordering::SeqCst);
+        assert!(
+            rd_cnt < BURST,
+            "{name} client reader expected < {BURST} reads for {BURST}-packet burst, got {rd_cnt}"
+        );
+
+        // Write burst: enqueue 16 packets tightly, verify < 16 writes and < 16 flushes
+        counts.reset();
+        for i in 0..BURST {
+            let msg = format!("tx-{name}-{i:02}");
+            relay.send_to(msg.as_bytes(), &target).await.unwrap();
+        }
+        let mut peer_rx = BytesMut::with_capacity(8192);
+        let mut got = 0usize;
+        while got < BURST {
+            loop {
+                let parsed = match codec {
+                    UdpStreamCodec::Trojan => parse_trojan_udp_frame(&peer_rx),
+                    UdpStreamCodec::AnyTlsUot => parse_anytls_uot_frame(&peer_rx, true),
+                };
+                match parsed {
+                    FrameParse::Complete(f) => {
+                        assert_eq!(f.addr.as_ref(), Some(&target));
+                        assert_eq!(
+                            &peer_rx[f.payload_range.0..f.payload_range.1],
+                            format!("tx-{name}-{got:02}").as_bytes()
+                        );
+                        peer_rx.advance(f.total);
+                        got += 1;
+                    }
+                    FrameParse::Incomplete => break,
+                    FrameParse::Malformed(e) => panic!("malformed {name} frame: {e}"),
+                }
+            }
+            if got < BURST {
+                let n = peer.read_buf(&mut peer_rx).await.unwrap();
+                assert!(n > 0, "unexpected EOF on {name} peer");
+            }
+        }
+        let wr_cnt = counts.writes.load(Ordering::SeqCst);
+        let fl_cnt = counts.flushes.load(Ordering::SeqCst);
+        assert!(
+            wr_cnt < BURST && fl_cnt < BURST,
+            "{name} client writer expected < {BURST} writes/flushes, got writes={wr_cnt}, flushes={fl_cnt}"
+        );
+
+        // Writer error surfacing: drop peer and verify subsequent send_to fails
+        drop(peer);
+        let mut saw_err = false;
+        for _ in 0..16 {
+            if relay.send_to(b"after-close", &target).await.is_err() {
+                saw_err = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            saw_err,
+            "{name} client writer error was not surfaced to send_to"
+        );
+    }
+
+    // 2. Client PerTargetStreamUdpRelay with lp = true (VLESS standard UDP)
+    {
+        let (counted, mut peer, counts) = CountingStream::pair(128 * 1024);
+        let redials = Arc::new(AtomicUsize::new(0));
+        let redials_c = redials.clone();
+        let dialer: SubstreamDialer<CountingStream> = Box::new(move |_| {
+            redials_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                let (c, _p, _) = CountingStream::pair(64 * 1024);
+                Ok(c)
+            })
+        });
+        let relay = PerTargetStreamUdpRelay::new_with_initial(
+            dialer,
+            target.clone(),
+            counted,
+            true,
+            u16::MAX as usize,
+            "VLESS",
+        );
+
+        // 16-packet read burst
+        let mut wire = BytesMut::new();
+        for i in 0..BURST {
+            encode_vless_udp_frame(&mut wire, format!("vless-rx-{i:02}").as_bytes()).unwrap();
+        }
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        let mut rbuf = [0u8; 256];
+        for i in 0..BURST {
+            let (n, src) = relay.recv_from(&mut rbuf).await.unwrap();
+            assert_eq!(src, target);
+            assert_eq!(&rbuf[..n], format!("vless-rx-{i:02}").as_bytes());
+        }
+        let rd_cnt = counts.reads.load(Ordering::SeqCst);
+        assert!(
+            rd_cnt < BURST,
+            "VLESS reader expected < {BURST} reads, got {rd_cnt}"
+        );
+
+        // 16-packet write burst
+        counts.reset();
+        for i in 0..BURST {
+            relay
+                .send_to(format!("vless-tx-{i:02}").as_bytes(), &target)
+                .await
+                .unwrap();
+        }
+        let mut peer_rx = BytesMut::with_capacity(8192);
+        let mut got = 0usize;
+        while got < BURST {
+            loop {
+                match parse_vless_udp_frame(&peer_rx) {
+                    FrameParse::Complete(f) => {
+                        assert_eq!(
+                            &peer_rx[f.payload_range.0..f.payload_range.1],
+                            format!("vless-tx-{got:02}").as_bytes()
+                        );
+                        peer_rx.advance(f.total);
+                        got += 1;
+                    }
+                    FrameParse::Incomplete => break,
+                    FrameParse::Malformed(e) => panic!("malformed VLESS frame: {e}"),
+                }
+            }
+            if got < BURST {
+                let n = peer.read_buf(&mut peer_rx).await.unwrap();
+                assert!(n > 0);
+            }
+        }
+        let wr_cnt = counts.writes.load(Ordering::SeqCst);
+        let fl_cnt = counts.flushes.load(Ordering::SeqCst);
+        assert!(
+            wr_cnt < BURST && fl_cnt < BURST,
+            "VLESS writer expected < {BURST} writes/flushes, got writes={wr_cnt}, flushes={fl_cnt}"
+        );
+
+        // Dead writer eviction: drop peer, wait briefly for reader EOF eviction, next send_to redials
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        relay.send_to(b"after-evict", &target).await.unwrap();
+        assert_eq!(
+            redials.load(Ordering::SeqCst),
+            1,
+            "dead per-target writer should be evicted and redialed"
+        );
+    }
+
+    // 3. Client PerTargetStreamUdpRelay with lp = false (VMess raw UDP boundary preservation)
+    {
+        let (counted, mut peer, counts) = CountingStream::pair(128 * 1024);
+        let dialer: SubstreamDialer<CountingStream> =
+            Box::new(|_| Box::pin(async { bail!("unexpected redial") }));
+        let relay = PerTargetStreamUdpRelay::new_with_initial(
+            dialer,
+            target.clone(),
+            counted,
+            false,
+            1400,
+            "VMess",
+        );
+
+        for i in 0..BURST {
+            relay.send_to(&[i as u8; 16], &target).await.unwrap();
+        }
+        let mut got = vec![0u8; BURST * 16];
+        peer.read_exact(&mut got).await.unwrap();
+        for i in 0..BURST {
+            assert_eq!(&got[i * 16..(i + 1) * 16], &[i as u8; 16]);
+        }
+        let wr_cnt = counts.writes.load(Ordering::SeqCst);
+        let fl_cnt = counts.flushes.load(Ordering::SeqCst);
+        assert_eq!(
+            wr_cnt, BURST,
+            "VMess lp=false must preserve 1-to-1 write_all boundaries per datagram"
+        );
+        assert!(
+            fl_cnt < BURST,
+            "VMess lp=false should batch flushes across queued burst, got flushes={fl_cnt}"
+        );
+    }
+
+    // 4. Server run_server_udp_stream over CountingStream (Trojan, VLESS std, AnyTLS UoT)
+    {
+        let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let echo_cancel = CancellationToken::new();
+        let echo_cancel_c = echo_cancel.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = echo_cancel_c.cancelled() => break,
+                    r = echo_sock.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = r else { break };
+                        let _ = echo_sock.send_to(&buf[..n], peer).await;
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg =
+            parse_and_validate_yaml("mode: rule\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n")
+                .unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let lcfg: ListenerConfig = serde_yaml::from_str(
+            "name: test-udp\ntype: trojan\nport: 0\nudp: true\nblock-private-egress: false\n",
+        )
+        .unwrap();
+        let echo_target = TargetAddr::Ip(echo_addr);
+
+        for (name, mode) in [
+            ("Trojan", ServerUdpStreamMode::Trojan),
+            (
+                "VlessStd",
+                ServerUdpStreamMode::VlessStd(echo_target.clone()),
+            ),
+            ("AnyTlsUot", ServerUdpStreamMode::AnyTlsUot(None)),
+        ] {
+            let (counted, mut cli, counts) = CountingStream::pair(128 * 1024);
+            let cancel = CancellationToken::new();
+            let srv_task = tokio::spawn(run_server_udp_stream(
+                Box::new(counted),
+                mode.clone(),
+                "Test",
+                "127.0.0.1:40000".parse().unwrap(),
+                None,
+                lcfg.clone(),
+                tun.clone(),
+                cancel.clone(),
+            ));
+
+            // Prime 1 packet so the UDP session is warm
+            let mut prime = BytesMut::new();
+            match &mode {
+                ServerUdpStreamMode::Trojan => {
+                    encode_trojan_udp_frame(&mut prime, &echo_target, b"prime").unwrap()
+                }
+                ServerUdpStreamMode::VlessStd(_) => {
+                    encode_vless_udp_frame(&mut prime, b"prime").unwrap()
+                }
+                ServerUdpStreamMode::AnyTlsUot(_) => {
+                    encode_anytls_uot_frame(&mut prime, Some(&echo_target), b"prime").unwrap()
+                }
+                ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
+            }
+            cli.write_all(&prime).await.unwrap();
+            cli.flush().await.unwrap();
+
+            let mut cli_rx = BytesMut::with_capacity(8192);
+            loop {
+                let parsed = match &mode {
+                    ServerUdpStreamMode::Trojan => parse_trojan_udp_frame(&cli_rx),
+                    ServerUdpStreamMode::VlessStd(_) => parse_vless_udp_frame(&cli_rx),
+                    ServerUdpStreamMode::AnyTlsUot(_) => parse_anytls_uot_frame(&cli_rx, true),
+                    ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
+                };
+                if let FrameParse::Complete(f) = parsed {
+                    assert_eq!(&cli_rx[f.payload_range.0..f.payload_range.1], b"prime");
+                    cli_rx.advance(f.total);
+                    break;
+                }
+                let n = cli.read_buf(&mut cli_rx).await.unwrap();
+                assert!(n > 0);
+            }
+
+            // Burst 16 packets in a single write to the server
+            counts.reset();
+            let mut burst = BytesMut::new();
+            for i in 0..BURST {
+                let msg = format!("srv-{name}-{i:02}");
+                match &mode {
+                    ServerUdpStreamMode::Trojan => {
+                        encode_trojan_udp_frame(&mut burst, &echo_target, msg.as_bytes()).unwrap()
+                    }
+                    ServerUdpStreamMode::VlessStd(_) => {
+                        encode_vless_udp_frame(&mut burst, msg.as_bytes()).unwrap()
+                    }
+                    ServerUdpStreamMode::AnyTlsUot(_) => {
+                        encode_anytls_uot_frame(&mut burst, Some(&echo_target), msg.as_bytes())
+                            .unwrap()
+                    }
+                    ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
+                }
+            }
+            cli.write_all(&burst).await.unwrap();
+            cli.flush().await.unwrap();
+
+            let mut got = 0usize;
+            while got < BURST {
+                loop {
+                    let parsed = match &mode {
+                        ServerUdpStreamMode::Trojan => parse_trojan_udp_frame(&cli_rx),
+                        ServerUdpStreamMode::VlessStd(_) => parse_vless_udp_frame(&cli_rx),
+                        ServerUdpStreamMode::AnyTlsUot(_) => parse_anytls_uot_frame(&cli_rx, true),
+                        ServerUdpStreamMode::VmessRaw(..) => unreachable!(),
+                    };
+                    match parsed {
+                        FrameParse::Complete(f) => {
+                            assert_eq!(
+                                &cli_rx[f.payload_range.0..f.payload_range.1],
+                                format!("srv-{name}-{got:02}").as_bytes()
+                            );
+                            cli_rx.advance(f.total);
+                            got += 1;
+                        }
+                        FrameParse::Incomplete => break,
+                        FrameParse::Malformed(e) => panic!("malformed server reply {name}: {e}"),
+                    }
+                }
+                if got < BURST {
+                    let n = cli.read_buf(&mut cli_rx).await.unwrap();
+                    assert!(n > 0, "unexpected EOF from server {name}");
+                }
+            }
+            let srv_reads = counts.reads.load(Ordering::SeqCst);
+            let srv_flushes = counts.flushes.load(Ordering::SeqCst);
+            assert!(
+                srv_reads < BURST,
+                "{name} server expected < {BURST} reads for {BURST}-packet burst, got {srv_reads}"
+            );
+            assert!(
+                srv_flushes < BURST,
+                "{name} server expected < {BURST} flushes for {BURST}-packet burst, got {srv_flushes}"
+            );
+
+            cancel.cancel();
+            drop(cli);
+            let _ = srv_task.await;
+        }
+        echo_cancel.cancel();
+    }
+}

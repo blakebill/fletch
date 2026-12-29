@@ -3277,3 +3277,227 @@ rules:
     gate.notify_waiters();
     pool.teardown();
 }
+
+#[tokio::test]
+#[ignore]
+async fn benchmark_framed_udp_relays() {
+    use fletch::common::stream::BoxedStream;
+    use fletch::config::ListenerConfig;
+    use fletch::inbound::server::{run_server_udp_stream, ServerUdpStreamMode};
+    use fletch::proxy::outbound::{
+        FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,
+    };
+    use fletch::proxy::PacketRelay;
+    use tokio::net::{TcpStream, UdpSocket};
+
+    init_crypto_provider();
+
+    // Local UDP echo server
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_cancel = CancellationToken::new();
+    let echo_cancel_c = echo_cancel.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                biased;
+                _ = echo_cancel_c.cancelled() => break,
+                r = echo_sock.recv_from(&mut buf) => {
+                    let Ok((n, peer)) = r else { break };
+                    let _ = echo_sock.send_to(&buf[..n], peer).await;
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let target = TargetAddr::Ip(echo_addr);
+    let lcfg: ListenerConfig = serde_yaml::from_str(
+        r#"
+name: bench-udp
+type: trojan
+port: 0
+udp: true
+block-private-egress: false
+"#,
+    )
+    .unwrap();
+
+    const WARMUP_BURSTS: usize = 20;
+    const MEASURED_BURSTS: usize = 250;
+    const BURST_SIZE: usize = 16;
+    const TOTAL_PKTS: usize = MEASURED_BURSTS * BURST_SIZE;
+    let payload = [0x5Au8; 256];
+
+    async fn bench_case(
+        name: &str,
+        relay: Arc<dyn PacketRelay>,
+        target: &TargetAddr,
+        payload: &[u8],
+        server_task: tokio::task::JoinHandle<()>,
+        cancel: CancellationToken,
+    ) {
+        let mut rbuf = [0u8; 2048];
+
+        // Prime the server-side UDP session before sending pipelined bursts
+        relay.send_to(payload, target).await.unwrap();
+        let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(n, payload.len());
+
+        // Warmup
+        for _ in 0..WARMUP_BURSTS {
+            for _ in 0..BURST_SIZE {
+                relay.send_to(payload, target).await.unwrap();
+            }
+            for _ in 0..BURST_SIZE {
+                let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+                debug_assert_eq!(n, payload.len());
+            }
+        }
+
+        let (a0, b0) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..MEASURED_BURSTS {
+            for _ in 0..BURST_SIZE {
+                relay.send_to(payload, target).await.unwrap();
+            }
+            for _ in 0..BURST_SIZE {
+                let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+                debug_assert_eq!(n, payload.len());
+            }
+        }
+        let elapsed = t0.elapsed();
+        let (a1, b1) = alloc_stats();
+        let pps = TOTAL_PKTS as f64 / elapsed.as_secs_f64();
+        let us_per_pkt = elapsed.as_secs_f64() * 1_000_000.0 / TOTAL_PKTS as f64;
+        let allocs_per_pkt = a1.saturating_sub(a0) as f64 / TOTAL_PKTS as f64;
+        let bytes_per_pkt = b1.saturating_sub(b0) as f64 / TOTAL_PKTS as f64;
+        println!(
+            "{name:<18} : {pps:9.0} pkt/s | {us_per_pkt:7.2} us/pkt | {allocs_per_pkt:5.2} allocs/pkt | {bytes_per_pkt:7.1} B/pkt"
+        );
+
+        drop(relay);
+        cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    async fn loopback_pair() -> (BoxedStream, BoxedStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = s.set_nodelay(true);
+            s
+        });
+        let cli = TcpStream::connect(addr).await.unwrap();
+        let _ = cli.set_nodelay(true);
+        let srv = accept.await.unwrap();
+        (Box::new(cli), Box::new(srv))
+    }
+
+    println!(
+        "\n========== FRAMED UDP RELAY BENCHMARK ({TOTAL_PKTS} pkts, burst={BURST_SIZE}, payload={}B) ==========",
+        payload.len()
+    );
+
+    // 1. Trojan UDP
+    {
+        let (cli, srv) = loopback_pair().await;
+        let cancel = CancellationToken::new();
+        let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let tun_c = tun.clone();
+        let lcfg_c = lcfg.clone();
+        let cancel_c = cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = run_server_udp_stream(
+                srv,
+                ServerUdpStreamMode::Trojan,
+                "Trojan",
+                peer,
+                None,
+                lcfg_c,
+                tun_c,
+                cancel_c,
+            )
+            .await;
+        });
+        let relay: Arc<dyn PacketRelay> =
+            Arc::new(FramedStreamUdpRelay::spawn(cli, UdpStreamCodec::Trojan));
+        bench_case("Trojan UDP", relay, &target, &payload, srv_task, cancel).await;
+    }
+
+    // 2. VLESS standard UDP
+    {
+        let (cli, srv) = loopback_pair().await;
+        let cancel = CancellationToken::new();
+        let peer: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+        let tun_c = tun.clone();
+        let lcfg_c = lcfg.clone();
+        let cancel_c = cancel.clone();
+        let tgt_c = target.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = run_server_udp_stream(
+                srv,
+                ServerUdpStreamMode::VlessStd(tgt_c),
+                "Vless",
+                peer,
+                None,
+                lcfg_c,
+                tun_c,
+                cancel_c,
+            )
+            .await;
+        });
+        let dialer: SubstreamDialer<BoxedStream> =
+            Box::new(|_| Box::pin(async { anyhow::bail!("unexpected extra dial") }));
+        let relay: Arc<dyn PacketRelay> = Arc::new(PerTargetStreamUdpRelay::new_with_initial(
+            dialer,
+            target.clone(),
+            cli,
+            true,
+            u16::MAX as usize,
+            "VLESS",
+        ));
+        bench_case("VLESS std UDP", relay, &target, &payload, srv_task, cancel).await;
+    }
+
+    // 3. AnyTLS UoT
+    {
+        let (cli, srv) = loopback_pair().await;
+        let cancel = CancellationToken::new();
+        let peer: SocketAddr = "127.0.0.1:50003".parse().unwrap();
+        let tun_c = tun.clone();
+        let lcfg_c = lcfg.clone();
+        let cancel_c = cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = run_server_udp_stream(
+                srv,
+                ServerUdpStreamMode::AnyTlsUot(None),
+                "AnyTLS",
+                peer,
+                None,
+                lcfg_c,
+                tun_c,
+                cancel_c,
+            )
+            .await;
+        });
+        let relay: Arc<dyn PacketRelay> =
+            Arc::new(FramedStreamUdpRelay::spawn(cli, UdpStreamCodec::AnyTlsUot));
+        bench_case("AnyTLS UoT", relay, &target, &payload, srv_task, cancel).await;
+    }
+
+    println!("==========================================================================================\n");
+    echo_cancel.cancel();
+}
