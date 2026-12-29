@@ -1469,6 +1469,90 @@ listeners:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anytls_server_closes_stalled_session_on_control_queue_overflow() {
+    use bytes::{BufMut, BytesMut};
+    use sha2::{Digest, Sha256};
+
+    let tcp_echo = start_tcp_echo_server().await;
+    let p_any = free_port();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: any-stalled
+    type: anytls
+    listen: 127.0.0.1
+    port: {p_any}
+    self-signed: true
+    users:
+      alice: verify-anytls-password
+"#
+    ))
+    .await;
+
+    let mut tls = connect_tls(
+        TcpStream::connect(("127.0.0.1", p_any)).await.unwrap(),
+        &TlsOptions {
+            sni: "localhost".into(),
+            alpn: Vec::new(),
+            skip_cert_verify: true,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let push_frame = |dst: &mut BytesMut, cmd: u8, sid: u32, body: &[u8]| {
+        dst.put_u8(cmd);
+        dst.put_u32(sid);
+        dst.put_u16(body.len() as u16);
+        dst.put_slice(body);
+    };
+
+    let mut hs = BytesMut::new();
+    hs.put_slice(&Sha256::digest(b"verify-anytls-password"));
+    hs.put_u16(0);
+    push_frame(&mut hs, 4, 0, b"v=2\n"); // CMD_SETTINGS
+    push_frame(&mut hs, 1, 1, &[]); // initial CMD_SYN sid=1
+    tls.write_all(&hs).await.unwrap();
+    tls.flush().await.unwrap();
+
+    // Build a burst of duplicate CMD_SYN (sid=1) and CMD_HEART_REQ frames while never reading
+    // server responses. Once the socket buffer fills and ctrl_tx overflows, the server must
+    // cancel and close the stalled session instead of queuing unbounded control frames.
+    let mut burst = BytesMut::with_capacity(7 * 1000);
+    for _ in 0..800 {
+        push_frame(&mut burst, 1, 1, &[]); // duplicate CMD_SYN -> CMD_SYNACK error
+    }
+    for _ in 0..200 {
+        push_frame(&mut burst, 8, 0, &[]); // CMD_HEART_REQ -> CMD_HEART_RESP
+    }
+    let burst = burst.freeze();
+
+    let closed_by_server = tokio::time::timeout(Duration::from_secs(15), async {
+        for _ in 0..1000 {
+            if tls.write_all(&burst).await.is_err() || tls.flush().await.is_err() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("stalled AnyTLS session test timed out");
+    assert!(
+        closed_by_server,
+        "expected server to close stalled AnyTLS session on control queue overflow"
+    );
+    drop(tls);
+
+    // Verify the listener remains healthy for normal AnyTLS clients.
+    let ob = h.outbound(&format!(
+        "name: any-ok\ntype: anytls\nserver: 127.0.0.1\nport: {p_any}\npassword: verify-anytls-password\nskip-cert-verify: true\n"
+    ));
+    assert_tcp_echo(&ob, tcp_echo, b"anytls-after-stalled-peer").await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hysteria2_server_quic_salamander_and_fragmented_udp() {
     let (tcp_echo, udp_echo) = (start_tcp_echo_server().await, start_udp_echo_server().await);
     let (p_hy2, p_sal) = (free_port(), free_port());

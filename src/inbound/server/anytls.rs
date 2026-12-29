@@ -9,7 +9,7 @@ use crate::{
         dispatch_psh_frame, encode_frame, pop_anytls_frame, reserve_anytls_read_slab,
         send_fin_on_drop, spawn_anytls_writer, AnyTlsChan, PaddingScheme, CMD_ALERT, CMD_FIN,
         CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD,
-        DEFAULT_PAD, INIT_READ_SLAB_CAP,
+        CTRL_CHAN_CAP, DEFAULT_PAD, INIT_READ_SLAB_CAP,
     },
     transport::{copy_buf, io_err, put_or_spill, timed, tls::accept_tls},
     tunnel::Tunnel,
@@ -76,10 +76,24 @@ impl AnyTlsAuth {
 
 struct AnyTlsServerSession {
     write_tx: mpsc::Sender<Bytes>,
-    ctrl_tx: mpsc::UnboundedSender<Bytes>,
+    ctrl_tx: mpsc::Sender<Bytes>,
     streams: DashMap<u32, AnyTlsChan<Bytes>>,
     is_v2: AtomicBool,
     cancel: CancellationToken,
+}
+
+impl AnyTlsServerSession {
+    #[inline]
+    fn try_send_ctrl(&self, frame: Bytes) -> bool {
+        match self.ctrl_tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.cancel.cancel();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 struct AnyTlsServerStream {
@@ -99,7 +113,7 @@ impl Drop for AnyTlsServerStream {
             .streams
             .remove_if(&self.sid, |_, ch| Arc::ptr_eq(&ch.queued, &self.queued));
         if !self.fin {
-            send_fin_on_drop(self.sid, &self.wtx, &self.sess.ctrl_tx);
+            send_fin_on_drop(self.sid, &self.wtx, &self.sess.ctrl_tx, &self.sess.cancel);
         }
     }
 }
@@ -225,15 +239,14 @@ async fn handle_anytls_logical_stream(
         Ok(t) => t,
         Err(e) => {
             if sess.is_v2.load(Acquire) {
-                let _ = sess
-                    .ctrl_tx
-                    .send(encode_frame(CMD_SYNACK, sid, format!("{e}").as_bytes()));
+                let _ =
+                    sess.try_send_ctrl(encode_frame(CMD_SYNACK, sid, format!("{e}").as_bytes()));
             }
             return;
         }
     };
-    if sess.is_v2.load(Acquire) {
-        let _ = sess.ctrl_tx.send(encode_frame(CMD_SYNACK, sid, &[]));
+    if sess.is_v2.load(Acquire) && !sess.try_send_ctrl(encode_frame(CMD_SYNACK, sid, &[])) {
+        return;
     }
 
     if let TargetAddr::Domain(ref host, _) = target {
@@ -317,7 +330,7 @@ async fn handle_anytls_conn(
     let ((mut reader, writer), (write_tx, write_rx), (ctrl_tx, ctrl_rx)) = (
         tokio::io::split(tls),
         mpsc::channel::<Bytes>(512),
-        mpsc::unbounded_channel::<Bytes>(),
+        mpsc::channel::<Bytes>(CTRL_CHAN_CAP),
     );
     let sess_cancel = cancel.child_token();
     let sess = Arc::new(AnyTlsServerSession {
@@ -350,14 +363,13 @@ async fn handle_anytls_conn(
             match cmd {
                 CMD_SYN => {
                     if sess.streams.contains_key(&sid) || sess.streams.len() >= MAX_ANYTLS_STREAMS {
-                        if sess.is_v2.load(Acquire) {
-                            let _ = sess.ctrl_tx.send(encode_frame(
-                                CMD_SYNACK,
-                                sid,
-                                b"stream limit or duplicate sid",
-                            ));
+                        let frame = if sess.is_v2.load(Acquire) {
+                            encode_frame(CMD_SYNACK, sid, b"stream limit or duplicate sid")
                         } else {
-                            let _ = sess.ctrl_tx.send(encode_frame(CMD_FIN, sid, &[]));
+                            encode_frame(CMD_FIN, sid, &[])
+                        };
+                        if !sess.try_send_ctrl(frame) {
+                            break 'read;
                         }
                         continue;
                     }
@@ -394,7 +406,16 @@ async fn handle_anytls_conn(
                     });
                 }
                 CMD_PSH => {
-                    dispatch_psh_frame(&sess.streams, &sess.ctrl_tx, sid, payload, |b| b);
+                    if !dispatch_psh_frame(
+                        &sess.streams,
+                        &sess.ctrl_tx,
+                        &sess.cancel,
+                        sid,
+                        payload,
+                        |b| b,
+                    ) {
+                        break 'read;
+                    }
                 }
                 CMD_FIN => {
                     sess.streams.remove(&sid);
@@ -411,27 +432,33 @@ async fn handle_anytls_conn(
                                 let (k, v) = (k.trim(), v.trim());
                                 if k == "v" && v.parse::<u32>().unwrap_or(1) >= 2 {
                                     sess.is_v2.store(true, Release);
-                                    let _ = sess.ctrl_tx.send(encode_frame(
+                                    if !sess.try_send_ctrl(encode_frame(
                                         CMD_SERVER_SETTINGS,
                                         0,
                                         b"v=2",
-                                    ));
+                                    )) {
+                                        break 'read;
+                                    }
                                 } else if k == "padding-md5" {
                                     client_md5 = Some(v.to_ascii_lowercase());
                                 }
                             }
                         }
-                        if client_md5.as_deref() != Some(auth.padding_md5.as_str()) {
-                            let _ = sess.ctrl_tx.send(encode_frame(
+                        if client_md5.as_deref() != Some(auth.padding_md5.as_str())
+                            && !sess.try_send_ctrl(encode_frame(
                                 CMD_UPDATE_PAD,
                                 0,
                                 auth.padding_spec.as_bytes(),
-                            ));
+                            ))
+                        {
+                            break 'read;
                         }
                     }
                 }
                 CMD_HEART_REQ => {
-                    let _ = sess.ctrl_tx.send(encode_frame(CMD_HEART_RESP, sid, &[]));
+                    if !sess.try_send_ctrl(encode_frame(CMD_HEART_RESP, sid, &[])) {
+                        break 'read;
+                    }
                 }
                 CMD_ALERT => break 'read,
                 _ => {}

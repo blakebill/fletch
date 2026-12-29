@@ -38,6 +38,8 @@ pub(crate) const SMALL_CAP: usize = 4096;
 pub(crate) const MAX_Q: usize = 4 * 1024 * 1024;
 const DEFAULT_MUX_STREAMS: usize = 4;
 const WRITE_CHAN_CAP: usize = 128;
+pub(crate) const CTRL_CHAN_CAP: usize = 256;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SESS: usize = 64;
 const MAX_IDLE: usize = 4;
 const HB_IDLE_MS: u64 = 12_000;
@@ -183,14 +185,19 @@ pub(crate) fn pop_anytls_frame(slab: &mut BytesMut) -> Option<(u8, u32, Bytes)> 
 pub(crate) fn send_fin_on_drop(
     sid: u32,
     wtx: &PollSender<Bytes>,
-    ctrl_tx: &mpsc::UnboundedSender<Bytes>,
+    ctrl_tx: &mpsc::Sender<Bytes>,
+    cancel: &CancellationToken,
 ) {
     let fin = encode_frame(CMD_FIN, sid, &[]);
     if wtx
         .get_ref()
         .is_none_or(|tx| tx.try_send(fin.clone()).is_err())
+        && matches!(
+            ctrl_tx.try_send(fin),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
     {
-        let _ = ctrl_tx.send(fin);
+        cancel.cancel();
     }
 }
 pub(crate) struct AnyTlsChan<M> {
@@ -199,29 +206,37 @@ pub(crate) struct AnyTlsChan<M> {
 }
 pub(crate) fn dispatch_psh_frame<M>(
     streams: &DashMap<u32, AnyTlsChan<M>>,
-    ctrl_tx: &mpsc::UnboundedSender<Bytes>,
+    ctrl_tx: &mpsc::Sender<Bytes>,
+    cancel: &CancellationToken,
     sid: u32,
     payload: Bytes,
     wrap: impl FnOnce(Bytes) -> M,
-) {
+) -> bool {
     let entry = streams.get(&sid).map(|r| (r.tx.clone(), r.queued.clone()));
     if let Some((tx, qb)) = entry {
         let pl = payload.len();
         if qb.fetch_add(pl, AcqRel) + pl > MAX_Q {
             qb.fetch_sub(pl, AcqRel);
             streams.remove(&sid);
-            let _ = ctrl_tx.send(encode_frame(CMD_FIN, sid, &[]));
+            if matches!(
+                ctrl_tx.try_send(encode_frame(CMD_FIN, sid, &[])),
+                Err(mpsc::error::TrySendError::Full(_))
+            ) {
+                cancel.cancel();
+                return false;
+            }
         } else if tx.send(wrap(payload)).is_err() {
             qb.fetch_sub(pl, AcqRel);
             streams.remove(&sid);
         }
     }
+    true
 }
 pub(crate) fn spawn_anytls_writer<W, P, E>(
     mut writer: W,
     cancel: CancellationToken,
     mut write_rx: mpsc::Receiver<Bytes>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<Bytes>,
+    mut ctrl_rx: mpsc::Receiver<Bytes>,
     mut pad_target: P,
     on_exit: E,
 ) -> tokio::task::JoinHandle<()>
@@ -232,12 +247,25 @@ where
 {
     tokio::spawn(async move {
         let (mut wbuf, mut batch, mut pidx) = (BytesMut::new(), Vec::with_capacity(16), 1u32);
+        let mut clean_eof = false;
         loop {
             let (frame, ctrl) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                c = ctrl_rx.recv() => match c { Some(f) => (f, true), None => break },
-                d = write_rx.recv() => match d { Some(f) => (f, false), None => break },
+                c = ctrl_rx.recv() => match c {
+                    Some(f) => (f, true),
+                    None => {
+                        clean_eof = true;
+                        break;
+                    }
+                },
+                d = write_rx.recv() => match d {
+                    Some(f) => (f, false),
+                    None => {
+                        clean_eof = true;
+                        break;
+                    }
+                },
             };
             let pad_t = (!ctrl)
                 .then(|| {
@@ -263,32 +291,42 @@ where
                 }
             }
             let pad_len = pad_t.filter(|&t| total < t);
-            let write_res = if pad_len.is_none() && batch.len() == 1 {
-                writer.write_all(&batch[0]).await
-            } else {
-                wbuf.clear();
-                let waste = pad_len.map(|tlen| tlen.saturating_sub(total + 7).min(65535));
-                wbuf.reserve(total + waste.map_or(0, |r| 7 + r));
-                for f in &batch {
-                    wbuf.extend_from_slice(f);
+            let write_fut = async {
+                if pad_len.is_none() && batch.len() == 1 {
+                    writer.write_all(&batch[0]).await?;
+                } else {
+                    wbuf.clear();
+                    let waste = pad_len.map(|tlen| tlen.saturating_sub(total + 7).min(65535));
+                    wbuf.reserve(total + waste.map_or(0, |r| 7 + r));
+                    for f in &batch {
+                        wbuf.extend_from_slice(f);
+                    }
+                    if let Some(rem) = waste {
+                        wbuf.put_slice(&[CMD_WASTE, 0, 0, 0, 0]);
+                        wbuf.put_u16(rem as u16);
+                        wbuf.put_bytes(0, rem);
+                    }
+                    writer.write_all(&wbuf).await?;
                 }
-                if let Some(rem) = waste {
-                    wbuf.put_slice(&[CMD_WASTE, 0, 0, 0, 0]);
-                    wbuf.put_u16(rem as u16);
-                    wbuf.put_bytes(0, rem);
-                }
-                writer.write_all(&wbuf).await
+                writer.flush().await
             };
-            if write_res.is_err() || writer.flush().await.is_err() {
+            let timed_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = tokio::time::timeout(WRITE_TIMEOUT, write_fut) => r,
+            };
+            if !matches!(timed_res, Ok(Ok(()))) {
                 break;
             }
         }
         on_exit();
-        let _ = writer.shutdown().await;
+        if clean_eof {
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
+        }
     })
 }
 struct SessionShared {
-    ctrl_tx: mpsc::UnboundedSender<Bytes>,
+    ctrl_tx: mpsc::Sender<Bytes>,
     streams: DashMap<u32, AnyTlsChan<StreamMsg>>,
     active: AtomicUsize,
     idle_ms: AtomicU64,
@@ -310,6 +348,17 @@ impl SessionShared {
     fn mark_dead(&self) {
         self.closed.store(true, Release);
         self.cancel.cancel();
+    }
+    #[inline]
+    fn try_send_ctrl(&self, frame: Bytes) -> bool {
+        match self.ctrl_tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.mark_dead();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
     #[inline]
     fn release_active(&self) {
@@ -387,7 +436,7 @@ impl AnyTlsSession {
         let ((mut reader, writer), (write_tx, write_rx), (ctrl_tx, ctrl_rx)) = (
             tokio::io::split(tls),
             mpsc::channel::<Bytes>(WRITE_CHAN_CAP),
-            mpsc::unbounded_channel::<Bytes>(),
+            mpsc::channel::<Bytes>(CTRL_CHAN_CAP),
         );
         let now = mono_ms();
         let shared = Arc::new(SessionShared {
@@ -426,13 +475,16 @@ impl AnyTlsSession {
                 while let Some((cmd, sid, payload)) = pop_anytls_frame(&mut slab) {
                     match cmd {
                         CMD_PSH => {
-                            dispatch_psh_frame(
+                            if !dispatch_psh_frame(
                                 &sr.streams,
                                 &sr.ctrl_tx,
+                                &sr.cancel,
                                 sid,
                                 payload,
                                 StreamMsg::Data,
-                            );
+                            ) {
+                                break 'read;
+                            }
                         }
                         CMD_SYNACK => {
                             if payload.is_empty() {
@@ -449,7 +501,9 @@ impl AnyTlsSession {
                             sr.streams.remove(&sid);
                         }
                         CMD_HEART_REQ => {
-                            let _ = sr.ctrl_tx.send(encode_frame(CMD_HEART_RESP, sid, &[]));
+                            if !sr.try_send_ctrl(encode_frame(CMD_HEART_RESP, sid, &[])) {
+                                break 'read;
+                            }
                         }
                         CMD_UPDATE_PAD => {
                             if let Ok(s) = std::str::from_utf8(&payload) {
@@ -576,7 +630,12 @@ impl Drop for AnyTlsStream {
     fn drop(&mut self) {
         self.shared.streams.remove(&self.sid);
         if !self.fin && self.init.is_empty() {
-            send_fin_on_drop(self.sid, &self.wtx, &self.shared.ctrl_tx);
+            send_fin_on_drop(
+                self.sid,
+                &self.wtx,
+                &self.shared.ctrl_tx,
+                &self.shared.cancel,
+            );
         }
         self.shared.release_active();
     }
@@ -842,7 +901,7 @@ impl AnyTlsOutbound {
                                 && now.saturating_sub(rx) >= HB_IDLE_MS
                             {
                                 sh.pong_ms.store(now, Relaxed);
-                                let _ = sh.ctrl_tx.send(encode_frame(CMD_HEART_REQ, 0, &[]));
+                                let _ = sh.try_send_ctrl(encode_frame(CMD_HEART_REQ, 0, &[]));
                             }
                         }
                     }
