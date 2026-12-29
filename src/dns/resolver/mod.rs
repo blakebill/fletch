@@ -117,6 +117,7 @@ const DOH_CT: &str = "application/dns-message";
 const RACE_STAG: Duration = Duration::from_millis(180);
 const DOH_AGE: Duration = Duration::from_secs(90);
 const DOH_IDLE: Duration = Duration::from_secs(30);
+const UDP_DIRECT_AGE: Duration = Duration::from_secs(60);
 const H3_COOLDOWN_BASE: Duration = Duration::from_secs(30);
 const H3_COOLDOWN_MAX: Duration = Duration::from_secs(300);
 const H3_FALLBACK_STAGGER: Duration = Duration::from_millis(180);
@@ -227,7 +228,7 @@ pub(super) enum DohDialOut {
 }
 pub(super) type DohDialRes = std::result::Result<DohDialOut, String>;
 pub(super) type QuicDialRes = std::result::Result<Arc<DnsQuicSession>, String>;
-type StreamDialRes = std::result::Result<DnsMuxClient, String>;
+pub(super) type MuxDialRes<C> = std::result::Result<C, String>;
 pub(super) struct PoolState<E, R> {
     pub(super) entries: HashMap<String, E>,
     pub(super) inflight: HashMap<DialKey, watch::Receiver<Option<R>>>,
@@ -379,12 +380,12 @@ pub(super) struct PooledDnsQuic {
     pub(super) idle: Instant,
     pub(super) g: DohGen,
 }
-struct PooledDnsStream {
-    id: u64,
-    conn: DnsMuxClient,
-    exp: Instant,
-    idle: Instant,
-    g: DohGen,
+pub(super) struct PooledDnsMux<C> {
+    pub(super) id: u64,
+    pub(super) conn: C,
+    pub(super) exp: Instant,
+    pub(super) idle: Instant,
+    pub(super) g: DohGen,
 }
 pub(super) struct H3Cooldown {
     pub(super) fails: u32,
@@ -450,7 +451,8 @@ pub struct DnsResolver {
     health: Mutex<HashMap<String, UpHealth>>,
     doh_pool: Mutex<PoolState<PooledDoh, DohDialRes>>,
     quic_pool: Mutex<PoolState<PooledDnsQuic, QuicDialRes>>,
-    stream_pool: Mutex<PoolState<PooledDnsStream, StreamDialRes>>,
+    stream_pool: Mutex<PoolState<PooledDnsMux<DnsMuxClient>, MuxDialRes<DnsMuxClient>>>,
+    udp_pool: Mutex<PoolState<PooledDnsMux<DnsUdpMuxClient>, MuxDialRes<DnsUdpMuxClient>>>,
     h3_cooldown: Mutex<HashMap<String, H3Cooldown>>,
     history: Mutex<History>,
     records_json_cache: RwLock<Option<(DnsRecordsCacheKey, Bytes)>>,
@@ -521,6 +523,7 @@ impl DnsResolver {
             doh_pool: d(),
             quic_pool: d(),
             stream_pool: d(),
+            udp_pool: d(),
             h3_cooldown: d(),
             doh_tls_override: doh_tls,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
@@ -594,8 +597,9 @@ impl DnsResolver {
         let evicted_doh = self.doh_pool.lock().drain_all();
         let evicted_quic = self.quic_pool.lock().drain_all();
         let evicted_streams = self.stream_pool.lock().drain_all();
+        let evicted_udp = self.udp_pool.lock().drain_all();
         self.h3_cooldown.lock().clear();
-        drop((evicted_doh, evicted_quic, evicted_streams));
+        drop((evicted_doh, evicted_quic, evicted_streams, evicted_udp));
     }
     pub(crate) fn commit_config_view(&self, cfg: &DnsConfig, view: Arc<DnsConfigView>, st: bool) {
         let v6 =

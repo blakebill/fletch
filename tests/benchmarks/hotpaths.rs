@@ -3278,6 +3278,543 @@ rules:
     pool.teardown();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_tun_rx_uninit_and_tx_pool_benchmark() {
+    use fletch::inbound::tun::read_fd_uninit;
+    use fletch::inbound::tun::stack::VirtualIpDeviceProbe;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    println!("\n========== LINUX TUN RX UNINIT & TX PACKETPOOL BENCHMARK ==========");
+    for &mtu in &[1500usize, 9000usize] {
+        let cap = (mtu + 64).clamp(2048, 65535);
+        let payload: Vec<u8> = (0..mtu).map(|i| ((i * 29 + 5) & 0xFF) as u8).collect();
+
+        // --- RX benchmark (socketpair write+read & EWOULDBLOCK) ---
+        let mut sv = [-1 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let tx_file = unsafe { File::from_raw_fd(sv[0]) };
+        let rx_file = unsafe { File::from_raw_fd(sv[1]) };
+
+        const RX_ITERS: usize = 20_000;
+        let mut pkt = Vec::with_capacity(cap);
+
+        // Baseline RX: resize(cap, 0) + libc::read + truncate(n)
+        let t_rx_base = Instant::now();
+        for _ in 0..RX_ITERS {
+            let w =
+                unsafe { libc::write(tx_file.as_raw_fd(), payload.as_ptr().cast(), payload.len()) };
+            debug_assert_eq!(w as usize, payload.len());
+            pkt.clear();
+            pkt.resize(cap, 0);
+            let n = unsafe { libc::read(rx_file.as_raw_fd(), pkt.as_mut_ptr().cast(), pkt.len()) };
+            debug_assert_eq!(n as usize, payload.len());
+            pkt.truncate(n as usize);
+            black_box(pkt.as_slice());
+        }
+        let rx_base_ns = t_rx_base.elapsed().as_nanos() as f64 / RX_ITERS as f64;
+
+        // Optimized RX: read_fd_uninit (spare_capacity_mut + set_len, zero zero-fill)
+        let t_rx_opt = Instant::now();
+        for _ in 0..RX_ITERS {
+            let w =
+                unsafe { libc::write(tx_file.as_raw_fd(), payload.as_ptr().cast(), payload.len()) };
+            debug_assert_eq!(w as usize, payload.len());
+            let n = read_fd_uninit(rx_file.as_raw_fd(), &mut pkt, cap).unwrap();
+            debug_assert_eq!(n, payload.len());
+            black_box(pkt.as_slice());
+        }
+        let rx_opt_ns = t_rx_opt.elapsed().as_nanos() as f64 / RX_ITERS as f64;
+        assert_eq!(pkt, payload);
+
+        // EWOULDBLOCK comparison (empty non-blocking fd)
+        const WB_ITERS: usize = 50_000;
+        let t_wb_base = Instant::now();
+        for _ in 0..WB_ITERS {
+            pkt.clear();
+            pkt.resize(cap, 0);
+            let rc = unsafe { libc::read(rx_file.as_raw_fd(), pkt.as_mut_ptr().cast(), pkt.len()) };
+            debug_assert!(rc < 0);
+            black_box(rc);
+        }
+        let wb_base_ns = t_wb_base.elapsed().as_nanos() as f64 / WB_ITERS as f64;
+
+        let t_wb_opt = Instant::now();
+        for _ in 0..WB_ITERS {
+            let res = read_fd_uninit(rx_file.as_raw_fd(), &mut pkt, cap);
+            debug_assert!(res.is_err());
+            black_box(res.is_err());
+        }
+        let wb_opt_ns = t_wb_opt.elapsed().as_nanos() as f64 / WB_ITERS as f64;
+
+        // --- TX benchmark (unpooled VTx::consume vs PacketPool-backed VTx::consume) ---
+        const TX_ITERS: usize = 50_000;
+        let (tx_ch1, _rx_ch1) = mpsc::channel(64);
+        let mut dev_base = VirtualIpDeviceProbe::new(mtu as u32, TunTxSink::Channel(tx_ch1), None);
+        let mut inflight_base = Vec::with_capacity(64);
+
+        let (a0, b0) = alloc_stats();
+        let t_tx_base = Instant::now();
+        for i in 0..TX_ITERS {
+            dev_base.transmit_packet(mtu, |buf| {
+                buf[0] = (i & 0xFF) as u8;
+                buf[mtu - 1] = 0x55;
+            });
+            let p = dev_base.pop_tx().unwrap();
+            black_box(p.as_slice());
+            inflight_base.push(p);
+            if inflight_base.len() >= 32 {
+                inflight_base.clear();
+            }
+        }
+        inflight_base.clear();
+        let tx_base_ns = t_tx_base.elapsed().as_nanos() as f64 / TX_ITERS as f64;
+        let (a1, b1) = alloc_stats();
+        let tx_base_allocs = a1.saturating_sub(a0);
+        let tx_base_bytes = b1.saturating_sub(b0);
+
+        let pool = Arc::new(PacketPool::new(2048));
+        let mut seed = Vec::with_capacity(64);
+        for _ in 0..64 {
+            seed.push(Vec::with_capacity(cap));
+        }
+        pool.push_batch(&mut seed);
+        let (tx_ch2, _rx_ch2) = mpsc::channel(64);
+        let mut dev_opt =
+            VirtualIpDeviceProbe::new(mtu as u32, TunTxSink::Channel(tx_ch2), Some(pool.clone()));
+        let mut rec = Vec::with_capacity(64);
+
+        // Warm-up local free list
+        for _ in 0..32 {
+            dev_opt.transmit_packet(mtu, |buf| buf[0] = 1);
+            rec.push(dev_opt.pop_tx().unwrap());
+        }
+        pool.push_batch(&mut rec);
+
+        let (a2, b2) = alloc_stats();
+        let t_tx_opt = Instant::now();
+        for i in 0..TX_ITERS {
+            dev_opt.transmit_packet(mtu, |buf| {
+                buf[0] = (i & 0xFF) as u8;
+                buf[mtu - 1] = 0x55;
+            });
+            let p = dev_opt.pop_tx().unwrap();
+            black_box(p.as_slice());
+            rec.push(p);
+            if rec.len() >= 32 {
+                pool.push_batch(&mut rec);
+            }
+        }
+        pool.push_batch(&mut rec);
+        let tx_opt_ns = t_tx_opt.elapsed().as_nanos() as f64 / TX_ITERS as f64;
+        let (a3, b3) = alloc_stats();
+        let tx_opt_allocs = a3.saturating_sub(a2);
+        let tx_opt_bytes = b3.saturating_sub(b2);
+
+        println!(
+            "MTU {mtu:4} (cap={cap:4}) | RX: {rx_base_ns:7.1} -> {rx_opt_ns:7.1} ns/pkt | EWOULDBLOCK: {wb_base_ns:6.1} -> {wb_opt_ns:6.1} ns"
+        );
+        println!(
+            "MTU {mtu:4} (cap={cap:4}) | TX: {tx_base_ns:7.1} -> {tx_opt_ns:7.1} ns/pkt | allocs: {tx_base_allocs} ({tx_base_bytes} B) -> {tx_opt_allocs} ({tx_opt_bytes} B)"
+        );
+
+        assert!(
+            tx_base_allocs >= TX_ITERS,
+            "expected baseline TX to allocate at least once per packet"
+        );
+        assert_eq!(
+            tx_opt_allocs, 0,
+            "expected zero steady-state TX heap allocations at MTU {mtu}"
+        );
+        assert_eq!(
+            tx_opt_bytes, 0,
+            "expected zero steady-state TX heap allocation bytes at MTU {mtu}"
+        );
+    }
+    println!("===================================================================\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dns_udp_multiplexed_pool_benchmark() {
+    use fletch::common::stream::BoxedStream;
+    use fletch::config::DnsConfig;
+    use fletch::dns::resolver::DnsDetourDialer;
+    use fletch::proxy::PacketRelay;
+    use hickory_proto::op::{Message, MessageType, OpCode};
+    use hickory_proto::rr::rdata::{A, AAAA};
+    use hickory_proto::rr::{RData, Record, RecordType as RT};
+    use std::collections::HashMap;
+    use std::net::Ipv6Addr;
+    use std::sync::Weak;
+    use tokio::net::UdpSocket;
+
+    init_crypto_provider();
+
+    fn build_wire_reply(req_bytes: &[u8]) -> Vec<u8> {
+        let req = Message::from_vec(req_bytes).unwrap();
+        let q = req.queries()[0].clone();
+        let mut resp = Message::new();
+        resp.set_id(req.id());
+        resp.set_message_type(MessageType::Response);
+        resp.set_op_code(OpCode::Query);
+        resp.set_recursion_desired(true);
+        resp.set_recursion_available(true);
+        resp.add_query(q.clone());
+        match q.query_type() {
+            RT::A => {
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(198, 51, 100, 10))),
+                ));
+            }
+            RT::AAAA => {
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::AAAA(AAAA(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 10))),
+                ));
+            }
+            _ => {}
+        }
+        resp.to_vec().unwrap()
+    }
+
+    const SEQ_DOMAINS: usize = 64;
+    const BURST_DOMAINS: usize = 64; // 64 dual-stack = 128 UDP queries
+
+    // ---- 1. Direct UDP: Unpooled (fresh socket per lookup) vs Pooled DnsResolver ----
+    let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = udp_srv.local_addr().unwrap();
+    let direct_ports = Arc::new(parking_lot::Mutex::new(HashSet::<u16>::new()));
+    let direct_ports_srv = direct_ports.clone();
+    let srv_stop = CancellationToken::new();
+    let srv_stop_c = srv_stop.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let res = tokio::select! {
+                biased;
+                _ = srv_stop_c.cancelled() => break,
+                r = udp_srv.recv_from(&mut buf) => r,
+            };
+            let Ok((n, peer)) = res else { break };
+            direct_ports_srv.lock().insert(peer.port());
+            let reply = build_wire_reply(&buf[..n]);
+            let _ = udp_srv.send_to(&reply, peer).await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let dir_cfg_v4 = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("udp://{srv_addr}")],
+        ..Default::default()
+    };
+    let dir_resolver_v4 = DnsResolver::new(&dir_cfg_v4, &HashMap::new(), geo.clone(), false);
+
+    // Warm up one lookup before measuring to exclude one-time initialization noise.
+    dir_resolver_v4
+        .resolve("warmup.direct.bench.test")
+        .await
+        .unwrap();
+    direct_ports.lock().clear();
+
+    // Baseline (unpooled): bump egress generation before each lookup so every query opens a fresh socket.
+    let (base_dir_a0, base_dir_b0) = alloc_stats();
+    let t_base_dir = Instant::now();
+    for i in 0..SEQ_DOMAINS {
+        fletch::dns::bump_egress_generation();
+        let ips = dir_resolver_v4
+            .resolve(&format!("base-{i}.direct.bench.test"))
+            .await
+            .unwrap();
+        black_box(ips);
+    }
+    let base_dir_dur = t_base_dir.elapsed();
+    let (base_dir_a1, base_dir_b1) = alloc_stats();
+    let base_dir_ports = direct_ports.lock().len();
+    direct_ports.lock().clear();
+
+    // Pooled: reuse one pooled UDP socket across all uncached sequential lookups.
+    fletch::dns::bump_egress_generation();
+    let (pool_dir_a0, pool_dir_b0) = alloc_stats();
+    let t_pool_dir = Instant::now();
+    for i in 0..SEQ_DOMAINS {
+        let ips = dir_resolver_v4
+            .resolve(&format!("pool-{i}.direct.bench.test"))
+            .await
+            .unwrap();
+        black_box(ips);
+    }
+    let pool_dir_dur = t_pool_dir.elapsed();
+    let (pool_dir_a1, pool_dir_b1) = alloc_stats();
+    let pool_dir_ports = direct_ports.lock().len();
+    direct_ports.lock().clear();
+
+    // Concurrent dual-stack burst (64 domains = 128 A+AAAA queries) on 1 pooled socket.
+    let dir_cfg_dual = DnsConfig {
+        enable: true,
+        ipv6: true,
+        nameserver: vec![format!("udp://{srv_addr}")],
+        ..Default::default()
+    };
+    let dir_resolver_dual = DnsResolver::new(&dir_cfg_dual, &HashMap::new(), geo.clone(), false);
+    let t_burst_dir = Instant::now();
+    {
+        let mut hs = Vec::with_capacity(BURST_DOMAINS);
+        for i in 0..BURST_DOMAINS {
+            let r = dir_resolver_dual.clone();
+            hs.push(tokio::spawn(async move {
+                let ips = r
+                    .resolve(&format!("burst-{i}.direct.bench.test"))
+                    .await
+                    .unwrap();
+                assert_eq!(ips.len(), 2);
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+    }
+    let burst_dir_dur = t_burst_dir.elapsed();
+    let burst_dir_ports = direct_ports.lock().len();
+    srv_stop.cancel();
+
+    // ---- 2. Detoured UDP: Unpooled (fresh relay dial per lookup) vs Pooled DnsResolver ----
+    struct BenchDnsRelay {
+        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+        rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+    }
+    #[async_trait::async_trait]
+    impl PacketRelay for BenchDnsRelay {
+        async fn send_to(&self, data: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
+            let reply = build_wire_reply(data);
+            self.tx
+                .send((reply, target.clone()))
+                .await
+                .map_err(|_| anyhow::anyhow!("closed"))?;
+            Ok(data.len())
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            let (pkt, src) = self
+                .rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("closed"))?;
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok((n, src))
+        }
+    }
+    struct BenchDetourDialer {
+        dials: AtomicUsize,
+        handshake_delay: Duration,
+    }
+    #[async_trait::async_trait]
+    impl DnsDetourDialer for BenchDetourDialer {
+        fn resolve_dns_detour(&self, _net: Network, _host: &str, _port: u16) -> Option<String> {
+            Some("PROXY".to_string())
+        }
+        async fn dial_dns_tcp(
+            &self,
+            _proxy_name: &str,
+            _host: &str,
+            _port: u16,
+        ) -> anyhow::Result<BoxedStream> {
+            anyhow::bail!("tcp unused")
+        }
+        async fn dial_dns_udp(
+            &self,
+            _proxy: &str,
+            _host: &str,
+            _port: u16,
+        ) -> anyhow::Result<Arc<dyn PacketRelay>> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            if !self.handshake_delay.is_zero() {
+                tokio::time::sleep(self.handshake_delay).await;
+            }
+            let (tx, rx) = mpsc::channel(256);
+            Ok(Arc::new(BenchDnsRelay {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }))
+        }
+    }
+
+    let det_cfg_v4 = DnsConfig {
+        enable: true,
+        ipv6: false,
+        respect_rules: true,
+        nameserver: vec!["udp://1.1.1.1:53".to_string()],
+        ..Default::default()
+    };
+    let det_resolver_v4 = DnsResolver::new(&det_cfg_v4, &HashMap::new(), geo.clone(), false);
+    let det_dialer = Arc::new(BenchDetourDialer {
+        dials: AtomicUsize::new(0),
+        handshake_delay: Duration::from_micros(300),
+    });
+    det_resolver_v4.set_detour_dialer(Arc::downgrade(&det_dialer) as Weak<dyn DnsDetourDialer>);
+
+    det_resolver_v4
+        .resolve("warmup.detour.bench.test")
+        .await
+        .unwrap();
+    det_dialer.dials.store(0, Ordering::SeqCst);
+
+    // Baseline (unpooled): bump egress generation before each lookup so every query dials a fresh relay.
+    let (base_det_a0, base_det_b0) = alloc_stats();
+    let t_base_det = Instant::now();
+    for i in 0..SEQ_DOMAINS {
+        fletch::dns::bump_egress_generation();
+        let ips = det_resolver_v4
+            .resolve(&format!("base-{i}.detour.bench.test"))
+            .await
+            .unwrap();
+        black_box(ips);
+    }
+    let base_det_dur = t_base_det.elapsed();
+    let (base_det_a1, base_det_b1) = alloc_stats();
+    let base_det_dials = det_dialer.dials.load(Ordering::SeqCst);
+    det_dialer.dials.store(0, Ordering::SeqCst);
+
+    // Pooled: reuse one pooled relay across all uncached sequential lookups.
+    fletch::dns::bump_egress_generation();
+    let (pool_det_a0, pool_det_b0) = alloc_stats();
+    let t_pool_det = Instant::now();
+    for i in 0..SEQ_DOMAINS {
+        let ips = det_resolver_v4
+            .resolve(&format!("pool-{i}.detour.bench.test"))
+            .await
+            .unwrap();
+        black_box(ips);
+    }
+    let pool_det_dur = t_pool_det.elapsed();
+    let (pool_det_a1, pool_det_b1) = alloc_stats();
+    let pool_det_dials = det_dialer.dials.load(Ordering::SeqCst);
+
+    // Concurrent dual-stack burst (64 domains = 128 A+AAAA queries) on 1 pooled relay.
+    let det_cfg_dual = DnsConfig {
+        enable: true,
+        ipv6: true,
+        respect_rules: true,
+        nameserver: vec!["udp://1.1.1.1:53".to_string()],
+        ..Default::default()
+    };
+    let det_resolver_dual = DnsResolver::new(&det_cfg_dual, &HashMap::new(), geo, false);
+    let burst_dialer = Arc::new(BenchDetourDialer {
+        dials: AtomicUsize::new(0),
+        handshake_delay: Duration::from_micros(300),
+    });
+    det_resolver_dual.set_detour_dialer(Arc::downgrade(&burst_dialer) as Weak<dyn DnsDetourDialer>);
+    let t_burst_det = Instant::now();
+    {
+        let mut hs = Vec::with_capacity(BURST_DOMAINS);
+        for i in 0..BURST_DOMAINS {
+            let r = det_resolver_dual.clone();
+            hs.push(tokio::spawn(async move {
+                let ips = r
+                    .resolve(&format!("burst-{i}.detour.bench.test"))
+                    .await
+                    .unwrap();
+                assert_eq!(ips.len(), 2);
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+    }
+    let burst_det_dur = t_burst_det.elapsed();
+    let burst_det_dials = burst_dialer.dials.load(Ordering::SeqCst);
+
+    let base_dir_allocs = base_dir_a1.saturating_sub(base_dir_a0);
+    let pool_dir_allocs = pool_dir_a1.saturating_sub(pool_dir_a0);
+    let base_dir_bytes = base_dir_b1.saturating_sub(base_dir_b0);
+    let pool_dir_bytes = pool_dir_b1.saturating_sub(pool_dir_b0);
+    let base_det_allocs = base_det_a1.saturating_sub(base_det_a0);
+    let pool_det_allocs = pool_det_a1.saturating_sub(pool_det_a0);
+    let base_det_bytes = base_det_b1.saturating_sub(base_det_b0);
+    let pool_det_bytes = pool_det_b1.saturating_sub(pool_det_b0);
+
+    println!("\n========== DNS MULTIPLEXED UDP POOL BENCHMARK ({SEQ_DOMAINS} uncached lookups) ==========");
+    println!(
+        "Direct UDP  [Unpooled] : {:7.2} ms | sockets={base_dir_ports:3} | allocs={base_dir_allocs:5} ({} KiB)",
+        base_dir_dur.as_secs_f64() * 1000.0,
+        base_dir_bytes / 1024
+    );
+    println!(
+        "Direct UDP  [Pooled]   : {:7.2} ms | sockets={pool_dir_ports:3} | allocs={pool_dir_allocs:5} ({} KiB)",
+        pool_dir_dur.as_secs_f64() * 1000.0,
+        pool_dir_bytes / 1024
+    );
+    println!(
+        "Direct UDP  [64x Dual] : {:7.2} ms | sockets={burst_dir_ports:3} (128 A+AAAA queries)",
+        burst_dir_dur.as_secs_f64() * 1000.0
+    );
+    println!(
+        "Detour UDP  [Unpooled] : {:7.2} ms | dials  ={base_det_dials:3} | allocs={base_det_allocs:5} ({} KiB)",
+        base_det_dur.as_secs_f64() * 1000.0,
+        base_det_bytes / 1024
+    );
+    println!(
+        "Detour UDP  [Pooled]   : {:7.2} ms | dials  ={pool_det_dials:3} | allocs={pool_det_allocs:5} ({} KiB)",
+        pool_det_dur.as_secs_f64() * 1000.0,
+        pool_det_bytes / 1024
+    );
+    println!(
+        "Detour UDP  [64x Dual] : {:7.2} ms | dials  ={burst_det_dials:3} (128 A+AAAA queries)",
+        burst_det_dur.as_secs_f64() * 1000.0
+    );
+    println!("=================================================================================\n");
+
+    // Regression assertions: fail immediately if UDP pooling is removed.
+    assert_eq!(base_dir_ports, SEQ_DOMAINS);
+    assert_eq!(
+        pool_dir_ports, 1,
+        "direct UDP lookups must reuse exactly 1 pooled socket"
+    );
+    assert_eq!(
+        burst_dir_ports, 1,
+        "dual-stack direct UDP burst must reuse exactly 1 pooled socket"
+    );
+    assert_eq!(base_det_dials, SEQ_DOMAINS);
+    assert_eq!(
+        pool_det_dials, 1,
+        "detoured UDP lookups must invoke dial_dns_udp exactly 1 time"
+    );
+    assert_eq!(
+        burst_det_dials, 1,
+        "dual-stack detoured UDP burst must invoke dial_dns_udp exactly 1 time"
+    );
+    assert!(
+        pool_dir_bytes < base_dir_bytes,
+        "pooled direct UDP must allocate fewer bytes ({pool_dir_bytes}) than unpooled ({base_dir_bytes})"
+    );
+    assert!(
+        pool_det_bytes < base_det_bytes,
+        "pooled detoured UDP must allocate fewer bytes ({pool_det_bytes}) than unpooled ({base_det_bytes})"
+    );
+    assert!(
+        pool_det_dur < base_det_dur,
+        "pooled detoured UDP ({pool_det_dur:?}) must be faster than unpooled ({base_det_dur:?})"
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn benchmark_framed_udp_relays() {

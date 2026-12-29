@@ -1,7 +1,7 @@
 use {
     super::{
         spawn_tun_data_workers,
-        stack::{PacketPool, TunTxSink},
+        stack::{PacketPool, TunTxSink, MAX_POOLED_CAP, RX_FLUSH},
         TunRxBatcher,
     },
     crate::{
@@ -207,6 +207,84 @@ fn normalize_linux_dev(raw: &str) -> String {
     }
 }
 
+pub fn read_fd_uninit(fd: libc::c_int, pkt: &mut Vec<u8>, cap: usize) -> io::Result<usize> {
+    pkt.clear();
+    pkt.reserve(cap);
+    let spare = pkt.spare_capacity_mut();
+    let read_len = cap.min(spare.len());
+    let rc = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), read_len) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = rc as usize;
+    if n > 0 {
+        if n > read_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("libc::read returned {n} bytes exceeding buffer capacity {read_len}"),
+            ));
+        }
+        // SAFETY: `libc::read` initialized `0..n` bytes at `pkt.spare_capacity_mut()`
+        // starting at index 0 (`pkt.len() == 0`), and `n <= read_len <= spare.len()`.
+        unsafe {
+            pkt.set_len(n);
+        }
+    }
+    Ok(n)
+}
+
+pub async fn run_linux_tun_writer(
+    fd_w: Arc<AsyncFd<File>>,
+    mut tx_rx: mpsc::Receiver<Vec<u8>>,
+    pool: Arc<PacketPool>,
+    stop_w: Arc<AtomicBool>,
+    sd_w: CancellationToken,
+) {
+    let mut rec: Vec<Vec<u8>> = Vec::with_capacity(64);
+    while !stop_w.load(Relaxed) {
+        if !rec.is_empty() && tx_rx.is_empty() {
+            pool.push_batch(&mut rec);
+        }
+        let pkt = tokio::select! {
+            biased;
+            _ = sd_w.cancelled() => break,
+            p = tx_rx.recv() => match p {
+                Some(p) => p,
+                None => break,
+            }
+        };
+        let mut writable_err = false;
+        loop {
+            let Ok(mut g) = fd_w.writable().await else {
+                writable_err = true;
+                break;
+            };
+            match g.try_io(|inner| {
+                let rc = unsafe { libc::write(inner.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(rc as usize)
+                }
+            }) {
+                Ok(Ok(_)) => break,
+                Ok(Err(_)) => break,
+                Err(_would_block) => continue,
+            }
+        }
+        if pkt.capacity() <= MAX_POOLED_CAP {
+            rec.push(pkt);
+            if rec.len() >= RX_FLUSH {
+                pool.push_batch(&mut rec);
+            }
+        }
+        if writable_err {
+            break;
+        }
+    }
+    pool.push_batch(&mut rec);
+}
+
 pub(super) async fn start_linux_tun(
     mut cfg: TunConfig,
     enable_v6: bool,
@@ -288,44 +366,16 @@ pub(super) async fn start_linux_tun(
         unsafe { AsyncFd::register(file) }.map_err(|e| anyhow!("AsyncFd /dev/net/tun: {e}"))?,
     );
     let stop = Arc::new(AtomicBool::new(false));
-    let pool = Arc::new(PacketPool::new(1024));
-    let (tx_out, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let pool = Arc::new(PacketPool::new(2048));
+    let (tx_out, tx_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (shards, mut workers, tcp_txs, utx) =
         spawn_tun_data_workers(&cfg, &tun, TunTxSink::Channel(tx_out), &pool, &sd);
 
     // Writer task: drains TunTxSink::Channel packets into /dev/net/tun
     {
-        let (fd_w, sd_w, stop_w) = (afd.clone(), sd.clone(), stop.clone());
+        let (fd_w, sd_w, stop_w, pool_w) = (afd.clone(), sd.clone(), stop.clone(), pool.clone());
         workers.push(spawn(async move {
-            while !stop_w.load(Relaxed) {
-                let pkt = tokio::select! {
-                    biased;
-                    _ = sd_w.cancelled() => break,
-                    p = tx_rx.recv() => match p {
-                        Some(p) => p,
-                        None => break,
-                    }
-                };
-                loop {
-                    let Ok(mut g) = fd_w.writable().await else {
-                        return;
-                    };
-                    match g.try_io(|inner| {
-                        let rc = unsafe {
-                            libc::write(inner.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
-                        };
-                        if rc < 0 {
-                            Err(io::Error::last_os_error())
-                        } else {
-                            Ok(rc as usize)
-                        }
-                    }) {
-                        Ok(Ok(_)) => break,
-                        Ok(Err(_)) => break,
-                        Err(_would_block) => continue,
-                    }
-                }
-            }
+            run_linux_tun_writer(fd_w, tx_rx, pool_w, stop_w, sd_w).await;
         }));
     }
 
@@ -346,23 +396,12 @@ pub(super) async fn start_linux_tun(
                 let cap = (tun_r.tun_mtu.load(Relaxed) as usize + 64).clamp(2048, 65535);
                 loop {
                     let mut pkt = rx.take_buf(cap);
-                    pkt.resize(cap, 0);
-                    match g.try_io(|inner| {
-                        let rc = unsafe {
-                            libc::read(inner.as_raw_fd(), pkt.as_mut_ptr().cast(), pkt.len())
-                        };
-                        if rc < 0 {
-                            Err(io::Error::last_os_error())
-                        } else {
-                            Ok(rc as usize)
-                        }
-                    }) {
+                    match g.try_io(|inner| read_fd_uninit(inner.as_raw_fd(), &mut pkt, cap)) {
                         Ok(Ok(0)) => {
                             rx.recycle(pkt);
                             break;
                         }
-                        Ok(Ok(n)) => {
-                            pkt.truncate(n);
+                        Ok(Ok(_)) => {
                             let Some(pkt) = rx.reassemble(pkt) else {
                                 continue;
                             };

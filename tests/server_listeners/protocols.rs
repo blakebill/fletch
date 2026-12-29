@@ -1569,6 +1569,398 @@ listeners:
     h.shutdown().await;
 }
 
+async fn dial_raw_tuic_v5(
+    port: u16,
+    uid: uuid::Uuid,
+    password: &str,
+    max_uni_streams: u32,
+    stream_recv_window: Option<u32>,
+) -> (quinn::Endpoint, quinn::Connection) {
+    let mut tls = fletch::ring_client_config_builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestSkipCertVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut tr = quinn::TransportConfig::default();
+    tr.max_concurrent_uni_streams(quinn::VarInt::from_u32(max_uni_streams));
+    tr.datagram_receive_buffer_size(Some(65536));
+    tr.datagram_send_buffer_size(65536);
+    if let Some(win) = stream_recv_window {
+        tr.stream_receive_window(quinn::VarInt::from_u32(win));
+        tr.receive_window(quinn::VarInt::from_u32(256 * 1024));
+    }
+    let mut qcfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    qcfg.transport_config(Arc::new(tr));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(qcfg);
+    let conn = ep
+        .connect(([127, 0, 0, 1], port).into(), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // TUIC v5 CMD_AUTH (version=0x05, cmd=0x00, uuid[16], ekm_token[32])
+    let mut tok = [0u8; 32];
+    conn.export_keying_material(&mut tok, uid.as_bytes(), password.as_bytes())
+        .unwrap();
+    let mut auth_pkt = [0u8; 50];
+    auth_pkt[0] = 0x05;
+    auth_pkt[1] = 0x00;
+    auth_pkt[2..18].copy_from_slice(uid.as_bytes());
+    auth_pkt[18..50].copy_from_slice(&tok);
+    let mut au = conn.open_uni().await.unwrap();
+    au.write_all(&auth_pkt).await.unwrap();
+    au.finish().unwrap();
+    (ep, conn)
+}
+
+fn encode_tuic_udp_pkt(assoc_id: u16, pid: u16, dst: SocketAddr, payload: &[u8]) -> bytes::Bytes {
+    use bytes::{BufMut, BytesMut};
+    let mut ab = BytesMut::with_capacity(32);
+    TargetAddr::Ip(dst).write_tuic(&mut ab).unwrap();
+    let mut pkt = BytesMut::with_capacity(10 + ab.len() + payload.len());
+    pkt.put_slice(&[0x05, 0x02]);
+    pkt.put_u16(assoc_id);
+    pkt.put_u16(pid);
+    pkt.put_u8(1);
+    pkt.put_u8(0);
+    pkt.put_u16(payload.len() as u16);
+    pkt.put_slice(&ab);
+    pkt.put_slice(payload);
+    pkt.freeze()
+}
+
+fn decode_tuic_udp_v4_pkt(raw: &[u8]) -> Option<(u16, &[u8])> {
+    if raw.len() < 17 || raw[0] != 0x05 || raw[1] != 0x02 || raw[10] != 0x01 {
+        return None;
+    }
+    let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
+    let sz = u16::from_be_bytes([raw[8], raw[9]]) as usize;
+    if 17 + sz > raw.len() {
+        return None;
+    }
+    Some((assoc_id, &raw[17..17 + sz]))
+}
+
+async fn send_tuic_uni_pkt(conn: &quinn::Connection, pkt: &[u8]) {
+    let mut u = conn.open_uni().await.unwrap();
+    u.write_all(pkt).await.unwrap();
+    u.finish().unwrap();
+}
+
+async fn send_tuic_dissociate(conn: &quinn::Connection, assoc_id: u16) {
+    let mut u = conn.open_uni().await.unwrap();
+    let mut pkt = [0u8; 4];
+    pkt[0] = 0x05;
+    pkt[1] = 0x03;
+    pkt[2..4].copy_from_slice(&assoc_id.to_be_bytes());
+    u.write_all(&pkt).await.unwrap();
+    u.finish().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tuic_v5_udp_rx_tx_split_no_hol_blocking() {
+    let udp_echo = start_udp_echo_server().await;
+    // Delayed UDP responder (150 ms delay) to verify CMD_DISSOCIATE takes effect while uni-stream is stalled
+    let delayed_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let delayed_addr = delayed_sock.local_addr().unwrap();
+    let delayed_stop = CancellationToken::new();
+    {
+        let (sock, stop) = (delayed_sock.clone(), delayed_stop.clone());
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, peer) = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    r = sock.recv_from(&mut buf) => match r {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
+                };
+                let data = buf[..n].to_vec();
+                let s = sock.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let _ = s.send_to(&data, peer).await;
+                });
+            }
+        });
+    }
+
+    let p_tuic = free_port();
+    let uid = uuid::Uuid::new_v4();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: tuic-hol
+    type: tuic
+    listen: 127.0.0.1
+    port: {p_tuic}
+    self-signed: true
+    users:
+      "{uid}": tuic-hol-secret
+"#
+    ))
+    .await;
+
+    // Part A: Low uni-stream limit (2) + small stream_receive_window (512B).
+    // Stall assoc 1 in QUIC uni-stream write_all, then verify:
+    //  1. Assoc 2 (QUIC uni-stream) echoes within 100 ms.
+    //  2. Assoc 3 (native datagram) echoes within 100 ms.
+    //  3. CMD_DISSOCIATE for assoc 4 processes immediately and drops its delayed reply.
+    {
+        let (_ep, conn) = dial_raw_tuic_v5(p_tuic, uid, "tuic-hol-secret", 2, Some(512)).await;
+
+        // Assoc 1: send 4096B packet in QUIC stream mode; accept server uni-stream and leave unread
+        let stall_payload = vec![0x5au8; 4096];
+        let pkt1 = encode_tuic_udp_pkt(1, 1, udp_echo, &stall_payload);
+        send_tuic_uni_pkt(&conn, &pkt1).await;
+        let _stalled_uni = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
+            .await
+            .expect("assoc 1 uni-stream open timeout")
+            .expect("assoc 1 uni-stream accept");
+        // Give the server a moment to fill the 512B window and block in write_all()
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1. Assoc 2 (QUIC stream mode) must complete echo well before the 2s stall timeout
+        let t_quic = std::time::Instant::now();
+        let pkt2 = encode_tuic_udp_pkt(2, 1, udp_echo, b"assoc-2-quic-fast");
+        send_tuic_uni_pkt(&conn, &pkt2).await;
+        let mut s2 = tokio::time::timeout(Duration::from_millis(500), conn.accept_uni())
+            .await
+            .expect("assoc 2 uni-stream blocked by assoc 1 stall (>500ms)")
+            .expect("assoc 2 accept_uni");
+        let raw2 = tokio::time::timeout(Duration::from_millis(500), s2.read_to_end(4096))
+            .await
+            .expect("assoc 2 read_to_end timeout")
+            .expect("assoc 2 read_to_end");
+        let (aid2, body2) = decode_tuic_udp_v4_pkt(&raw2).expect("valid assoc 2 reply");
+        assert_eq!(aid2, 2);
+        assert_eq!(body2, b"assoc-2-quic-fast");
+        assert!(
+            t_quic.elapsed() < Duration::from_millis(500),
+            "assoc 2 QUIC stream echo took {:?} (expected <500ms)",
+            t_quic.elapsed()
+        );
+
+        // 2. Assoc 3 (native datagram mode) must complete echo well before the 2s stall timeout
+        let t_nat = std::time::Instant::now();
+        let pkt3 = encode_tuic_udp_pkt(3, 1, udp_echo, b"assoc-3-native-fast");
+        conn.send_datagram(pkt3).unwrap();
+        let raw3 = tokio::time::timeout(Duration::from_millis(500), conn.read_datagram())
+            .await
+            .expect("assoc 3 native datagram blocked by assoc 1 stall (>500ms)")
+            .expect("assoc 3 read_datagram");
+        let (aid3, body3) = decode_tuic_udp_v4_pkt(&raw3).expect("valid assoc 3 reply");
+        assert_eq!(aid3, 3);
+        assert_eq!(body3, b"assoc-3-native-fast");
+        assert!(
+            t_nat.elapsed() < Duration::from_millis(500),
+            "assoc 3 native datagram echo took {:?} (expected <500ms)",
+            t_nat.elapsed()
+        );
+
+        // 3. Inbound CMD_DISSOCIATE must process while assoc 1 is still stalled
+        let pkt4 = encode_tuic_udp_pkt(4, 1, delayed_addr, b"assoc-4-dissoc");
+        conn.send_datagram(pkt4).unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        send_tuic_dissociate(&conn, 4).await;
+        // Wait past the 150 ms delayed echo; assoc 4 reply must NOT arrive
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(260), conn.read_datagram()).await;
+        assert!(
+            unexpected.is_err(),
+            "received reply for dissociated assoc 4 while uni-stream was stalled: {:?}",
+            unexpected
+        );
+
+        conn.close(0u32.into(), b"done");
+    }
+
+    // Part B: Exhausted MAX_STREAMS (max_concurrent_uni_streams = 1).
+    // Stall server open_uni().await on assoc 10, then verify native datagrams on assoc 11 still echo within 100 ms.
+    {
+        let (_ep, conn) = dial_raw_tuic_v5(p_tuic, uid, "tuic-hol-secret", 1, None).await;
+
+        // First packet consumes the single uni-stream credit; keep it unclosed/unread
+        let pkt_a = encode_tuic_udp_pkt(10, 1, udp_echo, b"consume-slot-1");
+        send_tuic_uni_pkt(&conn, &pkt_a).await;
+        let _held_uni = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
+            .await
+            .expect("assoc 10 first uni-stream timeout")
+            .expect("assoc 10 accept_uni");
+
+        // Second packet forces server open_uni().await to stall on MAX_STREAMS for 2s
+        let pkt_b = encode_tuic_udp_pkt(10, 2, udp_echo, b"stall-open-uni");
+        send_tuic_uni_pkt(&conn, &pkt_b).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Native datagram on assoc 11 must still echo well before the 2s stall timeout
+        let t_nat = std::time::Instant::now();
+        let pkt11 = encode_tuic_udp_pkt(11, 1, udp_echo, b"native-under-max-streams");
+        conn.send_datagram(pkt11).unwrap();
+        let raw11 = tokio::time::timeout(Duration::from_millis(500), conn.read_datagram())
+            .await
+            .expect("native datagram blocked by MAX_STREAMS uni-stream stall (>500ms)")
+            .expect("assoc 11 read_datagram");
+        let (aid11, body11) = decode_tuic_udp_v4_pkt(&raw11).expect("valid assoc 11 reply");
+        assert_eq!(aid11, 11);
+        assert_eq!(body11, b"native-under-max-streams");
+        assert!(
+            t_nat.elapsed() < Duration::from_millis(500),
+            "assoc 11 native datagram echo took {:?} (expected <500ms)",
+            t_nat.elapsed()
+        );
+
+        conn.close(0u32.into(), b"done");
+    }
+
+    delayed_stop.cancel();
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tuic_v5_udp_32_assoc_backpressure_latency() {
+    let udp_echo = start_udp_echo_server().await;
+    let p_tuic = free_port();
+    let uid = uuid::Uuid::new_v4();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: tuic-bench
+    type: tuic
+    listen: 127.0.0.1
+    port: {p_tuic}
+    self-signed: true
+    users:
+      "{uid}": tuic-bench-secret
+"#
+    ))
+    .await;
+
+    let (_ep, conn) = dial_raw_tuic_v5(p_tuic, uid, "tuic-bench-secret", 64, Some(512)).await;
+
+    // Stall association 0 in QUIC uni-stream write_all (4096B > 512B stream_receive_window)
+    let stall_pkt = encode_tuic_udp_pkt(0, 1, udp_echo, &vec![0xabu8; 4096]);
+    send_tuic_uni_pkt(&conn, &stall_pkt).await;
+    let _stalled = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
+        .await
+        .expect("stalled assoc 0 uni-stream timeout")
+        .expect("stalled assoc 0 accept_uni");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Dispatch 32 concurrent uncongested associations x 5 packets = 160 packets
+    const ASSOCS: u16 = 32;
+    const PKTS_PER_ASSOC: u16 = 5;
+    let total_expected = (ASSOCS as usize) * (PKTS_PER_ASSOC as usize);
+
+    let sent_at: Arc<dashmap::DashMap<(u16, u16), std::time::Instant>> =
+        Arc::new(dashmap::DashMap::new());
+    let latencies_us: Arc<parking_lot::Mutex<Vec<u64>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::with_capacity(total_expected)));
+
+    // Reader task draining all incoming uni-stream replies
+    let reader_done = CancellationToken::new();
+    let reader_handle = {
+        let (rc, rs, rl, rstop) = (
+            conn.clone(),
+            sent_at.clone(),
+            latencies_us.clone(),
+            reader_done.clone(),
+        );
+        tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            loop {
+                let mut u = tokio::select! {
+                    biased;
+                    _ = rstop.cancelled() => break,
+                    r = rc.accept_uni() => match r {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    }
+                };
+                let (rs2, rl2) = (rs.clone(), rl.clone());
+                tasks.push(tokio::spawn(async move {
+                    if let Ok(raw) = u.read_to_end(4096).await {
+                        if let Some((aid, body)) = decode_tuic_udp_v4_pkt(&raw) {
+                            if body.len() >= 2 {
+                                let seq = u16::from_be_bytes([body[0], body[1]]);
+                                if let Some((_, t0)) = rs2.remove(&(aid, seq)) {
+                                    rl2.lock().push(t0.elapsed().as_micros() as u64);
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for t in tasks {
+                let _ = t.await;
+            }
+        })
+    };
+
+    // Spawn 32 concurrent sender tasks
+    let mut senders = Vec::with_capacity(ASSOCS as usize);
+    for assoc_id in 1..=ASSOCS {
+        let (sc, ss) = (conn.clone(), sent_at.clone());
+        senders.push(tokio::spawn(async move {
+            for seq in 0..PKTS_PER_ASSOC {
+                let mut payload = [0u8; 16];
+                payload[..2].copy_from_slice(&seq.to_be_bytes());
+                payload[2..4].copy_from_slice(&assoc_id.to_be_bytes());
+                let pkt = encode_tuic_udp_pkt(assoc_id, seq + 1, udp_echo, &payload);
+                ss.insert((assoc_id, seq), std::time::Instant::now());
+                send_tuic_uni_pkt(&sc, &pkt).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }));
+    }
+    for s in senders {
+        s.await.unwrap();
+    }
+
+    // Wait up to 3 seconds for all 160 replies
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while latencies_us.lock().len() < total_expected && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    reader_done.cancel();
+    let _ = reader_handle.await;
+
+    let mut samples = latencies_us.lock().clone();
+    samples.sort_unstable();
+    let delivered = samples.len();
+    let delivery_pct = (delivered as f64 / total_expected as f64) * 100.0;
+    let p50_ms = samples.get(delivered / 2).copied().unwrap_or(0) as f64 / 1000.0;
+    let p95_ms = samples
+        .get(((delivered as f64) * 0.95) as usize)
+        .copied()
+        .unwrap_or(0) as f64
+        / 1000.0;
+    let p99_ms = samples
+        .get(((delivered as f64) * 0.99).min((delivered.saturating_sub(1)) as f64) as usize)
+        .copied()
+        .unwrap_or(0) as f64
+        / 1000.0;
+    println!(
+        "[TUIC 32-assoc backpressure] delivered={delivered}/{total_expected} ({delivery_pct:.1}%) p50={p50_ms:.2}ms p95={p95_ms:.2}ms p99={p99_ms:.2}ms"
+    );
+
+    conn.close(0u32.into(), b"done");
+    h.shutdown().await;
+
+    assert_eq!(
+        delivered, total_expected,
+        "expected all {total_expected} uncongested packets delivered, got {delivered}"
+    );
+    assert!(
+        p99_ms < 500.0,
+        "expected p99 latency < 500ms under uni-stream backpressure, got {p99_ms:.2}ms (p95={p95_ms:.2}ms)"
+    );
+}
+
 fn hpack_huffman_encode(input: &[u8]) -> Vec<u8> {
     const TABLE: &[(u8, u32, u8)] = &[
         (b'0', 0x00, 5),

@@ -1,5 +1,8 @@
 #[cfg(target_os = "linux")]
 mod linux_tun;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_tun::{read_fd_uninit, run_linux_tun_writer};
 pub mod stack;
 pub mod system_tcp;
 pub mod win_route;
