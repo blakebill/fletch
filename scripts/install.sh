@@ -132,7 +132,8 @@ do_uninstall() {
 
 write_curl_auth_config() {
   local cfg_file="$1"
-  local escaped_token="$GITHUB_TOKEN"
+  local escaped_token="${GITHUB_TOKEN//$'\r'/}"
+  escaped_token="${escaped_token//$'\n'/}"
   escaped_token="${escaped_token//\\/\\\\}"
   escaped_token="${escaped_token//\"/\\\"}"
   (
@@ -204,34 +205,35 @@ download_release_file() {
 verify_sha256() {
   local sums_file="$1"
   local asset_name="$2"
-  local work_dir="$3"
+  local target_file="${3}/${asset_name}"
 
   if [ ! -f "$sums_file" ]; then
     die "SHA256SUMS.txt not found; refusing to install unverified artifact."
   fi
-  local line
-  line="$(awk -v want="$asset_name" '
-    {
-      sub(/\r$/, "")
-    }
+  local expected actual
+  expected="$(awk -v want="$asset_name" '
+    { sub(/\r$/, "") }
     NF == 2 {
       name = $2
       sub(/^\*/, "", name)
-      if (name == want) {
-        print $0
+      if (name == want && $1 ~ /^[0-9A-Fa-f]{64}$/) {
+        print tolower($1)
         exit 0
       }
     }
   ' "$sums_file")"
-  if [ -z "$line" ]; then
-    die "Checksum entry for ${asset_name} missing from SHA256SUMS.txt."
+  if [ -z "$expected" ]; then
+    die "Valid SHA-256 entry for ${asset_name} missing from SHA256SUMS.txt."
   fi
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$work_dir" && printf '%s\n' "$line" | sha256sum -c -)
+    actual="$(sha256sum "$target_file" | awk '{print tolower($1)}')"
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "$work_dir" && printf '%s\n' "$line" | shasum -a 256 -c -)
+    actual="$(shasum -a 256 "$target_file" | awk '{print tolower($1)}')"
   else
     die "Neither sha256sum nor shasum is available; cannot verify SHA-256 checksum."
+  fi
+  if [ "$actual" != "$expected" ]; then
+    die "SHA-256 mismatch for ${asset_name} (expected ${expected}, got ${actual})."
   fi
 }
 
@@ -319,7 +321,7 @@ install_from_source() {
   log "Cloning ${REPO}..."
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     local auth_b64
-    auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+    auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')"
     GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
     GIT_CONFIG_VALUE_0="Authorization: Basic ${auth_b64}" \

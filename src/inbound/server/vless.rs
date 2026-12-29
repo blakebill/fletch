@@ -297,6 +297,13 @@ async fn handle_vless_xudp(
                     }
                 }
             }
+            if buf.is_empty() {
+                if buf.capacity() > 64 * 1024 {
+                    buf = BytesMut::with_capacity(16 * 1024);
+                } else {
+                    buf.clear();
+                }
+            }
             if buf.len() > MAX_XUDP_BUF {
                 klog_debug!(
                     "[VLESS] {peer} XUDP read buffer {}B exceeded {MAX_XUDP_BUF}B",
@@ -345,6 +352,9 @@ async fn handle_vless_xudp(
             frame.put_slice(&data);
             if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
                 break;
+            }
+            if frame.capacity() > 64 * 1024 {
+                frame = BytesMut::with_capacity(2048);
             }
         }
     };

@@ -244,6 +244,13 @@ impl PacketRelay for XudpStreamRelay {
                 }
                 XudpParse::Incomplete => {}
             }
+            if buf.is_empty() {
+                if buf.capacity() > 64 * 1024 {
+                    *buf = BytesMut::with_capacity(16 * 1024);
+                } else {
+                    buf.clear();
+                }
+            }
             buf.reserve(8192);
             if r.read_buf(buf).await? == 0 {
                 bail!("VLESS XUDP closed");
