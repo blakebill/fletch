@@ -251,20 +251,12 @@ rules:
             addr
         }
 
-        fn reserve_port() -> u16 {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        }
-
         let srv_sd = CancellationToken::new();
         let echo_a = spawn_udp_echo(srv_sd.clone()).await;
         let echo_b = spawn_udp_echo(srv_sd.clone()).await;
         let uid = uuid::Uuid::new_v4();
-        let p_vmess = reserve_port();
-        let p_vless = reserve_port();
+        let p_vmess = free_port();
+        let p_vless = free_port();
 
         let srv_dir = tempfile::tempdir().unwrap();
         let srv_cfg = parse_and_validate_yaml(&format!(
@@ -1210,11 +1202,7 @@ rules:
         let dial_latch = Latch::new();
         let dns_latch = Latch::new();
         let dns_addr = spawn_latch_dns("slowdns.k1.test", dns_latch.clone(), sd.clone()).await;
-        let tr_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let tr_port = free_port();
 
         let srv_dir = tempfile::tempdir().unwrap();
         let srv_cfg = parse_and_validate_yaml(&format!(
@@ -3137,11 +3125,7 @@ async fn quality_v0190_scale_100k_udp_and_tcp_session_churn_and_drain() {
     // -------------------------------------------------------------------------
     {
         let tmp = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_port();
         let yaml_ok = format!(
             "mixed-port: {port}\nallow-lan: false\nbind-address: 127.0.0.1\nlog-level: silent\nmode: direct\n"
         );

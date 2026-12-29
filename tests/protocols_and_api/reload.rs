@@ -1155,10 +1155,7 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
         });
     }
 
-    let mixed_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let mixed_port = free_port();
     let make_yaml_a = |mp: u16| {
         format!(
             "mixed-port: {mp}\nallow-lan: false\nmode: rule\nlog-level: silent\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:{dns_port}\nproxies:\n  - {{ name: ExitA, type: socks5, server: 127.0.0.1, port: {socks_a} }}\nproxy-groups:\n  - name: GroupK3\n    type: select\n    proxies: [ExitA]\nrules:\n  - IP-CIDR,203.0.113.99/32,REJECT\n  - DOMAIN,target.k3.test,GroupK3\n  - MATCH,REJECT\n"

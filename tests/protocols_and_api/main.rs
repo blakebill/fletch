@@ -9,7 +9,7 @@ use base64::Engine;
 use bytes::{BufMut, BytesMut};
 use chacha20poly1305::ChaCha20Poly1305;
 use common::{
-    generate_self_signed_tls, inc_nonce_le, start_tcp_echo_server, start_udp_echo_server,
+    free_port, generate_self_signed_tls, inc_nonce_le, start_tcp_echo_server, start_udp_echo_server,
 };
 use fletch::cli::{CliArgs, FLETCH_VERSION};
 use fletch::common::{Metadata, Network, TargetAddr};

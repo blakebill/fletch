@@ -4683,14 +4683,8 @@ async fn regression_configs_hot_reload_provider_reuse_and_rollback() {
     init_crypto_provider();
     let tmp = tempfile::tempdir().unwrap();
     let echo_addr = start_tcp_echo_server().await;
-    let port1 = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let port2 = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port1 = free_port();
+    let port2 = free_port();
     let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_port = blocker.local_addr().unwrap().port();
 

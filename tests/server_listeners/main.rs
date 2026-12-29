@@ -7,7 +7,7 @@ mod halo_v020_v022;
 mod protocols;
 
 use base64::{engine::general_purpose as b64, Engine};
-use common::{start_tcp_echo_server, start_udp_echo_server};
+use common::{free_port, start_tcp_echo_server, start_udp_echo_server};
 use fletch::{
     cli::{generate_keygen_output, CliArgs, KeygenCommand},
     common::{Metadata, Network, TargetAddr},
@@ -23,31 +23,13 @@ use fletch::{
     },
     tunnel::Tunnel,
 };
-use std::{
-    net::{SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-
-fn free_port() -> u16 {
-    static USED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
-    for _ in 0..256 {
-        let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        let mut used = USED.lock().unwrap();
-        if !used.contains(&port) && StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            used.push(port);
-            return port;
-        }
-    }
-    panic!("failed to reserve shared TCP/UDP port");
-}
 
 struct ServerTestHarness {
     _sdir: tempfile::TempDir,

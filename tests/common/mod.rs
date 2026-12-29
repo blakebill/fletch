@@ -106,6 +106,38 @@ pub fn inc_nonce_le(nonce: &mut [u8; 12]) {
     }
 }
 
+pub fn free_port() -> u16 {
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket as StdUdpSocket};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 12_000;
+    static CURSOR: AtomicU16 = AtomicU16::new(u16::MAX);
+
+    let _ = CURSOR.compare_exchange(
+        u16::MAX,
+        (std::process::id() as u16) % SPAN,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    for _ in 0..SPAN {
+        let off = CURSOR.fetch_add(1, Ordering::Relaxed) % SPAN;
+        let port = BASE + off;
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let Ok(tcp) = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        ) else {
+            continue;
+        };
+        if tcp.bind(&addr.into()).is_ok() && StdUdpSocket::bind(addr).is_ok() {
+            return port;
+        }
+    }
+    panic!("failed to reserve free TCP/UDP port in 20000..32000");
+}
+
 pub async fn start_tcp_echo_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

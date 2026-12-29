@@ -8,7 +8,8 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use bytes::{BufMut, BytesMut};
 use common::{
-    generate_self_signed_tls, MockRxToken as TestRxToken, MockTunDevice, MockTxToken as TestTxToken,
+    free_port, generate_self_signed_tls, MockRxToken as TestRxToken, MockTunDevice,
+    MockTxToken as TestTxToken,
 };
 use fletch::common::{Metadata, Network, TargetAddr};
 use fletch::config::parse_and_validate_yaml;
