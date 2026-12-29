@@ -702,6 +702,469 @@ pub(super) async fn stream_dns_pooled<
     }
 }
 
+const MAX_UDP_INFLIGHT: usize = MAX_STREAM_INFLIGHT;
+
+enum UdpTransport {
+    Direct {
+        sock: UdpSocket,
+        addr: SocketAddr,
+    },
+    Detour {
+        relay: Arc<dyn PacketRelay>,
+        target: TargetAddr,
+    },
+}
+
+impl UdpTransport {
+    async fn send(&self, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Direct { sock, addr } => {
+                sock.send_to(data, *addr).await?;
+            }
+            Self::Detour { relay, target } => {
+                relay.send_to(data, target).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<Option<usize>> {
+        match self {
+            Self::Direct { sock, addr } => match sock.recv_from(buf).await {
+                Ok((n, from)) => Ok((from == *addr).then_some(n)),
+                Err(e) if is_transient_udp_err(&e) => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+            Self::Detour { relay, .. } => relay.recv_from(buf).await.map(|(n, _)| Some(n)),
+        }
+    }
+}
+
+struct UdpWaiter {
+    wire_req: Arc<Vec<u8>>,
+    orig_id: [u8; 2],
+    tx: tokio::sync::oneshot::Sender<std::result::Result<(Vec<u8>, Message), String>>,
+}
+
+struct UdpMuxPending {
+    closed_err: Option<String>,
+    waiters: HashMap<u16, UdpWaiter>,
+}
+
+struct UdpMuxShared {
+    closed: AtomicBool,
+    cancel: CancellationToken,
+    pending: Mutex<UdpMuxPending>,
+}
+
+impl UdpMuxShared {
+    fn fail_all(&self, err: String) {
+        self.closed.store(true, Release);
+        let waiters = {
+            let mut p = self.pending.lock();
+            if p.closed_err.is_none() {
+                p.closed_err = Some(err.clone());
+            }
+            std::mem::take(&mut p.waiters)
+        };
+        for (_, w) in waiters {
+            let _ = w.tx.send(Err(err.clone()));
+        }
+        self.cancel.cancel();
+    }
+}
+
+struct DnsUdpMuxInner {
+    transport: Arc<UdpTransport>,
+    sem: Arc<tokio::sync::Semaphore>,
+    shared: Arc<UdpMuxShared>,
+}
+
+impl Drop for DnsUdpMuxInner {
+    fn drop(&mut self) {
+        self.shared.cancel.cancel();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DnsUdpMuxClient {
+    inner: Arc<DnsUdpMuxInner>,
+}
+
+struct UdpPendingGuard<'a> {
+    shared: &'a UdpMuxShared,
+    wire_id: u16,
+    wire_req: Arc<Vec<u8>>,
+    armed: bool,
+}
+
+impl Drop for UdpPendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut p = self.shared.pending.lock();
+            if p.waiters
+                .get(&self.wire_id)
+                .is_some_and(|w| Arc::ptr_eq(&w.wire_req, &self.wire_req))
+            {
+                p.waiters.remove(&self.wire_id);
+            }
+        }
+    }
+}
+
+impl DnsUdpMuxClient {
+    fn spawn(transport: UdpTransport) -> Self {
+        let transport = Arc::new(transport);
+        let shared = Arc::new(UdpMuxShared {
+            closed: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+            pending: Mutex::new(UdpMuxPending {
+                closed_err: None,
+                waiters: HashMap::new(),
+            }),
+        });
+
+        let rd_transport = transport.clone();
+        let rd_shared = shared.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let recv_res = tokio::select! {
+                    biased;
+                    _ = rd_shared.cancel.cancelled() => break,
+                    r = rd_transport.recv(&mut buf) => r,
+                };
+                let n = match recv_res {
+                    Ok(Some(n)) => n,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        rd_shared.fail_all(format!("recv error: {e}"));
+                        break;
+                    }
+                };
+                if n < 12 {
+                    continue;
+                }
+                let wire_id = u16::from_be_bytes([buf[0], buf[1]]);
+                let wire_req = {
+                    let p = rd_shared.pending.lock();
+                    p.waiters.get(&wire_id).map(|w| w.wire_req.clone())
+                };
+                let Some(wire_req) = wire_req else {
+                    continue;
+                };
+                let Ok(mut msg) = validate_resp(&wire_req, &buf[..n]) else {
+                    continue;
+                };
+                let mut resp_bytes = buf[..n].to_vec();
+                let waiter = {
+                    let mut p = rd_shared.pending.lock();
+                    if p.waiters
+                        .get(&wire_id)
+                        .is_some_and(|w| Arc::ptr_eq(&w.wire_req, &wire_req))
+                    {
+                        p.waiters.remove(&wire_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(w) = waiter {
+                    resp_bytes[0] = w.orig_id[0];
+                    resp_bytes[1] = w.orig_id[1];
+                    msg.set_id(u16::from_be_bytes(w.orig_id));
+                    let _ = w.tx.send(Ok((resp_bytes, msg)));
+                }
+            }
+        });
+
+        Self {
+            inner: Arc::new(DnsUdpMuxInner {
+                transport,
+                sem: Arc::new(tokio::sync::Semaphore::new(MAX_UDP_INFLIGHT)),
+                shared,
+            }),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.inner.shared.closed.load(Acquire) || self.inner.shared.cancel.is_cancelled()
+    }
+
+    fn closed_error(&self, lbl: &str) -> anyhow::Error {
+        let msg = self
+            .inner
+            .shared
+            .pending
+            .lock()
+            .closed_err
+            .clone()
+            .unwrap_or_else(|| "connection closed".into());
+        anyhow!("{lbl} {msg}")
+    }
+
+    pub(super) async fn exchange(
+        &self,
+        req: &[u8],
+        waits: &[u64],
+        lbl: &str,
+    ) -> Result<(Vec<u8>, Message)> {
+        if req.len() < 2 {
+            bail!("{lbl} short request");
+        }
+        let orig_id = [req[0], req[1]];
+        if self.is_closed() {
+            return Err(self.closed_error(lbl));
+        }
+
+        let total_ms = waits.iter().copied().sum::<u64>().max(1500);
+        let _permit = timed(total_ms, lbl, async {
+            tokio::select! {
+                biased;
+                _ = self.inner.shared.cancel.cancelled() => Err(self.closed_error(lbl)),
+                p = self.inner.sem.acquire() => p.map_err(|_| anyhow!("{lbl} semaphore closed")),
+            }
+        })
+        .await?;
+
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        let mut wire_buf = req.to_vec();
+        let (wire_id, wire_req) = {
+            let mut p = self.inner.shared.pending.lock();
+            if let Some(err) = &p.closed_err {
+                bail!("{lbl} {err}");
+            }
+            let mut chosen = None;
+            for _ in 0..64 {
+                let cand = rand::random::<u16>();
+                if !p.waiters.contains_key(&cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                let start = rand::random::<u16>();
+                for off in 0..=u16::MAX {
+                    let cand = start.wrapping_add(off);
+                    if !p.waiters.contains_key(&cand) {
+                        chosen = Some(cand);
+                        break;
+                    }
+                }
+            }
+            let id = chosen.ok_or_else(|| anyhow!("{lbl} wire ID space exhausted"))?;
+            wire_buf[0..2].copy_from_slice(&id.to_be_bytes());
+            let wire_req = Arc::new(wire_buf);
+            p.waiters.insert(
+                id,
+                UdpWaiter {
+                    wire_req: wire_req.clone(),
+                    orig_id,
+                    tx: resp_tx,
+                },
+            );
+            (id, wire_req)
+        };
+        let mut guard = UdpPendingGuard {
+            shared: &self.inner.shared,
+            wire_id,
+            wire_req: wire_req.clone(),
+            armed: true,
+        };
+
+        for &ms in waits {
+            let send_res = tokio::select! {
+                biased;
+                _ = self.inner.shared.cancel.cancelled() => Err(self.closed_error(lbl)),
+                r = self.inner.transport.send(&wire_req) => r,
+            };
+            if let Err(e) = send_res {
+                self.inner.shared.fail_all(format!("send error: {e}"));
+                return Err(anyhow!("{lbl} {e}"));
+            }
+            match timeout(Duration::from_millis(ms), &mut resp_rx).await {
+                Ok(Ok(Ok(v))) => {
+                    guard.armed = false;
+                    return Ok(v);
+                }
+                Ok(Ok(Err(e))) => {
+                    guard.armed = false;
+                    bail!("{lbl} {e}");
+                }
+                Ok(Err(_)) => {
+                    guard.armed = false;
+                    return Err(self.closed_error(lbl));
+                }
+                Err(_) => continue,
+            }
+        }
+        bail!("UDP DNS timeout")
+    }
+}
+
+enum UdpPoolErr {
+    Dial(anyhow::Error),
+    Exchange(anyhow::Error),
+}
+
+impl UdpPoolErr {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Dial(e) | Self::Exchange(e) => e,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn udp_dns_pooled<F, Fut>(
+    r: &DnsResolver,
+    view_gen: u64,
+    key: String,
+    req: &[u8],
+    waits: &[u64],
+    max_age: Duration,
+    lbl: &str,
+    dial: F,
+) -> std::result::Result<(Vec<u8>, Message), UdpPoolErr>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<UdpTransport>>,
+{
+    let mut dial = Some(dial);
+    let mut failed_pooled_id: Option<u64> = None;
+
+    loop {
+        let (gen, now) = (r.current_doh_gen(), Instant::now());
+        let use_pool = view_gen == gen.1;
+        let fresh =
+            |e: &PooledDnsUdp, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
+
+        let slot = PoolState::acquire_slot(&r.udp_pool, use_pool, gen, &key, now, |e, n| {
+            (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
+                e.idle = n + DOH_IDLE;
+                (e.conn.clone(), e.id)
+            })
+        });
+
+        match slot {
+            PoolSlot::Pooled((conn, pooled_id)) => match conn.exchange(req, waits, lbl).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let evicted = {
+                        let mut pool = r.udp_pool.lock();
+                        if pool
+                            .entries
+                            .get(&key)
+                            .is_some_and(|ent| ent.id == pooled_id || ent.conn.is_closed())
+                        {
+                            pool.entries.remove(&key)
+                        } else {
+                            None
+                        }
+                    };
+                    drop(evicted);
+                    if failed_pooled_id.is_some() {
+                        return Err(UdpPoolErr::Exchange(e));
+                    }
+                    failed_pooled_id = Some(pooled_id);
+                    continue;
+                }
+            },
+            PoolSlot::Wait(mut rx) => {
+                if let Some(res) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    match res {
+                        Ok(conn) => {
+                            return conn
+                                .exchange(req, waits, lbl)
+                                .await
+                                .map_err(UdpPoolErr::Exchange)
+                        }
+                        Err(e) => return Err(UdpPoolErr::Dial(anyhow!(e))),
+                    }
+                }
+                continue;
+            }
+            PoolSlot::Lead(mut guard) => {
+                let dial_fn = dial
+                    .take()
+                    .ok_or_else(|| UdpPoolErr::Dial(anyhow!("{lbl} dial consumed")))?;
+                if guard.is_none() {
+                    let transport = dial_fn().await.map_err(UdpPoolErr::Dial)?;
+                    let conn = DnsUdpMuxClient::spawn(transport);
+                    return conn
+                        .exchange(req, waits, lbl)
+                        .await
+                        .map_err(UdpPoolErr::Exchange);
+                }
+                let conn = match dial_fn().await {
+                    Ok(transport) => DnsUdpMuxClient::spawn(transport),
+                    Err(e) => {
+                        if let Some(mut g) = guard.take() {
+                            g.done(Err(format!("{e:#}")));
+                        }
+                        return Err(UdpPoolErr::Dial(e));
+                    }
+                };
+                let mut inserted_id: Option<u64> = None;
+                if let Some(mut g) = guard.take() {
+                    let mut to_drop = Vec::new();
+                    let tx = {
+                        let (n, mut pool) = (Instant::now(), r.udp_pool.lock());
+                        let cur_gen = r.current_doh_gen();
+                        if !conn.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
+                            pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
+                            let id = pool.alloc_id();
+                            if let Some(old) = pool.entries.insert(
+                                key.clone(),
+                                PooledDnsUdp {
+                                    id,
+                                    conn: conn.clone(),
+                                    exp: n + max_age,
+                                    idle: n + DOH_IDLE,
+                                    g: gen,
+                                },
+                            ) {
+                                to_drop.push(old);
+                            }
+                            inserted_id = Some(id);
+                        }
+                        g.take_for_locked_publish(&mut pool)
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Some(Ok(conn.clone())));
+                    }
+                    drop(to_drop);
+                }
+                match conn.exchange(req, waits, lbl).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) => {
+                        if let Some(id) = inserted_id {
+                            let evicted = {
+                                let mut pool = r.udp_pool.lock();
+                                if pool
+                                    .entries
+                                    .get(&key)
+                                    .is_some_and(|ent| ent.id == id || ent.conn.is_closed())
+                                {
+                                    pool.entries.remove(&key)
+                                } else {
+                                    None
+                                }
+                            };
+                            drop(evicted);
+                        }
+                        return Err(UdpPoolErr::Exchange(e));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn doh_pooled<
     S: DnsStream,
@@ -1583,13 +2046,32 @@ pub(super) async fn wire_one(
                 }
                 let mut tr = None;
                 if is_udp {
-                    if let Ok(rel) = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await {
-                        let tgt = dns_target_addr(h, p);
-                        let v = udp_exch(UdpSrc::Det(&*rel, &tgt), req, &[400, 900, 1500]).await?;
-                        if !is_trunc(&v.0) {
-                            return Ok(v);
+                    match udp_dns_pooled(
+                        r,
+                        c.gen,
+                        format!("detour:{nm}|{h}:{p}"),
+                        req,
+                        &[400, 900, 1500],
+                        DOH_AGE,
+                        "detour UDP",
+                        || async {
+                            let rel = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await?;
+                            Ok(UdpTransport::Detour {
+                                relay: rel,
+                                target: dns_target_addr(h, p),
+                            })
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => {
+                            if !is_trunc(&v.0) {
+                                return Ok(v);
+                            }
+                            tr = Some(v);
                         }
-                        tr = Some(v);
+                        Err(UdpPoolErr::Dial(_)) => {}
+                        Err(UdpPoolErr::Exchange(e)) => return Err(e),
                     }
                 }
                 stream_one(
@@ -1664,8 +2146,21 @@ pub(super) async fn wire_one(
     }
     let mut tr = None;
     if is_udp {
-        let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
-        let v = udp_exch(UdpSrc::Dir(&sock, sa), req, &[250, 750, 1500]).await?;
+        let v = udp_dns_pooled(
+            r,
+            c.gen,
+            format!("direct|{sa}"),
+            req,
+            &[250, 750, 1500],
+            UDP_DIRECT_AGE,
+            "direct UDP",
+            || async move {
+                let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
+                Ok(UdpTransport::Direct { sock, addr: sa })
+            },
+        )
+        .await
+        .map_err(UdpPoolErr::into_anyhow)?;
         if !is_trunc(&v.0) {
             return Ok(v);
         }
@@ -1831,56 +2326,6 @@ pub fn create_std_udp_socket_for_ip(v6: bool, lo: bool) -> Result<std::net::UdpS
 }
 pub fn create_udp_socket_for_ip(v6: bool, lo: bool) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(create_std_udp_socket_for_ip(v6, lo)?)?)
-}
-#[derive(Clone, Copy)]
-pub(super) enum UdpSrc<'a> {
-    Dir(&'a UdpSocket, SocketAddr),
-    Det(&'a dyn PacketRelay, &'a TargetAddr),
-}
-pub(super) async fn udp_exch(
-    src: UdpSrc<'_>,
-    q: &[u8],
-    waits: &[u64],
-) -> Result<(Vec<u8>, Message)> {
-    use UdpSrc::*;
-    let mut buf = vec![0u8; 4096];
-    for &ms in waits {
-        match src {
-            Dir(s, a) => {
-                s.send_to(q, a).await?;
-            }
-            Det(r, t) => {
-                r.send_to(q, t).await?;
-            }
-        }
-        let dl = Instant::now() + Duration::from_millis(ms);
-        while let Some(rem) = dl
-            .checked_duration_since(Instant::now())
-            .filter(|r| !r.is_zero())
-        {
-            let Ok(r) = timeout(rem, async {
-                match src {
-                    Det(r, _) => r.recv_from(&mut buf).await.map(|(n, _)| Some(n)),
-                    Dir(s, a) => match s.recv_from(&mut buf).await {
-                        Ok((n, f)) => Ok((f == a).then_some(n)),
-                        Err(e) if is_transient_udp_err(&e) => Ok(None),
-                        Err(e) => Err(e.into()),
-                    },
-                }
-            })
-            .await
-            else {
-                break;
-            };
-            if let Some(n) = r? {
-                if let Ok(msg) = validate_resp(q, &buf[..n]) {
-                    buf.truncate(n);
-                    return Ok((buf, msg));
-                }
-            }
-        }
-    }
-    bail!("UDP DNS timeout")
 }
 pub(super) async fn framed<S: DnsStream>(
     mut s: S,
