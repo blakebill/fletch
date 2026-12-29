@@ -12,6 +12,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     net::IpAddr,
+    ops::ControlFlow,
     sync::{Arc, OnceLock},
 };
 #[inline]
@@ -1324,36 +1325,91 @@ impl RuleEngine {
         }
         ("DIRECT", "MATCH", "")
     }
-    async fn resolve_into(
+    #[inline]
+    fn prepare_match_state(
+        &self,
+        meta: &mut Metadata,
+        dns_view: &crate::dns::DnsConfigView,
+    ) -> ControlFlow<usize, usize> {
+        if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
+            if let Ok(ip) = meta
+                .dst_host
+                .trim()
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+            {
+                meta.dst_ip = Some(ip);
+                meta.dst_host.clear();
+            }
+        }
+        if let Some(ip) = meta.dst_ip.filter(|&ip| dns_view.is_fake_ip(ip)) {
+            meta.is_fake_ip = true;
+            if meta.dst_host.is_empty() {
+                if let Some(h) = dns_view.lookup_fake_ip(ip) {
+                    meta.dst_host = h;
+                }
+            }
+            meta.dst_ip = None;
+        }
+        let hl = HostLower::from_raw(meta.effective_host());
+        let best = self.find_pre(hl.as_str(), meta).unwrap_or(usize::MAX);
+        if self.others.is_empty() && (meta.dst_ip.is_some() || self.first_idx_res >= best) {
+            ControlFlow::Break(best)
+        } else {
+            ControlFlow::Continue(best)
+        }
+    }
+    #[inline]
+    fn scan_others_until_barrier(
+        &self,
+        oi: &mut usize,
+        best: usize,
+        resolved: bool,
+        meta: &Metadata,
+        rs: Rs<'_>,
+    ) -> OthersScan {
+        let hl = HostLower::from_raw(meta.effective_host());
+        let host = hl.as_str();
+        while *oi < self.others.len() {
+            let idx = self.others[*oi] as usize;
+            if !resolved && self.first_idx_res < idx.min(best) {
+                return OthersScan::NeedDns(self.first_idx_res);
+            }
+            if idx >= best {
+                break;
+            }
+            match self.eval_i(idx, host, meta, &self.geo, rs, resolved) {
+                Some(true) => return OthersScan::Matched(idx),
+                Some(false) => *oi += 1,
+                None => return OthersScan::NeedDns(idx),
+            }
+        }
+        if !resolved && self.first_idx_res < best {
+            *oi = self.others.len();
+            OthersScan::NeedDns(self.first_idx_res)
+        } else {
+            OthersScan::Done
+        }
+    }
+    #[inline]
+    fn apply_resolved_ips(
         &self,
         trig: usize,
         best: &mut usize,
         meta: &mut Metadata,
-        dns: &crate::dns::DnsResolver,
         dns_view: &crate::dns::DnsConfigView,
-        rs: Option<&dyn RuleSetLookup>,
+        ips: &[IpAddr],
     ) {
-        let ip = {
-            let host = meta.effective_host().trim().trim_end_matches('.');
-            if host.is_empty() {
-                return;
+        if let Some(&ip) = ips.iter().find(|&&ip| !dns_view.is_fake_ip(ip)) {
+            meta.dst_ip = Some(ip);
+            let (hit, need_nr) = self.find_ip(ip, Some(trig));
+            if let Some(i) = hit {
+                *best = (*best).min(i);
             }
-            let Ok(ips) = dns.resolve_with_view(dns_view, rs, host).await else {
-                return;
-            };
-            let Some(&ip) = ips.iter().find(|&&ip| !dns_view.is_fake_ip(ip)) else {
-                return;
-            };
-            ip
-        };
-        meta.dst_ip = Some(ip);
-        let (hit, need_nr) = self.find_ip(ip, Some(trig));
-        if let Some(i) = hit {
-            *best = (*best).min(i);
-        }
-        if need_nr {
-            if let Some(nr) = self.find_nr_after(ip, trig, *best) {
-                *best = (*best).min(nr);
+            if need_nr {
+                if let Some(nr) = self.find_nr_after(ip, trig, *best) {
+                    *best = (*best).min(nr);
+                }
             }
         }
     }
@@ -1426,86 +1482,25 @@ impl RuleEngine {
         dns_view: &crate::dns::DnsConfigView,
         rs: Option<&dyn RuleSetLookup>,
     ) -> Option<(String, String, String)> {
-        if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
-            if let Ok(ip) = meta
-                .dst_host
-                .trim()
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-            {
-                meta.dst_ip = Some(ip);
-                meta.dst_host.clear();
-            }
-        }
-        if let Some(ip) = meta.dst_ip.filter(|&ip| dns_view.is_fake_ip(ip)) {
-            meta.is_fake_ip = true;
-            if meta.dst_host.is_empty() {
-                if let Some(h) = dns_view.lookup_fake_ip(ip) {
-                    meta.dst_host = h;
-                }
-            }
-            meta.dst_ip = None;
-        }
-        let mut best = {
-            let hl = HostLower::from_raw(meta.effective_host());
-            let b = self.find_pre(hl.as_str(), meta).unwrap_or(usize::MAX);
-            if self.others.is_empty() && (meta.dst_ip.is_some() || self.first_idx_res >= b) {
-                return Some(self.owned(b));
-            }
-            b
+        let mut best = match self.prepare_match_state(meta, dns_view) {
+            ControlFlow::Break(b) => return Some(self.owned(b)),
+            ControlFlow::Continue(b) => b,
         };
         let mut resolved = meta.dst_ip.is_some();
         let mut oi = 0usize;
         loop {
-            let mut need_res: Option<usize> = None;
-            {
-                let hl = HostLower::from_raw(meta.effective_host());
-                let host = hl.as_str();
-                while oi < self.others.len() {
-                    let idx = self.others[oi] as usize;
-                    if !resolved && self.first_idx_res < idx.min(best) {
-                        need_res = Some(self.first_idx_res);
-                        break;
-                    }
-                    if idx >= best {
-                        break;
-                    }
-                    match self.eval_i(idx, host, meta, &self.geo, rs, resolved) {
-                        Some(true) => return Some(self.owned(idx)),
-                        Some(false) => oi += 1,
-                        None => {
-                            need_res = Some(idx);
-                            break;
-                        }
-                    }
-                }
-                if need_res.is_none() && !resolved && self.first_idx_res < best {
-                    need_res = Some(self.first_idx_res);
-                    oi = self.others.len();
-                }
-            }
-            if let Some(trig) = need_res {
-                let host = meta.effective_host().trim().trim_end_matches('.');
-                if host.is_empty() {
+            match self.scan_others_until_barrier(&mut oi, best, resolved, meta, rs) {
+                OthersScan::Matched(idx) => return Some(self.owned(idx)),
+                OthersScan::NeedDns(trig) => {
+                    let Some(host) = normalized_dns_host(meta) else {
+                        resolved = true;
+                        continue;
+                    };
+                    let ips = dns.try_resolve_cached_with_view(dns_view, host)?;
                     resolved = true;
-                    continue;
+                    self.apply_resolved_ips(trig, &mut best, meta, dns_view, &ips);
                 }
-                let ips = dns.try_resolve_cached_with_view(dns_view, host)?;
-                resolved = true;
-                if let Some(&ip) = ips.iter().find(|&&ip| !dns_view.is_fake_ip(ip)) {
-                    meta.dst_ip = Some(ip);
-                    let (hit, need_nr) = self.find_ip(ip, Some(trig));
-                    if let Some(i) = hit {
-                        best = best.min(i);
-                    }
-                    if need_nr {
-                        if let Some(nr) = self.find_nr_after(ip, trig, best) {
-                            best = best.min(nr);
-                        }
-                    }
-                }
-            } else {
-                break;
+                OthersScan::Done => break,
             }
         }
         Some(self.owned(best))
@@ -1527,72 +1522,42 @@ impl RuleEngine {
         dns_view: &crate::dns::DnsConfigView,
         rs: Option<&dyn RuleSetLookup>,
     ) -> (String, String, String) {
-        if meta.dst_ip.is_none() && !meta.dst_host.is_empty() {
-            if let Ok(ip) = meta
-                .dst_host
-                .trim()
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-            {
-                meta.dst_ip = Some(ip);
-                meta.dst_host.clear();
-            }
-        }
-        if let Some(ip) = meta.dst_ip.filter(|&ip| dns_view.is_fake_ip(ip)) {
-            meta.is_fake_ip = true;
-            if meta.dst_host.is_empty() {
-                if let Some(h) = dns_view.lookup_fake_ip(ip) {
-                    meta.dst_host = h;
-                }
-            }
-            meta.dst_ip = None;
-        }
-        let mut best = {
-            let hl = HostLower::from_raw(meta.effective_host());
-            let b = self.find_pre(hl.as_str(), meta).unwrap_or(usize::MAX);
-            if self.others.is_empty() && (meta.dst_ip.is_some() || self.first_idx_res >= b) {
-                return self.owned(b);
-            }
-            b
+        let mut best = match self.prepare_match_state(meta, dns_view) {
+            ControlFlow::Break(b) => return self.owned(b),
+            ControlFlow::Continue(b) => b,
         };
         let mut resolved = meta.dst_ip.is_some();
         let mut oi = 0usize;
         loop {
-            let mut need_res: Option<usize> = None;
-            {
-                let hl = HostLower::from_raw(meta.effective_host());
-                let host = hl.as_str();
-                while oi < self.others.len() {
-                    let idx = self.others[oi] as usize;
-                    if !resolved && self.first_idx_res < idx.min(best) {
-                        need_res = Some(self.first_idx_res);
-                        break;
-                    }
-                    if idx >= best {
-                        break;
-                    }
-                    match self.eval_i(idx, host, meta, &self.geo, rs, resolved) {
-                        Some(true) => return self.owned(idx),
-                        Some(false) => oi += 1,
-                        None => {
-                            need_res = Some(idx);
-                            break;
-                        }
+            match self.scan_others_until_barrier(&mut oi, best, resolved, meta, rs) {
+                OthersScan::Matched(idx) => return self.owned(idx),
+                OthersScan::NeedDns(trig) => {
+                    resolved = true;
+                    let ips = {
+                        let Some(host) = normalized_dns_host(meta) else {
+                            continue;
+                        };
+                        dns.resolve_with_view(dns_view, rs, host).await.ok()
+                    };
+                    if let Some(ips) = ips {
+                        self.apply_resolved_ips(trig, &mut best, meta, dns_view, &ips);
                     }
                 }
-                if need_res.is_none() && !resolved && self.first_idx_res < best {
-                    need_res = Some(self.first_idx_res);
-                    oi = self.others.len();
-                }
-            }
-            if let Some(trig) = need_res {
-                resolved = true;
-                self.resolve_into(trig, &mut best, meta, dns, dns_view, rs)
-                    .await;
-            } else {
-                break;
+                OthersScan::Done => break,
             }
         }
         self.owned(best)
     }
+}
+
+enum OthersScan {
+    Matched(usize),
+    NeedDns(usize),
+    Done,
+}
+
+#[inline]
+fn normalized_dns_host(meta: &Metadata) -> Option<&str> {
+    let host = meta.effective_host().trim().trim_end_matches('.');
+    (!host.is_empty()).then_some(host)
 }
