@@ -703,24 +703,9 @@ impl SmartEngine {
             Instant::now(),
         );
     }
-    pub fn record_first_byte_for(
-        &self,
-        tgt: &str,
-        net: SmartNetwork,
-        tag: &str,
-        ok: bool,
-        ms: f64,
-    ) {
-        let s = &mut *self.inner.lock();
-        s.record_first_byte_inner(tgt, net, tag, ok, ms, Instant::now());
-    }
     pub fn remember_host_for(&self, h: &str, n: SmartNetwork, t: &str) {
         let s = &mut *self.inner.lock();
         s.host_op_inner(h, n, t, true, Instant::now());
-    }
-    pub fn forget_host_for(&self, h: &str, n: SmartNetwork, t: &str) {
-        let s = &mut *self.inner.lock();
-        s.host_op_inner(h, n, t, false, Instant::now());
     }
     fn scored<R>(&self, h: &str, n: SmartNetwork, f: impl FnOnce(&EngineInner) -> R) -> R {
         let s = &mut *self.inner.lock();
