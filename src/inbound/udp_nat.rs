@@ -28,7 +28,7 @@ pub trait UdpNatBackend: Clone + Send + Sync + 'static {
 
     fn make_meta(&self, peer: SocketAddr, dst: SocketAddr) -> Metadata;
 
-    fn prepare_session(
+    fn prepare_dial(
         &self,
         extra: &mut Self::SessionExtra,
         dst: SocketAddr,
@@ -187,9 +187,6 @@ impl<B: UdpNatBackend> UdpNatTable<B> {
         }
         let sess = self.sessions.get_mut(&peer).unwrap();
         sess.last_active_ms.store(now_ms, Relaxed);
-        let dial_ctx = self
-            .backend
-            .prepare_session(&mut sess.extra, dst, raw_packet);
         *sess.last_dst_ip.write() = dst.ip();
         let raw_key = TargetAddr::Ip(dst);
         let backend_act = self.backend.clone();
@@ -206,6 +203,7 @@ impl<B: UdpNatBackend> UdpNatTable<B> {
             },
         );
         if let FastDispatchOutcome::NeedDial(pre) = outcome {
+            let dial_ctx = self.backend.prepare_dial(&mut sess.extra, dst, raw_packet);
             let data = payload.to_vec();
             let pkt_len = data.len();
             let req = SlowDialRequest {

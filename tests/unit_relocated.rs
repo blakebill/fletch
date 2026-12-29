@@ -6833,7 +6833,7 @@ mod udp_nat_table_tests {
             Metadata::from_target(Network::Udp, "test", Some(peer), TargetAddr::Ip(dst))
         }
 
-        fn prepare_session(
+        fn prepare_dial(
             &self,
             _extra: &mut Self::SessionExtra,
             _dst: SocketAddr,
@@ -6970,16 +6970,6 @@ mod udp_nat_table_tests {
 }
 
 #[tokio::test]
-async fn halo_quic_pool_fast_lane_clean_hit() {
-    fletch::proxy::outbound::halo::verify_quic_pool_fast_lane_clean_hit_for_test().await;
-}
-
-#[tokio::test]
-async fn halo_quic_pool_fast_lane_dead_drop() {
-    fletch::proxy::outbound::halo::verify_quic_pool_fast_lane_dead_drop_for_test().await;
-}
-
-#[tokio::test]
-async fn halo_quic_pool_fast_lane_poisoned_rotation() {
-    fletch::proxy::outbound::halo::verify_quic_pool_fast_lane_poisoned_rotation_for_test().await;
+async fn halo_quic_pool_fast_lane_clean_dead_and_poisoned() {
+    fletch::proxy::outbound::halo::verify_quic_pool_fast_lane_for_test().await;
 }

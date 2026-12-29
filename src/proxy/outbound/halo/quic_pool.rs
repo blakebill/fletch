@@ -1412,8 +1412,8 @@ impl QuicStreamHealthSink for QuicConnHealthSink {
     }
 }
 
-async fn make_test_loopback_quic_server(
-) -> (quinn::Endpoint, SocketAddr, tokio::task::JoinHandle<()>) {
+#[doc(hidden)]
+pub async fn verify_quic_pool_fast_lane_for_test() {
     crate::init_crypto_provider();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let mut srv_tls = crate::ring_server_config_builder()
@@ -1429,10 +1429,10 @@ async fn make_test_loopback_quic_server(
     let qsrv = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap(),
     ));
-    let ep = quinn::Endpoint::server(qsrv, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = ep.local_addr().unwrap();
-    let ep_srv = ep.clone();
-    let task = tokio::spawn(async move {
+    let srv_ep = quinn::Endpoint::server(qsrv, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let srv_addr = srv_ep.local_addr().unwrap();
+    let ep_srv = srv_ep.clone();
+    let srv_task = tokio::spawn(async move {
         let mut conns = Vec::new();
         while let Some(inc) = ep_srv.accept().await {
             if let Ok(c) = inc.await {
@@ -1440,13 +1440,7 @@ async fn make_test_loopback_quic_server(
             }
         }
     });
-    (ep, addr, task)
-}
 
-async fn make_test_quic_conn(
-    srv_addr: SocketAddr,
-    last_used_ms: u64,
-) -> Arc<QuicConn<HaloQuicExtra>> {
     let cli_cfg = build_quic_client_config(
         "localhost",
         &["h3".to_string()],
@@ -1454,113 +1448,96 @@ async fn make_test_quic_conn(
         halo_quic_transport(4, false),
     )
     .unwrap();
-    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    ep.set_default_client_config(cli_cfg);
-    let conn = ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
-    HaloTelemetry::global().carriers[CARRIER_QUIC]
-        .active_conns
-        .fetch_add(1, Relaxed);
-    Arc::new(QuicConn {
-        _ep: ep,
-        conn,
-        extra: HaloQuicExtra {
-            conn_id: NEXT_HALO_QUIC_CONN_ID.fetch_add(1, Relaxed),
-            ekm: [0u8; 32],
-            auth_gate: Arc::new(QuicClientAuthGate::new()),
-            min_rtt_ms: AtomicU64::new(0),
-            last_used_ms: AtomicU64::new(last_used_ms),
-            next_assoc: AtomicU16::new(1),
-            active_streams: Arc::new(AtomicUsize::new(0)),
-            bulk_streams: Arc::new(AtomicUsize::new(0)),
-            draining: AtomicBool::new(false),
-            udp_loss_degraded: Arc::new(AtomicBool::new(false)),
-            udp_loss_epoch: Arc::new(AtomicU64::new(0)),
-            next_probe_token: AtomicU64::new(1),
-            udp_probe_lease: SyncMutex::new(None),
-            udp_pid_reset_seq: Arc::new(AtomicU64::new(0)),
-            udp_recovered_seq: Arc::new(AtomicU64::new(0)),
-            udp_last_reprobe_ms: Arc::new(AtomicU64::new(0)),
-            udp_demux: Arc::new(DashMap::new()),
-            udp_queued_bytes: Arc::new(AtomicUsize::new(0)),
-            stats_cursor: SyncMutex::new(QuicStatsCursor::new(last_used_ms)),
-            _ctrl_uni: None,
-            cancel: CancellationToken::new(),
-        },
-    })
-}
+    let mut cli_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    cli_ep.set_default_client_config(cli_cfg);
 
-#[doc(hidden)]
-pub async fn verify_quic_pool_fast_lane_clean_hit_for_test() {
-    let (srv_ep, srv_addr, srv_task) = make_test_loopback_quic_server().await;
-    let pool = HaloQuicPool::new(60_000);
+    async fn dial_test_conn(
+        cli_ep: &quinn::Endpoint,
+        srv_addr: SocketAddr,
+        last_used_ms: u64,
+    ) -> Arc<QuicConn<HaloQuicExtra>> {
+        let conn = cli_ep
+            .connect(srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        HaloTelemetry::global().carriers[CARRIER_QUIC]
+            .active_conns
+            .fetch_add(1, Relaxed);
+        Arc::new(QuicConn {
+            _ep: cli_ep.clone(),
+            conn,
+            extra: HaloQuicExtra {
+                conn_id: NEXT_HALO_QUIC_CONN_ID.fetch_add(1, Relaxed),
+                ekm: [0u8; 32],
+                auth_gate: Arc::new(QuicClientAuthGate::new()),
+                min_rtt_ms: AtomicU64::new(0),
+                last_used_ms: AtomicU64::new(last_used_ms),
+                next_assoc: AtomicU16::new(1),
+                active_streams: Arc::new(AtomicUsize::new(0)),
+                bulk_streams: Arc::new(AtomicUsize::new(0)),
+                draining: AtomicBool::new(false),
+                udp_loss_degraded: Arc::new(AtomicBool::new(false)),
+                udp_loss_epoch: Arc::new(AtomicU64::new(0)),
+                next_probe_token: AtomicU64::new(1),
+                udp_probe_lease: SyncMutex::new(None),
+                udp_pid_reset_seq: Arc::new(AtomicU64::new(0)),
+                udp_recovered_seq: Arc::new(AtomicU64::new(0)),
+                udp_last_reprobe_ms: Arc::new(AtomicU64::new(0)),
+                udp_demux: Arc::new(DashMap::new()),
+                udp_queued_bytes: Arc::new(AtomicUsize::new(0)),
+                stats_cursor: SyncMutex::new(QuicStatsCursor::new(last_used_ms)),
+                _ctrl_uni: None,
+                cancel: CancellationToken::new(),
+            },
+        })
+    }
+
     let gen = crate::dns::current_egress_generation();
+
+    // 1. Clean hit: has_clean_fast_lane is read-only; pick_fast_lane claims slot & refreshes timestamp.
+    let pool = HaloQuicPool::new(60_000);
     let initial_ms = mono_ms().saturating_sub(500);
-    let conn = make_test_quic_conn(srv_addr, initial_ms).await;
-    pool.set_fast_lane(conn.clone(), gen);
-
+    let clean = dial_test_conn(&cli_ep, srv_addr, initial_ms).await;
+    pool.set_fast_lane(clean.clone(), gen);
     assert!(pool.has_clean_fast_lane());
-    assert_eq!(conn.extra.active_streams.load(Relaxed), 0);
-    assert_eq!(conn.extra.last_used_ms.load(Relaxed), initial_ms);
-
+    assert_eq!(clean.extra.active_streams.load(Relaxed), 0);
+    assert_eq!(clean.extra.last_used_ms.load(Relaxed), initial_ms);
     let (picked, slot) = pool
         .pick_fast_lane()
         .expect("clean fast lane should be picked");
-    assert!(Arc::ptr_eq(&picked, &conn));
-    assert_eq!(conn.extra.active_streams.load(Relaxed), 1);
-    assert!(conn.extra.last_used_ms.load(Relaxed) >= initial_ms);
-
+    assert!(Arc::ptr_eq(&picked, &clean));
+    assert_eq!(clean.extra.active_streams.load(Relaxed), 1);
+    assert!(clean.extra.last_used_ms.load(Relaxed) >= initial_ms);
     drop(slot);
-    assert_eq!(conn.extra.active_streams.load(Relaxed), 0);
-
+    assert_eq!(clean.extra.active_streams.load(Relaxed), 0);
     pool.drain_all();
     drop(picked);
-    drop(conn);
-    srv_ep.close(0u32.into(), b"done");
-    srv_task.abort();
-}
+    drop(clean);
 
-#[doc(hidden)]
-pub async fn verify_quic_pool_fast_lane_dead_drop_for_test() {
-    let (srv_ep, srv_addr, srv_task) = make_test_loopback_quic_server().await;
+    // 2. Dead drop: draining (via has_clean_fast_lane) and stale gen (via pick_fast_lane) drop outside lock.
     let pool = HaloQuicPool::new(60_000);
-    let gen = crate::dns::current_egress_generation();
     let now_ms = mono_ms();
-
-    // Dead fast-lane entry (draining) dropped by has_clean_fast_lane
-    let dead_a = make_test_quic_conn(srv_addr, now_ms).await;
+    let dead_a = dial_test_conn(&cli_ep, srv_addr, now_ms).await;
     let dead_a_weak = Arc::downgrade(&dead_a);
     dead_a.extra.draining.store(true, Release);
     pool.set_fast_lane(dead_a, gen);
-
     assert!(!pool.has_clean_fast_lane());
     assert!(pool.fast_lane.lock().is_none());
     assert!(dead_a_weak.upgrade().is_none());
 
-    // Dead fast-lane entry (stale egress generation) dropped by pick_fast_lane
-    let dead_b = make_test_quic_conn(srv_addr, now_ms).await;
+    let dead_b = dial_test_conn(&cli_ep, srv_addr, now_ms).await;
     let dead_b_weak = Arc::downgrade(&dead_b);
     pool.set_fast_lane(dead_b, gen.wrapping_add(1));
-
     assert!(pool.pick_fast_lane().is_none());
     assert!(pool.fast_lane.lock().is_none());
     assert!(dead_b_weak.upgrade().is_none());
 
-    srv_ep.close(0u32.into(), b"done");
-    srv_task.abort();
-}
-
-#[doc(hidden)]
-pub async fn verify_quic_pool_fast_lane_poisoned_rotation_for_test() {
-    let (srv_ep, srv_addr, srv_task) = make_test_loopback_quic_server().await;
+    // 3. Poisoned rotation: bulk_streams > 0 rotates entry into general for both lookup methods.
     let pool = HaloQuicPool::new(60_000);
-    let gen = crate::dns::current_egress_generation();
-    let now_ms = mono_ms();
-
-    // Poisoned fast-lane entry rotated into general by has_clean_fast_lane
-    let poisoned_a = make_test_quic_conn(srv_addr, now_ms).await;
+    let poisoned_a = dial_test_conn(&cli_ep, srv_addr, now_ms).await;
     poisoned_a.extra.bulk_streams.store(1, Release);
     pool.set_fast_lane(poisoned_a.clone(), gen);
-
     assert!(!pool.has_clean_fast_lane());
     assert!(pool.fast_lane.lock().is_none());
     {
@@ -1569,11 +1546,9 @@ pub async fn verify_quic_pool_fast_lane_poisoned_rotation_for_test() {
         assert!(Arc::ptr_eq(&g[0].0, &poisoned_a));
     }
 
-    // Poisoned fast-lane entry rotated into general by pick_fast_lane
-    let poisoned_b = make_test_quic_conn(srv_addr, now_ms).await;
+    let poisoned_b = dial_test_conn(&cli_ep, srv_addr, now_ms).await;
     poisoned_b.extra.bulk_streams.store(2, Release);
     pool.set_fast_lane(poisoned_b.clone(), gen);
-
     assert!(pool.pick_fast_lane().is_none());
     assert!(pool.fast_lane.lock().is_none());
     {
@@ -1585,6 +1560,7 @@ pub async fn verify_quic_pool_fast_lane_poisoned_rotation_for_test() {
     pool.drain_all();
     drop(poisoned_a);
     drop(poisoned_b);
+    cli_ep.close(0u32.into(), b"done");
     srv_ep.close(0u32.into(), b"done");
     srv_task.abort();
 }

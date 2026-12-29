@@ -256,10 +256,7 @@ use udp_quic::*;
 use udp_stream::*;
 
 #[doc(hidden)]
-pub use quic_pool::{
-    verify_quic_pool_fast_lane_clean_hit_for_test, verify_quic_pool_fast_lane_dead_drop_for_test,
-    verify_quic_pool_fast_lane_poisoned_rotation_for_test,
-};
+pub use quic_pool::verify_quic_pool_fast_lane_for_test;
 
 pub struct HaloOutbound {
     p: Arc<HaloDial>,

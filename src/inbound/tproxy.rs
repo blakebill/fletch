@@ -583,12 +583,6 @@ mod imp {
         reply_pool: Arc<TproxyReplySocketPool>,
     }
 
-    impl TproxyUdpBackend {
-        fn new(opts: Arc<TproxyListenerOptions>, reply_pool: Arc<TproxyReplySocketPool>) -> Self {
-            Self { opts, reply_pool }
-        }
-    }
-
     impl UdpNatBackend for TproxyUdpBackend {
         type SessionExtra = ();
         type DialContext = ();
@@ -597,7 +591,7 @@ mod imp {
             make_meta(Network::Udp, "tproxy", &self.opts, peer, dst)
         }
 
-        fn prepare_session(
+        fn prepare_dial(
             &self,
             _extra: &mut Self::SessionExtra,
             _dst: SocketAddr,
@@ -649,7 +643,10 @@ mod imp {
             let inbound_port = opts.inbound_port;
             let reply_pool = Arc::new(TproxyReplySocketPool::default());
             let mut nat = UdpNatTable::new(
-                TproxyUdpBackend::new(Arc::new(opts), reply_pool.clone()),
+                TproxyUdpBackend {
+                    opts: Arc::new(opts),
+                    reply_pool: reply_pool.clone(),
+                },
                 cancel.clone(),
             );
             let sweep = nat.sweep().clone();

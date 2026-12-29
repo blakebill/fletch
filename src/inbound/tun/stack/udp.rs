@@ -32,12 +32,6 @@ struct TunUdpBackend {
     detached_sink: TunTxSink,
 }
 
-impl TunUdpBackend {
-    fn new(detached_sink: TunTxSink) -> Self {
-        Self { detached_sink }
-    }
-}
-
 impl UdpNatBackend for TunUdpBackend {
     type SessionExtra = Option<SocketAddr>;
     type DialContext = Option<Vec<u8>>;
@@ -46,7 +40,7 @@ impl UdpNatBackend for TunUdpBackend {
         Metadata::from_target(Network::Udp, "tun", Some(peer), TargetAddr::Ip(dst))
     }
 
-    fn prepare_session(
+    fn prepare_dial(
         &self,
         last_dst: &mut Self::SessionExtra,
         dst: SocketAddr,
@@ -123,7 +117,12 @@ pub(super) struct UdpContext {
 impl UdpContext {
     pub(super) fn new(sink: &TunTxSink, sd: CancellationToken) -> Self {
         let detached_sink = sink.for_detached_udp();
-        let nat = UdpNatTable::new(TunUdpBackend::new(detached_sink.clone()), sd.clone());
+        let nat = UdpNatTable::new(
+            TunUdpBackend {
+                detached_sink: detached_sink.clone(),
+            },
+            sd.clone(),
+        );
         let sweep = nat.sweep().clone();
         Self {
             sem: Arc::new(Semaphore::new(256)),
