@@ -27,11 +27,6 @@ use {
     serde::{Deserialize, Serialize},
     std::path::PathBuf,
 };
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FakeIpFilterMode {
-    Blacklist,
-    Whitelist,
-}
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct PersistedFakeIp {
     v4: Vec<(String, Ipv4Addr)>,

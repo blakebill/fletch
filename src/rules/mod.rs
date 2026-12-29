@@ -1419,15 +1419,6 @@ impl RuleEngine {
             None
         }
     }
-    pub fn try_match_rule_fast(
-        &self,
-        meta: &mut Metadata,
-        dns: &crate::dns::DnsResolver,
-        rs: Option<&dyn RuleSetLookup>,
-    ) -> Option<(String, String, String)> {
-        let dns_view = dns.current_config_view();
-        self.try_match_rule_fast_with_dns_view(meta, dns, &dns_view, rs)
-    }
     pub(crate) fn try_match_rule_fast_with_dns_view(
         &self,
         meta: &mut Metadata,

@@ -1248,11 +1248,6 @@ impl Tunnel {
     ) -> RouteDecision {
         snap.resolve_route_decision(&self.dns, meta).await
     }
-    pub fn try_resolve_route_fast(&self, meta: &mut Metadata) -> Option<(Handler, String, String)> {
-        let snap = self.routing_snapshot();
-        let d = self.try_resolve_route_decision_fast(&snap, meta)?;
-        Some((d.handler, d.rule_type, d.rule_payload))
-    }
     pub async fn resolve_route(&self, meta: &mut Metadata) -> (Handler, String, String) {
         let snap = self.routing_snapshot();
         let d = self.resolve_route_decision(&snap, meta).await;
