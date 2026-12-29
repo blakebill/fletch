@@ -230,61 +230,80 @@ async fn handle_vless_xudp(
 
     let read_fut = async {
         const MAX_VLESS_XUDP_SUBS: usize = 256;
+        const MAX_XUDP_BUF: usize = 256 * 1024;
         let mut subs: HashMap<u16, (ServerUdpDispatcher<u16>, Option<TargetAddr>)> = HashMap::new();
         let mut buf = BytesMut::with_capacity(16 * 1024);
         let mut sweep = tokio::time::interval(cfg.udp_sweep_interval());
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            while let XudpParse::Ready(f) = parse_xudp_frame(&buf) {
-                match f.status {
-                    3 => {
-                        subs.remove(&f.sid);
+            loop {
+                match parse_xudp_frame(&buf) {
+                    XudpParse::Incomplete => break,
+                    XudpParse::InvalidMeta(ml) => {
+                        klog_debug!("[VLESS] {peer} invalid XUDP metadata length {ml} < 4");
+                        child_cancel.cancel();
+                        bail!("VLESS XUDP invalid metadata length {ml} < 4");
                     }
-                    1 | 2 => {
-                        if !subs.contains_key(&f.sid) && subs.len() >= MAX_VLESS_XUDP_SUBS {
-                            subs.retain(|_, (d, _)| {
-                                d.sweep_dead();
-                                !d.is_idle_expired()
-                            });
-                            if subs.len() >= MAX_VLESS_XUDP_SUBS {
-                                if let Some(old) = subs
-                                    .iter()
-                                    .max_by_key(|(_, (d, _))| d.idle_ms())
-                                    .map(|(k, _)| *k)
+                    XudpParse::Ready(f) => {
+                        match f.status {
+                            3 => {
+                                subs.remove(&f.sid);
+                            }
+                            1 | 2 => {
+                                if !subs.contains_key(&f.sid) && subs.len() >= MAX_VLESS_XUDP_SUBS {
+                                    subs.retain(|_, (d, _)| {
+                                        d.sweep_dead();
+                                        !d.is_idle_expired()
+                                    });
+                                    if subs.len() >= MAX_VLESS_XUDP_SUBS {
+                                        if let Some(old) = subs
+                                            .iter()
+                                            .max_by_key(|(_, (d, _))| d.idle_ms())
+                                            .map(|(k, _)| *k)
+                                        {
+                                            subs.remove(&old);
+                                        }
+                                    }
+                                }
+                                let (disp, last_target) = subs.entry(f.sid).or_insert_with(|| {
+                                    (
+                                        ServerUdpDispatcher::with_tx(
+                                            tun.clone(),
+                                            cfg.clone(),
+                                            "Vless",
+                                            peer,
+                                            Some(user.clone()),
+                                            f.sid,
+                                            resp_tx.clone(),
+                                            child_cancel.child_token(),
+                                        ),
+                                        None,
+                                    )
+                                });
+                                if let Some(Ok(a)) = f.addr {
+                                    *last_target = Some(a);
+                                }
+                                if let (Some(target), Some((po, pl))) =
+                                    (last_target.clone(), f.payload_range)
                                 {
-                                    subs.remove(&old);
+                                    if !(block_443 && target.port() == 443) {
+                                        let _ = disp.send(target, &buf[po..po + pl]).await;
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        let (disp, last_target) = subs.entry(f.sid).or_insert_with(|| {
-                            (
-                                ServerUdpDispatcher::with_tx(
-                                    tun.clone(),
-                                    cfg.clone(),
-                                    "Vless",
-                                    peer,
-                                    Some(user.clone()),
-                                    f.sid,
-                                    resp_tx.clone(),
-                                    child_cancel.child_token(),
-                                ),
-                                None,
-                            )
-                        });
-                        if let Some(Ok(a)) = f.addr {
-                            *last_target = Some(a);
-                        }
-                        if let (Some(target), Some((po, pl))) =
-                            (last_target.clone(), f.payload_range)
-                        {
-                            if !(block_443 && target.port() == 443) {
-                                let _ = disp.send(target, &buf[po..po + pl]).await;
-                            }
-                        }
+                        buf.advance(f.frame_end);
                     }
-                    _ => {}
                 }
-                buf.advance(f.frame_end);
+            }
+            if buf.len() > MAX_XUDP_BUF {
+                klog_debug!(
+                    "[VLESS] {peer} XUDP read buffer {}B exceeded {MAX_XUDP_BUF}B",
+                    buf.len()
+                );
+                child_cancel.cancel();
+                bail!("VLESS XUDP read buffer exceeded {MAX_XUDP_BUF}B");
             }
             buf.reserve(8192);
             tokio::select! {
@@ -302,6 +321,7 @@ async fn handle_vless_xudp(
                 }
             }
         }
+        Ok::<(), anyhow::Error>(())
     };
 
     let write_fut = async {
@@ -330,6 +350,7 @@ async fn handle_vless_xudp(
     };
 
     let mut read_done = false;
+    let mut read_err: Option<anyhow::Error> = None;
     let half_close = tokio::time::sleep(Duration::from_secs(86400));
     tokio::pin!(read_fut);
     tokio::pin!(write_fut);
@@ -338,8 +359,12 @@ async fn handle_vless_xudp(
         tokio::select! {
             biased;
             _ = child_cancel.cancelled() => break,
-            _ = &mut read_fut, if !read_done => {
+            res = &mut read_fut, if !read_done => {
                 read_done = true;
+                if let Err(e) = res {
+                    read_err = Some(e);
+                    break;
+                }
                 half_close
                     .as_mut()
                     .reset(tokio::time::Instant::now() + Duration::from_millis(250));
@@ -349,6 +374,9 @@ async fn handle_vless_xudp(
         }
     }
     child_cancel.cancel();
+    if let Some(e) = read_err {
+        return Err(e);
+    }
     Ok(())
 }
 

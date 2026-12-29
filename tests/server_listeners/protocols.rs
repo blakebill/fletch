@@ -2681,3 +2681,121 @@ rules:
 
     sd.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_xudp_rejects_invalid_meta_length_and_closes_connection() {
+    use bytes::{BufMut, BytesMut};
+
+    let udp_echo = start_udp_echo_server().await;
+    let uid = uuid::Uuid::new_v4();
+    let p_vless = free_port();
+
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: vl-xudp-plain
+    type: vless
+    listen: 127.0.0.1
+    port: {p_vless}
+    uuid: "{uid}"
+    udp: true
+    block-private-egress: false
+"#
+    ))
+    .await;
+
+    // Invalid XUDP metadata lengths (< 4) must close the session immediately without
+    // keeping the connection open to buffer subsequent stream bytes.
+    for invalid_ml in [0u16, 1, 2, 3] {
+        let mut s = TcpStream::connect(("127.0.0.1", p_vless)).await.unwrap();
+        let mut payload = Vec::with_capacity(19 + 2 + 4096);
+        payload.push(0); // VLESS version
+        payload.extend_from_slice(uid.as_bytes());
+        payload.push(0); // addons_len = 0
+        payload.push(3); // cmd = 3 (XUDP)
+        payload.extend_from_slice(&invalid_ml.to_be_bytes());
+        if invalid_ml == 0 {
+            // Send only the invalid metadata length first while keeping the write half open,
+            // proving the server actively closes the connection on InvalidMeta(0).
+            s.write_all(&payload).await.unwrap();
+            s.flush().await.unwrap();
+        } else {
+            // Follow invalid metadata length with additional zero bytes.
+            payload.resize(payload.len() + 4096, 0);
+            let _ = s.write_all(&payload).await;
+            let _ = s.flush().await;
+        }
+
+        let mut rb = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match s.read(&mut rb).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            closed,
+            "server must close XUDP connection immediately for invalid metadata length {invalid_ml}"
+        );
+    }
+
+    // Valid XUDP traffic (including partial/split frame writes) must continue working.
+    let mut s = TcpStream::connect(("127.0.0.1", p_vless)).await.unwrap();
+    let mut hdr = Vec::with_capacity(19);
+    hdr.push(0);
+    hdr.extend_from_slice(uid.as_bytes());
+    hdr.push(0);
+    hdr.push(3);
+    s.write_all(&hdr).await.unwrap();
+
+    let msg = b"valid-xudp-after-invalid";
+    let mut frame = BytesMut::new();
+    frame.put_u16(0); // placeholder for ml
+    frame.put_u16(1); // sid
+    frame.put_u8(1); // status = New
+    frame.put_u8(1); // opt = Data
+    frame.put_u8(2); // network = UDP
+    TargetAddr::Ip(udp_echo).write_vless(&mut frame).unwrap();
+    let ml = (frame.len() - 2) as u16;
+    frame[0..2].copy_from_slice(&ml.to_be_bytes());
+    frame.put_u16(msg.len() as u16);
+    frame.put_slice(msg);
+
+    // Split frame across two writes to exercise XudpParse::Incomplete.
+    let split_at = 5;
+    s.write_all(&frame[..split_at]).await.unwrap();
+    s.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.write_all(&frame[split_at..]).await.unwrap();
+    s.flush().await.unwrap();
+
+    // Server responds with 2-byte VLESS response header [0, 0] followed by XUDP reply frame.
+    let mut resp_hdr = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut resp_hdr))
+        .await
+        .expect("VLESS response header timeout")
+        .expect("VLESS response header read");
+    assert_eq!(resp_hdr, [0, 0]);
+
+    let mut ml_buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut ml_buf))
+        .await
+        .expect("XUDP reply ml timeout")
+        .expect("XUDP reply ml read");
+    let reply_ml = u16::from_be_bytes(ml_buf) as usize;
+    assert!(reply_ml >= 4);
+    let mut meta_buf = vec![0u8; reply_ml];
+    s.read_exact(&mut meta_buf).await.unwrap();
+    let mut pl_buf = [0u8; 2];
+    s.read_exact(&mut pl_buf).await.unwrap();
+    let reply_pl = u16::from_be_bytes(pl_buf) as usize;
+    let mut data_buf = vec![0u8; reply_pl];
+    s.read_exact(&mut data_buf).await.unwrap();
+    assert_eq!(data_buf, msg);
+
+    h.shutdown().await;
+}
