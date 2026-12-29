@@ -6900,3 +6900,271 @@ async fn test_dns_records_json_bytes_cache_equivalence_and_http_route() {
 }
 
 // ==================== VLESS REALITY + uTLS + XTLS-Vision + XUDP Tests ====================
+
+struct CountingDuplex {
+    inner: tokio::io::DuplexStream,
+    flushes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tokio::io::AsyncRead for CountingDuplex {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CountingDuplex {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.flushes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn ws_stream_coalesces_small_writes_and_defers_flush() {
+    use fletch::transport::ws::connect_ws;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let counting = CountingDuplex {
+        inner: c_io,
+        flushes: flushes.clone(),
+    };
+
+    let srv_task = tokio::spawn(async move {
+        let mut ws = tokio_tungstenite::accept_async(s_io).await.unwrap();
+        let first = ws.next().await.unwrap().unwrap();
+        assert_eq!(first.into_data().as_ref(), b"alpha-beta-gamma-delta");
+
+        let second = ws.next().await.unwrap().unwrap();
+        assert_eq!(second.into_data().as_ref(), b"tail-1-tail-2");
+
+        // Half-close must still allow server reply after client shutdown
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            bytes::Bytes::from_static(b"ok-after-shutdown"),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.close(None).await;
+    });
+
+    let mut ws_cli = connect_ws(
+        counting,
+        "ws.local",
+        "/ws",
+        &[],
+        false,
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    flushes.store(0, Ordering::Relaxed);
+
+    ws_cli.write_all(b"alpha-").await.unwrap();
+    ws_cli.write_all(b"beta-").await.unwrap();
+    ws_cli.write_all(b"gamma-").await.unwrap();
+    ws_cli.write_all(b"delta").await.unwrap();
+    assert_eq!(
+        flushes.load(Ordering::Relaxed),
+        0,
+        "small writes must not flush underlying stream before poll_flush"
+    );
+
+    ws_cli.flush().await.unwrap();
+    assert_eq!(
+        flushes.load(Ordering::Relaxed),
+        1,
+        "explicit flush should trigger a single underlying flush"
+    );
+
+    // Buffered writes followed directly by shutdown must drain into one frame before half-close
+    ws_cli.write_all(b"tail-1-").await.unwrap();
+    ws_cli.write_all(b"tail-2").await.unwrap();
+    assert_eq!(
+        flushes.load(Ordering::Relaxed),
+        1,
+        "writes before shutdown must stay buffered until poll_shutdown"
+    );
+    ws_cli.shutdown().await.unwrap();
+    assert_eq!(
+        flushes.load(Ordering::Relaxed),
+        2,
+        "shutdown should flush buffered bytes once before half-closing"
+    );
+
+    let mut ack = [0u8; 17];
+    ws_cli.read_exact(&mut ack).await.unwrap();
+    assert_eq!(&ack, b"ok-after-shutdown");
+    srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_stream_burst_64_chunks_coalesces_and_defers_flush() {
+    use fletch::transport::ws::connect_ws;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn run_burst(chunk_size: usize, chunks: usize) -> (usize, usize, usize, Duration) {
+        let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let counting = CountingDuplex {
+            inner: c_io,
+            flushes: flushes.clone(),
+        };
+
+        let expected: Vec<u8> = (0..(chunk_size * chunks))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let expected_len = expected.len();
+
+        let srv_task = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(s_io).await.unwrap();
+            let mut received = Vec::with_capacity(expected_len);
+            let mut frame_count = 0usize;
+            while received.len() < expected_len {
+                let msg = ws.next().await.unwrap().unwrap();
+                frame_count += 1;
+                received.extend_from_slice(&msg.into_data());
+            }
+            (received, frame_count)
+        });
+
+        let mut ws_cli = connect_ws(
+            counting,
+            "ws.local",
+            "/ws",
+            &[],
+            false,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        flushes.store(0, Ordering::Relaxed);
+
+        let start = std::time::Instant::now();
+        for chunk in expected.chunks(chunk_size) {
+            ws_cli.write_all(chunk).await.unwrap();
+        }
+        let flushes_before_flush = flushes.load(Ordering::Relaxed);
+        ws_cli.flush().await.unwrap();
+        let flushes_after_flush = flushes.load(Ordering::Relaxed);
+        let (received, frame_count) = srv_task.await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            received, expected,
+            "received payload must match written burst"
+        );
+        (
+            frame_count,
+            flushes_before_flush,
+            flushes_after_flush,
+            elapsed,
+        )
+    }
+
+    // 64 x 64-byte burst (4 KiB total): coalesces into 1 frame, 0 flushes before explicit flush
+    let (frames_64b, flushes_pre_64b, flushes_64b, dt_64b) = run_burst(64, 64).await;
+    eprintln!(
+        "ws_burst 64x64B: frames={frames_64b} flushes_pre={flushes_pre_64b} flushes={flushes_64b} elapsed={dt_64b:?}"
+    );
+    assert_eq!(
+        flushes_pre_64b, 0,
+        "64x64B burst must not flush before explicit flush"
+    );
+    assert!(
+        frames_64b < 64,
+        "64x64B burst must coalesce into fewer than 64 frames (got {frames_64b})"
+    );
+    assert!(
+        flushes_64b < 64,
+        "64x64B burst must trigger fewer than 64 flushes (got {flushes_64b})"
+    );
+    assert_eq!(frames_64b, 1);
+    assert_eq!(flushes_64b, 1);
+
+    // 64 x 1 KiB burst (64 KiB total): coalesces into 1 frame, 0 flushes before explicit flush
+    let (frames_1k, flushes_pre_1k, flushes_1k, dt_1k) = run_burst(1024, 64).await;
+    eprintln!(
+        "ws_burst 64x1KiB: frames={frames_1k} flushes_pre={flushes_pre_1k} flushes={flushes_1k} elapsed={dt_1k:?}"
+    );
+    assert_eq!(
+        flushes_pre_1k, 0,
+        "64x1KiB burst must not flush before explicit flush"
+    );
+    assert!(
+        frames_1k < 64,
+        "64x1KiB burst must coalesce into fewer than 64 frames (got {frames_1k})"
+    );
+    assert!(
+        flushes_1k < 64,
+        "64x1KiB burst must trigger fewer than 64 flushes (got {flushes_1k})"
+    );
+    assert_eq!(frames_1k, 1);
+    assert_eq!(flushes_1k, 1);
+
+    // Large write exceeding 64 KiB threshold + backpressure on small duplex must preserve order & bytes
+    {
+        let (c_io, s_io) = tokio::io::duplex(4096);
+        let part1 = vec![0x11u8; 10 * 1024];
+        let part2 = vec![0x22u8; 70 * 1024];
+        let part3 = vec![0x33u8; 5 * 1024];
+        let mut expected = Vec::with_capacity(part1.len() + part2.len() + part3.len());
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        expected.extend_from_slice(&part3);
+        let expected_len = expected.len();
+
+        let srv_task = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(s_io).await.unwrap();
+            let mut out = Vec::with_capacity(expected_len);
+            let mut frame_lens = Vec::new();
+            while out.len() < expected_len {
+                let msg = ws.next().await.unwrap().unwrap();
+                let data = msg.into_data();
+                frame_lens.push(data.len());
+                out.extend_from_slice(&data);
+            }
+            (out, frame_lens)
+        });
+
+        let mut ws_cli = connect_ws(c_io, "ws.local", "/ws", &[], false, Duration::from_secs(3))
+            .await
+            .unwrap();
+        ws_cli.write_all(&part1).await.unwrap();
+        ws_cli.write_all(&part2).await.unwrap();
+        ws_cli.write_all(&part3).await.unwrap();
+        ws_cli.flush().await.unwrap();
+        ws_cli.shutdown().await.unwrap();
+
+        let (out, frame_lens) = srv_task.await.unwrap();
+        assert_eq!(out, expected, "large-write + backpressure payload mismatch");
+        assert_eq!(
+            frame_lens,
+            vec![10 * 1024, 70 * 1024, 5 * 1024],
+            "buffered bytes must flush in order before oversized direct write"
+        );
+    }
+}
