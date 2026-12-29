@@ -395,15 +395,12 @@ mod imp {
         }
 
         pub fn clear(&self) {
-            let drained: Vec<CachedReplySock> = {
+            let old = {
                 let mut cache = self.cache.lock();
-                let mut out = Vec::with_capacity(cache.len());
-                while let Some((_, entry)) = cache.pop_lru() {
-                    out.push(entry);
-                }
-                out
+                let cap = cache.cap();
+                std::mem::replace(&mut *cache, LruCache::new(cap))
             };
-            drop(drained);
+            drop(old);
         }
 
         fn evict_oldest(&self) -> usize {

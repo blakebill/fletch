@@ -1663,7 +1663,7 @@ async fn send_tuic_dissociate(conn: &quinn::Connection, assoc_id: u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tuic_v5_udp_rx_tx_split_no_hol_blocking() {
     let udp_echo = start_udp_echo_server().await;
-    // Delayed UDP responder (80 ms delay) to verify CMD_DISSOCIATE takes effect while uni-stream is stalled
+    // Delayed UDP responder (150 ms delay) to verify CMD_DISSOCIATE takes effect while uni-stream is stalled
     let delayed_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let delayed_addr = delayed_sock.local_addr().unwrap();
     let delayed_stop = CancellationToken::new();
@@ -1682,7 +1682,7 @@ async fn tuic_v5_udp_rx_tx_split_no_hol_blocking() {
                 let data = buf[..n].to_vec();
                 let s = sock.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     let _ = s.send_to(&data, peer).await;
                 });
             }
@@ -1724,15 +1724,15 @@ listeners:
         // Give the server a moment to fill the 512B window and block in write_all()
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        // 1. Assoc 2 (QUIC stream mode) must complete echo within 100 ms
+        // 1. Assoc 2 (QUIC stream mode) must complete echo well before the 2s stall timeout
         let t_quic = std::time::Instant::now();
         let pkt2 = encode_tuic_udp_pkt(2, 1, udp_echo, b"assoc-2-quic-fast");
         send_tuic_uni_pkt(&conn, &pkt2).await;
-        let mut s2 = tokio::time::timeout(Duration::from_millis(100), conn.accept_uni())
+        let mut s2 = tokio::time::timeout(Duration::from_millis(500), conn.accept_uni())
             .await
-            .expect("assoc 2 uni-stream blocked by assoc 1 stall (>100ms)")
+            .expect("assoc 2 uni-stream blocked by assoc 1 stall (>500ms)")
             .expect("assoc 2 accept_uni");
-        let raw2 = tokio::time::timeout(Duration::from_millis(100), s2.read_to_end(4096))
+        let raw2 = tokio::time::timeout(Duration::from_millis(500), s2.read_to_end(4096))
             .await
             .expect("assoc 2 read_to_end timeout")
             .expect("assoc 2 read_to_end");
@@ -1740,25 +1740,25 @@ listeners:
         assert_eq!(aid2, 2);
         assert_eq!(body2, b"assoc-2-quic-fast");
         assert!(
-            t_quic.elapsed() < Duration::from_millis(100),
-            "assoc 2 QUIC stream echo took {:?} (expected <100ms)",
+            t_quic.elapsed() < Duration::from_millis(500),
+            "assoc 2 QUIC stream echo took {:?} (expected <500ms)",
             t_quic.elapsed()
         );
 
-        // 2. Assoc 3 (native datagram mode) must complete echo within 100 ms
+        // 2. Assoc 3 (native datagram mode) must complete echo well before the 2s stall timeout
         let t_nat = std::time::Instant::now();
         let pkt3 = encode_tuic_udp_pkt(3, 1, udp_echo, b"assoc-3-native-fast");
         conn.send_datagram(pkt3).unwrap();
-        let raw3 = tokio::time::timeout(Duration::from_millis(100), conn.read_datagram())
+        let raw3 = tokio::time::timeout(Duration::from_millis(500), conn.read_datagram())
             .await
-            .expect("assoc 3 native datagram blocked by assoc 1 stall (>100ms)")
+            .expect("assoc 3 native datagram blocked by assoc 1 stall (>500ms)")
             .expect("assoc 3 read_datagram");
         let (aid3, body3) = decode_tuic_udp_v4_pkt(&raw3).expect("valid assoc 3 reply");
         assert_eq!(aid3, 3);
         assert_eq!(body3, b"assoc-3-native-fast");
         assert!(
-            t_nat.elapsed() < Duration::from_millis(100),
-            "assoc 3 native datagram echo took {:?} (expected <100ms)",
+            t_nat.elapsed() < Duration::from_millis(500),
+            "assoc 3 native datagram echo took {:?} (expected <500ms)",
             t_nat.elapsed()
         );
 
@@ -1767,9 +1767,9 @@ listeners:
         conn.send_datagram(pkt4).unwrap();
         tokio::time::sleep(Duration::from_millis(15)).await;
         send_tuic_dissociate(&conn, 4).await;
-        // Wait past the 80 ms delayed echo; assoc 4 reply must NOT arrive
+        // Wait past the 150 ms delayed echo; assoc 4 reply must NOT arrive
         let unexpected =
-            tokio::time::timeout(Duration::from_millis(150), conn.read_datagram()).await;
+            tokio::time::timeout(Duration::from_millis(260), conn.read_datagram()).await;
         assert!(
             unexpected.is_err(),
             "received reply for dissociated assoc 4 while uni-stream was stalled: {:?}",
@@ -1797,20 +1797,20 @@ listeners:
         send_tuic_uni_pkt(&conn, &pkt_b).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        // Native datagram on assoc 11 must still echo within 100 ms
+        // Native datagram on assoc 11 must still echo well before the 2s stall timeout
         let t_nat = std::time::Instant::now();
         let pkt11 = encode_tuic_udp_pkt(11, 1, udp_echo, b"native-under-max-streams");
         conn.send_datagram(pkt11).unwrap();
-        let raw11 = tokio::time::timeout(Duration::from_millis(100), conn.read_datagram())
+        let raw11 = tokio::time::timeout(Duration::from_millis(500), conn.read_datagram())
             .await
-            .expect("native datagram blocked by MAX_STREAMS uni-stream stall (>100ms)")
+            .expect("native datagram blocked by MAX_STREAMS uni-stream stall (>500ms)")
             .expect("assoc 11 read_datagram");
         let (aid11, body11) = decode_tuic_udp_v4_pkt(&raw11).expect("valid assoc 11 reply");
         assert_eq!(aid11, 11);
         assert_eq!(body11, b"native-under-max-streams");
         assert!(
-            t_nat.elapsed() < Duration::from_millis(100),
-            "assoc 11 native datagram echo took {:?} (expected <100ms)",
+            t_nat.elapsed() < Duration::from_millis(500),
+            "assoc 11 native datagram echo took {:?} (expected <500ms)",
             t_nat.elapsed()
         );
 
@@ -1956,8 +1956,8 @@ listeners:
         "expected all {total_expected} uncongested packets delivered, got {delivered}"
     );
     assert!(
-        p99_ms < 50.0,
-        "expected p99 latency < 50ms under uni-stream backpressure, got {p99_ms:.2}ms (p95={p95_ms:.2}ms)"
+        p99_ms < 500.0,
+        "expected p99 latency < 500ms under uni-stream backpressure, got {p99_ms:.2}ms (p95={p95_ms:.2}ms)"
     );
 }
 

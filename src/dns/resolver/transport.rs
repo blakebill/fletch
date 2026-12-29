@@ -547,20 +547,63 @@ impl DnsMuxClient {
     }
 }
 
+trait MuxPoolConn: Clone + Send + Sync + 'static {
+    fn is_closed(&self) -> bool;
+    fn exchange_pooled<'a>(
+        &'a self,
+        req: &'a [u8],
+        waits: &'a [u64],
+        lbl: &'a str,
+    ) -> impl Future<Output = Result<(Vec<u8>, Message)>> + Send + 'a;
+}
+
+impl MuxPoolConn for DnsMuxClient {
+    fn is_closed(&self) -> bool {
+        DnsMuxClient::is_closed(self)
+    }
+
+    fn exchange_pooled<'a>(
+        &'a self,
+        req: &'a [u8],
+        _waits: &'a [u64],
+        lbl: &'a str,
+    ) -> impl Future<Output = Result<(Vec<u8>, Message)>> + Send + 'a {
+        self.exchange(req, lbl)
+    }
+}
+
+impl MuxPoolConn for DnsUdpMuxClient {
+    fn is_closed(&self) -> bool {
+        DnsUdpMuxClient::is_closed(self)
+    }
+
+    fn exchange_pooled<'a>(
+        &'a self,
+        req: &'a [u8],
+        waits: &'a [u64],
+        lbl: &'a str,
+    ) -> impl Future<Output = Result<(Vec<u8>, Message)>> + Send + 'a {
+        self.exchange(req, waits, lbl)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn stream_dns_pooled<
-    S: DnsStream,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<S>>,
->(
+async fn mux_dns_pooled<C, F, Fut>(
     r: &DnsResolver,
+    pool_lock: &Mutex<PoolState<PooledDnsMux<C>, MuxDialRes<C>>>,
     view_gen: u64,
     key: String,
-    tls_opts: Option<(&str, bool)>,
     req: &[u8],
+    waits: &[u64],
+    max_age: Duration,
     lbl: &str,
     dial: F,
-) -> Result<(Vec<u8>, Message)> {
+) -> std::result::Result<(Vec<u8>, Message), UdpPoolErr>
+where
+    C: MuxPoolConn,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<C>>,
+{
     let mut dial = Some(dial);
     let mut failed_pooled_id: Option<u64> = None;
 
@@ -568,9 +611,9 @@ pub(super) async fn stream_dns_pooled<
         let (gen, now) = (r.current_doh_gen(), Instant::now());
         let use_pool = view_gen == gen.1;
         let fresh =
-            |e: &PooledDnsStream, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
+            |e: &PooledDnsMux<C>, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
 
-        let slot = PoolState::acquire_slot(&r.stream_pool, use_pool, gen, &key, now, |e, n| {
+        let slot = PoolState::acquire_slot(pool_lock, use_pool, gen, &key, now, |e, n| {
             (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
                 e.idle = n + DOH_IDLE;
                 (e.conn.clone(), e.id)
@@ -578,29 +621,31 @@ pub(super) async fn stream_dns_pooled<
         });
 
         match slot {
-            PoolSlot::Pooled((conn, pooled_id)) => match conn.exchange(req, lbl).await {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    let evicted = {
-                        let mut pool = r.stream_pool.lock();
-                        if pool
-                            .entries
-                            .get(&key)
-                            .is_some_and(|ent| ent.id == pooled_id || ent.conn.is_closed())
-                        {
-                            pool.entries.remove(&key)
-                        } else {
-                            None
+            PoolSlot::Pooled((conn, pooled_id)) => {
+                match conn.exchange_pooled(req, waits, lbl).await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        let evicted = {
+                            let mut pool = pool_lock.lock();
+                            if pool
+                                .entries
+                                .get(&key)
+                                .is_some_and(|ent| ent.id == pooled_id || ent.conn.is_closed())
+                            {
+                                pool.entries.remove(&key)
+                            } else {
+                                None
+                            }
+                        };
+                        drop(evicted);
+                        if failed_pooled_id.is_some() {
+                            return Err(UdpPoolErr::Exchange(e));
                         }
-                    };
-                    drop(evicted);
-                    if failed_pooled_id.is_some() {
-                        return Err(e);
+                        failed_pooled_id = Some(pooled_id);
+                        continue;
                     }
-                    failed_pooled_id = Some(pooled_id);
-                    continue;
                 }
-            },
+            }
             PoolSlot::Wait(mut rx) => {
                 if let Some(res) = rx
                     .wait_for(Option::is_some)
@@ -609,58 +654,52 @@ pub(super) async fn stream_dns_pooled<
                     .and_then(|v| (*v).clone())
                 {
                     match res {
-                        Ok(conn) => return conn.exchange(req, lbl).await,
-                        Err(e) => return Err(anyhow!(e)),
+                        Ok(conn) => {
+                            return conn
+                                .exchange_pooled(req, waits, lbl)
+                                .await
+                                .map_err(UdpPoolErr::Exchange)
+                        }
+                        Err(e) => return Err(UdpPoolErr::Dial(anyhow!(e))),
                     }
                 }
                 continue;
             }
             PoolSlot::Lead(mut guard) => {
-                let dial_fn = dial.take().ok_or_else(|| anyhow!("{lbl} dial consumed"))?;
+                let dial_fn = dial
+                    .take()
+                    .ok_or_else(|| UdpPoolErr::Dial(anyhow!("{lbl} dial consumed")))?;
                 if guard.is_none() {
-                    let stream = dial_fn().await?;
-                    return if let Some((sni, skip_cert_verify)) = tls_opts {
-                        let tls_cfg = r.client_tls(DnsTlsKind::Dot, skip_cert_verify);
-                        framed(tls_conn(&tls_cfg, sni, stream).await?, req, lbl).await
-                    } else {
-                        framed(stream, req, lbl).await
-                    };
+                    let conn = dial_fn().await.map_err(UdpPoolErr::Dial)?;
+                    return conn
+                        .exchange_pooled(req, waits, lbl)
+                        .await
+                        .map_err(UdpPoolErr::Exchange);
                 }
-                let dial_res = async {
-                    let stream = dial_fn().await?;
-                    if let Some((sni, skip_cert_verify)) = tls_opts {
-                        let tls_cfg = r.client_tls(DnsTlsKind::Dot, skip_cert_verify);
-                        let tls = tls_conn(&tls_cfg, sni, stream).await?;
-                        Ok(DnsMuxClient::spawn(tls))
-                    } else {
-                        Ok(DnsMuxClient::spawn(stream))
-                    }
-                }
-                .await;
-                let conn = match dial_res {
+                let conn = match dial_fn().await {
                     Ok(c) => c,
                     Err(e) => {
                         if let Some(mut g) = guard.take() {
                             g.done(Err(format!("{e:#}")));
                         }
-                        return Err(e);
+                        return Err(UdpPoolErr::Dial(e));
                     }
                 };
                 let mut inserted_id: Option<u64> = None;
                 if let Some(mut g) = guard.take() {
                     let mut to_drop = Vec::new();
                     let tx = {
-                        let (n, mut pool) = (Instant::now(), r.stream_pool.lock());
+                        let (n, mut pool) = (Instant::now(), pool_lock.lock());
                         let cur_gen = r.current_doh_gen();
                         if !conn.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
                             pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
                             let id = pool.alloc_id();
                             if let Some(old) = pool.entries.insert(
                                 key.clone(),
-                                PooledDnsStream {
+                                PooledDnsMux {
                                     id,
                                     conn: conn.clone(),
-                                    exp: n + DOH_AGE,
+                                    exp: n + max_age,
                                     idle: n + DOH_IDLE,
                                     g: gen,
                                 },
@@ -676,12 +715,12 @@ pub(super) async fn stream_dns_pooled<
                     }
                     drop(to_drop);
                 }
-                match conn.exchange(req, lbl).await {
+                match conn.exchange_pooled(req, waits, lbl).await {
                     Ok(resp) => return Ok(resp),
                     Err(e) => {
                         if let Some(id) = inserted_id {
                             let evicted = {
-                                let mut pool = r.stream_pool.lock();
+                                let mut pool = pool_lock.lock();
                                 if pool
                                     .entries
                                     .get(&key)
@@ -694,12 +733,49 @@ pub(super) async fn stream_dns_pooled<
                             };
                             drop(evicted);
                         }
-                        return Err(e);
+                        return Err(UdpPoolErr::Exchange(e));
                     }
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stream_dns_pooled<
+    S: DnsStream,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<S>>,
+>(
+    r: &DnsResolver,
+    view_gen: u64,
+    key: String,
+    tls_opts: Option<(&str, bool)>,
+    req: &[u8],
+    lbl: &str,
+    dial: F,
+) -> Result<(Vec<u8>, Message)> {
+    mux_dns_pooled(
+        r,
+        &r.stream_pool,
+        view_gen,
+        key,
+        req,
+        &[],
+        DOH_AGE,
+        lbl,
+        || async move {
+            let stream = dial().await?;
+            if let Some((sni, skip_cert_verify)) = tls_opts {
+                let tls_cfg = r.client_tls(DnsTlsKind::Dot, skip_cert_verify);
+                Ok(DnsMuxClient::spawn(tls_conn(&tls_cfg, sni, stream).await?))
+            } else {
+                Ok(DnsMuxClient::spawn(stream))
+            }
+        },
+    )
+    .await
+    .map_err(UdpPoolErr::into_anyhow)
 }
 
 const MAX_UDP_INFLIGHT: usize = MAX_STREAM_INFLIGHT;
@@ -933,25 +1009,16 @@ impl DnsUdpMuxClient {
             if let Some(err) = &p.closed_err {
                 bail!("{lbl} {err}");
             }
-            let mut chosen = None;
-            for _ in 0..64 {
-                let cand = rand::random::<u16>();
-                if !p.waiters.contains_key(&cand) {
-                    chosen = Some(cand);
-                    break;
-                }
-            }
-            if chosen.is_none() {
-                let start = rand::random::<u16>();
-                for off in 0..=u16::MAX {
-                    let cand = start.wrapping_add(off);
-                    if !p.waiters.contains_key(&cand) {
-                        chosen = Some(cand);
-                        break;
-                    }
-                }
-            }
-            let id = chosen.ok_or_else(|| anyhow!("{lbl} wire ID space exhausted"))?;
+            let id = (0..8)
+                .map(|_| rand::random::<u16>())
+                .find(|c| !p.waiters.contains_key(c))
+                .or_else(|| {
+                    let start = rand::random::<u16>();
+                    (0..=u16::MAX)
+                        .map(|off| start.wrapping_add(off))
+                        .find(|c| !p.waiters.contains_key(c))
+                })
+                .ok_or_else(|| anyhow!("{lbl} wire ID space exhausted"))?;
             wire_buf[0..2].copy_from_slice(&id.to_be_bytes());
             let wire_req = Arc::new(wire_buf);
             p.waiters.insert(
@@ -1029,140 +1096,18 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<UdpTransport>>,
 {
-    let mut dial = Some(dial);
-    let mut failed_pooled_id: Option<u64> = None;
-
-    loop {
-        let (gen, now) = (r.current_doh_gen(), Instant::now());
-        let use_pool = view_gen == gen.1;
-        let fresh =
-            |e: &PooledDnsUdp, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
-
-        let slot = PoolState::acquire_slot(&r.udp_pool, use_pool, gen, &key, now, |e, n| {
-            (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
-                e.idle = n + DOH_IDLE;
-                (e.conn.clone(), e.id)
-            })
-        });
-
-        match slot {
-            PoolSlot::Pooled((conn, pooled_id)) => match conn.exchange(req, waits, lbl).await {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    let evicted = {
-                        let mut pool = r.udp_pool.lock();
-                        if pool
-                            .entries
-                            .get(&key)
-                            .is_some_and(|ent| ent.id == pooled_id || ent.conn.is_closed())
-                        {
-                            pool.entries.remove(&key)
-                        } else {
-                            None
-                        }
-                    };
-                    drop(evicted);
-                    if failed_pooled_id.is_some() {
-                        return Err(UdpPoolErr::Exchange(e));
-                    }
-                    failed_pooled_id = Some(pooled_id);
-                    continue;
-                }
-            },
-            PoolSlot::Wait(mut rx) => {
-                if let Some(res) = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| (*v).clone())
-                {
-                    match res {
-                        Ok(conn) => {
-                            return conn
-                                .exchange(req, waits, lbl)
-                                .await
-                                .map_err(UdpPoolErr::Exchange)
-                        }
-                        Err(e) => return Err(UdpPoolErr::Dial(anyhow!(e))),
-                    }
-                }
-                continue;
-            }
-            PoolSlot::Lead(mut guard) => {
-                let dial_fn = dial
-                    .take()
-                    .ok_or_else(|| UdpPoolErr::Dial(anyhow!("{lbl} dial consumed")))?;
-                if guard.is_none() {
-                    let transport = dial_fn().await.map_err(UdpPoolErr::Dial)?;
-                    let conn = DnsUdpMuxClient::spawn(transport);
-                    return conn
-                        .exchange(req, waits, lbl)
-                        .await
-                        .map_err(UdpPoolErr::Exchange);
-                }
-                let conn = match dial_fn().await {
-                    Ok(transport) => DnsUdpMuxClient::spawn(transport),
-                    Err(e) => {
-                        if let Some(mut g) = guard.take() {
-                            g.done(Err(format!("{e:#}")));
-                        }
-                        return Err(UdpPoolErr::Dial(e));
-                    }
-                };
-                let mut inserted_id: Option<u64> = None;
-                if let Some(mut g) = guard.take() {
-                    let mut to_drop = Vec::new();
-                    let tx = {
-                        let (n, mut pool) = (Instant::now(), r.udp_pool.lock());
-                        let cur_gen = r.current_doh_gen();
-                        if !conn.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
-                            pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
-                            let id = pool.alloc_id();
-                            if let Some(old) = pool.entries.insert(
-                                key.clone(),
-                                PooledDnsUdp {
-                                    id,
-                                    conn: conn.clone(),
-                                    exp: n + max_age,
-                                    idle: n + DOH_IDLE,
-                                    g: gen,
-                                },
-                            ) {
-                                to_drop.push(old);
-                            }
-                            inserted_id = Some(id);
-                        }
-                        g.take_for_locked_publish(&mut pool)
-                    };
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Some(Ok(conn.clone())));
-                    }
-                    drop(to_drop);
-                }
-                match conn.exchange(req, waits, lbl).await {
-                    Ok(resp) => return Ok(resp),
-                    Err(e) => {
-                        if let Some(id) = inserted_id {
-                            let evicted = {
-                                let mut pool = r.udp_pool.lock();
-                                if pool
-                                    .entries
-                                    .get(&key)
-                                    .is_some_and(|ent| ent.id == id || ent.conn.is_closed())
-                                {
-                                    pool.entries.remove(&key)
-                                } else {
-                                    None
-                                }
-                            };
-                            drop(evicted);
-                        }
-                        return Err(UdpPoolErr::Exchange(e));
-                    }
-                }
-            }
-        }
-    }
+    mux_dns_pooled(
+        r,
+        &r.udp_pool,
+        view_gen,
+        key,
+        req,
+        waits,
+        max_age,
+        lbl,
+        || async move { Ok(DnsUdpMuxClient::spawn(dial().await?)) },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2326,25 +2271,6 @@ pub fn create_std_udp_socket_for_ip(v6: bool, lo: bool) -> Result<std::net::UdpS
 }
 pub fn create_udp_socket_for_ip(v6: bool, lo: bool) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(create_std_udp_socket_for_ip(v6, lo)?)?)
-}
-pub(super) async fn framed<S: DnsStream>(
-    mut s: S,
-    req: &[u8],
-    lbl: &str,
-) -> Result<(Vec<u8>, Message)> {
-    let n = u16::try_from(req.len()).map_err(|_| anyhow!("{lbl} >64KiB"))?;
-    let mut f = Vec::with_capacity(2 + req.len());
-    f.extend_from_slice(&n.to_be_bytes());
-    f.extend_from_slice(req);
-    timed(3000, lbl, async {
-        s.write_all(&f).await?;
-        s.flush().await
-    })
-    .await?;
-    let mut buf = vec![0u8; timed(3000, lbl, s.read_u16()).await? as usize];
-    timed(3000, lbl, s.read_exact(&mut buf)).await?;
-    let msg = validate_resp(req, &buf)?;
-    Ok((buf, msg))
 }
 pub(super) fn doh_req(uri: &str, hh: Option<&str>, req: &[u8]) -> Result<Request<Full<Bytes>>> {
     let mut b = Request::builder()

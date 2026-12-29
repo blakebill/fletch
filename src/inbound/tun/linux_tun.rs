@@ -396,8 +396,6 @@ pub(super) async fn start_linux_tun(
                 let cap = (tun_r.tun_mtu.load(Relaxed) as usize + 64).clamp(2048, 65535);
                 loop {
                     let mut pkt = rx.take_buf(cap);
-                    pkt.clear();
-                    pkt.reserve(cap);
                     match g.try_io(|inner| read_fd_uninit(inner.as_raw_fd(), &mut pkt, cap)) {
                         Ok(Ok(0)) => {
                             rx.recycle(pkt);

@@ -228,8 +228,7 @@ pub(super) enum DohDialOut {
 }
 pub(super) type DohDialRes = std::result::Result<DohDialOut, String>;
 pub(super) type QuicDialRes = std::result::Result<Arc<DnsQuicSession>, String>;
-type StreamDialRes = std::result::Result<DnsMuxClient, String>;
-type UdpDialRes = std::result::Result<DnsUdpMuxClient, String>;
+pub(super) type MuxDialRes<C> = std::result::Result<C, String>;
 pub(super) struct PoolState<E, R> {
     pub(super) entries: HashMap<String, E>,
     pub(super) inflight: HashMap<DialKey, watch::Receiver<Option<R>>>,
@@ -381,19 +380,12 @@ pub(super) struct PooledDnsQuic {
     pub(super) idle: Instant,
     pub(super) g: DohGen,
 }
-struct PooledDnsStream {
-    id: u64,
-    conn: DnsMuxClient,
-    exp: Instant,
-    idle: Instant,
-    g: DohGen,
-}
-struct PooledDnsUdp {
-    id: u64,
-    conn: DnsUdpMuxClient,
-    exp: Instant,
-    idle: Instant,
-    g: DohGen,
+pub(super) struct PooledDnsMux<C> {
+    pub(super) id: u64,
+    pub(super) conn: C,
+    pub(super) exp: Instant,
+    pub(super) idle: Instant,
+    pub(super) g: DohGen,
 }
 pub(super) struct H3Cooldown {
     pub(super) fails: u32,
@@ -459,8 +451,8 @@ pub struct DnsResolver {
     health: Mutex<HashMap<String, UpHealth>>,
     doh_pool: Mutex<PoolState<PooledDoh, DohDialRes>>,
     quic_pool: Mutex<PoolState<PooledDnsQuic, QuicDialRes>>,
-    stream_pool: Mutex<PoolState<PooledDnsStream, StreamDialRes>>,
-    udp_pool: Mutex<PoolState<PooledDnsUdp, UdpDialRes>>,
+    stream_pool: Mutex<PoolState<PooledDnsMux<DnsMuxClient>, MuxDialRes<DnsMuxClient>>>,
+    udp_pool: Mutex<PoolState<PooledDnsMux<DnsUdpMuxClient>, MuxDialRes<DnsUdpMuxClient>>>,
     h3_cooldown: Mutex<HashMap<String, H3Cooldown>>,
     history: Mutex<History>,
     records_json_cache: RwLock<Option<(DnsRecordsCacheKey, Bytes)>>,

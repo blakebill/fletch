@@ -20,7 +20,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use dashmap::DashMap;
+use parking_lot::RwLock;
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -62,6 +62,27 @@ enum TuicUdpEvent {
 struct TuicUdpSession {
     disp: ServerUdpDispatcher<u16>,
     reasm: FragAssembler,
+}
+
+fn sweep_tuic_sessions(
+    sessions: &mut HashMap<u16, TuicUdpSession>,
+    reply_modes: &RwLock<HashMap<u16, bool>>,
+) {
+    let mut expired = Vec::new();
+    sessions.retain(|&id, s| {
+        s.disp.sweep_dead();
+        let keep = !s.disp.is_idle_expired();
+        if !keep {
+            expired.push(id);
+        }
+        keep
+    });
+    if !expired.is_empty() {
+        let mut modes = reply_modes.write();
+        for id in expired {
+            modes.remove(&id);
+        }
+    }
 }
 
 async fn handle_tuic_connection(
@@ -115,7 +136,8 @@ async fn handle_tuic_connection(
                 }
             };
             let (resp_tx, mut resp_rx) = mpsc::channel::<(u16, Vec<u8>, TargetAddr)>(256);
-            let reply_modes: Arc<DashMap<u16, bool>> = Arc::new(DashMap::new());
+            let reply_modes: Arc<RwLock<HashMap<u16, bool>>> =
+                Arc::new(RwLock::new(HashMap::new()));
 
             // Dedicated TX task: never blocked by RX dispatch or stalled QUIC uni-stream sends.
             {
@@ -133,7 +155,7 @@ async fn handle_tuic_connection(
                                 None => break,
                             }
                         };
-                        let Some(reply_native) = tx_modes.get(&assoc_id).map(|v| *v) else {
+                        let Some(reply_native) = tx_modes.read().get(&assoc_id).copied() else {
                             continue;
                         };
                         let pid = next_pid;
@@ -170,21 +192,12 @@ async fn handle_tuic_connection(
                 tokio::select! {
                     biased;
                     _ = dcan.cancelled() => break,
-                    _ = sweep.tick() => {
-                        sessions.retain(|id, s| {
-                            s.disp.sweep_dead();
-                            let keep = !s.disp.is_idle_expired();
-                            if !keep {
-                                reply_modes.remove(id);
-                            }
-                            keep
-                        });
-                    }
+                    _ = sweep.tick() => sweep_tuic_sessions(&mut sessions, &reply_modes),
                     ev = rx.recv() => match ev {
                         None => break,
                         Some(TuicUdpEvent::Dissociate(id)) => {
                             sessions.remove(&id);
-                            reply_modes.remove(&id);
+                            reply_modes.write().remove(&id);
                         }
                         Some(TuicUdpEvent::Packet(pkt, is_nat)) => {
                             let Some(p) = parse_tuic_udp_packet(&pkt) else {
@@ -192,14 +205,7 @@ async fn handle_tuic_connection(
                             };
                             let assoc_id = p.assoc_id;
                             if !sessions.contains_key(&assoc_id) && sessions.len() >= 256 {
-                                sessions.retain(|id, s| {
-                                    s.disp.sweep_dead();
-                                    let keep = !s.disp.is_idle_expired();
-                                    if !keep {
-                                        reply_modes.remove(id);
-                                    }
-                                    keep
-                                });
+                                sweep_tuic_sessions(&mut sessions, &reply_modes);
                                 if sessions.len() >= 256 {
                                     continue;
                                 }
@@ -217,7 +223,10 @@ async fn handle_tuic_connection(
                                 ),
                                 reasm: FragAssembler::default(),
                             });
-                            reply_modes.insert(assoc_id, is_nat);
+                            let cur_mode = reply_modes.read().get(&assoc_id).copied();
+                            if cur_mode != Some(is_nat) {
+                                reply_modes.write().insert(assoc_id, is_nat);
+                            }
                             s.disp.touch();
                             if p.ft <= 1 {
                                 if let Some(addr) = p.addr {
@@ -233,7 +242,7 @@ async fn handle_tuic_connection(
                 }
             }
             sessions.clear();
-            reply_modes.clear();
+            reply_modes.write().clear();
         });
         Some(tx)
     } else {
