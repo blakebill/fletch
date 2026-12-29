@@ -35,6 +35,27 @@ pub struct WsStream<S> {
     eof: bool,
     pong: bool,
 }
+impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
+    fn new(inner: tokio_tungstenite::WebSocketStream<S>) -> Self {
+        Self {
+            inner,
+            buf: BytesMut::with_capacity(8192),
+            write_buf: BytesMut::with_capacity(8192),
+            eof: false,
+            pong: false,
+        }
+    }
+    fn poll_drain_write_buf(&mut self, cx: &mut Ctx<'_>) -> P<()> {
+        if !self.write_buf.is_empty() {
+            ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
+            let frame = self.write_buf.split().freeze();
+            Pin::new(&mut self.inner)
+                .start_send(M::Binary(frame))
+                .map_err(oth_err)?;
+        }
+        Ready(Ok(()))
+    }
+}
 pub async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin>(
     s: S,
     host: &str,
@@ -78,13 +99,7 @@ pub async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin>(
         "WebSocket timeout",
     )
     .await?;
-    Ok(WsStream {
-        inner,
-        buf: BytesMut::with_capacity(8192),
-        write_buf: BytesMut::with_capacity(8192),
-        eof: false,
-        pong: false,
-    })
+    Ok(WsStream::new(inner))
 }
 
 fn decode_ws_early_data(val: &str, max_ed: usize) -> Option<Vec<u8>> {
@@ -139,13 +154,7 @@ pub async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
         "server WebSocket handshake timeout",
     )
     .await?;
-    let ws = WsStream {
-        inner,
-        buf: BytesMut::with_capacity(8192),
-        write_buf: BytesMut::with_capacity(8192),
-        eof: false,
-        pong: false,
-    };
+    let ws = WsStream::new(inner);
     let early = std::mem::take(&mut *early_out.lock());
     if early.is_empty() {
         Ok(Box::new(ws))
@@ -195,14 +204,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         if b.is_empty() {
             return Ready(Ok(0));
         }
-        if !self.write_buf.is_empty()
-            && self.write_buf.len().saturating_add(b.len()) > WS_WRITE_COALESCE_LIMIT
-        {
-            ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
-            let frame = self.write_buf.split().freeze();
-            Pin::new(&mut self.inner)
-                .start_send(M::Binary(frame))
-                .map_err(oth_err)?;
+        if self.write_buf.len().saturating_add(b.len()) > WS_WRITE_COALESCE_LIMIT {
+            ready!(self.poll_drain_write_buf(cx))?;
         }
         if b.len() >= WS_WRITE_COALESCE_LIMIT {
             ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
@@ -215,13 +218,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         Ready(Ok(b.len()))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
-        if !self.write_buf.is_empty() {
-            ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
-            let frame = self.write_buf.split().freeze();
-            Pin::new(&mut self.inner)
-                .start_send(M::Binary(frame))
-                .map_err(oth_err)?;
-        }
+        ready!(self.poll_drain_write_buf(cx))?;
         ready!(Pin::new(&mut self.inner).poll_flush(cx)).map_err(oth_err)?;
         self.pong = false;
         Ready(Ok(()))

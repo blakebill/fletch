@@ -182,6 +182,21 @@ pub(crate) fn pop_anytls_frame(slab: &mut BytesMut) -> Option<(u8, u32, Bytes)> 
     };
     Some((cmd, sid, payload))
 }
+#[inline]
+pub(crate) fn try_send_ctrl_frame(
+    ctrl_tx: &mpsc::Sender<Bytes>,
+    cancel: &CancellationToken,
+    frame: Bytes,
+) -> bool {
+    match ctrl_tx.try_send(frame) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            cancel.cancel();
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
 pub(crate) fn send_fin_on_drop(
     sid: u32,
     wtx: &PollSender<Bytes>,
@@ -192,12 +207,8 @@ pub(crate) fn send_fin_on_drop(
     if wtx
         .get_ref()
         .is_none_or(|tx| tx.try_send(fin.clone()).is_err())
-        && matches!(
-            ctrl_tx.try_send(fin),
-            Err(mpsc::error::TrySendError::Full(_))
-        )
     {
-        cancel.cancel();
+        let _ = try_send_ctrl_frame(ctrl_tx, cancel, fin);
     }
 }
 pub(crate) struct AnyTlsChan<M> {
@@ -218,13 +229,7 @@ pub(crate) fn dispatch_psh_frame<M>(
         if qb.fetch_add(pl, AcqRel) + pl > MAX_Q {
             qb.fetch_sub(pl, AcqRel);
             streams.remove(&sid);
-            if matches!(
-                ctrl_tx.try_send(encode_frame(CMD_FIN, sid, &[])),
-                Err(mpsc::error::TrySendError::Full(_))
-            ) {
-                cancel.cancel();
-                return false;
-            }
+            return try_send_ctrl_frame(ctrl_tx, cancel, encode_frame(CMD_FIN, sid, &[]));
         } else if tx.send(wrap(payload)).is_err() {
             qb.fetch_sub(pl, AcqRel);
             streams.remove(&sid);
@@ -318,6 +323,9 @@ where
             if !matches!(timed_res, Ok(Ok(()))) {
                 break;
             }
+            if wbuf.capacity() > 128 * 1024 {
+                wbuf = BytesMut::with_capacity(8192);
+            }
         }
         on_exit();
         if clean_eof {
@@ -351,14 +359,11 @@ impl SessionShared {
     }
     #[inline]
     fn try_send_ctrl(&self, frame: Bytes) -> bool {
-        match self.ctrl_tx.try_send(frame) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.mark_dead();
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        let ok = try_send_ctrl_frame(&self.ctrl_tx, &self.cancel, frame);
+        if !ok && self.cancel.is_cancelled() {
+            self.closed.store(true, Release);
         }
+        ok
     }
     #[inline]
     fn release_active(&self) {

@@ -7,9 +7,9 @@ use crate::{
     config::ListenerConfig,
     proxy::outbound::anytls::{
         dispatch_psh_frame, encode_frame, pop_anytls_frame, reserve_anytls_read_slab,
-        send_fin_on_drop, spawn_anytls_writer, AnyTlsChan, PaddingScheme, CMD_ALERT, CMD_FIN,
-        CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD,
-        CTRL_CHAN_CAP, DEFAULT_PAD, INIT_READ_SLAB_CAP,
+        send_fin_on_drop, spawn_anytls_writer, try_send_ctrl_frame, AnyTlsChan, PaddingScheme,
+        CMD_ALERT, CMD_FIN, CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH, CMD_SETTINGS, CMD_SYN,
+        CMD_SYNACK, CMD_UPDATE_PAD, CTRL_CHAN_CAP, DEFAULT_PAD, INIT_READ_SLAB_CAP,
     },
     transport::{copy_buf, io_err, put_or_spill, timed, tls::accept_tls},
     tunnel::Tunnel,
@@ -85,14 +85,7 @@ struct AnyTlsServerSession {
 impl AnyTlsServerSession {
     #[inline]
     fn try_send_ctrl(&self, frame: Bytes) -> bool {
-        match self.ctrl_tx.try_send(frame) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.cancel.cancel();
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
+        try_send_ctrl_frame(&self.ctrl_tx, &self.cancel, frame)
     }
 }
 
