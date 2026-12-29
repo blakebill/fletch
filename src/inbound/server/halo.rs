@@ -50,7 +50,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
 };
@@ -666,6 +666,88 @@ async fn serve_halo_bench_tcp_stream(mut s: BoxedStream) -> Result<()> {
     Ok(())
 }
 
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum FastStreamHeader {
+    Tcp { hints: u8, target: TargetAddr },
+    Udp,
+    Unknown(u8),
+}
+
+#[doc(hidden)]
+pub async fn parse_fast_stream_header<R: AsyncRead + Unpin>(
+    mut buf: BytesMut,
+    reader: R,
+) -> Result<(FastStreamHeader, BytesMut, R)> {
+    let sync_parsed = (buf.len() >= 2).then(|| match buf[1] {
+        FRAME_OPEN_TCP if buf.len() >= 4 => {
+            TargetAddr::parse_socks5_slice(&buf[3..])
+                .ok()
+                .map(|(target, alen)| {
+                    (
+                        FastStreamHeader::Tcp {
+                            hints: buf[2],
+                            target,
+                        },
+                        3 + alen,
+                    )
+                })
+        }
+        FRAME_OPEN_TCP => None,
+        FRAME_OPEN_UDP => Some((FastStreamHeader::Udp, 2)),
+        other => Some((FastStreamHeader::Unknown(other), 2)),
+    });
+    if let Some(Some((hdr, off))) = sync_parsed {
+        buf.advance(off);
+        return Ok((hdr, buf, reader));
+    }
+    let mut pr = PrefixedStream::new(buf.get(1..).unwrap_or_default().to_vec(), reader);
+    let hdr = timed(
+        HS_TIMEOUT,
+        async {
+            let ftype = pr.read_u8().await?;
+            let hdr = match ftype {
+                FRAME_OPEN_TCP => {
+                    let hints = pr.read_u8().await?;
+                    let target = TargetAddr::read_socks5(&mut pr).await?;
+                    FastStreamHeader::Tcp { hints, target }
+                }
+                FRAME_OPEN_UDP => FastStreamHeader::Udp,
+                other => FastStreamHeader::Unknown(other),
+            };
+            Ok::<_, anyhow::Error>(hdr)
+        },
+        "HALO fast header timeout",
+    )
+    .await?;
+    let (rem, reader) = pr.into_parts();
+    Ok((hdr, BytesMut::from(&rem[..]), reader))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_fast_tcp_stream(
+    stream: BoxedStream,
+    leftover: BytesMut,
+    target: TargetAddr,
+    peer: SocketAddr,
+    user: String,
+    cfg: ListenerConfig,
+    tun: Arc<Tunnel>,
+) -> Result<()> {
+    HaloTelemetry::global().fast_streams.fetch_add(1, Relaxed);
+    let fast_stream: BoxedStream = if leftover.is_empty() {
+        stream
+    } else {
+        Box::new(PrefixedStream::new(leftover.to_vec(), stream))
+    };
+    #[cfg(feature = "bench")]
+    if target == TargetAddr::Ip(crate::transport::halo::HALO_BENCH_TCP_TARGET) {
+        return serve_halo_bench_tcp_stream(fast_stream).await;
+    }
+    let meta = make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
+    tun.handle_tcp_stream(fast_stream, meta).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_halo_stream(
     mut outer: HaloOuter,
@@ -692,65 +774,32 @@ async fn dispatch_halo_stream(
             }
         }
         if rx_buf[0] == FAST_STREAM_MAGIC {
-            let sync_parsed = (rx_buf.len() >= 2).then(|| match rx_buf[1] {
-                FRAME_OPEN_TCP if rx_buf.len() >= 4 => TargetAddr::parse_socks5_slice(&rx_buf[3..])
-                    .ok()
-                    .map(|(target, alen)| (FRAME_OPEN_TCP, Some((rx_buf[2], target)), 3 + alen)),
-                FRAME_OPEN_TCP => None,
-                ft => Some((ft, None, 2)),
-            });
-            let (ftype, tcp_info, rx_buf, outer) = if let Some(Some((ft, info, off))) = sync_parsed
-            {
-                rx_buf.advance(off);
-                (ft, info, rx_buf, outer)
-            } else {
-                let mut pr = PrefixedStream::new(rx_buf[1..].to_vec(), outer);
-                let (ft, info) = timed(
-                    HS_TIMEOUT,
-                    async {
-                        let ftype = pr.read_u8().await?;
-                        let tcp_info = if ftype == FRAME_OPEN_TCP {
-                            let hints = pr.read_u8().await?;
-                            let target = TargetAddr::read_socks5(&mut pr).await?;
-                            Some((hints, target))
-                        } else {
-                            None
-                        };
-                        Ok::<_, anyhow::Error>((ftype, tcp_info))
-                    },
-                    "HALO fast header timeout",
-                )
-                .await?;
-                let (rem, outer) = pr.into_parts();
-                (ft, info, BytesMut::from(&rem[..]), outer)
-            };
-            return match (ftype, tcp_info) {
-                (FRAME_OPEN_TCP, Some((_hints, target))) => {
+            let (hdr, rx_buf, outer) = parse_fast_stream_header(rx_buf, outer).await?;
+            return match hdr {
+                FastStreamHeader::Tcp { target, .. } => {
                     if target.port() == 0 {
                         bail!("HALO target port 0");
                     }
-                    HaloTelemetry::global().fast_streams.fetch_add(1, Relaxed);
-                    let accounted = FastStreamAccount(outer);
-                    let fast_stream: BoxedStream = if rx_buf.is_empty() {
-                        Box::new(accounted)
-                    } else {
-                        Box::new(PrefixedStream::new(rx_buf.to_vec(), accounted))
-                    };
-                    #[cfg(feature = "bench")]
-                    if target == TargetAddr::Ip(crate::transport::halo::HALO_BENCH_TCP_TARGET) {
-                        return serve_halo_bench_tcp_stream(fast_stream).await;
-                    }
-                    let meta =
-                        make_server_meta(Network::Tcp, "Halo", &cfg, peer, Some(user), target);
-                    tun.handle_tcp_stream(fast_stream, meta).await
+                    dispatch_fast_tcp_stream(
+                        Box::new(FastStreamAccount(outer)),
+                        rx_buf,
+                        target,
+                        peer,
+                        user,
+                        cfg,
+                        tun,
+                    )
+                    .await
                 }
-                (FRAME_OPEN_UDP, _) => {
+                FastStreamHeader::Udp => {
                     if !udp_allowed {
                         bail!("HALO UDP disabled on '{}'", cfg.name);
                     }
                     run_halo_udp_stream(outer, rx_buf, peer, user, cfg, tun, cancel).await
                 }
-                (other, _) => bail!("HALO unexpected fast frame 0x{other:02x}"),
+                FastStreamHeader::Unknown(other) => {
+                    bail!("HALO unexpected fast frame 0x{other:02x}")
+                }
             };
         }
     }
@@ -1010,85 +1059,37 @@ async fn handle_halo_quic_conn(
                     note_unauth_reject(&c_auth, &c_unauth, &c_conn, &c_cancel);
                     return;
                 };
-                let sync_parsed = (pre.len() >= 2).then(|| match pre[1] {
-                    FRAME_OPEN_TCP if pre.len() >= 4 => TargetAddr::parse_socks5_slice(&pre[3..])
-                        .ok()
-                        .map(|(target, alen)| (FRAME_OPEN_TCP, Some((pre[2], target)), 3 + alen)),
-                    FRAME_OPEN_TCP => None,
-                    ft => Some((ft, None, 2)),
-                });
-                let (ftype, tcp_info, rem, recv) = if let Some(Some((ft, info, off))) = sync_parsed
-                {
-                    pre.advance(off);
-                    let rem = if pre.is_empty() {
-                        Vec::new()
-                    } else {
-                        pre.to_vec()
-                    };
-                    (ft, info, rem, recv)
-                } else {
-                    let mut pr = PrefixedStream::new(pre[1..].to_vec(), recv);
-                    let parsed = timed(
-                        HS_TIMEOUT,
-                        async {
-                            let ftype = pr.read_u8().await?;
-                            let tcp_info = if ftype == FRAME_OPEN_TCP {
-                                let hints = pr.read_u8().await?;
-                                let target = TargetAddr::read_socks5(&mut pr).await?;
-                                Some((hints, target))
-                            } else {
-                                None
-                            };
-                            Ok::<_, anyhow::Error>((ftype, tcp_info))
-                        },
-                        "HALO fast header timeout",
-                    )
-                    .await;
-                    let (ft, info) = match parsed {
-                        Ok(v) => v,
-                        Err(e) => {
-                            klog_debug!("[HALO] QUIC fast stream {peer}: {e:#}");
-                            return;
-                        }
-                    };
-                    let (rem, recv) = pr.into_parts();
-                    (ft, info, rem, recv)
+                let (hdr, rem, recv) = match parse_fast_stream_header(pre, recv).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        klog_debug!("[HALO] QUIC fast stream {peer}: {e:#}");
+                        return;
+                    }
                 };
-                match (ftype, tcp_info) {
-                    (FRAME_OPEN_TCP, Some((hints, target))) if target.port() != 0 => {
-                        HaloTelemetry::global().fast_streams.fetch_add(1, Relaxed);
+                match hdr {
+                    FastStreamHeader::Tcp { hints, target } if target.port() != 0 => {
                         let low_lat = (hints & HINT_LOW_LATENCY) != 0;
                         let prio = PriorityQuicBiStream::new(send, recv, low_lat, None)
                             .with_halo_fast_bytes();
-                        let fast_stream: BoxedStream = if rem.is_empty() {
-                            Box::new(prio)
-                        } else {
-                            Box::new(PrefixedStream::new(rem, prio))
-                        };
-                        #[cfg(feature = "bench")]
-                        if target == TargetAddr::Ip(crate::transport::halo::HALO_BENCH_TCP_TARGET) {
-                            if let Err(e) = serve_halo_bench_tcp_stream(fast_stream).await {
-                                klog_debug!("[HALO] QUIC fast bench TCP {peer}: {e:#}");
-                            }
-                            return;
-                        }
-                        let meta = make_server_meta(
-                            Network::Tcp,
-                            "Halo",
-                            &c_cfg,
-                            peer,
-                            Some(user),
+                        if let Err(e) = dispatch_fast_tcp_stream(
+                            Box::new(prio),
+                            rem,
                             target,
-                        );
-                        if let Err(e) = c_tun.handle_tcp_stream(fast_stream, meta).await {
+                            peer,
+                            user,
+                            c_cfg,
+                            c_tun,
+                        )
+                        .await
+                        {
                             klog_debug!("[HALO] QUIC fast TCP {peer}: {e:#}");
                         }
                     }
-                    (FRAME_OPEN_UDP, _) if c_ctx.udp => {
+                    FastStreamHeader::Udp if c_ctx.udp => {
                         let prio = PriorityQuicBiStream::new(send, recv, true, None);
                         let _ = run_halo_udp_stream(
                             HaloOuter::Boxed(Box::new(prio)),
-                            BytesMut::from(&rem[..]),
+                            rem,
                             peer,
                             user,
                             c_cfg,
