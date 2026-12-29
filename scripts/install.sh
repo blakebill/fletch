@@ -6,6 +6,7 @@ REQ_VERSION="${FLETCH_VERSION:-}"
 FROM_SOURCE=0
 ACTION="install"
 TMP_DIR=""
+CURL_AUTH_CFG=""
 
 cleanup() {
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
@@ -129,11 +130,22 @@ do_uninstall() {
   log "Fletch uninstalled."
 }
 
+write_curl_auth_config() {
+  local cfg_file="$1"
+  local escaped_token="$GITHUB_TOKEN"
+  escaped_token="${escaped_token//\\/\\\\}"
+  escaped_token="${escaped_token//\"/\\\"}"
+  (
+    umask 077
+    printf 'header = "Authorization: Bearer %s"\n' "$escaped_token" > "$cfg_file"
+  )
+}
+
 resolve_latest_tag() {
   local tag=""
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     tag="$(curl -fsSL \
-      -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+      -K "$CURL_AUTH_CFG" \
       -H "Accept: application/vnd.github+json" \
       "https://api.github.com/repos/${REPO}/releases/latest" \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
@@ -181,7 +193,7 @@ download_release_file() {
     asset_url="$(find_private_asset_url "$release_json" "$filename")"
     [ -n "$asset_url" ] || return 1
     curl -fsSL \
-      -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+      -K "$CURL_AUTH_CFG" \
       -H "Accept: application/octet-stream" \
       "$asset_url" -o "$dest"
   else
@@ -195,18 +207,31 @@ verify_sha256() {
   local work_dir="$3"
 
   if [ ! -f "$sums_file" ]; then
-    log "Warning: SHA256SUMS.txt not found in release; skipping checksum verification."
-    return 0
+    die "SHA256SUMS.txt not found; refusing to install unverified artifact."
   fi
   local line
-  line="$(grep -E "[[:space:]]+${asset_name}\$" "$sums_file" | head -n 1 || true)"
+  line="$(awk -v want="$asset_name" '
+    {
+      sub(/\r$/, "")
+    }
+    NF == 2 {
+      name = $2
+      sub(/^\*/, "", name)
+      if (name == want) {
+        print $0
+        exit 0
+      }
+    }
+  ' "$sums_file")"
   if [ -z "$line" ]; then
     die "Checksum entry for ${asset_name} missing from SHA256SUMS.txt."
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     (cd "$work_dir" && printf '%s\n' "$line" | sha256sum -c -)
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "$work_dir" && printf '%s\n' "$line" | shasum -a 256 -c -)
   else
-    log "Warning: sha256sum not available; skipping checksum verification."
+    die "Neither sha256sum nor shasum is available; cannot verify SHA-256 checksum."
   fi
 }
 
@@ -284,17 +309,23 @@ install_from_source() {
   fi
 
   local clone_url="https://github.com/${REPO}.git"
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    clone_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
-  fi
-
   local src_dir="${tmp_dir}/src"
-  log "Cloning ${REPO}..."
+  local -a git_clone_args=(clone --depth 1)
   if [ -n "$REQ_VERSION" ]; then
-    local ref="$REQ_VERSION"
-    git clone --depth 1 --branch "$ref" "$clone_url" "$src_dir"
+    git_clone_args+=(--branch "$REQ_VERSION")
+  fi
+  git_clone_args+=("$clone_url" "$src_dir")
+
+  log "Cloning ${REPO}..."
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    local auth_b64
+    auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+    GIT_CONFIG_VALUE_0="Authorization: Basic ${auth_b64}" \
+      git "${git_clone_args[@]}"
   else
-    git clone --depth 1 "$clone_url" "$src_dir"
+    git "${git_clone_args[@]}"
   fi
 
   log "Building fletch (release)..."
@@ -369,6 +400,11 @@ main() {
   local arch
   arch="$(detect_arch)"
   TMP_DIR="$(mktemp -d)"
+  CURL_AUTH_CFG=""
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    CURL_AUTH_CFG="${TMP_DIR}/curl-auth.cfg"
+    write_curl_auth_config "$CURL_AUTH_CFG"
+  fi
 
   if [ "$FROM_SOURCE" -eq 1 ]; then
     install_from_source "$arch" "$TMP_DIR"
@@ -388,7 +424,7 @@ main() {
   local release_json="${TMP_DIR}/release.json"
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     curl -fsSL \
-      -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+      -K "$CURL_AUTH_CFG" \
       -H "Accept: application/vnd.github+json" \
       "https://api.github.com/repos/${REPO}/releases/tags/${tag}" -o "$release_json"
   fi
@@ -407,7 +443,9 @@ main() {
   fi
 
   local sums_file="${TMP_DIR}/SHA256SUMS.txt"
-  download_release_file "$tag" "SHA256SUMS.txt" "$sums_file" "$release_json" || rm -f "$sums_file"
+  if ! download_release_file "$tag" "SHA256SUMS.txt" "$sums_file" "$release_json"; then
+    die "Failed to download SHA256SUMS.txt for release ${tag}; refusing to install unverified artifact."
+  fi
   verify_sha256 "$sums_file" "$asset_name" "$TMP_DIR"
 
   if [ "$use_deb" -eq 1 ]; then
