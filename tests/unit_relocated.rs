@@ -6811,3 +6811,160 @@ async fn halo_parse_fast_stream_header_udp_and_unknown_frames() {
     reader.read_to_end(&mut combined).await.unwrap();
     assert_eq!(combined, &[0x99]);
 }
+
+#[cfg(any(feature = "client", target_os = "linux"))]
+mod udp_nat_table_tests {
+    use fletch::common::{Metadata, Network, TargetAddr};
+    use fletch::config::parse_and_validate_yaml;
+    use fletch::inbound::{UdpNatBackend, UdpNatTable, MAX_UDP_NAT_SESSIONS};
+    use fletch::tunnel::Tunnel;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, Default)]
+    struct DummyUdpNatBackend;
+
+    impl UdpNatBackend for DummyUdpNatBackend {
+        type SessionExtra = ();
+        type DialContext = ();
+
+        fn make_meta(&self, peer: SocketAddr, dst: SocketAddr) -> Metadata {
+            Metadata::from_target(Network::Udp, "test", Some(peer), TargetAddr::Ip(dst))
+        }
+
+        fn prepare_session(
+            &self,
+            _extra: &mut Self::SessionExtra,
+            _dst: SocketAddr,
+            _raw_packet: &[u8],
+        ) -> Self::DialContext {
+        }
+
+        async fn send_reply(
+            &self,
+            _tun: &Tunnel,
+            _from_sa: SocketAddr,
+            _peer: SocketAddr,
+            _payload: &[u8],
+        ) -> bool {
+            true
+        }
+    }
+
+    fn peer_addr(idx: u32) -> SocketAddr {
+        let port = 10_000 + (idx % 50_000) as u16;
+        let octet3 = ((idx / 50_000) & 0xff) as u8;
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, octet3, 1)), port)
+    }
+
+    fn make_test_tunnel() -> (tempfile::TempDir, Arc<Tunnel>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg =
+            parse_and_validate_yaml("mode: rule\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n")
+                .unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        (tmp, tun)
+    }
+
+    #[tokio::test]
+    async fn udp_nat_table_capacity_evicts_stale_entries_over_15s() {
+        let (_tmp, tun) = make_test_tunnel();
+        // Pre-cancel so slow-path dial jobs are dropped immediately without opening sockets.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut table = UdpNatTable::new(DummyUdpNatBackend, cancel);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+
+        for i in 0..100u32 {
+            table.dispatch_at(&tun, peer_addr(i), dst, b"hi", &[], 1_000);
+        }
+        // Boundary: at now=20_000, age=15_000 -> evicted; age=14_999 -> retained.
+        table.dispatch_at(&tun, peer_addr(100), dst, b"hi", &[], 5_000);
+        table.dispatch_at(&tun, peer_addr(101), dst, b"hi", &[], 5_001);
+        for i in 102..(MAX_UDP_NAT_SESSIONS as u32) {
+            table.dispatch_at(&tun, peer_addr(i), dst, b"hi", &[], 10_000);
+        }
+        assert_eq!(table.len(), MAX_UDP_NAT_SESSIONS);
+
+        let newcomer = peer_addr(MAX_UDP_NAT_SESSIONS as u32);
+        table.dispatch_at(&tun, newcomer, dst, b"hi", &[], 20_000);
+
+        for i in 0..=100u32 {
+            assert!(
+                !table.contains_peer(&peer_addr(i)),
+                "stale peer {i} (>= 15_000 ms old) must be evicted at capacity"
+            );
+        }
+        assert!(
+            table.contains_peer(&peer_addr(101)),
+            "peer at 14_999 ms age must be retained"
+        );
+        assert!(table.contains_peer(&newcomer));
+        assert_eq!(table.len(), MAX_UDP_NAT_SESSIONS - 101 + 1);
+    }
+
+    #[tokio::test]
+    async fn udp_nat_table_capacity_evicts_oldest_by_min_by_key_when_all_fresh() {
+        let (_tmp, tun) = make_test_tunnel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut table = UdpNatTable::new(DummyUdpNatBackend, cancel);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+
+        for i in 0..(MAX_UDP_NAT_SESSIONS as u32) {
+            table.dispatch_at(&tun, peer_addr(i), dst, b"hi", &[], 10_000 + u64::from(i));
+        }
+        assert_eq!(table.len(), MAX_UDP_NAT_SESSIONS);
+
+        // Refresh peer 0 so peer 1 (last_active_ms = 10_001) becomes the oldest entry.
+        table.dispatch_at(&tun, peer_addr(0), dst, b"hi", &[], 14_500);
+
+        let newcomer = peer_addr(MAX_UDP_NAT_SESSIONS as u32);
+        table.dispatch_at(&tun, newcomer, dst, b"hi", &[], 15_000);
+
+        assert_eq!(table.len(), MAX_UDP_NAT_SESSIONS);
+        assert!(
+            !table.contains_peer(&peer_addr(1)),
+            "oldest fresh entry must be evicted via min_by_key"
+        );
+        assert!(
+            table.contains_peer(&peer_addr(0)),
+            "refreshed entry must not be evicted"
+        );
+        assert!(table.contains_peer(&peer_addr(2)));
+        assert!(table.contains_peer(&newcomer));
+    }
+
+    #[tokio::test]
+    async fn udp_nat_table_gc_60s_and_teardown() {
+        let (_tmp, tun) = make_test_tunnel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut table = UdpNatTable::new(DummyUdpNatBackend, cancel);
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 53);
+
+        table.dispatch_at(&tun, peer_addr(0), dst, b"hi", &[], 1_000);
+        table.dispatch_at(&tun, peer_addr(1), dst, b"hi", &[], 40_000);
+        table.dispatch_at(&tun, peer_addr(2), dst, b"hi", &[], 40_001);
+        table.dispatch_at(&tun, peer_addr(3), dst, b"hi", &[], 90_000);
+        assert_eq!(table.len(), 4);
+
+        table.gc_at(100_000, 60_000);
+        assert!(!table.contains_peer(&peer_addr(0)));
+        assert!(
+            !table.contains_peer(&peer_addr(1)),
+            "entry at exact 60_000 ms age must be removed by gc"
+        );
+        assert!(
+            table.contains_peer(&peer_addr(2)),
+            "entry at 59_999 ms age must be retained by gc"
+        );
+        assert!(table.contains_peer(&peer_addr(3)));
+        assert_eq!(table.len(), 2);
+
+        table.teardown();
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+    }
+}
