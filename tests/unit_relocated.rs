@@ -6674,3 +6674,140 @@ async fn udp_relays_counting_stream_burst_reads_flushes_and_errors() {
         echo_cancel.cancel();
     }
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn halo_parse_fast_stream_header_sync_tcp_with_leftovers() {
+    use bytes::{BufMut, BytesMut};
+    use fletch::inbound::server::halo::{parse_fast_stream_header, FastStreamHeader};
+    use fletch::transport::halo::{FAST_STREAM_MAGIC, FRAME_OPEN_TCP, HINT_LOW_LATENCY};
+
+    // IPv4 target + pipelined payload
+    let target_ip = TargetAddr::Ip("198.51.100.7:443".parse().unwrap());
+    let mut buf = BytesMut::new();
+    buf.put_u8(FAST_STREAM_MAGIC);
+    buf.put_u8(FRAME_OPEN_TCP);
+    buf.put_u8(HINT_LOW_LATENCY);
+    target_ip.write_socks5(&mut buf).unwrap();
+    buf.extend_from_slice(b"pipelined-hello");
+
+    let (hdr, rem, mut reader) = parse_fast_stream_header(buf, &b"stream-tail"[..])
+        .await
+        .unwrap();
+    assert_eq!(
+        hdr,
+        FastStreamHeader::Tcp {
+            hints: HINT_LOW_LATENCY,
+            target: target_ip,
+        }
+    );
+    assert_eq!(&rem[..], b"pipelined-hello");
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail).await.unwrap();
+    assert_eq!(tail, b"stream-tail");
+
+    // Domain target + pipelined payload
+    let target_dom = TargetAddr::Domain("example.com".to_string(), 8443);
+    let mut buf = BytesMut::new();
+    buf.put_u8(FAST_STREAM_MAGIC);
+    buf.put_u8(FRAME_OPEN_TCP);
+    buf.put_u8(0);
+    target_dom.write_socks5(&mut buf).unwrap();
+    buf.extend_from_slice(b"GET / HTTP/1.1\r\n");
+
+    let (hdr, rem, _) = parse_fast_stream_header(buf, &b""[..]).await.unwrap();
+    assert_eq!(
+        hdr,
+        FastStreamHeader::Tcp {
+            hints: 0,
+            target: target_dom,
+        }
+    );
+    assert_eq!(&rem[..], b"GET / HTTP/1.1\r\n");
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn halo_parse_fast_stream_header_split_async_tcp_reads() {
+    use bytes::{BufMut, BytesMut};
+    use fletch::inbound::server::halo::{parse_fast_stream_header, FastStreamHeader};
+    use fletch::transport::halo::{FAST_STREAM_MAGIC, FRAME_OPEN_TCP, HINT_LOW_LATENCY};
+
+    let target = TargetAddr::Domain("api.example.org".to_string(), 443);
+    let mut wire = BytesMut::new();
+    wire.put_u8(FAST_STREAM_MAGIC);
+    wire.put_u8(FRAME_OPEN_TCP);
+    wire.put_u8(HINT_LOW_LATENCY);
+    target.write_socks5(&mut wire).unwrap();
+    wire.extend_from_slice(b"after-header-bytes");
+
+    // Split at every boundary inside the header (1 byte = magic only, 2 bytes, 3 bytes, mid-domain)
+    let hdr_len = wire.len() - b"after-header-bytes".len();
+    for split_at in [1usize, 2, 3, 4, 6, hdr_len - 1] {
+        let initial = BytesMut::from(&wire[..split_at]);
+        let rest = wire[split_at..].to_vec();
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            // Drip-feed in small chunks to exercise multi-read async fallback
+            for chunk in rest.chunks(3) {
+                tx.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            tx.shutdown().await.unwrap();
+        });
+
+        let (hdr, rem, mut reader) = parse_fast_stream_header(initial, rx).await.unwrap();
+        assert_eq!(
+            hdr,
+            FastStreamHeader::Tcp {
+                hints: HINT_LOW_LATENCY,
+                target: target.clone(),
+            },
+            "split_at={split_at}"
+        );
+        let mut combined = rem.to_vec();
+        reader.read_to_end(&mut combined).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(combined, b"after-header-bytes", "split_at={split_at}");
+    }
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn halo_parse_fast_stream_header_udp_and_unknown_frames() {
+    use bytes::BytesMut;
+    use fletch::inbound::server::halo::{parse_fast_stream_header, FastStreamHeader};
+    use fletch::transport::halo::{FAST_STREAM_MAGIC, FRAME_OPEN_UDP};
+
+    // Sync UDP with leftover bytes
+    let buf = BytesMut::from(&[FAST_STREAM_MAGIC, FRAME_OPEN_UDP, 0xAA, 0xBB][..]);
+    let (hdr, rem, _) = parse_fast_stream_header(buf, &b""[..]).await.unwrap();
+    assert_eq!(hdr, FastStreamHeader::Udp);
+    assert_eq!(&rem[..], &[0xAA, 0xBB]);
+
+    // Async split UDP (only magic in initial buffer)
+    let buf = BytesMut::from(&[FAST_STREAM_MAGIC][..]);
+    let (hdr, rem, mut reader) = parse_fast_stream_header(buf, &[FRAME_OPEN_UDP, 0xCC][..])
+        .await
+        .unwrap();
+    assert_eq!(hdr, FastStreamHeader::Udp);
+    let mut combined = rem.to_vec();
+    reader.read_to_end(&mut combined).await.unwrap();
+    assert_eq!(combined, &[0xCC]);
+
+    // Sync unknown frame with leftover bytes
+    let buf = BytesMut::from(&[FAST_STREAM_MAGIC, 0x7F, 0x01, 0x02][..]);
+    let (hdr, rem, _) = parse_fast_stream_header(buf, &b""[..]).await.unwrap();
+    assert_eq!(hdr, FastStreamHeader::Unknown(0x7F));
+    assert_eq!(&rem[..], &[0x01, 0x02]);
+
+    // Async split unknown frame (only magic in initial buffer)
+    let buf = BytesMut::from(&[FAST_STREAM_MAGIC][..]);
+    let (hdr, rem, mut reader) = parse_fast_stream_header(buf, &[0x5A, 0x99][..])
+        .await
+        .unwrap();
+    assert_eq!(hdr, FastStreamHeader::Unknown(0x5A));
+    let mut combined = rem.to_vec();
+    reader.read_to_end(&mut combined).await.unwrap();
+    assert_eq!(combined, &[0x99]);
+}
