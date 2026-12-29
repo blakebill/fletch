@@ -29,8 +29,9 @@ use {
     },
 };
 
-pub(super) const MAX_POOLED_CAP: usize = 16_384;
-pub(super) const RX_FLUSH: usize = 32;
+pub(in crate::inbound::tun) const MAX_POOLED_CAP: usize = 16_384;
+pub(in crate::inbound::tun) const RX_FLUSH: usize = 32;
+const TX_REFILL: usize = 32;
 pub(super) const CHAN_CAP: usize = 24;
 pub(super) const STREAM_CHUNK: usize = 64 * 1024;
 pub(super) const MAX_TCP_CONNS: usize = 2048;
@@ -150,6 +151,12 @@ impl PacketPool {
             buf.clear();
             g.push(buf);
         }
+    }
+    pub fn len(&self) -> usize {
+        self.bufs.lock().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bufs.lock().is_empty()
     }
 }
 #[cfg(windows)]
@@ -335,15 +342,22 @@ pub(super) struct VirtualIpDevice {
     pub(super) rx_rec: Vec<Vec<u8>>,
     pub(super) tx_sink: TunTxSink,
     pub(super) tx_q: VecDeque<Vec<u8>>,
+    tx_pool: Option<Arc<PacketPool>>,
+    pub(super) tx_free: Vec<Vec<u8>>,
     scratch: Vec<u8>,
     skip_rx_ck: bool,
 }
 impl VirtualIpDevice {
-    pub(super) fn new(mtu: Arc<AtomicU32>, tx_sink: TunTxSink) -> Self {
+    pub(super) fn new(
+        mtu: Arc<AtomicU32>,
+        tx_sink: TunTxSink,
+        pool: Option<Arc<PacketPool>>,
+    ) -> Self {
         #[cfg(windows)]
         let skip = matches!(tx_sink, TunTxSink::Wintun(_) | TunTxSink::WintunWeak(_));
         #[cfg(not(windows))]
         let skip = false;
+        let tx_free_cap = if !skip && pool.is_some() { 64 } else { 0 };
         Self {
             mtu,
             rx_q: VecDeque::with_capacity(512),
@@ -351,6 +365,8 @@ impl VirtualIpDevice {
             rx_rec: Vec::with_capacity(128),
             tx_sink,
             tx_q: VecDeque::with_capacity(if skip { 0 } else { 512 }),
+            tx_pool: pool,
+            tx_free: Vec::with_capacity(tx_free_cap),
             scratch: Vec::new(),
             skip_rx_ck: skip,
         }
@@ -378,30 +394,44 @@ impl RxToken for VRx<'_> {
         r
     }
 }
-pub(super) struct VTx<'a>(
-    &'a TunTxSink,
-    &'a mut VecDeque<Vec<u8>>,
-    #[cfg_attr(not(windows), allow(dead_code))] &'a mut Vec<u8>,
-);
+pub(super) struct VTx<'a> {
+    sink: &'a TunTxSink,
+    tx_q: &'a mut VecDeque<Vec<u8>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    scratch: &'a mut Vec<u8>,
+    pool: Option<&'a PacketPool>,
+    free: &'a mut Vec<Vec<u8>>,
+}
 impl TxToken for VTx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        match self.0 {
+        match self.sink {
             #[cfg(windows)]
-            TunTxSink::Wintun(s) => s.transmit_in_place(len, self.2, f),
+            TunTxSink::Wintun(s) => s.transmit_in_place(len, self.scratch, f),
             #[cfg(windows)]
             TunTxSink::WintunWeak(w) => match w.upgrade() {
-                Some(s) => s.transmit_in_place(len, self.2, f),
+                Some(s) => s.transmit_in_place(len, self.scratch, f),
                 None => {
-                    if self.2.len() < len {
-                        self.2.resize(len, 0);
+                    if self.scratch.len() < len {
+                        self.scratch.resize(len, 0);
                     }
-                    f(&mut self.2[..len])
+                    f(&mut self.scratch[..len])
                 }
             },
             TunTxSink::Channel(_) => {
-                let mut b = vec![0u8; len];
+                let mut b = if let Some(b) = self.free.pop() {
+                    b
+                } else if let Some(pool) = self.pool {
+                    pool.pop_batch(self.free, TX_REFILL);
+                    self.free
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(len.max(2048)))
+                } else {
+                    Vec::with_capacity(len)
+                };
+                b.clear();
+                b.resize(len, 0);
                 let r = f(&mut b);
-                self.1.push_back(b);
+                self.tx_q.push_back(b);
                 r
             }
         }
@@ -422,10 +452,25 @@ impl Device for VirtualIpDevice {
             self.rx_polled_slots.push(id);
         }
         let rx = VRx(pkt, &mut self.rx_rec);
-        Some((rx, VTx(&self.tx_sink, &mut self.tx_q, &mut self.scratch)))
+        Some((
+            rx,
+            VTx {
+                sink: &self.tx_sink,
+                tx_q: &mut self.tx_q,
+                scratch: &mut self.scratch,
+                pool: self.tx_pool.as_deref(),
+                free: &mut self.tx_free,
+            },
+        ))
     }
     fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(VTx(&self.tx_sink, &mut self.tx_q, &mut self.scratch))
+        Some(VTx {
+            sink: &self.tx_sink,
+            tx_q: &mut self.tx_q,
+            scratch: &mut self.scratch,
+            pool: self.tx_pool.as_deref(),
+            free: &mut self.tx_free,
+        })
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
@@ -436,6 +481,30 @@ impl Device for VirtualIpDevice {
             (c.checksum.ipv4, c.checksum.tcp, c.checksum.udp) = (t, t, t);
         }
         c
+    }
+}
+
+#[doc(hidden)]
+pub struct VirtualIpDeviceProbe(VirtualIpDevice);
+
+impl VirtualIpDeviceProbe {
+    pub fn new(mtu: u32, tx_sink: TunTxSink, pool: Option<Arc<PacketPool>>) -> Self {
+        Self(VirtualIpDevice::new(
+            Arc::new(AtomicU32::new(mtu)),
+            tx_sink,
+            pool,
+        ))
+    }
+    pub fn transmit_packet(&mut self, len: usize, f: impl FnOnce(&mut [u8])) {
+        if let Some(tx) = self.0.transmit(SmolInstant::from_millis(0)) {
+            tx.consume(len, f);
+        }
+    }
+    pub fn pop_tx(&mut self) -> Option<Vec<u8>> {
+        self.0.tx_q.pop_front()
+    }
+    pub fn local_free_len(&self) -> usize {
+        self.0.tx_free.len()
     }
 }
 pub(super) struct ChannelStream {

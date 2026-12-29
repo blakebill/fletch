@@ -163,7 +163,7 @@ impl SmolShard<'_> {
         sd: CancellationToken,
         init_mtu: u32,
     ) -> (Self, Arc<DirtyQueue>) {
-        let mut dev = VirtualIpDevice::new(tunnel.tun_mtu.clone(), sink.clone());
+        let mut dev = VirtualIpDevice::new(tunnel.tun_mtu.clone(), sink.clone(), pool.clone());
         let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_millis(0));
         let dirty = Arc::new(DirtyQueue::new());
         let shard = SmolShard {
@@ -222,7 +222,13 @@ impl SmolShard<'_> {
         match &self.shared.sink {
             TunTxSink::Channel(tx) => {
                 while let Some(p) = self.dev.tx_q.pop_front() {
-                    let _ = tx.try_send(p);
+                    if let Err(err) = tx.try_send(p) {
+                        let dropped = match err {
+                            mpsc::error::TrySendError::Full(p)
+                            | mpsc::error::TrySendError::Closed(p) => p,
+                        };
+                        self.recycle(dropped);
+                    }
                 }
             }
             #[cfg(windows)]
@@ -810,6 +816,7 @@ async fn run_stack_loop(
     }
     if let Some(ref p) = shard.pool {
         p.push_batch(&mut shard.dev.rx_rec);
+        p.push_batch(&mut shard.dev.tx_free);
     }
     if exclusive {
         tunnel.set_tun_stack_waker(None);
@@ -824,20 +831,32 @@ impl SmolShardProbe {
         cfg: &TunConfig,
         tunnel: Arc<Tunnel>,
     ) -> (Self, mpsc::Receiver<Vec<u8>>, CancellationToken) {
+        Self::new_with_pool(cfg, tunnel, 4096, None)
+    }
+    pub fn new_with_pool(
+        cfg: &TunConfig,
+        tunnel: Arc<Tunnel>,
+        tx_chan_cap: usize,
+        pool: Option<Arc<PacketPool>>,
+    ) -> (Self, mpsc::Receiver<Vec<u8>>, CancellationToken) {
         let mtu = normalize_tun_mtu(cfg.mtu);
         tunnel.tun_mtu.store(mtu, Release);
-        let (out_tx, out_rx) = mpsc::channel(4096);
+        let (out_tx, out_rx) = mpsc::channel(tx_chan_cap);
         let sd = CancellationToken::new();
         let (shard, _) = SmolShard::new(
             cfg,
             tunnel,
             TunTxSink::Channel(out_tx),
-            None,
+            pool,
             false,
             sd.clone(),
             mtu,
         );
         (Self(shard), out_rx, sd)
+    }
+    pub fn push_tx_packet_and_drain(&mut self, pkt: Vec<u8>) {
+        self.0.dev.tx_q.push_back(pkt);
+        self.0.drain_tx();
     }
     pub fn smol_now(&self) -> SmolInstant {
         self.0.smol_at(Instant::now())
