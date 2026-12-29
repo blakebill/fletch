@@ -6,6 +6,8 @@ pub mod server;
 pub mod tproxy;
 #[cfg(feature = "client")]
 pub mod tun;
+#[cfg(any(feature = "client", target_os = "linux"))]
+mod udp_nat;
 mod udp_pool;
 
 #[cfg(any(feature = "server", target_os = "linux"))]
@@ -14,6 +16,9 @@ pub use fake_rev::{canon_ip, FakeRev, PlannedUdpSlot, UdpReturnMode, UdpSlotKey,
 pub use rebinder::{
     bind_mixed_listeners, should_use_system_tcp, tun_same_cfg, LiveInboundRebinder,
 };
+#[cfg(any(feature = "client", target_os = "linux"))]
+#[doc(hidden)]
+pub use udp_nat::{UdpNatBackend, UdpNatTable, MAX_UDP_NAT_SESSIONS};
 pub use udp_pool::UdpPoolStatsSnapshot;
 pub(crate) use udp_pool::{FastDispatchOutcome, PreRoutedUdp, UdpPoolStats};
 #[doc(hidden)]

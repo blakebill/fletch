@@ -25,12 +25,12 @@ mod imp {
             common::{
                 is_transient_udp_err,
                 stream::{tune_tcp_stream, tune_udp_socket},
-                FastMap, Metadata, Network, TargetAddr,
+                Metadata, Network, TargetAddr,
             },
             dns::ROUTING_MARK,
             inbound::{
-                canon_ip, inbound_mono_ms, mixed::try_resolve_inbound_bind_ips, FakeRev,
-                FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
+                canon_ip, inbound_mono_ms, mixed::try_resolve_inbound_bind_ips, UdpNatBackend,
+                UdpNatTable,
             },
             klog_debug, klog_warn,
             log_store::LogLevel::{Info, Warning},
@@ -38,30 +38,26 @@ mod imp {
         },
         anyhow::{Context, Result},
         lru::LruCache,
-        parking_lot::{Mutex, RwLock},
+        parking_lot::Mutex,
         socket2::{Domain, Protocol, SockRef, Socket, Type},
         std::{
             io,
-            net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+            net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
             num::NonZeroUsize,
             os::fd::AsRawFd,
-            sync::{
-                atomic::{AtomicU64, Ordering::Relaxed},
-                Arc,
-            },
+            sync::{atomic::Ordering::Relaxed, Arc},
             time::Duration,
         },
         tokio::{
             io::unix::AsyncFd,
             net::{TcpListener, TcpStream, UdpSocket},
-            sync::{Notify, Semaphore},
+            sync::Semaphore,
             time::{interval, sleep},
         },
         tokio_util::sync::CancellationToken,
     };
 
     const MAX_TRANSPARENT_TCP_CONNS: usize = 4096;
-    const MAX_TPROXY_UDP_SESS: usize = 2048;
     pub const MAX_TPROXY_REPLY_SOCKS: usize = 512;
     pub const TPROXY_REPLY_SOCK_IDLE_TTL_MS: u64 = 30_000;
     const LINUX_IP_RECVORIGDSTADDR: libc::c_int = 20;
@@ -581,87 +577,42 @@ mod imp {
         .await
     }
 
-    struct TproxyUdpSession {
-        pool: UdpRelayPool,
-        fake: Arc<RwLock<FakeRev>>,
-        last_active_ms: Arc<AtomicU64>,
-        last_dst_ip: Arc<RwLock<IpAddr>>,
+    #[derive(Clone)]
+    struct TproxyUdpBackend {
+        opts: Arc<TproxyListenerOptions>,
+        reply_pool: Arc<TproxyReplySocketPool>,
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn tproxy_dial_and_send_udp(
-        ph: UdpRelayPoolHandle,
-        opts: TproxyListenerOptions,
-        peer: SocketAddr,
-        orig_dst: SocketAddr,
-        data: Vec<u8>,
-        pre_routed: Option<Box<PreRoutedUdp>>,
-        fk: Arc<RwLock<FakeRev>>,
-        active_ms: Arc<AtomicU64>,
-        sw: Arc<Notify>,
-        fb_ip: Arc<RwLock<IpAddr>>,
-        reply_pool: Arc<TproxyReplySocketPool>,
-    ) {
-        let raw_target = TargetAddr::Ip(orig_dst);
-        let Some(pre) = ph
-            .resolve_pre_routed(pre_routed, &raw_target, &data, Some(&fk), false, || {
-                make_meta(Network::Udp, "tproxy", &opts, peer, orig_dst)
-            })
-            .await
-        else {
-            return;
-        };
-        let (fk_rx, active_rx, fb_rx, ret_mode, reply_pool_rx) = (
-            fk.clone(),
-            active_ms.clone(),
-            fb_ip.clone(),
-            pre.ret_mode.clone(),
-            reply_pool,
-        );
-        let Ok(Some((ob_name, relay, act))) = ph
-            .get_or_dial(
-                pre.slot_key.clone(),
-                pre.ob.clone(),
-                pre.rt.clone(),
-                pre.rp.clone(),
-                pre.route_gen,
-                &pre.meta,
-                Some(sw),
-                move |rsrc, payload| {
-                    let (fk, active_ms, fb_ip, ret_mode, reply_pool) = (
-                        fk_rx.clone(),
-                        active_rx.clone(),
-                        fb_rx.clone(),
-                        ret_mode.clone(),
-                        reply_pool_rx.clone(),
-                    );
-                    async move {
-                        let fb = *fb_ip.read();
-                        let Some(from_sa) = FakeRev::resolve_tun_src_with_lock(
-                            &fk,
-                            rsrc,
-                            &ret_mode,
-                            peer.is_ipv6(),
-                            fb,
-                        ) else {
-                            return true;
-                        };
-                        active_ms.store(inbound_mono_ms(), Relaxed);
-                        send_tproxy_udp_reply(&reply_pool, from_sa, peer, &payload).await
-                    }
-                },
-            )
-            .await
-        else {
-            return;
-        };
-        active_ms.store(inbound_mono_ms(), Relaxed);
-        if ph
-            .send_payload(&ob_name, &relay, &act, &pre.meta.target_addr(), &data)
-            .await
-            .is_ok()
-        {
-            ph.record_fake_post_send(&pre, &fk);
+    impl TproxyUdpBackend {
+        fn new(opts: Arc<TproxyListenerOptions>, reply_pool: Arc<TproxyReplySocketPool>) -> Self {
+            Self { opts, reply_pool }
+        }
+    }
+
+    impl UdpNatBackend for TproxyUdpBackend {
+        type SessionExtra = ();
+        type DialContext = ();
+
+        fn make_meta(&self, peer: SocketAddr, dst: SocketAddr) -> Metadata {
+            make_meta(Network::Udp, "tproxy", &self.opts, peer, dst)
+        }
+
+        fn prepare_session(
+            &self,
+            _extra: &mut Self::SessionExtra,
+            _dst: SocketAddr,
+            _raw_packet: &[u8],
+        ) -> Self::DialContext {
+        }
+
+        async fn send_reply(
+            &self,
+            _tun: &Tunnel,
+            from_sa: SocketAddr,
+            peer: SocketAddr,
+            payload: &[u8],
+        ) -> bool {
+            send_tproxy_udp_reply(&self.reply_pool, from_sa, peer, payload).await
         }
     }
 
@@ -695,26 +646,24 @@ mod imp {
         let afd = unsafe { AsyncFd::register(std_udp) }?;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
-            let mut sessions: FastMap<SocketAddr, TproxyUdpSession> = FastMap::default();
+            let inbound_port = opts.inbound_port;
             let reply_pool = Arc::new(TproxyReplySocketPool::default());
-            let sweep = Arc::new(Notify::new());
+            let mut nat = UdpNatTable::new(
+                TproxyUdpBackend::new(Arc::new(opts), reply_pool.clone()),
+                cancel.clone(),
+            );
+            let sweep = nat.sweep().clone();
             let mut gc = interval(Duration::from_secs(10));
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = sweep.notified() => {
-                        for s in sessions.values() {
-                            s.pool.sweep_dead();
-                        }
+                        nat.sweep_dead();
                     }
                     _ = gc.tick() => {
-                        let now = inbound_mono_ms();
-                        sessions.retain(|_, s| {
-                            s.pool.sweep_dead();
-                            now.saturating_sub(s.last_active_ms.load(Relaxed)) < 60_000
-                        });
-                        reply_pool.sweep(now, ROUTING_MARK.load(Relaxed));
+                        nat.gc(60_000);
+                        reply_pool.sweep(inbound_mono_ms(), ROUTING_MARK.load(Relaxed));
                     }
                     guard_res = afd.readable() => {
                         let Ok(mut guard) = guard_res else { break; };
@@ -722,73 +671,10 @@ mod imp {
                             Ok(Ok((n, peer, orig_dst))) if n > 0 => {
                                 let peer = SocketAddr::new(canon_ip(peer.ip()), peer.port());
                                 let orig_dst = SocketAddr::new(canon_ip(orig_dst.ip()), orig_dst.port());
-                                if orig_dst.port() == 0 || is_self_target(orig_dst, bind, opts.inbound_port) {
+                                if orig_dst.port() == 0 || is_self_target(orig_dst, bind, inbound_port) {
                                     continue;
                                 }
-                                let now = inbound_mono_ms();
-                                if !sessions.contains_key(&peer) {
-                                    if sessions.len() >= MAX_TPROXY_UDP_SESS {
-                                        sessions.retain(|_, s| {
-                                            s.pool.sweep_dead();
-                                            now.saturating_sub(s.last_active_ms.load(Relaxed)) < 15_000
-                                        });
-                                        if sessions.len() >= MAX_TPROXY_UDP_SESS {
-                                            if let Some(old) = sessions
-                                                .iter()
-                                                .min_by_key(|(_, s)| s.last_active_ms.load(Relaxed))
-                                                .map(|(k, _)| *k)
-                                            {
-                                                sessions.remove(&old);
-                                            }
-                                        }
-                                    }
-                                    sessions.insert(
-                                        peer,
-                                        TproxyUdpSession {
-                                            pool: UdpRelayPool::new(tun.clone(), cancel.child_token()),
-                                            fake: Arc::new(RwLock::new(FakeRev::default())),
-                                            last_active_ms: Arc::new(AtomicU64::new(now)),
-                                            last_dst_ip: Arc::new(RwLock::new(orig_dst.ip())),
-                                        },
-                                    );
-                                }
-                                let sess = sessions.get_mut(&peer).unwrap();
-                                sess.last_active_ms.store(now, Relaxed);
-                                *sess.last_dst_ip.write() = orig_dst.ip();
-                                let payload = &buf[..n];
-                                let raw_key = TargetAddr::Ip(orig_dst);
-                                let active_ms = sess.last_active_ms.clone();
-                                let outcome = sess.pool.try_dispatch_fast(
-                                    &raw_key,
-                                    payload,
-                                    Some(&sess.fake),
-                                    false,
-                                    || make_meta(Network::Udp, "tproxy", &opts, peer, orig_dst),
-                                    move || {
-                                        active_ms.store(inbound_mono_ms(), Relaxed);
-                                    },
-                                );
-                                if let FastDispatchOutcome::NeedDial(pre) = outcome {
-                                    let data = payload.to_vec();
-                                    let pkt_len = data.len();
-                                    sess.pool.run_or_enqueue_slow(
-                                        raw_key,
-                                        pkt_len,
-                                        tproxy_dial_and_send_udp(
-                                            sess.pool.handle(),
-                                            opts.clone(),
-                                            peer,
-                                            orig_dst,
-                                            data,
-                                            pre,
-                                            sess.fake.clone(),
-                                            sess.last_active_ms.clone(),
-                                            sweep.clone(),
-                                            sess.last_dst_ip.clone(),
-                                            reply_pool.clone(),
-                                        ),
-                                    );
-                                }
+                                nat.dispatch(&tun, peer, orig_dst, &buf[..n], &[]);
                             }
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) if is_transient_udp_err(&e) => {}
@@ -801,9 +687,7 @@ mod imp {
                     }
                 }
             }
-            for s in sessions.values() {
-                s.pool.teardown();
-            }
+            nat.teardown();
             reply_pool.clear();
         });
         Ok(())

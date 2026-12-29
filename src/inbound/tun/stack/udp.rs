@@ -5,23 +5,19 @@ use {
         packet::{
             be16, build_icmp_port_unreachable_packet, build_udp_ip_packet, is_ip_fragment,
             is_unroutable_dst, is_unroutable_tun_src, parse_ip_packet, parse_tun_self_ips, secs,
-            stack_mono_ms, DnsHijackMatcher, ParsedIpPacket, TunSelfIps,
+            DnsHijackMatcher, ParsedIpPacket, TunSelfIps,
         },
     },
     crate::{
-        common::{FastMap, Metadata, Network, TargetAddr},
+        common::{Metadata, Network, TargetAddr},
         config::TunConfig,
-        inbound::{FakeRev, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle},
+        inbound::{UdpNatBackend, UdpNatTable},
         proxy::outbound::direct::UdpRejectedActive,
         tunnel::Tunnel,
     },
-    parking_lot::RwLock,
     std::{
-        net::{IpAddr, SocketAddr},
-        sync::{
-            atomic::{AtomicU64, Ordering::*},
-            Arc,
-        },
+        net::SocketAddr,
+        sync::{atomic::Ordering::*, Arc},
     },
     tokio::{
         spawn,
@@ -31,13 +27,73 @@ use {
     tokio_util::sync::CancellationToken,
 };
 
-const MAX_UDP_SESS: usize = 2048;
-struct UdpNatEntry {
-    pool: UdpRelayPool,
-    fake: Arc<RwLock<FakeRev>>,
-    last_active_ms: Arc<AtomicU64>,
-    last_dst: Option<SocketAddr>,
-    last_dst_ip: Arc<RwLock<IpAddr>>,
+#[derive(Clone)]
+struct TunUdpBackend {
+    detached_sink: TunTxSink,
+}
+
+impl TunUdpBackend {
+    fn new(detached_sink: TunTxSink) -> Self {
+        Self { detached_sink }
+    }
+}
+
+impl UdpNatBackend for TunUdpBackend {
+    type SessionExtra = Option<SocketAddr>;
+    type DialContext = Option<Vec<u8>>;
+
+    fn make_meta(&self, peer: SocketAddr, dst: SocketAddr) -> Metadata {
+        Metadata::from_target(Network::Udp, "tun", Some(peer), TargetAddr::Ip(dst))
+    }
+
+    fn prepare_session(
+        &self,
+        last_dst: &mut Self::SessionExtra,
+        dst: SocketAddr,
+        raw_packet: &[u8],
+    ) -> Self::DialContext {
+        if *last_dst != Some(dst) {
+            *last_dst = Some(dst);
+            Some(raw_packet[..raw_packet.len().min(1280)].to_vec())
+        } else {
+            None
+        }
+    }
+
+    fn on_activity(&self) {
+        self.detached_sink.mark_udp_active();
+    }
+
+    async fn send_reply(
+        &self,
+        tun: &Tunnel,
+        from_sa: SocketAddr,
+        peer: SocketAddr,
+        payload: &[u8],
+    ) -> bool {
+        self.detached_sink
+            .send_udp_mtu(from_sa, peer, payload, tun.tun_mtu.load(Relaxed))
+            .await
+    }
+
+    async fn on_dial_error(
+        &self,
+        peer: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+        quote: Self::DialContext,
+        err: anyhow::Error,
+    ) {
+        if err.downcast_ref::<UdpRejectedActive>().is_some() {
+            let raw_q = quote.or_else(|| build_udp_ip_packet(peer, dst, payload));
+            if let Some(ic) = raw_q
+                .as_deref()
+                .and_then(build_icmp_port_unreachable_packet)
+            {
+                let _ = self.detached_sink.send_one(ic).await;
+            }
+        }
+    }
 }
 pub(super) struct TunShared {
     pub(super) hj: DnsHijackMatcher,
@@ -62,29 +118,27 @@ pub(super) struct UdpContext {
     detached_sink: TunTxSink,
     sd: CancellationToken,
     pub(super) sweep: Arc<Notify>,
-    nat: FastMap<SocketAddr, UdpNatEntry>,
+    nat: UdpNatTable<TunUdpBackend>,
 }
 impl UdpContext {
     pub(super) fn new(sink: &TunTxSink, sd: CancellationToken) -> Self {
+        let detached_sink = sink.for_detached_udp();
+        let nat = UdpNatTable::new(TunUdpBackend::new(detached_sink.clone()), sd.clone());
+        let sweep = nat.sweep().clone();
         Self {
             sem: Arc::new(Semaphore::new(256)),
-            detached_sink: sink.for_detached_udp(),
+            detached_sink,
             sd,
-            sweep: Arc::new(Notify::new()),
-            nat: FastMap::default(),
+            sweep,
+            nat,
         }
     }
     pub(super) fn sweep_dead(&mut self) {
-        for v in self.nat.values() {
-            v.pool.sweep_dead();
-        }
+        self.nat.sweep_dead();
     }
     pub(super) fn gc(&mut self, shared: &mut TunShared, age: u64) {
         shared.reasm.sweep_expired();
-        self.sweep_dead();
-        let now = stack_mono_ms();
-        self.nat
-            .retain(|_, v| now.saturating_sub(v.last_active_ms.load(Relaxed)) < age);
+        self.nat.gc(age);
     }
     fn handle_raw(&mut self, shared: &mut TunShared, pkt: &[u8]) {
         if is_ip_fragment(pkt) {
@@ -155,171 +209,7 @@ impl UdpContext {
         if shared.ips.is_blocked_local(p.dst_ip, &shared.tun) {
             return;
         }
-        let now = stack_mono_ms();
-        if !self.nat.contains_key(&src) {
-            if self.nat.len() >= MAX_UDP_SESS {
-                self.sweep_dead();
-                let gc_now = stack_mono_ms();
-                self.nat
-                    .retain(|_, v| gc_now.saturating_sub(v.last_active_ms.load(Relaxed)) < 15_000);
-                if self.nat.len() >= MAX_UDP_SESS {
-                    if let Some(old) = self
-                        .nat
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_active_ms.load(Relaxed))
-                        .map(|(k, _)| *k)
-                    {
-                        self.nat.remove(&old);
-                    }
-                }
-            }
-            self.nat.insert(
-                src,
-                UdpNatEntry {
-                    pool: UdpRelayPool::new(shared.tun.clone(), self.sd.child_token()),
-                    fake: Arc::new(RwLock::new(FakeRev::default())),
-                    last_active_ms: Arc::new(AtomicU64::new(now)),
-                    last_dst: None,
-                    last_dst_ip: Arc::new(RwLock::new(dst.ip())),
-                },
-            );
-        }
-        let entry = self.nat.get_mut(&src).unwrap();
-        entry.last_active_ms.store(now, Relaxed);
-        let quote = if entry.last_dst != Some(dst) {
-            entry.last_dst = Some(dst);
-            Some(raw[..raw.len().min(1280)].to_vec())
-        } else {
-            None
-        };
-        *entry.last_dst_ip.write() = dst.ip();
-        let raw_key = TargetAddr::Ip(dst);
-        let sink_act = self.detached_sink.clone();
-        let active_ms = entry.last_active_ms.clone();
-        let outcome = entry.pool.try_dispatch_fast(
-            &raw_key,
-            payload,
-            Some(&entry.fake),
-            false,
-            || Metadata::from_target(Network::Udp, "tun", Some(src), TargetAddr::Ip(dst)),
-            move || {
-                sink_act.mark_udp_active();
-                active_ms.store(stack_mono_ms(), Relaxed);
-            },
-        );
-        if let FastDispatchOutcome::NeedDial(pre) = outcome {
-            let data = payload.to_vec();
-            let pkt_len = data.len();
-            entry.pool.run_or_enqueue_slow(
-                raw_key,
-                pkt_len,
-                tun_dial_and_send_udp(
-                    entry.pool.handle(),
-                    src,
-                    dst,
-                    data,
-                    quote,
-                    pre,
-                    self.detached_sink.clone(),
-                    entry.fake.clone(),
-                    entry.last_active_ms.clone(),
-                    self.sweep.clone(),
-                    entry.last_dst_ip.clone(),
-                ),
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn tun_dial_and_send_udp(
-    ph: UdpRelayPoolHandle,
-    src: SocketAddr,
-    dst: SocketAddr,
-    data: Vec<u8>,
-    quote: Option<Vec<u8>>,
-    pre_routed: Option<Box<PreRoutedUdp>>,
-    sk: TunTxSink,
-    fk: Arc<RwLock<FakeRev>>,
-    active_ms: Arc<AtomicU64>,
-    sw: Arc<Notify>,
-    fb_ip: Arc<RwLock<IpAddr>>,
-) {
-    let raw_target = TargetAddr::Ip(dst);
-    let Some(pre) = ph
-        .resolve_pre_routed(pre_routed, &raw_target, &data, Some(&fk), false, || {
-            Metadata::from_target(Network::Udp, "tun", Some(src), raw_target.clone())
-        })
-        .await
-    else {
-        return;
-    };
-    let (sk_rx, fk_rx, active_rx, mtu_rx, fb_rx, ret_mode) = (
-        sk.clone(),
-        fk.clone(),
-        active_ms.clone(),
-        ph.tun().tun_mtu.clone(),
-        fb_ip.clone(),
-        pre.ret_mode.clone(),
-    );
-    let dialed = match ph
-        .get_or_dial(
-            pre.slot_key.clone(),
-            pre.ob.clone(),
-            pre.rt.clone(),
-            pre.rp.clone(),
-            pre.route_gen,
-            &pre.meta,
-            Some(sw),
-            move |rsrc, payload| {
-                let (sk, fk, active_ms, mtu, fb_ip, ret_mode) = (
-                    sk_rx.clone(),
-                    fk_rx.clone(),
-                    active_rx.clone(),
-                    mtu_rx.clone(),
-                    fb_rx.clone(),
-                    ret_mode.clone(),
-                );
-                async move {
-                    let fb = *fb_ip.read();
-                    let Some(from_sa) =
-                        FakeRev::resolve_tun_src_with_lock(&fk, rsrc, &ret_mode, src.is_ipv6(), fb)
-                    else {
-                        return true;
-                    };
-                    sk.mark_udp_active();
-                    active_ms.store(stack_mono_ms(), Relaxed);
-                    sk.send_udp_mtu(from_sa, src, &payload, mtu.load(Relaxed))
-                        .await
-                }
-            },
-        )
-        .await
-    {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
-        Err(err) => {
-            if err.downcast_ref::<UdpRejectedActive>().is_some() {
-                let raw_q = quote.or_else(|| build_udp_ip_packet(src, dst, &data));
-                if let Some(ic) = raw_q
-                    .as_deref()
-                    .and_then(build_icmp_port_unreachable_packet)
-                {
-                    let _ = sk.send_one(ic).await;
-                }
-            }
-            return;
-        }
-    };
-    let (ob_name, relay, act) = dialed;
-    sk.mark_udp_active();
-    active_ms.store(stack_mono_ms(), Relaxed);
-    if ph
-        .send_payload(&ob_name, &relay, &act, &pre.meta.target_addr(), &data)
-        .await
-        .is_ok()
-    {
-        ph.record_fake_post_send(&pre, &fk);
+        self.nat.dispatch(&shared.tun, src, dst, payload, raw);
     }
 }
 
