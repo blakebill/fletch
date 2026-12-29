@@ -5457,3 +5457,541 @@ mod tproxy_reply_pool_tests {
         assert_eq!(&buf[..n], b"after-wouldblock");
     }
 }
+
+// =========================================================================
+// Multiplexed UDP DNS Pool Unit Tests
+// =========================================================================
+
+fn make_dns_response_for_query(
+    req_bytes: &[u8],
+    v4: Ipv4Addr,
+    v6: std::net::Ipv6Addr,
+    truncated: bool,
+) -> Vec<u8> {
+    use hickory_proto::rr::rdata::AAAA;
+    use hickory_proto::rr::RecordType as RT;
+
+    let req = Message::from_vec(req_bytes).expect("valid dns query");
+    let q = req.queries()[0].clone();
+    let mut resp = Message::new();
+    resp.set_id(req.id());
+    resp.set_message_type(MessageType::Response);
+    resp.set_op_code(OpCode::Query);
+    resp.set_recursion_desired(true);
+    resp.set_recursion_available(true);
+    resp.set_truncated(truncated);
+    resp.add_query(q.clone());
+    if !truncated {
+        match q.query_type() {
+            RT::A => {
+                resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(v4))));
+            }
+            RT::AAAA => {
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::AAAA(AAAA(v6)),
+                ));
+            }
+            _ => {}
+        }
+    }
+    resp.to_vec().expect("encode dns response")
+}
+
+struct MockDnsUdpRelay {
+    resp_tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+    resp_rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+    fail_send: Arc<std::sync::atomic::AtomicBool>,
+    fail_recv: Arc<std::sync::atomic::AtomicBool>,
+    close_notify: Arc<tokio::sync::Notify>,
+    out_of_order: bool,
+    held_first: tokio::sync::Mutex<Option<(Vec<u8>, TargetAddr)>>,
+}
+
+#[derive(Clone)]
+struct MockRelayControls {
+    fail_send: Arc<std::sync::atomic::AtomicBool>,
+    fail_recv: Arc<std::sync::atomic::AtomicBool>,
+    close_notify: Arc<tokio::sync::Notify>,
+}
+
+impl MockDnsUdpRelay {
+    fn new(out_of_order: bool) -> (Arc<Self>, MockRelayControls) {
+        let (resp_tx, resp_rx) = mpsc::channel(256);
+        let fail_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_recv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_notify = Arc::new(tokio::sync::Notify::new());
+        let relay = Arc::new(Self {
+            resp_tx,
+            resp_rx: tokio::sync::Mutex::new(resp_rx),
+            fail_send: fail_send.clone(),
+            fail_recv: fail_recv.clone(),
+            close_notify: close_notify.clone(),
+            out_of_order,
+            held_first: tokio::sync::Mutex::new(None),
+        });
+        (
+            relay,
+            MockRelayControls {
+                fail_send,
+                fail_recv,
+                close_notify,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl PacketRelay for MockDnsUdpRelay {
+    async fn send_to(&self, data: &[u8], target: &TargetAddr) -> anyhow::Result<usize> {
+        if self.fail_send.load(Ordering::Acquire) {
+            bail!("mock relay send failed");
+        }
+        let req = Message::from_vec(data)?;
+        let qname = req.queries()[0].name().to_utf8();
+        // Derive a deterministic last octet from the first label's digits so every domain gets a unique IP.
+        let octet = qname
+            .split('.')
+            .next()
+            .and_then(|lbl| {
+                lbl.chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u8>()
+                    .ok()
+            })
+            .unwrap_or(1);
+        let v4 = Ipv4Addr::new(10, 42, 0, octet.max(1));
+        let v6 = std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, (octet as u16).max(1));
+        let resp = make_dns_response_for_query(data, v4, v6, false);
+
+        if self.out_of_order {
+            let mut held = self.held_first.lock().await;
+            if held.is_none() {
+                *held = Some((resp, target.clone()));
+                return Ok(data.len());
+            }
+            // Send current response FIRST, then flush the previously held response (out of order).
+            let _ = self.resp_tx.send((resp, target.clone())).await;
+            if let Some(prev) = held.take() {
+                let _ = self.resp_tx.send(prev).await;
+            }
+        } else {
+            let _ = self.resp_tx.send((resp, target.clone())).await;
+        }
+        Ok(data.len())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+        if self.fail_recv.load(Ordering::Acquire) {
+            bail!("mock relay recv failed");
+        }
+        let mut rx = self.resp_rx.lock().await;
+        tokio::select! {
+            biased;
+            _ = self.close_notify.notified() => bail!("mock relay closed"),
+            item = rx.recv() => {
+                let Some((pkt, src)) = item else {
+                    bail!("mock relay channel closed");
+                };
+                if self.fail_recv.load(Ordering::Acquire) {
+                    bail!("mock relay recv failed");
+                }
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok((n, src))
+            }
+        }
+    }
+}
+
+struct MockUdpDetourDialer {
+    udp_dials: AtomicUsize,
+    tcp_dials: AtomicUsize,
+    out_of_order: bool,
+    last_controls: parking_lot::Mutex<Option<MockRelayControls>>,
+}
+
+impl MockUdpDetourDialer {
+    fn new(out_of_order: bool) -> Arc<Self> {
+        Arc::new(Self {
+            udp_dials: AtomicUsize::new(0),
+            tcp_dials: AtomicUsize::new(0),
+            out_of_order,
+            last_controls: parking_lot::Mutex::new(None),
+        })
+    }
+}
+
+#[async_trait]
+impl DnsDetourDialer for MockUdpDetourDialer {
+    fn resolve_dns_detour(&self, _network: Network, _host: &str, _port: u16) -> Option<String> {
+        Some("PROXY".to_string())
+    }
+
+    async fn dial_dns_tcp(
+        &self,
+        _proxy_name: &str,
+        _host: &str,
+        _port: u16,
+    ) -> anyhow::Result<BoxedStream> {
+        self.tcp_dials.fetch_add(1, Ordering::SeqCst);
+        bail!("unexpected TCP dial in UDP detour test")
+    }
+
+    async fn dial_dns_udp(
+        &self,
+        _proxy_name: &str,
+        _host: &str,
+        _port: u16,
+    ) -> anyhow::Result<Arc<dyn PacketRelay>> {
+        self.udp_dials.fetch_add(1, Ordering::SeqCst);
+        let (relay, controls) = MockDnsUdpRelay::new(self.out_of_order);
+        *self.last_controls.lock() = Some(controls);
+        Ok(relay)
+    }
+}
+
+#[tokio::test]
+async fn dns_udp_pool_detour_reuses_relay_and_multiplexes_dual_stack() {
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: true,
+        respect_rules: true,
+        nameserver: vec!["udp://1.1.1.1:53".to_string()],
+        ..Default::default()
+    };
+    let resolver = make_test_resolver(&cfg, None);
+    let dialer = MockUdpDetourDialer::new(true);
+    resolver.set_detour_dialer(Arc::downgrade(&dialer) as Weak<dyn DnsDetourDialer>);
+
+    // Concurrent dual-stack burst (8 domains = 16 A+AAAA queries) with out-of-order responses.
+    let mut handles = Vec::new();
+    for i in 1u8..=8 {
+        let r = resolver.clone();
+        handles.push(tokio::spawn(async move {
+            let ips = r
+                .resolve(&format!("host{i}.detour.pool.test"))
+                .await
+                .unwrap();
+            (i, ips)
+        }));
+    }
+    for h in handles {
+        let (i, ips) = h.await.unwrap();
+        let expected_v4 = IpAddr::V4(Ipv4Addr::new(10, 42, 0, i));
+        let expected_v6 = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, i as u16,
+        ));
+        assert!(
+            ips.contains(&expected_v4) && ips.contains(&expected_v6),
+            "domain host{i} got mismatched TXID response: {ips:?}"
+        );
+    }
+
+    // Sequential dual-stack lookups must continue reusing the same pooled relay.
+    for i in 10u8..=13 {
+        let ips = resolver
+            .resolve(&format!("seq{i}.detour.pool.test"))
+            .await
+            .unwrap();
+        let expected_v4 = IpAddr::V4(Ipv4Addr::new(10, 42, 0, i));
+        let expected_v6 = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, i as u16,
+        ));
+        assert!(
+            ips.contains(&expected_v4) && ips.contains(&expected_v6),
+            "sequential host{i} got mismatched response: {ips:?}"
+        );
+    }
+
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        1,
+        "concurrent + sequential detoured UDP queries must invoke dial_dns_udp once"
+    );
+    assert_eq!(dialer.tcp_dials.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn dns_udp_pool_direct_reuses_socket_rejects_spoofs_and_tc_falls_back_to_tcp() {
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::{Name, RecordType as RT};
+    use std::collections::HashSet;
+
+    // Bind TCP + UDP on the same loopback port so TC=1 fallback hits the TCP listener.
+    let (tcp_listener, udp_sock, port) = {
+        let mut bound = None;
+        for _ in 0..16 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = tcp.local_addr().unwrap().port();
+            if let Ok(udp) = UdpSocket::bind(("127.0.0.1", p)).await {
+                bound = Some((tcp, udp, p));
+                break;
+            }
+        }
+        bound.expect("bind matching TCP and UDP loopback port")
+    };
+
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits_srv = tcp_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp_listener.accept().await {
+            let hits = tcp_hits_srv.clone();
+            tokio::spawn(async move {
+                while let Ok(len) = stream.read_u16().await {
+                    let mut req = vec![0u8; len as usize];
+                    if stream.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = make_a_response(&req, Ipv4Addr::new(203, 0, 113, 77), 60);
+                    let mut framed = Vec::with_capacity(2 + resp.len());
+                    framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                    framed.extend_from_slice(&resp);
+                    if stream.write_all(&framed).await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+
+    let spoof_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let seen_client_ports = Arc::new(parking_lot::Mutex::new(HashSet::<u16>::new()));
+    let seen_ports_srv = seen_client_ports.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+            seen_ports_srv.lock().insert(peer.port());
+            let req_bytes = buf[..n].to_vec();
+            let req = Message::from_vec(&req_bytes).unwrap();
+            let q = req.queries()[0].clone();
+            let qname = q.name().to_utf8();
+
+            if qname.starts_with("spoof.") {
+                // 1. Wrong source port with valid TXID + QNAME + QTYPE -> must be ignored.
+                let wrong_src_resp =
+                    make_a_response(&req_bytes, Ipv4Addr::new(198, 51, 100, 99), 60);
+                let _ = spoof_sock.send_to(&wrong_src_resp, peer).await;
+
+                // 2. Right source port + right TXID, but mismatched QNAME -> must be ignored.
+                let mut bad_qname = Message::new();
+                bad_qname.set_id(req.id());
+                bad_qname.set_message_type(MessageType::Response);
+                bad_qname.set_op_code(OpCode::Query);
+                let evil_name = Name::from_ascii("evil.direct.test.").unwrap();
+                bad_qname.add_query(Query::query(evil_name.clone(), RT::A));
+                bad_qname.add_answer(Record::from_rdata(
+                    evil_name,
+                    60,
+                    RData::A(A(Ipv4Addr::new(198, 51, 100, 98))),
+                ));
+                let _ = udp_sock.send_to(&bad_qname.to_vec().unwrap(), peer).await;
+
+                // 3. Right source port + right TXID + right QNAME, but mismatched QTYPE -> must be ignored.
+                let mut bad_qtype = Message::new();
+                bad_qtype.set_id(req.id());
+                bad_qtype.set_message_type(MessageType::Response);
+                bad_qtype.set_op_code(OpCode::Query);
+                bad_qtype.add_query(Query::query(q.name().clone(), RT::AAAA));
+                let _ = udp_sock.send_to(&bad_qtype.to_vec().unwrap(), peer).await;
+
+                // 4. Finally send the genuine valid response; waiter must still be registered!
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let good_resp = make_a_response(&req_bytes, Ipv4Addr::new(203, 0, 113, 42), 60);
+                let _ = udp_sock.send_to(&good_resp, peer).await;
+            } else if qname.starts_with("trunc.") {
+                let tc_resp = make_dns_response_for_query(
+                    &req_bytes,
+                    Ipv4Addr::new(203, 0, 113, 1),
+                    std::net::Ipv6Addr::LOCALHOST,
+                    true,
+                );
+                let _ = udp_sock.send_to(&tc_resp, peer).await;
+            } else {
+                let ok_resp = make_a_response(&req_bytes, Ipv4Addr::new(203, 0, 113, 10), 60);
+                let _ = udp_sock.send_to(&ok_resp, peer).await;
+            }
+        }
+    });
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("udp://127.0.0.1:{port}")],
+        ..Default::default()
+    };
+    let resolver = make_test_resolver(&cfg, None);
+
+    // Sequential + concurrent reuse of a single pooled socket.
+    for i in 0..4 {
+        let ips = resolver
+            .resolve(&format!("reuse-{i}.direct.test"))
+            .await
+            .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]);
+    }
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let r = resolver.clone();
+        handles.push(tokio::spawn(async move {
+            r.resolve(&format!("conc-{i}.direct.test")).await.unwrap()
+        }));
+    }
+    for h in handles {
+        assert_eq!(
+            h.await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))]
+        );
+    }
+
+    // Wrong-source, wrong-QNAME, and wrong-QTYPE packets must all be rejected without cancelling the waiter.
+    let spoof_ips = resolver.resolve("spoof.direct.test").await.unwrap();
+    assert_eq!(
+        spoof_ips,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))],
+        "waiter must reject spoofed packets and complete with the genuine response"
+    );
+
+    // TC=1 response must fall back to TCP on the same upstream.
+    let tc_ips = resolver.resolve("trunc.direct.test").await.unwrap();
+    assert_eq!(
+        tc_ips,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))],
+        "TC=1 must fall back to TCP"
+    );
+    assert_eq!(tcp_hits.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        seen_client_ports.lock().len(),
+        1,
+        "all direct UDP queries to the same upstream must reuse one pooled socket"
+    );
+}
+
+#[tokio::test]
+async fn dns_udp_pool_invalidation_on_egress_bump_and_config_reload() {
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp_sock.local_addr().unwrap().port();
+    let last_client_port = Arc::new(AtomicUsize::new(0));
+    let last_port_srv = last_client_port.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+            last_port_srv.store(peer.port() as usize, Ordering::SeqCst);
+            let resp = make_a_response(&buf[..n], Ipv4Addr::new(192, 0, 2, 1), 60);
+            let _ = udp_sock.send_to(&resp, peer).await;
+        }
+    });
+
+    // 1. Direct UDP socket invalidation
+    let direct_cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("udp://127.0.0.1:{port}")],
+        ..Default::default()
+    };
+    let direct_resolver = make_test_resolver(&direct_cfg, None);
+    direct_resolver.resolve("gen1-a.inv.test").await.unwrap();
+    let p1 = last_client_port.load(Ordering::SeqCst);
+    direct_resolver.resolve("gen1-b.inv.test").await.unwrap();
+    assert_eq!(last_client_port.load(Ordering::SeqCst), p1);
+
+    fletch::dns::bump_egress_generation();
+    direct_resolver.resolve("gen2.inv.test").await.unwrap();
+    let p2 = last_client_port.load(Ordering::SeqCst);
+    assert_ne!(
+        p2, p1,
+        "bump_egress_generation must force a fresh direct UDP socket"
+    );
+
+    direct_resolver.reload_from_config(&direct_cfg, &HashMap::new(), false);
+    direct_resolver.resolve("gen3.inv.test").await.unwrap();
+    let p3 = last_client_port.load(Ordering::SeqCst);
+    assert_ne!(
+        p3, p2,
+        "reload_from_config must drain udp_pool and force a fresh direct UDP socket"
+    );
+
+    // 2. Detoured UDP relay invalidation
+    let detour_cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        respect_rules: true,
+        nameserver: vec!["udp://1.1.1.1:53".to_string()],
+        ..Default::default()
+    };
+    let detour_resolver = make_test_resolver(&detour_cfg, None);
+    let dialer = MockUdpDetourDialer::new(false);
+    detour_resolver.set_detour_dialer(Arc::downgrade(&dialer) as Weak<dyn DnsDetourDialer>);
+
+    detour_resolver.resolve("det1.inv.test").await.unwrap();
+    assert_eq!(dialer.udp_dials.load(Ordering::SeqCst), 1);
+
+    fletch::dns::bump_egress_generation();
+    detour_resolver.resolve("det2.inv.test").await.unwrap();
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        2,
+        "bump_egress_generation must force a fresh detoured UDP relay"
+    );
+
+    detour_resolver.reload_from_config(&detour_cfg, &HashMap::new(), false);
+    detour_resolver.resolve("det3.inv.test").await.unwrap();
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        3,
+        "reload_from_config must drain udp_pool and force a fresh detoured UDP relay"
+    );
+}
+
+#[tokio::test]
+async fn dns_udp_pool_evicts_broken_relay_and_recovers_on_single_redial() {
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        respect_rules: true,
+        nameserver: vec!["udp://1.1.1.1:53".to_string()],
+        ..Default::default()
+    };
+    let resolver = make_test_resolver(&cfg, None);
+    let dialer = MockUdpDetourDialer::new(false);
+    resolver.set_detour_dialer(Arc::downgrade(&dialer) as Weak<dyn DnsDetourDialer>);
+
+    // Initial query dials relay #1.
+    let ips1 = resolver.resolve("q1.evict.test").await.unwrap();
+    assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1))]);
+    assert_eq!(dialer.udp_dials.load(Ordering::SeqCst), 1);
+
+    // Case A: Pooled relay closes via recv error while idle -> next query re-dials once (#2).
+    {
+        let ctrl = dialer.last_controls.lock().clone().unwrap();
+        ctrl.fail_recv.store(true, Ordering::Release);
+        ctrl.close_notify.notify_waiters();
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let ips2 = resolver.resolve("q2.evict.test").await.unwrap();
+    assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(10, 42, 0, 2))]);
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        2,
+        "closed pooled relay must be evicted and re-dialed once"
+    );
+
+    // Case B: Pooled relay errors on send_to during exchange -> evicted and retried once (#3).
+    {
+        let ctrl = dialer.last_controls.lock().clone().unwrap();
+        ctrl.fail_send.store(true, Ordering::Release);
+    }
+    let ips3 = resolver.resolve("q3.evict.test").await.unwrap();
+    assert_eq!(ips3, vec![IpAddr::V4(Ipv4Addr::new(10, 42, 0, 3))]);
+    assert_eq!(
+        dialer.udp_dials.load(Ordering::SeqCst),
+        3,
+        "errored pooled relay must be evicted and transparently retried once on a fresh dial"
+    );
+    assert_eq!(dialer.tcp_dials.load(Ordering::SeqCst), 0);
+}
