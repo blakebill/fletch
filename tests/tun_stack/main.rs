@@ -52,5 +52,6 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 mod basic;
+mod linux_tun_pool;
 mod regressions;
 mod udp;

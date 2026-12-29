@@ -5,7 +5,11 @@ mod tcp;
 mod udp;
 
 pub use frag::IpFragReassembler;
+#[doc(hidden)]
+pub use io::VirtualIpDeviceProbe;
 pub use io::{choose_tcp_buf_sizes, choose_tcp_buf_sizes_for_mtu, PacketPool, TunTxSink};
+#[cfg(target_os = "linux")]
+pub(super) use io::{MAX_POOLED_CAP, RX_FLUSH};
 #[cfg(windows)]
 pub(crate) use packet::stack_mono_ms;
 pub(crate) use packet::{
