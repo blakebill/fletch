@@ -769,10 +769,6 @@ impl DnsResolver {
         }
         out
     }
-    pub fn lookup_cached_ips_any(&self, host: &str) -> Vec<IpAddr> {
-        let view = self.current_config_view();
-        self.lookup_cached_ips_any_with_view(&view, host)
-    }
     pub(crate) fn try_resolve_cached_with_view(
         &self,
         view: &DnsConfigView,
