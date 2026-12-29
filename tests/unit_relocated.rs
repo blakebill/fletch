@@ -5137,3 +5137,323 @@ fn log_hub_flush_drains_and_respects_timeout_when_stalled() {
     state.set_paused(false);
     assert!(stalled_hub.flush(Duration::from_secs(2)));
 }
+
+#[cfg(target_os = "linux")]
+mod tproxy_reply_pool_tests {
+    use fletch::dns::ROUTING_MARK;
+    use fletch::inbound::tproxy::{
+        send_tproxy_udp_reply_with, TproxyReplySocketPool, MAX_TPROXY_REPLY_SOCKS,
+        TPROXY_REPLY_SOCK_IDLE_TTL_MS,
+    };
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+    use tokio::io::Interest;
+    use tokio::net::UdpSocket;
+
+    struct RoutingMarkGuard(u32);
+    impl RoutingMarkGuard {
+        fn set(mark: u32) -> Self {
+            let prev = ROUTING_MARK.swap(mark, Ordering::SeqCst);
+            Self(prev)
+        }
+    }
+    impl Drop for RoutingMarkGuard {
+        fn drop(&mut self) {
+            ROUTING_MARK.store(self.0, Ordering::SeqCst);
+        }
+    }
+
+    fn open_loopback_udp(_from_sa: SocketAddr, _mark: u32) -> io::Result<std::net::UdpSocket> {
+        let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        sock.set_nonblocking(true)?;
+        Ok(sock)
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_pool_reuses_cached_socket_for_same_key() {
+        let _mark_guard = RoutingMarkGuard::set(0);
+        let pool = TproxyReplySocketPool::new(16, TPROXY_REPLY_SOCK_IDLE_TTL_MS);
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer = rx.local_addr().unwrap();
+        let from_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut first_src = None;
+        for i in 0..32u32 {
+            let opens_c = opens.clone();
+            let payload = format!("pkt-{i}");
+            let ok =
+                send_tproxy_udp_reply_with(&pool, from_sa, peer, payload.as_bytes(), |sa, m| {
+                    opens_c.fetch_add(1, Ordering::SeqCst);
+                    open_loopback_udp(sa, m)
+                })
+                .await;
+            assert!(ok, "send_tproxy_udp_reply_with must keep relay loop alive");
+
+            let mut buf = [0u8; 64];
+            let (n, src) = tokio::time::timeout(Duration::from_secs(2), rx.recv_from(&mut buf))
+                .await
+                .expect("timed out waiting for UDP reply")
+                .unwrap();
+            assert_eq!(&buf[..n], payload.as_bytes());
+            match first_src {
+                None => first_src = Some(src),
+                Some(expected) => assert_eq!(
+                    src, expected,
+                    "all replies for same (from_sa, mark) must reuse the exact same socket"
+                ),
+            }
+        }
+
+        // Regression assertion: fails if send_tproxy_udp_reply reverts to opening a socket per datagram.
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "expected exactly 1 socket open for 32 replies on the same (from_sa, mark) key"
+        );
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_pool_lru_eviction_at_capacity() {
+        let pool = TproxyReplySocketPool::new(2, TPROXY_REPLY_SOCK_IDLE_TTL_MS);
+        let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 53);
+
+        let opens = AtomicUsize::new(0);
+        let mut open = |sa, m| {
+            opens.fetch_add(1, Ordering::SeqCst);
+            open_loopback_udp(sa, m)
+        };
+
+        let sock_a = pool.get_or_open_with(a, 0, 1_000, &mut open).unwrap();
+        let sock_b = pool.get_or_open_with(b, 0, 1_001, &mut open).unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Touch A so B becomes least-recently-used.
+        let sock_a2 = pool.get_or_open_with(a, 0, 1_002, &mut open).unwrap();
+        assert!(Arc::ptr_eq(&sock_a, &sock_a2));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Insert C -> B must be evicted while pool stays strictly bounded at capacity 2.
+        let sock_c = pool.get_or_open_with(c, 0, 1_003, &mut open).unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // A and C are still cached (no new opens).
+        assert!(Arc::ptr_eq(
+            &sock_a,
+            &pool.get_or_open_with(a, 0, 1_004, &mut open).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &sock_c,
+            &pool.get_or_open_with(c, 0, 1_005, &mut open).unwrap()
+        ));
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // B was evicted so requesting B opens a new socket.
+        let sock_b2 = pool.get_or_open_with(b, 0, 1_006, &mut open).unwrap();
+        assert!(!Arc::ptr_eq(&sock_b, &sock_b2));
+        assert_eq!(opens.load(Ordering::SeqCst), 4);
+        assert_eq!(pool.len(), 2);
+        const { assert!(MAX_TPROXY_REPLY_SOCKS <= 2048) };
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_pool_invalidates_on_routing_mark_change() {
+        let _mark_guard = RoutingMarkGuard::set(0x11);
+        let pool = TproxyReplySocketPool::new(16, TPROXY_REPLY_SOCK_IDLE_TTL_MS);
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer = rx.local_addr().unwrap();
+        let from_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 443);
+
+        let seen_marks = Arc::new(parking_lot::Mutex::new(Vec::<u32>::new()));
+        for msg in [b"m1-a".as_slice(), b"m1-b".as_slice()] {
+            let marks = seen_marks.clone();
+            assert!(
+                send_tproxy_udp_reply_with(&pool, from_sa, peer, msg, |sa, m| {
+                    marks.lock().push(m);
+                    open_loopback_udp(sa, m)
+                })
+                .await
+            );
+        }
+        assert_eq!(*seen_marks.lock(), vec![0x11]);
+
+        // Change ROUTING_MARK at runtime: must open a fresh socket with the new mark.
+        ROUTING_MARK.store(0x22, Ordering::SeqCst);
+        for msg in [b"m2-a".as_slice(), b"m2-b".as_slice()] {
+            let marks = seen_marks.clone();
+            assert!(
+                send_tproxy_udp_reply_with(&pool, from_sa, peer, msg, |sa, m| {
+                    marks.lock().push(m);
+                    open_loopback_udp(sa, m)
+                })
+                .await
+            );
+        }
+        assert_eq!(*seen_marks.lock(), vec![0x11, 0x22]);
+        assert_eq!(pool.len(), 2);
+
+        // GC sweep with current mark 0x22 evicts the outdated 0x11 socket immediately.
+        let evicted = pool.sweep(0, 0x22);
+        assert_eq!(evicted, 1);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_pool_gc_sweep_evicts_idle_entries() {
+        let pool = TproxyReplySocketPool::new(16, 30_000);
+        let old_ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let active_ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+
+        let _s1 = pool
+            .get_or_open_with(old_ep, 0, 10_000, open_loopback_udp)
+            .unwrap();
+        let s2 = pool
+            .get_or_open_with(active_ep, 0, 25_000, open_loopback_udp)
+            .unwrap();
+        assert_eq!(pool.len(), 2);
+
+        // At t = 45_000: old_ep idle for 35_000ms (>= 30_000ms) -> evicted; active_ep idle 20_000ms -> kept.
+        let evicted = pool.sweep(45_000, 0);
+        assert_eq!(evicted, 1);
+        assert_eq!(pool.len(), 1);
+
+        let opens = AtomicUsize::new(0);
+        let s2_again = pool
+            .get_or_open_with(active_ep, 0, 45_500, |sa, m| {
+                opens.fetch_add(1, Ordering::SeqCst);
+                open_loopback_udp(sa, m)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&s2, &s2_again));
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        // Clearing the pool releases all remaining entries.
+        pool.clear();
+        assert!(pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_pool_emfile_evicts_oldest_and_retries_once() {
+        let _mark_guard = RoutingMarkGuard::set(0);
+        let pool = TproxyReplySocketPool::new(8, TPROXY_REPLY_SOCK_IDLE_TTL_MS);
+        for port in 5000..5004u16 {
+            let ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), port);
+            pool.get_or_open_with(ep, 0, 1_000 + u64::from(port), open_loopback_udp)
+                .unwrap();
+        }
+        assert_eq!(pool.len(), 4);
+
+        // Simulate EMFILE on first attempt, then succeed on retry after oldest eviction.
+        let attempts = AtomicUsize::new(0);
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443);
+        let sock = pool
+            .get_or_open_with(target, 0, 10_000, |sa, m| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+                } else {
+                    open_loopback_udp(sa, m)
+                }
+            })
+            .expect("EMFILE should evict oldest entry and succeed on single retry");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(sock.as_raw_fd() >= 0);
+        // 4 entries - 1 evicted + 1 newly inserted = 4.
+        assert_eq!(pool.len(), 4);
+
+        // Persistent ENFILE must not panic and send_tproxy_udp_reply_with must drop cleanly.
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer = rx.local_addr().unwrap();
+        let fail_ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 443);
+        let ok = send_tproxy_udp_reply_with(&pool, fail_ep, peer, b"drop-me", |_, _| {
+            Err(io::Error::from_raw_os_error(libc::ENFILE))
+        })
+        .await;
+        assert!(
+            ok,
+            "persistent ENFILE must drop reply cleanly without panicking"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tproxy_reply_pool_concurrent_miss_shares_single_entry() {
+        let pool = Arc::new(TproxyReplySocketPool::new(8, TPROXY_REPLY_SOCK_IDLE_TTL_MS));
+        let ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        // Barrier inside open_fn proves the pool mutex is NOT held across open_fn (otherwise deadlock).
+        let barrier = Arc::new(Barrier::new(2));
+        let p1 = pool.clone();
+        let p2 = pool.clone();
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+
+        let h1 = tokio::spawn(async move {
+            p1.get_or_open_with(ep, 0, 1_000, |sa, m| {
+                b1.wait();
+                open_loopback_udp(sa, m)
+            })
+            .unwrap()
+        });
+        let h2 = tokio::spawn(async move {
+            p2.get_or_open_with(ep, 0, 1_000, |sa, m| {
+                b2.wait();
+                open_loopback_udp(sa, m)
+            })
+            .unwrap()
+        });
+
+        let (s1, s2) = tokio::join!(h1, h2);
+        let (s1, s2) = (s1.unwrap(), s2.unwrap());
+        assert!(
+            Arc::ptr_eq(&s1, &s2),
+            "concurrent misses must converge on the same cached Arc<UdpSocket>"
+        );
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_pool_wouldblock_async_send_fallback() {
+        let _mark_guard = RoutingMarkGuard::set(0);
+        let pool = TproxyReplySocketPool::new(8, TPROXY_REPLY_SOCK_IDLE_TTL_MS);
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer = rx.local_addr().unwrap();
+        let from_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 53);
+
+        // Pre-populate the cached socket and clear Tokio's WRITABLE readiness bit so
+        // `try_send_to` returns `ErrorKind::WouldBlock`, forcing the `send_to().await` fallback.
+        let cached = pool
+            .get_or_open_with(from_sa, 0, 1_000, open_loopback_udp)
+            .unwrap();
+        let err = cached
+            .try_io(Interest::WRITABLE, || {
+                Err::<(), _>(io::Error::from(io::ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Confirm try_send_to would indeed return WouldBlock right now, then run the full reply path.
+        let opens = AtomicUsize::new(0);
+        let ok = send_tproxy_udp_reply_with(&pool, from_sa, peer, b"after-wouldblock", |sa, m| {
+            opens.fetch_add(1, Ordering::SeqCst);
+            open_loopback_udp(sa, m)
+        })
+        .await;
+        assert!(ok);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), rx.recv_from(&mut buf))
+            .await
+            .expect("WouldBlock async fallback must deliver datagram")
+            .unwrap();
+        assert_eq!(&buf[..n], b"after-wouldblock");
+    }
+}

@@ -37,11 +37,13 @@ mod imp {
             tunnel::Tunnel,
         },
         anyhow::{Context, Result},
-        parking_lot::RwLock,
+        lru::LruCache,
+        parking_lot::{Mutex, RwLock},
         socket2::{Domain, Protocol, SockRef, Socket, Type},
         std::{
             io,
             net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+            num::NonZeroUsize,
             os::fd::AsRawFd,
             sync::{
                 atomic::{AtomicU64, Ordering::Relaxed},
@@ -60,6 +62,8 @@ mod imp {
 
     const MAX_TRANSPARENT_TCP_CONNS: usize = 4096;
     const MAX_TPROXY_UDP_SESS: usize = 2048;
+    pub const MAX_TPROXY_REPLY_SOCKS: usize = 512;
+    pub const TPROXY_REPLY_SOCK_IDLE_TTL_MS: u64 = 30_000;
     const LINUX_IP_RECVORIGDSTADDR: libc::c_int = 20;
     const LINUX_IP_ORIGDSTADDR: libc::c_int = 20;
     const LINUX_IPV6_RECVORIGDSTADDR: libc::c_int = 74;
@@ -357,7 +361,169 @@ mod imp {
         Ok((n as usize, peer, dst))
     }
 
-    fn open_transparent_reply_socket(from_sa: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    struct CachedReplySock {
+        sock: Arc<UdpSocket>,
+        last_used_ms: u64,
+    }
+
+    pub struct TproxyReplySocketPool {
+        cache: Mutex<LruCache<(SocketAddr, u32), CachedReplySock>>,
+        idle_ttl_ms: u64,
+    }
+
+    impl Default for TproxyReplySocketPool {
+        fn default() -> Self {
+            Self::new(MAX_TPROXY_REPLY_SOCKS, TPROXY_REPLY_SOCK_IDLE_TTL_MS)
+        }
+    }
+
+    impl TproxyReplySocketPool {
+        pub fn new(capacity: usize, idle_ttl_ms: u64) -> Self {
+            let cap = NonZeroUsize::new(capacity.max(1)).expect("non-zero capacity");
+            Self {
+                cache: Mutex::new(LruCache::new(cap)),
+                idle_ttl_ms,
+            }
+        }
+
+        pub fn len(&self) -> usize {
+            self.cache.lock().len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.cache.lock().is_empty()
+        }
+
+        pub fn clear(&self) {
+            let drained: Vec<CachedReplySock> = {
+                let mut cache = self.cache.lock();
+                let mut out = Vec::with_capacity(cache.len());
+                while let Some((_, entry)) = cache.pop_lru() {
+                    out.push(entry);
+                }
+                out
+            };
+            drop(drained);
+        }
+
+        fn evict_oldest(&self) -> usize {
+            let evicted: Vec<CachedReplySock> = {
+                let mut cache = self.cache.lock();
+                let len = cache.len();
+                if len == 0 {
+                    return 0;
+                }
+                let count = (len / 4).clamp(1, 16);
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if let Some((_, entry)) = cache.pop_lru() {
+                        out.push(entry);
+                    } else {
+                        break;
+                    }
+                }
+                out
+            };
+            let n = evicted.len();
+            // Drop sockets outside the lock so close(2) never runs under the mutex.
+            drop(evicted);
+            n
+        }
+
+        pub fn sweep(&self, now_ms: u64, current_mark: u32) -> usize {
+            let evicted: Vec<CachedReplySock> = {
+                let mut cache = self.cache.lock();
+                let stale_keys: Vec<(SocketAddr, u32)> = cache
+                    .iter()
+                    .filter_map(|(&key, entry)| {
+                        if key.1 != current_mark
+                            || now_ms.saturating_sub(entry.last_used_ms) >= self.idle_ttl_ms
+                        {
+                            Some(key)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(stale_keys.len());
+                for key in stale_keys {
+                    if let Some(entry) = cache.pop(&key) {
+                        out.push(entry);
+                    }
+                }
+                out
+            };
+            let n = evicted.len();
+            drop(evicted);
+            n
+        }
+
+        pub fn get_or_open_with<F>(
+            &self,
+            from_sa: SocketAddr,
+            mark: u32,
+            now_ms: u64,
+            mut open_fn: F,
+        ) -> io::Result<Arc<UdpSocket>>
+        where
+            F: FnMut(SocketAddr, u32) -> io::Result<std::net::UdpSocket>,
+        {
+            let key = (from_sa, mark);
+            {
+                let mut cache = self.cache.lock();
+                if let Some(entry) = cache.get_mut(&key) {
+                    entry.last_used_ms = now_ms;
+                    return Ok(entry.sock.clone());
+                }
+            }
+
+            // Never hold the pool mutex across socket creation or Reactor registration.
+            let std_sock = match open_fn(from_sa, mark) {
+                Ok(s) => s,
+                Err(e) if is_fd_exhausted(&e) => {
+                    if self.evict_oldest() > 0 {
+                        open_fn(from_sa, mark)?
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let new_sock = Arc::new(UdpSocket::from_std(std_sock)?);
+
+            let (chosen, displaced) = {
+                let mut cache = self.cache.lock();
+                if let Some(existing) = cache.get_mut(&key) {
+                    existing.last_used_ms = now_ms;
+                    (existing.sock.clone(), Some(new_sock))
+                } else {
+                    let evicted = cache
+                        .push(
+                            key,
+                            CachedReplySock {
+                                sock: new_sock.clone(),
+                                last_used_ms: now_ms,
+                            },
+                        )
+                        .map(|(_, entry)| entry.sock);
+                    (new_sock, evicted)
+                }
+            };
+            // Drop any displaced or evicted socket outside the lock.
+            drop(displaced);
+            Ok(chosen)
+        }
+    }
+
+    #[inline]
+    fn is_fd_exhausted(err: &io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+
+    fn open_transparent_reply_socket(
+        from_sa: SocketAddr,
+        mark: u32,
+    ) -> io::Result<std::net::UdpSocket> {
         let dom = if from_sa.is_ipv6() {
             Domain::IPV6
         } else {
@@ -371,7 +537,6 @@ mod imp {
         let _ = sock.set_reuse_port(true);
         set_transparent_sockopt(&sock, from_sa.is_ipv6())?;
         // Only tag SO_MARK so OUTPUT mangle bypasses replies; never bind WAN SO_BINDTODEVICE on LAN replies.
-        let mark = ROUTING_MARK.load(Relaxed);
         if mark != 0 {
             let _ = sock.set_mark(mark);
         }
@@ -380,22 +545,43 @@ mod imp {
         Ok(sock.into())
     }
 
+    pub async fn send_tproxy_udp_reply_with<F>(
+        reply_pool: &TproxyReplySocketPool,
+        from_sa: SocketAddr,
+        to_peer: SocketAddr,
+        payload: &[u8],
+        open_fn: F,
+    ) -> bool
+    where
+        F: FnMut(SocketAddr, u32) -> io::Result<std::net::UdpSocket>,
+    {
+        let mark = ROUTING_MARK.load(Relaxed);
+        let Ok(sock) = reply_pool.get_or_open_with(from_sa, mark, inbound_mono_ms(), open_fn)
+        else {
+            return true;
+        };
+        if let Err(e) = sock.try_send_to(payload, to_peer) {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                let _ = sock.send_to(payload, to_peer).await;
+            }
+        }
+        true
+    }
+
     async fn send_tproxy_udp_reply(
+        reply_pool: &TproxyReplySocketPool,
         from_sa: SocketAddr,
         to_peer: SocketAddr,
         payload: &[u8],
     ) -> bool {
-        let Ok(std_sock) = open_transparent_reply_socket(from_sa) else {
-            return true;
-        };
-        if let Err(e) = std_sock.send_to(payload, to_peer) {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                if let Ok(sock) = UdpSocket::from_std(std_sock) {
-                    let _ = sock.send_to(payload, to_peer).await;
-                }
-            }
-        }
-        true
+        send_tproxy_udp_reply_with(
+            reply_pool,
+            from_sa,
+            to_peer,
+            payload,
+            open_transparent_reply_socket,
+        )
+        .await
     }
 
     struct TproxyUdpSession {
@@ -417,6 +603,7 @@ mod imp {
         active_ms: Arc<AtomicU64>,
         sw: Arc<Notify>,
         fb_ip: Arc<RwLock<IpAddr>>,
+        reply_pool: Arc<TproxyReplySocketPool>,
     ) {
         let raw_target = TargetAddr::Ip(orig_dst);
         let Some(pre) = ph
@@ -427,11 +614,12 @@ mod imp {
         else {
             return;
         };
-        let (fk_rx, active_rx, fb_rx, ret_mode) = (
+        let (fk_rx, active_rx, fb_rx, ret_mode, reply_pool_rx) = (
             fk.clone(),
             active_ms.clone(),
             fb_ip.clone(),
             pre.ret_mode.clone(),
+            reply_pool,
         );
         let Ok(Some((ob_name, relay, act))) = ph
             .get_or_dial(
@@ -443,11 +631,12 @@ mod imp {
                 &pre.meta,
                 Some(sw),
                 move |rsrc, payload| {
-                    let (fk, active_ms, fb_ip, ret_mode) = (
+                    let (fk, active_ms, fb_ip, ret_mode, reply_pool) = (
                         fk_rx.clone(),
                         active_rx.clone(),
                         fb_rx.clone(),
                         ret_mode.clone(),
+                        reply_pool_rx.clone(),
                     );
                     async move {
                         let fb = *fb_ip.read();
@@ -461,7 +650,7 @@ mod imp {
                             return true;
                         };
                         active_ms.store(inbound_mono_ms(), Relaxed);
-                        send_tproxy_udp_reply(from_sa, peer, &payload).await
+                        send_tproxy_udp_reply(&reply_pool, from_sa, peer, &payload).await
                     }
                 },
             )
@@ -510,6 +699,7 @@ mod imp {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             let mut sessions: FastMap<SocketAddr, TproxyUdpSession> = FastMap::default();
+            let reply_pool = Arc::new(TproxyReplySocketPool::default());
             let sweep = Arc::new(Notify::new());
             let mut gc = interval(Duration::from_secs(10));
             loop {
@@ -527,6 +717,7 @@ mod imp {
                             s.pool.sweep_dead();
                             now.saturating_sub(s.last_active_ms.load(Relaxed)) < 60_000
                         });
+                        reply_pool.sweep(now, ROUTING_MARK.load(Relaxed));
                     }
                     guard_res = afd.readable() => {
                         let Ok(mut guard) = guard_res else { break; };
@@ -597,6 +788,7 @@ mod imp {
                                             sess.last_active_ms.clone(),
                                             sweep.clone(),
                                             sess.last_dst_ip.clone(),
+                                            reply_pool.clone(),
                                         ),
                                     );
                                 }
@@ -615,6 +807,7 @@ mod imp {
             for s in sessions.values() {
                 s.pool.teardown();
             }
+            reply_pool.clear();
         });
         Ok(())
     }
@@ -728,3 +921,9 @@ mod imp {
 }
 
 pub use imp::{bind_transparent_listeners, start_redir_listener, start_tproxy_listener};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use imp::{
+    send_tproxy_udp_reply_with, TproxyReplySocketPool, MAX_TPROXY_REPLY_SOCKS,
+    TPROXY_REPLY_SOCK_IDLE_TTL_MS,
+};
