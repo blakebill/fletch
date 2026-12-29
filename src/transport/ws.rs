@@ -27,9 +27,11 @@ use {
     std::time::Duration,
 };
 type P<T> = Poll<IoRes<T>>;
+const WS_WRITE_COALESCE_LIMIT: usize = 64 * 1024;
 pub struct WsStream<S> {
     inner: tokio_tungstenite::WebSocketStream<S>,
     buf: BytesMut,
+    write_buf: BytesMut,
     eof: bool,
     pong: bool,
 }
@@ -79,6 +81,7 @@ pub async fn connect_ws<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(WsStream {
         inner,
         buf: BytesMut::with_capacity(8192),
+        write_buf: BytesMut::with_capacity(8192),
         eof: false,
         pong: false,
     })
@@ -139,6 +142,7 @@ pub async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
     let ws = WsStream {
         inner,
         buf: BytesMut::with_capacity(8192),
+        write_buf: BytesMut::with_capacity(8192),
         eof: false,
         pong: false,
     };
@@ -191,27 +195,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         if b.is_empty() {
             return Ready(Ok(0));
         }
-        ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
-        Pin::new(&mut self.inner)
-            .start_send(M::Binary(Bytes::copy_from_slice(b)))
-            .map_err(oth_err)?;
-        if Pin::new(&mut self.inner)
-            .poll_flush(cx)
-            .map_err(oth_err)?
-            .is_ready()
+        if !self.write_buf.is_empty()
+            && self.write_buf.len().saturating_add(b.len()) > WS_WRITE_COALESCE_LIMIT
         {
-            self.pong = false;
+            ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
+            let frame = self.write_buf.split().freeze();
+            Pin::new(&mut self.inner)
+                .start_send(M::Binary(frame))
+                .map_err(oth_err)?;
+        }
+        if b.len() >= WS_WRITE_COALESCE_LIMIT {
+            ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
+            Pin::new(&mut self.inner)
+                .start_send(M::Binary(Bytes::copy_from_slice(b)))
+                .map_err(oth_err)?;
+        } else {
+            self.write_buf.extend_from_slice(b);
         }
         Ready(Ok(b.len()))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
+        if !self.write_buf.is_empty() {
+            ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(oth_err)?;
+            let frame = self.write_buf.split().freeze();
+            Pin::new(&mut self.inner)
+                .start_send(M::Binary(frame))
+                .map_err(oth_err)?;
+        }
         ready!(Pin::new(&mut self.inner).poll_flush(cx)).map_err(oth_err)?;
         self.pong = false;
         Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Ctx<'_>) -> P<()> {
-        ready!(Pin::new(&mut self.inner).poll_flush(cx)).map_err(oth_err)?;
-        self.pong = false;
+        ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(self.inner.get_mut()).poll_shutdown(cx)
     }
 }
