@@ -3815,6 +3815,7 @@ async fn dns_udp_multiplexed_pool_benchmark() {
     );
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 #[ignore]
 async fn benchmark_framed_udp_relays() {

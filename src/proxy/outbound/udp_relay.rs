@@ -111,6 +111,81 @@ where
     }
 }
 
+enum ReaderMode {
+    FixedTarget(TargetAddr),
+    Stream(UdpStreamCodec),
+}
+
+async fn run_framed_reader<R: AsyncRead + Unpin>(
+    mut r: R,
+    mode: ReaderMode,
+    tx: mpsc::Sender<(Bytes, TargetAddr)>,
+    cancel: CancellationToken,
+) {
+    let mut rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
+    'outer: loop {
+        loop {
+            let parsed = match &mode {
+                ReaderMode::FixedTarget(_) => parse_vless_udp_frame(&rx_buf),
+                ReaderMode::Stream(UdpStreamCodec::Trojan) => parse_trojan_udp_frame(&rx_buf),
+                ReaderMode::Stream(UdpStreamCodec::AnyTlsUot) => {
+                    parse_anytls_uot_frame(&rx_buf, true)
+                }
+            };
+            match parsed {
+                FrameParse::Incomplete => break,
+                FrameParse::Malformed(_) => break 'outer,
+                FrameParse::Complete(frame) => {
+                    let addr = match (&mode, frame.addr) {
+                        (ReaderMode::FixedTarget(t), _) => t.clone(),
+                        (_, Some(a)) => a,
+                        (_, None) => break 'outer,
+                    };
+                    let payload = take_frame_payload(&mut rx_buf, frame.payload_range, frame.total);
+                    let sent = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => false,
+                        res = tx.send((payload, addr)) => res.is_ok(),
+                    };
+                    if !sent {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if rx_buf.is_empty() {
+            if rx_buf.capacity() > 64 * 1024 {
+                rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
+            } else {
+                rx_buf.clear();
+            }
+        }
+        rx_buf.reserve(UDP_STREAM_READ_CHUNK);
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = r.read_buf(&mut rx_buf) => res,
+        };
+        if !matches!(res, Ok(n) if n > 0) {
+            break;
+        }
+    }
+}
+
+async fn recv_queued_or_wait(
+    rx: &mut mpsc::Receiver<Bytes>,
+    cancel: &CancellationToken,
+) -> Option<Bytes> {
+    if let Ok(p) = rx.try_recv() {
+        return Some(p);
+    }
+    tokio::select! {
+        biased;
+        p = rx.recv() => p,
+        _ = cancel.cancelled() => rx.try_recv().ok(),
+    }
+}
+
 async fn run_stream_writer<S: AsyncWrite + Unpin>(
     mut w: WriteHalf<S>,
     mut rx: mpsc::Receiver<Bytes>,
@@ -121,54 +196,43 @@ async fn run_stream_writer<S: AsyncWrite + Unpin>(
 ) {
     if coalesce {
         let mut batch = BytesMut::with_capacity(4096);
-        while let Some(first) = rx.recv().await {
-            let mut batch_cnt = 1usize;
-            let mut batch_bytes = first.len();
-            let res = if batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
-                && batch_bytes < UDP_STREAM_WRITE_BATCH_BYTES
-            {
-                if let Ok(second) = rx.try_recv() {
-                    batch.clear();
-                    batch.extend_from_slice(&first);
-                    batch.extend_from_slice(&second);
+        while let Some(first) = recv_queued_or_wait(&mut rx, &cancel).await {
+            let second = (first.len() < UDP_STREAM_WRITE_BATCH_BYTES)
+                .then(|| rx.try_recv().ok())
+                .flatten();
+            let slice: &[u8] = if let Some(sec) = second {
+                batch.clear();
+                batch.extend_from_slice(&first);
+                batch.extend_from_slice(&sec);
+                let mut batch_cnt = 2usize;
+                while batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
+                    && batch.len() < UDP_STREAM_WRITE_BATCH_BYTES
+                {
+                    let Ok(next) = rx.try_recv() else {
+                        break;
+                    };
+                    batch.extend_from_slice(&next);
                     batch_cnt += 1;
-                    batch_bytes += second.len();
-                    while batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
-                        && batch_bytes < UDP_STREAM_WRITE_BATCH_BYTES
-                    {
-                        let Ok(next) = rx.try_recv() else {
-                            break;
-                        };
-                        batch.extend_from_slice(&next);
-                        batch_cnt += 1;
-                        batch_bytes += next.len();
-                    }
-                    write_or_drain(&cancel, async {
-                        w.write_all(&batch).await?;
-                        w.flush().await
-                    })
-                    .await
-                } else {
-                    write_or_drain(&cancel, async {
-                        w.write_all(&first).await?;
-                        w.flush().await
-                    })
-                    .await
                 }
+                &batch
             } else {
-                write_or_drain(&cancel, async {
-                    w.write_all(&first).await?;
-                    w.flush().await
-                })
-                .await
+                &first
             };
+            let res = write_or_drain(&cancel, async {
+                w.write_all(slice).await?;
+                w.flush().await
+            })
+            .await;
+            if batch.capacity() > 64 * 1024 {
+                batch = BytesMut::with_capacity(4096);
+            }
             if let Err(e) = res {
                 *err_slot.lock() = Some(format!("{label} UDP write failed: {e}"));
                 break;
             }
         }
     } else {
-        while let Some(first) = rx.recv().await {
+        while let Some(first) = recv_queued_or_wait(&mut rx, &cancel).await {
             let mut batch_cnt = 1usize;
             let mut batch_bytes = first.len();
             let res = write_or_drain(&cancel, async {
@@ -235,7 +299,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay
         writer
     }
 
-    fn spawn_reader(&self, mut r: ReadHalf<S>, target: TargetAddr, writer_id: u64) {
+    fn spawn_reader(&self, r: ReadHalf<S>, target: TargetAddr, writer_id: u64) {
         let (tx, cancel, lp, ws) = (
             self.rx_tx.clone(),
             self.cancel.clone(),
@@ -244,48 +308,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PerTargetStreamUdpRelay
         );
         tokio::spawn(async move {
             if lp {
-                let mut rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
-                'outer: loop {
-                    loop {
-                        match parse_vless_udp_frame(&rx_buf) {
-                            FrameParse::Incomplete => break,
-                            FrameParse::Malformed(_) => break 'outer,
-                            FrameParse::Complete(frame) => {
-                                let payload = take_frame_payload(
-                                    &mut rx_buf,
-                                    frame.payload_range,
-                                    frame.total,
-                                );
-                                let sent = tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => false,
-                                    res = tx.send((payload, target.clone())) => res.is_ok(),
-                                };
-                                if !sent {
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                    if rx_buf.is_empty() {
-                        if rx_buf.capacity() > 64 * 1024 {
-                            rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
-                        } else {
-                            rx_buf.clear();
-                        }
-                    }
-                    rx_buf.reserve(UDP_STREAM_READ_CHUNK);
-                    let res = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        res = r.read_buf(&mut rx_buf) => res,
-                    };
-                    match res {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                }
+                run_framed_reader(r, ReaderMode::FixedTarget(target.clone()), tx, cancel).await;
             } else {
+                let mut r = r;
                 let mut buf = vec![0u8; 65_536];
                 loop {
                     let res = tokio::select! {
@@ -409,7 +434,7 @@ impl Drop for FramedStreamUdpRelay {
 
 impl FramedStreamUdpRelay {
     pub fn spawn(stream: BoxS, codec: UdpStreamCodec) -> Self {
-        let ((mut r, w), (tx, rx), cancel) = (
+        let ((r, w), (tx, rx), cancel) = (
             tokio::io::split(stream),
             mpsc::channel(128),
             CancellationToken::new(),
@@ -417,53 +442,7 @@ impl FramedStreamUdpRelay {
         let (wtx, wrx) = mpsc::channel(UDP_STREAM_WRITER_QUEUE_CAP);
         let err = Arc::new(parking_lot::Mutex::new(None));
         let cr = cancel.clone();
-        tokio::spawn(async move {
-            let mut rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
-            'outer: loop {
-                loop {
-                    let parsed = match codec {
-                        UdpStreamCodec::Trojan => parse_trojan_udp_frame(&rx_buf),
-                        UdpStreamCodec::AnyTlsUot => parse_anytls_uot_frame(&rx_buf, true),
-                    };
-                    match parsed {
-                        FrameParse::Incomplete => break,
-                        FrameParse::Malformed(_) => break 'outer,
-                        FrameParse::Complete(frame) => {
-                            let Some(addr) = frame.addr else {
-                                break 'outer;
-                            };
-                            let payload =
-                                take_frame_payload(&mut rx_buf, frame.payload_range, frame.total);
-                            let sent = tokio::select! {
-                                biased;
-                                _ = cr.cancelled() => false,
-                                res = tx.send((payload, addr)) => res.is_ok(),
-                            };
-                            if !sent {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-                if rx_buf.is_empty() {
-                    if rx_buf.capacity() > 64 * 1024 {
-                        rx_buf = BytesMut::with_capacity(UDP_STREAM_READ_CHUNK);
-                    } else {
-                        rx_buf.clear();
-                    }
-                }
-                rx_buf.reserve(UDP_STREAM_READ_CHUNK);
-                let res = tokio::select! {
-                    biased;
-                    _ = cr.cancelled() => break,
-                    res = r.read_buf(&mut rx_buf) => res,
-                };
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        });
+        tokio::spawn(run_framed_reader(r, ReaderMode::Stream(codec), tx, cr));
         let cw = cancel.clone();
         let err_w = err.clone();
         tokio::spawn(async move {

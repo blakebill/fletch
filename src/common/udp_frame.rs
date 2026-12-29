@@ -22,49 +22,60 @@ pub enum FrameParse {
     Malformed(&'static str),
 }
 
-pub fn parse_trojan_udp_frame(buf: &[u8]) -> FrameParse {
-    if buf.is_empty() {
-        return FrameParse::Incomplete;
+enum AddrParse {
+    Incomplete,
+    Complete(TargetAddr, usize),
+    Malformed(&'static str),
+}
+
+fn parse_wire_addr(buf: &[u8], [t4, td, t6]: [u8; 3], allow_empty_dom: bool) -> AddrParse {
+    let Some(&atyp) = buf.first() else {
+        return AddrParse::Incomplete;
+    };
+    if atyp == t4 {
+        if buf.len() < 7 {
+            return AddrParse::Incomplete;
+        }
+        let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&buf[1..5]).unwrap());
+        let port = u16::from_be_bytes([buf[5], buf[6]]);
+        AddrParse::Complete(TargetAddr::Ip(SocketAddr::from((ip, port))), 7)
+    } else if atyp == t6 {
+        if buf.len() < 19 {
+            return AddrParse::Incomplete;
+        }
+        let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap());
+        let port = u16::from_be_bytes([buf[17], buf[18]]);
+        AddrParse::Complete(TargetAddr::Ip(SocketAddr::from((ip, port))), 19)
+    } else if atyp == td {
+        if buf.len() < 2 {
+            return AddrParse::Incomplete;
+        }
+        let dlen = buf[1] as usize;
+        if !allow_empty_dom && dlen == 0 {
+            return AddrParse::Malformed("empty UDP domain");
+        }
+        let addr_len = 2 + dlen + 2;
+        if buf.len() < addr_len {
+            return AddrParse::Incomplete;
+        }
+        let Ok(host) = std::str::from_utf8(&buf[2..2 + dlen]) else {
+            return AddrParse::Malformed("invalid UTF-8 UDP domain");
+        };
+        if !allow_empty_dom && host.trim().is_empty() {
+            return AddrParse::Malformed("empty UDP domain");
+        }
+        let port = u16::from_be_bytes([buf[2 + dlen], buf[3 + dlen]]);
+        AddrParse::Complete(TargetAddr::Domain(host.to_string(), port), addr_len)
+    } else {
+        AddrParse::Malformed("invalid UDP address type")
     }
-    let (addr, addr_len) = match buf[0] {
-        1 => {
-            if buf.len() < 7 {
-                return FrameParse::Incomplete;
-            }
-            let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&buf[1..5]).unwrap());
-            let port = u16::from_be_bytes([buf[5], buf[6]]);
-            (TargetAddr::Ip(SocketAddr::from((ip, port))), 7)
-        }
-        4 => {
-            if buf.len() < 19 {
-                return FrameParse::Incomplete;
-            }
-            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap());
-            let port = u16::from_be_bytes([buf[17], buf[18]]);
-            (TargetAddr::Ip(SocketAddr::from((ip, port))), 19)
-        }
-        3 => {
-            if buf.len() < 2 {
-                return FrameParse::Incomplete;
-            }
-            let dlen = buf[1] as usize;
-            if dlen == 0 {
-                return FrameParse::Malformed("empty Trojan SOCKS5 domain");
-            }
-            let addr_len = 2 + dlen + 2;
-            if buf.len() < addr_len {
-                return FrameParse::Incomplete;
-            }
-            let Ok(host) = std::str::from_utf8(&buf[2..2 + dlen]) else {
-                return FrameParse::Malformed("invalid UTF-8 Trojan SOCKS5 domain");
-            };
-            if host.trim().is_empty() {
-                return FrameParse::Malformed("empty Trojan SOCKS5 domain");
-            }
-            let port = u16::from_be_bytes([buf[2 + dlen], buf[3 + dlen]]);
-            (TargetAddr::Domain(host.to_string(), port), addr_len)
-        }
-        _ => return FrameParse::Malformed("invalid Trojan SOCKS5 address type"),
+}
+
+pub fn parse_trojan_udp_frame(buf: &[u8]) -> FrameParse {
+    let (addr, addr_len) = match parse_wire_addr(buf, [1, 3, 4], false) {
+        AddrParse::Incomplete => return FrameParse::Incomplete,
+        AddrParse::Malformed(e) => return FrameParse::Malformed(e),
+        AddrParse::Complete(a, n) => (a, n),
     };
     if buf.len() < addr_len + 4 {
         return FrameParse::Incomplete;
@@ -105,42 +116,10 @@ pub fn parse_anytls_uot_frame(buf: &[u8], with_addr: bool) -> FrameParse {
     if !with_addr {
         return parse_vless_udp_frame(buf);
     }
-    if buf.is_empty() {
-        return FrameParse::Incomplete;
-    }
-    let (addr, addr_len) = match buf[0] {
-        0 => {
-            if buf.len() < 7 {
-                return FrameParse::Incomplete;
-            }
-            let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&buf[1..5]).unwrap());
-            let port = u16::from_be_bytes([buf[5], buf[6]]);
-            (TargetAddr::Ip(SocketAddr::from((ip, port))), 7)
-        }
-        1 => {
-            if buf.len() < 19 {
-                return FrameParse::Incomplete;
-            }
-            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap());
-            let port = u16::from_be_bytes([buf[17], buf[18]]);
-            (TargetAddr::Ip(SocketAddr::from((ip, port))), 19)
-        }
-        2 => {
-            if buf.len() < 2 {
-                return FrameParse::Incomplete;
-            }
-            let dlen = buf[1] as usize;
-            let addr_len = 2 + dlen + 2;
-            if buf.len() < addr_len {
-                return FrameParse::Incomplete;
-            }
-            let Ok(host) = std::str::from_utf8(&buf[2..2 + dlen]) else {
-                return FrameParse::Malformed("invalid UTF-8 UoT domain");
-            };
-            let port = u16::from_be_bytes([buf[2 + dlen], buf[3 + dlen]]);
-            (TargetAddr::Domain(host.to_string(), port), addr_len)
-        }
-        _ => return FrameParse::Malformed("unsupported UoT address type"),
+    let (addr, addr_len) = match parse_wire_addr(buf, [0, 2, 1], true) {
+        AddrParse::Incomplete => return FrameParse::Incomplete,
+        AddrParse::Malformed(e) => return FrameParse::Malformed(e),
+        AddrParse::Complete(a, n) => (a, n),
     };
     if buf.len() < addr_len + 2 {
         return FrameParse::Incomplete;
@@ -158,7 +137,7 @@ pub fn parse_anytls_uot_frame(buf: &[u8], with_addr: bool) -> FrameParse {
     })
 }
 
-fn write_uot_addr_buf(target: &TargetAddr, out: &mut BytesMut) -> Result<()> {
+pub fn write_uot_addr(target: &TargetAddr, out: &mut BytesMut) -> Result<()> {
     match target {
         TargetAddr::Ip(SocketAddr::V4(v4)) => {
             out.put_u8(0);
@@ -223,7 +202,7 @@ pub fn encode_anytls_uot_frame(
     let prev = dst.len();
     dst.reserve(if addr.is_some() { 22 } else { 2 } + payload.len());
     if let Some(a) = addr {
-        if let Err(e) = write_uot_addr_buf(a, dst) {
+        if let Err(e) = write_uot_addr(a, dst) {
             dst.truncate(prev);
             return Err(e);
         }

@@ -1037,6 +1037,9 @@ pub async fn run_server_udp_stream(
             if wr.write_all(&pkt).await.is_err() || wr.flush().await.is_err() {
                 break;
             }
+            if pkt.capacity() > 64 * 1024 {
+                pkt = BytesMut::with_capacity(4096);
+            }
         }
     };
     let dead_notify = disp.dead_notify();

@@ -136,29 +136,7 @@ pub(crate) fn encode_frame(cmd: u8, sid: u32, data: &[u8]) -> Bytes {
     encode_into(cmd, sid, data, &mut b);
     b.freeze()
 }
-pub fn write_uot_addr(target: &TargetAddr, out: &mut BytesMut) -> Result<()> {
-    match target {
-        TargetAddr::Ip(SocketAddr::V4(v4)) => {
-            out.put_u8(0);
-            out.put_slice(&v4.ip().octets());
-            out.put_u16(v4.port());
-        }
-        TargetAddr::Ip(SocketAddr::V6(v6)) => {
-            out.put_u8(1);
-            out.put_slice(&v6.ip().octets());
-            out.put_u16(v6.port());
-        }
-        TargetAddr::Domain(h, p) => {
-            if h.len() > 255 {
-                bail!("UoT domain > 255B");
-            }
-            out.put_slice(&[2, h.len() as u8]);
-            out.put_slice(h.as_bytes());
-            out.put_u16(*p);
-        }
-    }
-    Ok(())
-}
+pub use crate::common::udp_frame::write_uot_addr;
 pub async fn read_uot_addr<R: AsyncRead + Unpin>(r: &mut R) -> Result<TargetAddr> {
     match r.read_u8().await? {
         0 => Ok(TargetAddr::Ip(

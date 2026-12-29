@@ -6216,8 +6216,6 @@ async fn udp_relays_counting_stream_burst_reads_flushes_and_errors() {
         encode_anytls_uot_frame, encode_trojan_udp_frame, encode_vless_udp_frame,
         parse_anytls_uot_frame, parse_trojan_udp_frame, parse_vless_udp_frame, FrameParse,
     };
-    use fletch::config::{parse_and_validate_yaml, ListenerConfig};
-    use fletch::inbound::server::{run_server_udp_stream, ServerUdpStreamMode};
     use fletch::proxy::outbound::{
         FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,
     };
@@ -6521,7 +6519,10 @@ async fn udp_relays_counting_stream_burst_reads_flushes_and_errors() {
     }
 
     // 4. Server run_server_udp_stream over CountingStream (Trojan, VLESS std, AnyTLS UoT)
+    #[cfg(feature = "server")]
     {
+        use fletch::config::{parse_and_validate_yaml, ListenerConfig};
+        use fletch::inbound::server::{run_server_udp_stream, ServerUdpStreamMode};
         let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_sock.local_addr().unwrap();
         let echo_cancel = CancellationToken::new();
