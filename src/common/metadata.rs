@@ -125,7 +125,7 @@ impl TargetAddr {
             |ip| Self::Ip((ip, port).into()),
         ))
     }
-    fn wire_write(&self, buf: &mut BytesMut, t: [u8; 3], pf: bool, p: &str) -> Result<()> {
+    fn wire_write(&self, buf: &mut impl BufMut, t: [u8; 3], pf: bool, p: &str) -> Result<()> {
         if pf {
             buf.put_u16(self.port());
         }
@@ -168,31 +168,9 @@ impl TargetAddr {
         self.wire_write(b, [1, 0, 2], false, "TUIC")
     }
     pub fn write_tuic_stack(&self, buf: &mut [u8; 260]) -> Result<usize> {
-        match self {
-            Self::Ip(SocketAddr::V4(a)) => {
-                buf[0] = 1;
-                buf[1..5].copy_from_slice(&a.ip().octets());
-                buf[5..7].copy_from_slice(&a.port().to_be_bytes());
-                Ok(7)
-            }
-            Self::Ip(SocketAddr::V6(a)) => {
-                buf[0] = 2;
-                buf[1..17].copy_from_slice(&a.ip().octets());
-                buf[17..19].copy_from_slice(&a.port().to_be_bytes());
-                Ok(19)
-            }
-            Self::Domain(d, port) => {
-                if d.trim().is_empty() || d.len() > 255 {
-                    bail!("invalid TUIC domain: {d}");
-                }
-                let db = d.as_bytes();
-                buf[0] = 0;
-                buf[1] = db.len() as u8;
-                buf[2..2 + db.len()].copy_from_slice(db);
-                buf[2 + db.len()..4 + db.len()].copy_from_slice(&port.to_be_bytes());
-                Ok(4 + db.len())
-            }
-        }
+        let mut cursor = &mut buf[..];
+        self.wire_write(&mut cursor, [1, 0, 2], false, "TUIC")?;
+        Ok(260 - cursor.len())
     }
     pub fn parse_tuic_slice(d: &[u8]) -> Result<(Option<Self>, usize)> {
         if d.first() == Some(&0xff) {

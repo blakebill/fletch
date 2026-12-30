@@ -33,6 +33,7 @@ pub use quic::{QuicBiStream, SalamanderUdpSocket};
 pub(crate) use standby::{
     is_delay_probe, pre_connect_limits, StandbyLimits, StandbyPool, StreamStandby,
 };
+pub(crate) use udp_relay::{recv_queued_or_wait, write_or_drain};
 #[doc(hidden)]
 pub use udp_relay::{
     FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,

@@ -15,8 +15,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::ControlFlow,
     path::{Path, PathBuf},
-};
-use std::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     sync::{Arc, OnceLock},
     time::Instant,

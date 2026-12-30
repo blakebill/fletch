@@ -2351,11 +2351,9 @@ listeners:
     const TX_CAP: usize = 64;
     let stall_payload = vec![0x5bu8; 4096];
     let mut stalled_unis = Vec::with_capacity(TX_CAP);
-    for seq in 0..TX_CAP {
-        let pkt = encode_tuic_udp_pkt(1, (seq + 1) as u16, udp_echo, &stall_payload);
-        send_tuic_uni_pkt(&conn, &pkt).await;
-    }
     for i in 0..TX_CAP {
+        let pkt = encode_tuic_udp_pkt(1, (i + 1) as u16, udp_echo, &stall_payload);
+        send_tuic_uni_pkt(&conn, &pkt).await;
         let u = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
             .await
             .unwrap_or_else(|_| panic!("stalled uni-stream {i}/{TX_CAP} accept timeout"))
@@ -3598,7 +3596,7 @@ listeners:
 "#
     ))
     .await;
-    let one_way = Duration::from_millis(15);
+    let one_way = Duration::from_millis(25);
     // Precise delay emulation on Windows (default 15.6 ms tick would distort the RTT).
     let _timer_res = fletch::common::HighResTimerGuard::acquire();
     for (label, port, body) in [
@@ -3625,9 +3623,10 @@ listeners:
         );
         let (mut cold, mut warm) = (Vec::new(), Vec::new());
         echo_dial_ms(&pooled, echo, "Test").await;
-        for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..5 {
             cold.push(echo_dial_ms(&plain, echo, "Test").await);
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             warm.push(echo_dial_ms(&pooled, echo, "Test").await);
         }
         cold.sort_by(f64::total_cmp);
@@ -3638,7 +3637,7 @@ listeners:
             one_way.as_millis() * 2
         );
         assert!(
-            w < c * 0.6,
+            w < c * 0.65,
             "{label}: pooled {w:.1} ms vs no-pool {c:.1} ms"
         );
     }

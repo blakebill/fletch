@@ -2,52 +2,8 @@ use super::*;
 use crate::common::udp_frame::{
     UDP_STREAM_WRITER_QUEUE_CAP, UDP_STREAM_WRITE_BATCH_BYTES, UDP_STREAM_WRITE_BATCH_PKTS,
 };
+use crate::proxy::outbound::{recv_queued_or_wait, write_or_drain};
 use crate::transport::halo::MAX_STREAM_UDP_PAYLOAD;
-
-async fn write_or_drain<F>(cancel: &CancellationToken, fut: F) -> std::io::Result<()>
-where
-    F: Future<Output = std::io::Result<()>>,
-{
-    tokio::pin!(fut);
-    if cancel.is_cancelled() {
-        return tokio::time::timeout(Duration::from_millis(500), &mut fut)
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "HALO stream UDP writer drain timeout",
-                )
-            })?;
-    }
-    tokio::select! {
-        biased;
-        r = &mut fut => r,
-        _ = cancel.cancelled() => {
-            tokio::time::timeout(Duration::from_millis(500), &mut fut)
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "HALO stream UDP writer drain timeout",
-                    )
-                })?
-        }
-    }
-}
-
-async fn recv_queued_or_wait(
-    rx: &mut mpsc::Receiver<(Bytes, TargetAddr)>,
-    cancel: &CancellationToken,
-) -> Option<(Bytes, TargetAddr)> {
-    if let Ok(p) = rx.try_recv() {
-        return Some(p);
-    }
-    tokio::select! {
-        biased;
-        p = rx.recv() => p,
-        _ = cancel.cancelled() => rx.try_recv().ok(),
-    }
-}
 
 struct StreamUdpWriter {
     w: tokio::io::WriteHalf<BoxS>,

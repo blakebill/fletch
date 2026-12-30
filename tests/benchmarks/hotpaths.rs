@@ -5387,10 +5387,10 @@ async fn bench_halo_stream_udp_write_batching() {
                 }
                 rx_buf.advance(total);
             }
-            if !tx_buf.is_empty() {
-                if srv.write_all(&tx_buf).await.is_err() || srv.flush().await.is_err() {
-                    break;
-                }
+            if !tx_buf.is_empty()
+                && (srv.write_all(&tx_buf).await.is_err() || srv.flush().await.is_err())
+            {
+                break;
             }
             if rx_buf.is_empty() {
                 rx_buf.clear();

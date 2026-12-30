@@ -62,6 +62,10 @@ tokio::task_local! { static IN_DNS_DETOUR: bool; }
 pub fn in_dns_detour() -> bool {
     IN_DNS_DETOUR.try_with(|v| *v).unwrap_or(false)
 }
+#[inline(never)]
+pub(super) fn box_fut<F: Future>(mk: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(mk())
+}
 #[async_trait]
 pub trait DnsDetourDialer: Send + Sync {
     fn resolve_dns_detour(&self, _net: Network, _host: &str, _port: u16) -> Option<String> {
@@ -2267,29 +2271,31 @@ async fn query_cname(
         } else {
             let mut fallback: Option<(Message, String)> = None;
             let (cur_ref, req_ref) = (cur.as_str(), req.as_slice());
-            let raced = Box::pin(race_group(
-                r,
-                &grp,
-                |s| async move {
-                    if let UK::System = s.kind {
-                        return system_lookup(cur_ref, c.ipv6).await.map(CnameHop::Sys);
-                    }
-                    wire_one(r, c, &s, req_ref, sc)
-                        .await
-                        .map(|(_, m)| CnameHop::Wire(m, s.raw))
-                },
-                |hop| match hop {
-                    CnameHop::Sys(v) => Some(CnameHop::Sys(v)),
-                    CnameHop::Wire(m, act) => {
-                        if auth_rc(m.response_code()) || !m.answers().is_empty() {
-                            Some(CnameHop::Wire(m, act))
-                        } else {
-                            fallback = Some((m, act));
-                            None
+            let raced = box_fut(|| {
+                race_group(
+                    r,
+                    &grp,
+                    |s| async move {
+                        if let UK::System = s.kind {
+                            return system_lookup(cur_ref, c.ipv6).await.map(CnameHop::Sys);
                         }
-                    }
-                },
-            ))
+                        wire_one(r, c, &s, req_ref, sc)
+                            .await
+                            .map(|(_, m)| CnameHop::Wire(m, s.raw))
+                    },
+                    |hop| match hop {
+                        CnameHop::Sys(v) => Some(CnameHop::Sys(v)),
+                        CnameHop::Wire(m, act) => {
+                            if auth_rc(m.response_code()) || !m.answers().is_empty() {
+                                Some(CnameHop::Wire(m, act))
+                            } else {
+                                fallback = Some((m, act));
+                                None
+                            }
+                        }
+                    },
+                )
+            })
             .await;
             match raced {
                 Ok((CnameHop::Sys(v), _)) => {

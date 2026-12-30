@@ -7519,6 +7519,7 @@ async fn regression_dot_and_tcp_pool_coalescing_pipelining_eviction_and_retry() 
 async fn config_reload_offloads_blocking_work_low_worker_jitter() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    let _timer_res = fletch::common::HighResTimerGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let prev_log = fletch::log_store::LogHub::global().level();
 
@@ -7583,7 +7584,7 @@ async fn config_reload_offloads_blocking_work_low_worker_jitter() {
     let tun_reload = tun.clone();
     let reload_elapsed = tokio::spawn(async move {
         let t0 = Instant::now();
-        for _ in 0..3 {
+        for _ in 0..5 {
             tun_reload.reload_config(large_cfg.clone()).await.unwrap();
         }
         t0.elapsed()
@@ -7596,7 +7597,7 @@ async fn config_reload_offloads_blocking_work_low_worker_jitter() {
     fletch::log_store::LogHub::global().set_level(prev_log);
 
     eprintln!(
-        "[reload_jitter] 3x 10,000-rule reloads took {:?}, probe ticks={}, max_tick_lag={:?}",
+        "[reload_jitter] 5x 10,000-rule reloads took {:?}, probe ticks={}, max_tick_lag={:?}",
         reload_elapsed, ticks, max_lag
     );
     assert!(

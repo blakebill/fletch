@@ -1836,37 +1836,26 @@ impl PriorHealthState {
             return;
         }
         let fail_pen = opts.penalty_base * 4.0;
-        let has_off = ep.offline_gen > local_prior_gen;
-        let has_rec = ep.recover_gen > local_prior_gen;
-        match (has_off, has_rec) {
-            (true, true) => {
-                if ep.offline_gen < ep.recover_gen {
-                    if let Some(t) = ep.last_offline {
-                        self.apply_offline(t, fail_pen);
-                    }
-                    if let Some(t) = ep.last_recover {
-                        self.apply_recover(t);
-                    }
-                } else {
-                    if let Some(t) = ep.last_recover {
-                        self.apply_recover(t);
-                    }
-                    if let Some(t) = ep.last_offline {
-                        self.apply_offline(t, fail_pen);
-                    }
-                }
+        let off = (ep.offline_gen > local_prior_gen)
+            .then_some(ep.last_offline)
+            .flatten();
+        let rec = (ep.recover_gen > local_prior_gen)
+            .then_some(ep.last_recover)
+            .flatten();
+        if ep.offline_gen < ep.recover_gen {
+            if let Some(t) = off {
+                self.apply_offline(t, fail_pen);
             }
-            (true, false) => {
-                if let Some(t) = ep.last_offline {
-                    self.apply_offline(t, fail_pen);
-                }
+            if let Some(t) = rec {
+                self.apply_recover(t);
             }
-            (false, true) => {
-                if let Some(t) = ep.last_recover {
-                    self.apply_recover(t);
-                }
+        } else {
+            if let Some(t) = rec {
+                self.apply_recover(t);
             }
-            (false, false) => {}
+            if let Some(t) = off {
+                self.apply_offline(t, fail_pen);
+            }
         }
     }
 }

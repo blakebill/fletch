@@ -2815,13 +2815,16 @@ async fn dns_bootstrap_nested_recursion_and_depth_guard() {
         ..Default::default()
     };
     let resolver_ok = DnsResolver::new(&cfg_ok, &HashMap::new(), geo.clone(), false);
-    let ips = tokio::time::timeout(
-        Duration::from_secs(2),
-        resolver_ok.resolve("app.depth.invalid"),
-    )
-    .await
-    .expect("nested bootstrap depth 0->1->2 deadlocked")
-    .unwrap();
+    let resolve_fut = resolver_ok.resolve("app.depth.invalid");
+    let fut_bytes = std::mem::size_of_val(&resolve_fut);
+    assert!(
+        fut_bytes < 32 * 1024,
+        "DnsResolver::resolve future bloated to {fut_bytes} bytes"
+    );
+    let ips = tokio::time::timeout(Duration::from_secs(2), resolve_fut)
+        .await
+        .expect("nested bootstrap depth 0->1->2 deadlocked")
+        .unwrap();
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
     assert_eq!(proot_hits.load(Ordering::SeqCst), 1);
     assert_eq!(p2_hits.load(Ordering::SeqCst), 1);

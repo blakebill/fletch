@@ -211,11 +211,13 @@ pub(super) async fn bootstrap(r: &DnsResolver, c: &Cfg, host: &str, depth: u8) -
         return Ok(ip);
     }
     let fk = format!("{}:{}:bootstrap:{depth}:{qh}", c.gen, epoch0);
-    r.run_inflight(
-        fk,
-        || Ok(check()),
-        || compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth),
-    )
+    box_fut(|| {
+        r.run_inflight(
+            fk,
+            || Ok(check()),
+            || compute_bootstrap(r, c, epoch0, &norm, qh, &key, depth),
+        )
+    })
     .await
     .and_then(|(o, _)| o.ips.first().copied().ok_or_else(|| anyhow!("empty")))
 }
@@ -252,7 +254,9 @@ async fn compute_bootstrap(
     if let Ok(((ips, _, ttl, _), _)) = race_group(
         r,
         &cands,
-        |srv| Box::pin(async move { query_one(r, c, qh, &srv, Sc::Boot(depth), None).await }),
+        |srv| {
+            box_fut(move || async move { query_one(r, c, qh, &srv, Sc::Boot(depth), None).await })
+        },
         |out| (!out.0.is_empty()).then_some(out),
     )
     .await
@@ -1994,40 +1998,55 @@ async fn run_wire_cascade(
         ..
     } = &srv.kind
     {
-        return race_prefer_h3_doh(
-            r,
-            view_gen,
-            format!("h3:{prefix}|{sni}|{skip_cert_verify}"),
-            route.owned_quic_target(1500),
-            sni,
-            port,
-            path,
-            *skip_cert_verify,
-            req,
-            stream_one(r, view_gen, srv, req, stream_key, None, || {
-                route.dial_stream()
-            }),
-        )
+        return box_fut(|| {
+            race_prefer_h3_doh(
+                r,
+                view_gen,
+                format!("h3:{prefix}|{sni}|{skip_cert_verify}"),
+                route.owned_quic_target(1500),
+                sni,
+                port,
+                path,
+                *skip_cert_verify,
+                req,
+                box_fut(|| {
+                    stream_one(r, view_gen, srv, req, stream_key, None, || {
+                        route.dial_stream()
+                    })
+                }),
+            )
+        })
         .await;
     }
-    let quic_to = match &srv.kind {
-        UK::Doh {
-            force_h3: false, ..
-        } => 1500,
-        _ => 3000,
-    };
-    if let Some(res) = try_quic_wire_one(
-        r,
-        view_gen,
-        srv,
-        port,
-        &prefix,
-        route.quic_target_spec(quic_to),
-        req,
-    )
-    .await
-    {
-        return res;
+    if matches!(
+        srv.kind,
+        UK::Doq { .. }
+            | UK::Doh {
+                prefer_h3: true,
+                ..
+            }
+    ) {
+        let quic_to = match &srv.kind {
+            UK::Doh {
+                force_h3: false, ..
+            } => 1500,
+            _ => 3000,
+        };
+        if let Some(res) = box_fut(|| {
+            try_quic_wire_one(
+                r,
+                view_gen,
+                srv,
+                port,
+                &prefix,
+                route.quic_target_spec(quic_to),
+                req,
+            )
+        })
+        .await
+        {
+            return res;
+        }
     }
     let mut tr = None;
     if matches!(srv.kind, UK::Udp(..)) {
@@ -2050,8 +2069,10 @@ async fn run_wire_cascade(
             Err(e) => return Err(e.into_anyhow()),
         }
     }
-    stream_one(r, view_gen, srv, req, stream_key, tr, || {
-        route.dial_stream()
+    box_fut(|| {
+        stream_one(r, view_gen, srv, req, stream_key, tr, || {
+            route.dial_stream()
+        })
     })
     .await
 }

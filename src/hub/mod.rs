@@ -478,63 +478,38 @@ struct ConfigResponse {
     tun: TunConfigResponse,
 }
 async fn get_configs(State(s): S) -> impl IntoResponse {
-    let (
-        port,
-        socks_port,
-        mixed_port,
-        redir_port,
-        tproxy_port,
-        routing_mark,
-        interface_name,
-        allow_lan,
-        bind_address,
-        ipv6,
-        tun_device,
-        tun_auto_route,
-        tun_strict_route,
-        tun_auto_detect_interface,
-    ) = {
+    let mut resp = {
         let c = s.tunnel.config.read();
-        (
-            c.port,
-            c.socks_port,
-            c.mixed_port,
-            c.redir_port,
-            c.tproxy_port,
-            c.routing_mark,
-            c.interface_name.clone(),
-            c.allow_lan,
-            c.bind_address.clone(),
-            c.ipv6,
-            c.tun.device.clone(),
-            c.tun.auto_route,
-            c.tun.strict_route,
-            c.tun.auto_detect_interface,
-        )
+        ConfigResponse {
+            port: c.port,
+            socks_port: c.socks_port,
+            mixed_port: c.mixed_port,
+            redir_port: c.redir_port,
+            tproxy_port: c.tproxy_port,
+            routing_mark: c.routing_mark,
+            interface_name: c.interface_name.clone(),
+            allow_lan: c.allow_lan,
+            bind_address: c.bind_address.clone(),
+            mode: "",
+            log_level: "",
+            ipv6: c.ipv6,
+            tun: TunConfigResponse {
+                enable: false,
+                device: c.tun.device.clone(),
+                stack: String::new(),
+                mtu: 0,
+                auto_route: c.tun.auto_route,
+                strict_route: c.tun.strict_route,
+                auto_detect_interface: c.tun.auto_detect_interface,
+            },
+        }
     };
-    Json(ConfigResponse {
-        port,
-        socks_port,
-        mixed_port,
-        redir_port,
-        tproxy_port,
-        routing_mark,
-        interface_name,
-        allow_lan,
-        bind_address,
-        mode: s.tunnel.get_mode().as_str(),
-        log_level: LogHub::global().level().as_str(),
-        ipv6,
-        tun: TunConfigResponse {
-            enable: s.tunnel.effective_tun_enabled(),
-            device: tun_device,
-            stack: s.tunnel.get_tun_stack(),
-            mtu: s.tunnel.get_tun_mtu(),
-            auto_route: tun_auto_route,
-            strict_route: tun_strict_route,
-            auto_detect_interface: tun_auto_detect_interface,
-        },
-    })
+    resp.mode = s.tunnel.get_mode().as_str();
+    resp.log_level = LogHub::global().level().as_str();
+    resp.tun.enable = s.tunnel.effective_tun_enabled();
+    resp.tun.stack = s.tunnel.get_tun_stack();
+    resp.tun.mtu = s.tunnel.get_tun_mtu();
+    Json(resp)
 }
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case", default)]
