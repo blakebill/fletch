@@ -4039,3 +4039,278 @@ block-private-egress: false
     println!("==========================================================================================\n");
     echo_cancel.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_vless_xudp_write_batching() {
+    use fletch::common::stream::BoxedStream;
+    use fletch::config::ListenerConfig;
+    use fletch::inbound::server::vless::handle_vless_xudp;
+    use fletch::proxy::outbound::XudpStreamRelay;
+    use fletch::proxy::PacketRelay;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::{TcpStream, UdpSocket};
+
+    #[derive(Clone, Default)]
+    struct IoCounts {
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl IoCounts {
+        fn reset(&self) {
+            self.writes.store(0, Ordering::SeqCst);
+            self.flushes.store(0, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingTcp {
+        inner: TcpStream,
+        counts: IoCounts,
+    }
+
+    impl AsyncRead for CountingTcp {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingTcp {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                if n > 0 {
+                    self.counts.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let poll = Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                self.counts.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    async fn counting_loopback_pair() -> (BoxedStream, IoCounts, BoxedStream, IoCounts) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = s.set_nodelay(true);
+            s
+        });
+        let cli = TcpStream::connect(addr).await.unwrap();
+        let _ = cli.set_nodelay(true);
+        let srv = accept.await.unwrap();
+        let cli_counts = IoCounts::default();
+        let srv_counts = IoCounts::default();
+        (
+            Box::new(CountingTcp {
+                inner: cli,
+                counts: cli_counts.clone(),
+            }),
+            cli_counts,
+            Box::new(CountingTcp {
+                inner: srv,
+                counts: srv_counts.clone(),
+            }),
+            srv_counts,
+        )
+    }
+
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_cancel = CancellationToken::new();
+    let echo_cancel_c = echo_cancel.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                biased;
+                _ = echo_cancel_c.cancelled() => break,
+                r = echo_sock.recv_from(&mut buf) => {
+                    let Ok((n, peer)) = r else { break };
+                    let _ = echo_sock.send_to(&buf[..n], peer).await;
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let target = TargetAddr::Ip(echo_addr);
+    let lcfg: ListenerConfig = serde_yaml::from_str(
+        r#"
+name: bench-xudp
+type: vless
+port: 0
+udp: true
+block-private-egress: false
+"#,
+    )
+    .unwrap();
+
+    const WARMUP_BURSTS: usize = 20;
+    const MEASURED_BURSTS: usize = 625;
+    const BURST_SIZE: usize = 16;
+    const TOTAL_PKTS: usize = MEASURED_BURSTS * BURST_SIZE; // 10,000 datagrams
+    let payload = [0x5Au8; 256];
+
+    println!(
+        "\n========== VLESS XUDP WRITE BATCHING BENCHMARK ({TOTAL_PKTS} pkts, burst={BURST_SIZE}, payload={}B) ==========",
+        payload.len()
+    );
+
+    // 1. Single-sender end-to-end (client XudpStreamRelay + server handle_vless_xudp)
+    {
+        let (cli, cli_counts, srv, srv_counts) = counting_loopback_pair().await;
+        let cancel = CancellationToken::new();
+        let peer: SocketAddr = "127.0.0.1:50010".parse().unwrap();
+        let srv_task = tokio::spawn(handle_vless_xudp(
+            srv,
+            peer,
+            "bench".to_string(),
+            false,
+            lcfg.clone(),
+            tun.clone(),
+            cancel.clone(),
+        ));
+        let relay: Arc<dyn PacketRelay> =
+            Arc::new(XudpStreamRelay::spawn(cli, target.clone(), false));
+
+        let mut rbuf = [0u8; 2048];
+        relay.send_to(&payload, &target).await.unwrap();
+        let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(n, payload.len());
+
+        for _ in 0..WARMUP_BURSTS {
+            for _ in 0..BURST_SIZE {
+                relay.send_to(&payload, &target).await.unwrap();
+            }
+            for _ in 0..BURST_SIZE {
+                let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+                debug_assert_eq!(n, payload.len());
+            }
+        }
+
+        cli_counts.reset();
+        srv_counts.reset();
+        let (a0, b0) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..MEASURED_BURSTS {
+            for _ in 0..BURST_SIZE {
+                relay.send_to(&payload, &target).await.unwrap();
+            }
+            for _ in 0..BURST_SIZE {
+                let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+                debug_assert_eq!(n, payload.len());
+            }
+        }
+        let elapsed = t0.elapsed();
+        let (a1, b1) = alloc_stats();
+        let pps = TOTAL_PKTS as f64 / elapsed.as_secs_f64();
+        let cli_w = cli_counts.writes.load(Ordering::SeqCst);
+        let cli_f = cli_counts.flushes.load(Ordering::SeqCst);
+        let srv_w = srv_counts.writes.load(Ordering::SeqCst);
+        let srv_f = srv_counts.flushes.load(Ordering::SeqCst);
+        let allocs_per_pkt = a1.saturating_sub(a0) as f64 / TOTAL_PKTS as f64;
+        let bytes_per_pkt = b1.saturating_sub(b0) as f64 / TOTAL_PKTS as f64;
+        println!(
+            "XUDP 1-sender e2e  : {pps:9.0} pkt/s | cli_writes={cli_w} cli_flushes={cli_f} | srv_writes={srv_w} srv_flushes={srv_f} | {allocs_per_pkt:5.2} allocs/pkt | {bytes_per_pkt:7.1} B/pkt"
+        );
+
+        drop(relay);
+        cancel.cancel();
+        let _ = srv_task.await;
+    }
+
+    // 2. Multi-sender (4 concurrent tasks) client XUDP write burst (10,000 datagrams)
+    {
+        let (cli, cli_counts, mut srv, _srv_counts) = counting_loopback_pair().await;
+        let relay = Arc::new(XudpStreamRelay::spawn(cli, target.clone(), false));
+
+        // Drain server side and count decoded XUDP frames
+        let drain_task = tokio::spawn(async move {
+            use bytes::Buf;
+            let mut buf = BytesMut::with_capacity(64 * 1024);
+            let mut frames = 0usize;
+            while frames < TOTAL_PKTS {
+                loop {
+                    if buf.len() < 2 {
+                        break;
+                    }
+                    let ml = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+                    if buf.len() < 4 + ml {
+                        break;
+                    }
+                    let pl = u16::from_be_bytes([buf[2 + ml], buf[3 + ml]]) as usize;
+                    if buf.len() < 4 + ml + pl {
+                        break;
+                    }
+                    buf.advance(4 + ml + pl);
+                    frames += 1;
+                }
+                if frames < TOTAL_PKTS {
+                    buf.reserve(16 * 1024);
+                    let n = srv.read_buf(&mut buf).await.unwrap();
+                    assert!(n > 0, "unexpected EOF at frame {frames}");
+                }
+            }
+            frames
+        });
+
+        cli_counts.reset();
+        let t0 = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let r = relay.clone();
+            let t = target.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..(TOTAL_PKTS / 4) {
+                    r.send_to(&payload, &t).await.unwrap();
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let decoded = drain_task.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(decoded, TOTAL_PKTS);
+        let pps = TOTAL_PKTS as f64 / elapsed.as_secs_f64();
+        let cli_w = cli_counts.writes.load(Ordering::SeqCst);
+        let cli_f = cli_counts.flushes.load(Ordering::SeqCst);
+        println!("XUDP 4-sender tx   : {pps:9.0} pkt/s | cli_writes={cli_w} cli_flushes={cli_f}");
+    }
+
+    println!("==========================================================================================\n");
+    echo_cancel.cancel();
+}

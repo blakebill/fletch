@@ -211,3 +211,35 @@ pub fn encode_anytls_uot_frame(
     dst.put_slice(payload);
     Ok(())
 }
+
+pub fn encode_vless_xudp_frame(
+    dst: &mut BytesMut,
+    sid: u16,
+    status: u8,
+    addr: &TargetAddr,
+    gid: Option<&[u8; 8]>,
+    payload: &[u8],
+) -> Result<()> {
+    if payload.len() > u16::MAX as usize {
+        bail!("XUDP > 65535B");
+    }
+    let prev = dst.len();
+    dst.reserve(280 + payload.len());
+    dst.put_u16(0);
+    dst.put_u16(sid);
+    dst.put_u8(status);
+    dst.put_u8(1); // Opt Data
+    dst.put_u8(2); // UDP
+    if let Err(e) = addr.write_vless(dst) {
+        dst.truncate(prev);
+        return Err(e);
+    }
+    if let Some(g) = gid {
+        dst.put_slice(g);
+    }
+    let ml = (dst.len() - prev - 2) as u16;
+    dst[prev..prev + 2].copy_from_slice(&ml.to_be_bytes());
+    dst.put_u16(payload.len() as u16);
+    dst.put_slice(payload);
+    Ok(())
+}

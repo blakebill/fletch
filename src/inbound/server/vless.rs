@@ -4,7 +4,13 @@ use super::{
     ServerUdpDispatcher, ServerUdpStreamMode, StreamAcceptConfig, HS_TIMEOUT,
 };
 use crate::{
-    common::{stream::BoxedStream as BoxS, Network, TargetAddr},
+    common::{
+        stream::BoxedStream as BoxS,
+        udp_frame::{
+            encode_vless_xudp_frame, UDP_STREAM_WRITE_BATCH_BYTES, UDP_STREAM_WRITE_BATCH_PKTS,
+        },
+        Network, TargetAddr,
+    },
     config::ListenerConfig,
     klog_debug,
     proxy::outbound::vless::{parse_vless_flow, parse_xudp_frame, XudpParse, FLOW_VISION},
@@ -20,7 +26,7 @@ use crate::{
     tunnel::Tunnel,
 };
 use anyhow::{anyhow, bail, Result};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -215,7 +221,8 @@ async fn handle_vless_plain_stream(
     dispatch_vless_body(body, req, peer, auth, cfg, tun, cancel).await
 }
 
-async fn handle_vless_xudp(
+#[doc(hidden)]
+pub async fn handle_vless_xudp(
     stream: BoxS,
     peer: SocketAddr,
     user: String,
@@ -333,23 +340,23 @@ async fn handle_vless_xudp(
 
     let write_fut = async {
         let mut frame = BytesMut::with_capacity(2048);
-        while let Some((sid, data, src)) = resp_rx.recv().await {
-            if data.len() > u16::MAX as usize {
-                continue;
-            }
+        while let Some(first) = resp_rx.recv().await {
             frame.clear();
-            frame.put_u16(0);
-            frame.put_u16(sid);
-            frame.put_u8(2); // Keep
-            frame.put_u8(1); // Opt Data
-            frame.put_u8(2); // UDP
-            if src.write_vless(&mut frame).is_err() {
+            let mut batch_cnt = 0usize;
+            let mut cur = Some(first);
+            while let Some((sid, data, src)) = cur.take() {
+                if encode_vless_xudp_frame(&mut frame, sid, 2, &src, None, &data).is_ok() {
+                    batch_cnt += 1;
+                }
+                if batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
+                    && frame.len() < UDP_STREAM_WRITE_BATCH_BYTES
+                {
+                    cur = resp_rx.try_recv().ok();
+                }
+            }
+            if frame.is_empty() {
                 continue;
             }
-            let ml = (frame.len() - 2) as u16;
-            frame[0..2].copy_from_slice(&ml.to_be_bytes());
-            frame.put_u16(data.len() as u16);
-            frame.put_slice(&data);
             if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
                 break;
             }

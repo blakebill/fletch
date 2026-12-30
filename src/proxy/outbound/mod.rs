@@ -31,6 +31,8 @@ pub use quic::{QuicBiStream, SalamanderUdpSocket};
 pub use udp_relay::{
     FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,
 };
+#[doc(hidden)]
+pub use vless::XudpStreamRelay;
 pub(crate) mod prelude {
     pub(crate) use super::{copy_out, impl_outbound_core, is_transient_udp_err, OutboundCore};
     pub(crate) use ext::*;
