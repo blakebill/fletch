@@ -1904,6 +1904,158 @@ where
     }
 }
 
+enum WireRoute<'a> {
+    Direct(SocketAddr),
+    Detour {
+        dl: Arc<dyn DnsDetourDialer>,
+        nm: String,
+        h: &'a str,
+        p: u16,
+    },
+}
+
+impl WireRoute<'_> {
+    fn key_prefix(&self) -> String {
+        match self {
+            Self::Direct(sa) => format!("direct|{sa}"),
+            Self::Detour { nm, h, p, .. } => format!("detour:{nm}|{h}:{p}"),
+        }
+    }
+    fn owned_quic_target(&self, dial_timeout_ms: u64) -> OwnedQuicTarget {
+        match self {
+            Self::Direct(sa) => OwnedQuicTarget::Direct(*sa),
+            Self::Detour { dl, nm, h, p } => OwnedQuicTarget::Detour {
+                dl: dl.clone(),
+                proxy: nm.clone(),
+                host: (*h).to_string(),
+                port: *p,
+                dial_timeout_ms,
+            },
+        }
+    }
+    fn quic_target_spec(&self, dial_timeout_ms: u64) -> QuicTargetSpec<'_> {
+        match self {
+            Self::Direct(sa) => QuicTargetSpec::Direct(*sa),
+            Self::Detour { dl, nm, h, p } => QuicTargetSpec::Detour {
+                dl: &**dl,
+                proxy: nm,
+                host: h,
+                port: *p,
+                dial_timeout_ms,
+            },
+        }
+    }
+    fn udp_policy(&self) -> (&'static [u64], Duration, &'static str, bool) {
+        match self {
+            Self::Direct(_) => (&[250, 750, 1500], UDP_DIRECT_AGE, "direct UDP", false),
+            Self::Detour { .. } => (&[400, 900, 1500], DOH_AGE, "detour UDP", true),
+        }
+    }
+    async fn dial_udp(&self) -> Result<UdpTransport> {
+        match self {
+            Self::Direct(sa) => Ok(UdpTransport::Direct {
+                sock: create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?,
+                addr: *sa,
+            }),
+            Self::Detour { dl, nm, h, p } => Ok(UdpTransport::Detour {
+                relay: timed(3000, "detour UDP", dl.dial_dns_udp(nm, h, *p)).await?,
+                target: dns_target_addr(h, *p),
+            }),
+        }
+    }
+    async fn dial_stream(&self) -> Result<BoxedStream> {
+        match self {
+            Self::Direct(sa) => Ok(Box::new(
+                dial_physical_tcp(*sa, Duration::from_millis(2500)).await?,
+            )),
+            Self::Detour { dl, nm, h, p } => {
+                timed(3000, "detour TCP", dl.dial_dns_tcp(nm, h, *p)).await
+            }
+        }
+    }
+}
+
+async fn run_wire_cascade(
+    r: &DnsResolver,
+    view_gen: u64,
+    srv: &Spec,
+    port: u16,
+    req: &[u8],
+    route: WireRoute<'_>,
+) -> Result<(Vec<u8>, Message)> {
+    let prefix = route.key_prefix();
+    let stream_key = || format!("{prefix}|{}", srv.raw);
+    if let UK::Doh {
+        path,
+        sni,
+        skip_cert_verify,
+        prefer_h3: true,
+        force_h3: false,
+        ..
+    } = &srv.kind
+    {
+        return race_prefer_h3_doh(
+            r,
+            view_gen,
+            format!("h3:{prefix}|{sni}|{skip_cert_verify}"),
+            route.owned_quic_target(1500),
+            sni,
+            port,
+            path,
+            *skip_cert_verify,
+            req,
+            stream_one(r, view_gen, srv, req, stream_key, None, || {
+                route.dial_stream()
+            }),
+        )
+        .await;
+    }
+    let quic_to = match &srv.kind {
+        UK::Doh {
+            force_h3: false, ..
+        } => 1500,
+        _ => 3000,
+    };
+    if let Some(res) = try_quic_wire_one(
+        r,
+        view_gen,
+        srv,
+        port,
+        &prefix,
+        route.quic_target_spec(quic_to),
+        req,
+    )
+    .await
+    {
+        return res;
+    }
+    let mut tr = None;
+    if matches!(srv.kind, UK::Udp(..)) {
+        let (waits, max_age, lbl, fallback_on_dial_err) = route.udp_policy();
+        match udp_dns_pooled(
+            r,
+            view_gen,
+            prefix.clone(),
+            req,
+            waits,
+            max_age,
+            lbl,
+            || route.dial_udp(),
+        )
+        .await
+        {
+            Ok(v) if !is_trunc(&v.0) => return Ok(v),
+            Ok(v) => tr = Some(v),
+            Err(UdpPoolErr::Dial(_)) if fallback_on_dial_err => {}
+            Err(e) => return Err(e.into_anyhow()),
+        }
+    }
+    stream_one(r, view_gen, srv, req, stream_key, tr, || {
+        route.dial_stream()
+    })
+    .await
+}
+
 pub(super) async fn wire_one(
     r: &DnsResolver,
     c: &Cfg,
@@ -1923,113 +2075,10 @@ pub(super) async fn wire_one(
         None if c.respect_rules => d.resolve_dns_detour(net, h, p),
         None => None,
     });
-    let is_udp = matches!(srv.kind, UK::Udp(..));
     if let (Some(nm), Some(dl)) = (det, dl) {
+        let route = WireRoute::Detour { dl, nm, h, p };
         return IN_DNS_DETOUR
-            .scope(true, async move {
-                if let UK::Doh {
-                    path,
-                    sni,
-                    skip_cert_verify,
-                    prefer_h3: true,
-                    force_h3: false,
-                    ..
-                } = &srv.kind
-                {
-                    return race_prefer_h3_doh(
-                        r,
-                        c.gen,
-                        format!("h3:detour:{nm}|{h}:{p}|{sni}|{skip_cert_verify}"),
-                        OwnedQuicTarget::Detour {
-                            dl: dl.clone(),
-                            proxy: nm.clone(),
-                            host: h.to_string(),
-                            port: p,
-                            dial_timeout_ms: 1500,
-                        },
-                        sni,
-                        p,
-                        path,
-                        *skip_cert_verify,
-                        req,
-                        stream_one(
-                            r,
-                            c.gen,
-                            srv,
-                            req,
-                            || format!("detour:{nm}|{h}:{p}|{}", srv.raw),
-                            None,
-                            || timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p)),
-                        ),
-                    )
-                    .await;
-                }
-                let quic_to = match &srv.kind {
-                    UK::Doh {
-                        force_h3: false, ..
-                    } => 1500,
-                    _ => 3000,
-                };
-                if let Some(res) = try_quic_wire_one(
-                    r,
-                    c.gen,
-                    srv,
-                    p,
-                    &format!("detour:{nm}|{h}:{p}"),
-                    QuicTargetSpec::Detour {
-                        dl: &*dl,
-                        proxy: &nm,
-                        host: h,
-                        port: p,
-                        dial_timeout_ms: quic_to,
-                    },
-                    req,
-                )
-                .await
-                {
-                    return res;
-                }
-                let mut tr = None;
-                if is_udp {
-                    match udp_dns_pooled(
-                        r,
-                        c.gen,
-                        format!("detour:{nm}|{h}:{p}"),
-                        req,
-                        &[400, 900, 1500],
-                        DOH_AGE,
-                        "detour UDP",
-                        || async {
-                            let rel = timed(3000, "detour UDP", dl.dial_dns_udp(&nm, h, p)).await?;
-                            Ok(UdpTransport::Detour {
-                                relay: rel,
-                                target: dns_target_addr(h, p),
-                            })
-                        },
-                    )
-                    .await
-                    {
-                        Ok(v) => {
-                            if !is_trunc(&v.0) {
-                                return Ok(v);
-                            }
-                            tr = Some(v);
-                        }
-                        Err(UdpPoolErr::Dial(_)) => {}
-                        Err(UdpPoolErr::Exchange(e)) => return Err(e),
-                    }
-                }
-                stream_one(
-                    r,
-                    c.gen,
-                    srv,
-                    req,
-                    || format!("detour:{nm}|{h}:{p}|{}", srv.raw),
-                    tr,
-                    || timed(3000, "detour TCP", dl.dial_dns_tcp(&nm, h, p)),
-                )
-                .await
-            })
+            .scope(true, run_wire_cascade(r, c.gen, srv, p, req, route))
             .await;
     }
     let sa = SocketAddr::new(
@@ -2045,82 +2094,7 @@ pub(super) async fn wire_one(
         .await?,
         p,
     );
-    if let UK::Doh {
-        path,
-        sni,
-        skip_cert_verify,
-        prefer_h3: true,
-        force_h3: false,
-        ..
-    } = &srv.kind
-    {
-        return race_prefer_h3_doh(
-            r,
-            c.gen,
-            format!("h3:direct|{sa}|{sni}|{skip_cert_verify}"),
-            OwnedQuicTarget::Direct(sa),
-            sni,
-            p,
-            path,
-            *skip_cert_verify,
-            req,
-            stream_one(
-                r,
-                c.gen,
-                srv,
-                req,
-                || format!("direct|{sa}|{}", srv.raw),
-                None,
-                || dial_physical_tcp(sa, Duration::from_millis(2500)),
-            ),
-        )
-        .await;
-    }
-    if let Some(res) = try_quic_wire_one(
-        r,
-        c.gen,
-        srv,
-        p,
-        &format!("direct|{sa}"),
-        QuicTargetSpec::Direct(sa),
-        req,
-    )
-    .await
-    {
-        return res;
-    }
-    let mut tr = None;
-    if is_udp {
-        let v = udp_dns_pooled(
-            r,
-            c.gen,
-            format!("direct|{sa}"),
-            req,
-            &[250, 750, 1500],
-            UDP_DIRECT_AGE,
-            "direct UDP",
-            || async move {
-                let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
-                Ok(UdpTransport::Direct { sock, addr: sa })
-            },
-        )
-        .await
-        .map_err(UdpPoolErr::into_anyhow)?;
-        if !is_trunc(&v.0) {
-            return Ok(v);
-        }
-        tr = Some(v);
-    }
-    stream_one(
-        r,
-        c.gen,
-        srv,
-        req,
-        || format!("direct|{sa}|{}", srv.raw),
-        tr,
-        || dial_physical_tcp(sa, Duration::from_millis(2500)),
-    )
-    .await
+    run_wire_cascade(r, c.gen, srv, p, req, WireRoute::Direct(sa)).await
 }
 pub(super) fn is_dir(s: &Spec) -> bool {
     s.detour
