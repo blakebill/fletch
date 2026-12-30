@@ -2199,32 +2199,61 @@ async fn query_cname(
     sc: Sc,
     rs_override: Option<&dyn RuleSetLookup>,
 ) -> Result<QOut> {
+    enum CnameHop {
+        Sys(Vec<IpAddr>),
+        Wire(Message, String),
+    }
     let (mut cur, mut ttl, mut grp, mut via) = (norm_dom(h), None, vec![srv.clone()], None);
     let (mut vis, keep) = (vec![cur.clone()], |ip: &IpAddr| {
         matches!((rt, ip), (RT::A, V4(_)) | (RT::AAAA, V6(_)))
     });
     for _ in 0..=5 {
-        let (req, mut hop, mut err) = (build_query(&cur, rt)?, None, None);
-        for s in &grp {
+        let req = build_query(&cur, rt)?;
+        let (msg, act) = if via.is_none() && grp.len() == 1 {
+            let s = &grp[0];
             if let UK::System = s.kind {
-                if let Ok(v) = system_lookup(&cur, c.ipv6).await {
+                let v = system_lookup(&cur, c.ipv6).await?;
+                return Ok((v.into_iter().filter(keep).collect(), NoError, Some(60), via));
+            }
+            let (_, m) = wire_one(r, c, s, &req, sc).await?;
+            (m, s.raw.clone())
+        } else {
+            let mut fallback: Option<(Message, String)> = None;
+            let (cur_ref, req_ref) = (cur.as_str(), req.as_slice());
+            let raced = Box::pin(race_group(
+                r,
+                &grp,
+                |s| async move {
+                    if let UK::System = s.kind {
+                        return system_lookup(cur_ref, c.ipv6).await.map(CnameHop::Sys);
+                    }
+                    wire_one(r, c, &s, req_ref, sc)
+                        .await
+                        .map(|(_, m)| CnameHop::Wire(m, s.raw))
+                },
+                |hop| match hop {
+                    CnameHop::Sys(v) => Some(CnameHop::Sys(v)),
+                    CnameHop::Wire(m, act) => {
+                        if auth_rc(m.response_code()) || !m.answers().is_empty() {
+                            Some(CnameHop::Wire(m, act))
+                        } else {
+                            fallback = Some((m, act));
+                            None
+                        }
+                    }
+                },
+            ))
+            .await;
+            match raced {
+                Ok((CnameHop::Sys(v), _)) => {
                     return Ok((v.into_iter().filter(keep).collect(), NoError, Some(60), via));
                 }
-                continue;
+                Ok((CnameHop::Wire(m, act), _)) => (m, act),
+                Err(e) => match fallback {
+                    Some(fb) => fb,
+                    None => return Err(e),
+                },
             }
-            match wire_one(r, c, s, &req, sc).await {
-                Ok((_, m)) => {
-                    let ok = auth_rc(m.response_code()) || !m.answers().is_empty();
-                    hop = Some((m, s.raw.clone()));
-                    if ok {
-                        break;
-                    }
-                }
-                Err(e) => err = Some(e),
-            }
-        }
-        let Some((msg, act)) = hop else {
-            return Err(err.unwrap_or_else(|| anyhow!("dns fail")));
         };
         let (rc, mut ips) = (msg.response_code(), Vec::new());
         let ip_ttl = extract_ips(&msg, Some(rt), &mut ips);
@@ -2259,7 +2288,7 @@ async fn query_cname(
                 }
                 if let Some((ps, s)) = rd {
                     via = Some((ps, srv_lbl(&s)));
-                    grp = r.order_srvs(&s);
+                    grp = s;
                 }
                 cur = next_cur;
                 continue;

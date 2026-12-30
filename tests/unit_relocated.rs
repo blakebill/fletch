@@ -2411,6 +2411,201 @@ async fn dns_bootstrap_race_group_failover_latency() {
 }
 
 #[tokio::test]
+async fn dns_cname_policy_race_group_failover_latency_and_cooldown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let primary_addr =
+        spawn_custom_udp_dns(Duration::ZERO, primary_hits.clone(), |qname| match qname {
+            "a1.cname-race.invalid" => MockDnsReply::Cname {
+                target: "t1.policy-race.invalid.".into(),
+                ttl: 60,
+            },
+            "a2.cname-race.invalid" => MockDnsReply::Cname {
+                target: "t2.policy-race.invalid.".into(),
+                ttl: 60,
+            },
+            _ => MockDnsReply::Empty(hickory_proto::op::ResponseCode::NXDomain),
+        })
+        .await;
+
+    let blackhole_hits = Arc::new(AtomicUsize::new(0));
+    let blackhole_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_sock.local_addr().unwrap();
+    {
+        let hits = blackhole_hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while blackhole_sock.recv_from(&mut buf).await.is_ok() {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let healthy_addr =
+        spawn_custom_udp_dns(Duration::ZERO, healthy_hits.clone(), |qname| match qname {
+            "t1.policy-race.invalid" => MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 41), 60),
+            "t2.policy-race.invalid" => MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 42), 60),
+            _ => MockDnsReply::Empty(hickory_proto::op::ResponseCode::NXDomain),
+        })
+        .await;
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("udp://{primary_addr}")],
+        ..Default::default()
+    };
+    cfg.nameserver_policy.insert(
+        "+.policy-race.invalid".into(),
+        StringOrVec::Many(vec![
+            format!("udp://{blackhole_addr}"),
+            format!("udp://{healthy_addr}"),
+        ]),
+    );
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    let t0 = Instant::now();
+    let ips1 = resolver.resolve("a1.cname-race.invalid").await.unwrap();
+    let first_elapsed = t0.elapsed();
+
+    assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 41))]);
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+    eprintln!("cname policy first failover elapsed: {first_elapsed:?}");
+    assert!(
+        first_elapsed < Duration::from_millis(300),
+        "CNAME policy failover with dead primary took {first_elapsed:?} (expected < 300ms via race_group)"
+    );
+
+    let bh_after_first = blackhole_hits.load(Ordering::SeqCst);
+    assert!(
+        bh_after_first >= 1,
+        "expected blackhole server to be queried on first lookup"
+    );
+
+    let t1 = Instant::now();
+    let ips2 = resolver.resolve("a2.cname-race.invalid").await.unwrap();
+    let second_elapsed = t1.elapsed();
+
+    assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 2);
+    eprintln!("cname policy second uncached elapsed: {second_elapsed:?}");
+    assert!(
+        second_elapsed < Duration::from_millis(120),
+        "second uncached CNAME policy lookup took {second_elapsed:?} (expected < 120ms without waiting for RACE_STAG)"
+    );
+    assert_eq!(
+        blackhole_hits.load(Ordering::SeqCst),
+        bh_after_first,
+        "second uncached CNAME policy lookup should hit healthy server first without querying demoted blackhole server"
+    );
+}
+
+#[tokio::test]
+async fn dns_cname_policy_race_group_servfail_fallback_and_system() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let primary_addr =
+        spawn_custom_udp_dns(Duration::ZERO, primary_hits.clone(), |qname| match qname {
+            "servfail-mix.cname-race.invalid" => MockDnsReply::Cname {
+                target: "ok.servfail-policy.invalid.".into(),
+                ttl: 60,
+            },
+            "servfail-all.cname-race.invalid" => MockDnsReply::Cname {
+                target: "dead.all-servfail.invalid.".into(),
+                ttl: 60,
+            },
+            "sys-hop.cname-race.invalid" => MockDnsReply::Cname {
+                target: "localhost.".into(),
+                ttl: 60,
+            },
+            _ => MockDnsReply::Empty(hickory_proto::op::ResponseCode::NXDomain),
+        })
+        .await;
+
+    let servfail_hits = Arc::new(AtomicUsize::new(0));
+    let servfail_addr = spawn_custom_udp_dns(Duration::ZERO, servfail_hits.clone(), |_| {
+        MockDnsReply::ServFail
+    })
+    .await;
+
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let healthy_addr =
+        spawn_custom_udp_dns(Duration::ZERO, healthy_hits.clone(), |qname| match qname {
+            "ok.servfail-policy.invalid" => MockDnsReply::A(Ipv4Addr::new(203, 0, 113, 55), 60),
+            _ => MockDnsReply::Empty(hickory_proto::op::ResponseCode::NXDomain),
+        })
+        .await;
+
+    let blackhole_addr = spawn_blackhole_udp_dns().await;
+
+    let mut cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        use_hosts: false,
+        use_system_hosts: false,
+        nameserver: vec![format!("udp://{primary_addr}")],
+        ..Default::default()
+    };
+    cfg.nameserver_policy.insert(
+        "+.servfail-policy.invalid".into(),
+        StringOrVec::Many(vec![
+            format!("udp://{servfail_addr}"),
+            format!("udp://{healthy_addr}"),
+        ]),
+    );
+    cfg.nameserver_policy.insert(
+        "+.all-servfail.invalid".into(),
+        StringOrVec::Many(vec![format!("udp://{servfail_addr}")]),
+    );
+    cfg.nameserver_policy.insert(
+        "localhost".into(),
+        StringOrVec::Many(vec![format!("udp://{blackhole_addr}"), "system".into()]),
+    );
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    // 1. SERVFAIL + healthy upstream returns the healthy answer.
+    let ips = resolver
+        .resolve("servfail-mix.cname-race.invalid")
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))]);
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+
+    // 2. All-SERVFAIL policy group fails (falling back through resolve_scope).
+    let sf_before = servfail_hits.load(Ordering::SeqCst);
+    assert!(
+        resolver
+            .resolve("servfail-all.cname-race.invalid")
+            .await
+            .is_err(),
+        "expected all-SERVFAIL CNAME policy lookup to fail"
+    );
+    assert!(
+        servfail_hits.load(Ordering::SeqCst) > sf_before,
+        "expected all-SERVFAIL policy upstream to be queried"
+    );
+
+    // 3. Policy group containing `system` still resolves via system_lookup.
+    let t0 = Instant::now();
+    let sys_ips = resolver
+        .resolve("sys-hop.cname-race.invalid")
+        .await
+        .unwrap();
+    let sys_elapsed = t0.elapsed();
+    assert_eq!(sys_ips, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    eprintln!("cname policy system hedge elapsed: {sys_elapsed:?}");
+    assert!(
+        sys_elapsed < Duration::from_millis(500),
+        "CNAME policy hedge to system took {sys_elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn dns_bootstrap_inflight_coalescing_deduplicates_concurrent_misses() {
     const CONCURRENCY: usize = 32;
 
