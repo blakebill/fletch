@@ -3099,3 +3099,96 @@ fn block_in_place_guard_safe_across_runtime_flavors() {
         .unwrap();
     });
 }
+
+#[test]
+fn dat_scanner_framing_errors_and_empty_file() {
+    use fletch::geodata::compile_fgd_from_dat;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gi_missing = tmp.path().join("missing_geoip.dat");
+    let gs_path = tmp.path().join("geosite.dat");
+    let out_fgd = tmp.path().join("out.fgd");
+
+    // 1. Invalid top-level tag (0x0b instead of 0x0a)
+    std::fs::write(&gs_path, [0x0b, 0x00]).unwrap();
+    let err = compile_fgd_from_dat(&gi_missing, &gs_path, &out_fgd)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid geodata tag 0x0b"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Entry length exceeding 64 MiB limit ((64 << 20) + 1 = 67_108_865)
+    std::fs::write(&gs_path, [0x0a, 0x81, 0x80, 0x80, 0x20]).unwrap();
+    let err = compile_fgd_from_dat(&gi_missing, &gs_path, &out_fgd)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("entry too large: 67108865"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Truncated varint (EOF reading varint)
+    std::fs::write(&gs_path, [0x0a, 0x80]).unwrap();
+    let err = compile_fgd_from_dat(&gi_missing, &gs_path, &out_fgd)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("EOF reading varint"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Truncated entry payload (pb EOF)
+    std::fs::write(&gs_path, [0x0a, 0x10, 0x01, 0x02]).unwrap();
+    let err = compile_fgd_from_dat(&gi_missing, &gs_path, &out_fgd)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pb EOF"), "unexpected error: {err}");
+
+    // 5. Empty .dat file succeeds cleanly when paired with a valid .dat file
+    std::fs::write(&gs_path, []).unwrap();
+    let gi_valid = tmp.path().join("geoip.dat");
+    let gi_bytes = build_geoip_dat(&[("US", &["8.8.8.0/24".parse().unwrap()], false)]);
+    std::fs::write(&gi_valid, &gi_bytes).unwrap();
+    let stats = compile_fgd_from_dat(&gi_valid, &gs_path, &out_fgd).unwrap();
+    assert_eq!(stats.geosite_categories, 0);
+    assert_eq!(stats.geoip_categories, 1);
+}
+
+#[test]
+fn dat_scanner_early_exit_and_matching_semantics() {
+    use fletch::geodata::CachedGeoSiteBinding;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Valid entry followed immediately by a malformed 0xff tag to verify early exit stops before trailing garbage.
+    let mut gs_dat = build_geosite_dat(&[
+        ("CN", &[(2, "baidu.com", &[])]),
+        ("  Google  ", &[(2, "google.com", &[])]),
+    ]);
+    gs_dat.push(0xff);
+    std::fs::write(tmp.path().join("geosite.dat"), &gs_dat).unwrap();
+
+    // 1. scan_dat exits early on match before reading trailing malformed byte, and uses untrimmed eq_ignore_ascii_case.
+    let geo_single = GeoDatabase::open(tmp.path());
+    assert!(geo_single.match_geosite("cn", "www.baidu.com"));
+    assert_eq!(geo_single.dat_scan_count(), 1);
+    assert_eq!(geo_single.dat_compile_count(), 1);
+    // Untrimmed entry "  Google  " does NOT match trimmed key "google" in scan_dat.
+    assert!(!geo_single.match_geosite("google", "www.google.com"));
+
+    // 2. scan_dat_batch trims and lowercases codes, and exits early once all targets are satisfied before trailing 0xff.
+    let geo_batch = GeoDatabase::open(tmp.path());
+    let b_cn = CachedGeoSiteBinding::default();
+    let b_google = CachedGeoSiteBinding::default();
+    geo_batch.bind_geosite_into("cn", &b_cn);
+    geo_batch.bind_geosite_into("google", &b_google);
+    geo_batch.prewarm_bound_dat();
+    assert_eq!(geo_batch.dat_scan_count(), 1);
+    assert_eq!(geo_batch.dat_compile_count(), 2);
+    assert!(geo_batch.match_geosite_bound("cn", "www.baidu.com", &b_cn));
+    assert!(geo_batch.match_geosite_bound("google", "www.google.com", &b_google));
+    assert_eq!(geo_batch.dat_scan_count(), 1);
+    assert_eq!(geo_batch.dat_compile_count(), 2);
+}
