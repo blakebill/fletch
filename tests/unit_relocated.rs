@@ -1905,6 +1905,454 @@ async fn fast_domestic_primary_cancels_slow_fallback_without_health_penalty() {
     assert_eq!(ips_fb, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
 }
 
+#[test]
+fn fallback_domain_index_matches_wildcard_domain_match_parity() {
+    use fletch::common::wildcard_domain_match;
+    use fletch::dns::resolver::FallbackDomainIndex;
+
+    let domains = [
+        "",
+        ".",
+        "+",
+        "single",
+        "exact.example",
+        "EXACT.EXAMPLE.",
+        "sub.exact.example",
+        "plus.example",
+        "PLUS.EXAMPLE.",
+        "a.plus.example",
+        "a.b.c.plus.example.",
+        "notplus.example",
+        "dot.example",
+        "a.dot.example",
+        "a.b.dot.example",
+        "DOT.EXAMPLE.",
+        "star.example",
+        "one.star.example",
+        "ONE.STAR.EXAMPLE.",
+        "two.one.star.example",
+        "deep.example",
+        "a.deep.example",
+        "a.b.c.deep.example",
+        "a.mid.b.example",
+        "a.x.y.z.b.example",
+        "a.b.example",
+        "api-1.svc.example",
+        "API-Z.SVC.EXAMPLE.",
+        "api-12.svc.example",
+        "foo-bar.glob.example",
+        "sub.foo-bar.glob.example",
+        "pref.a.glob2.example",
+        "x.y.other.example",
+        ".dot.example",
+        ".star.example",
+        "a..double.example",
+    ];
+
+    let pattern_sets: &[&[&str]] = &[
+        &[],
+        &["", ".", "..."],
+        &[
+            "exact.example",
+            "  EXACT2.EXAMPLE.  ",
+            "+.plus.example",
+            "+.UPPER.PLUS.EXAMPLE.",
+            ".dot.example",
+            "*.star.example",
+            "**.deep.example",
+            "a.**.b.example",
+            "api-?.svc.example",
+            "+.foo-*.glob.example",
+            "*a.glob2.example",
+            "+..double.example",
+        ],
+        &["*"],
+        &["+.*"],
+        &[".*"],
+        &["**"],
+        &["+."],
+        &["*."],
+        &["*..double.example"],
+    ];
+
+    for pats in pattern_sets {
+        let idx = FallbackDomainIndex::build(pats.iter().copied());
+        for dom in &domains {
+            let expected = pats.iter().any(|p| wildcard_domain_match(p, dom));
+            let actual = idx.matches(dom);
+            assert_eq!(
+                actual, expected,
+                "mismatch for patterns={pats:?} dom={dom:?}: index={actual}, wildcard_domain_match={expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fallback_cidr_index_matches_ipnet_contains_parity() {
+    use fletch::dns::resolver::FallbackCidrIndex;
+    use ipnet::IpNet;
+
+    let test_ips: Vec<IpAddr> = vec![
+        "0.0.0.0".parse().unwrap(),
+        "1.1.1.1".parse().unwrap(),
+        "10.0.0.1".parse().unwrap(),
+        "10.1.2.3".parse().unwrap(),
+        "10.255.255.255".parse().unwrap(),
+        "11.0.0.1".parse().unwrap(),
+        "100.64.0.1".parse().unwrap(),
+        "100.127.255.254".parse().unwrap(),
+        "172.16.0.1".parse().unwrap(),
+        "172.31.255.255".parse().unwrap(),
+        "192.168.1.1".parse().unwrap(),
+        "192.168.1.2".parse().unwrap(),
+        "198.18.0.1".parse().unwrap(),
+        "198.18.255.254".parse().unwrap(),
+        "198.19.0.1".parse().unwrap(),
+        "203.0.113.5".parse().unwrap(),
+        "255.255.255.255".parse().unwrap(),
+        "::".parse().unwrap(),
+        "::1".parse().unwrap(),
+        "2001:db8::1".parse().unwrap(),
+        "2001:db8:1::1".parse().unwrap(),
+        "2001:db9::1".parse().unwrap(),
+        "2606:4700:4700::1111".parse().unwrap(),
+        "fc00::1".parse().unwrap(),
+        "fe80::1".parse().unwrap(),
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+    ];
+
+    let cidr_sets: &[&[&str]] = &[
+        // Empty list
+        &[],
+        // Small list (<= 8 v4 entries, non-L1 path) + overlapping + unmasked host bits
+        &[
+            "10.1.2.99/24",
+            "10.1.2.3/32",
+            "198.18.5.5/16",
+            "2001:db8::1234/32",
+            "2001:db8:1::1/128",
+        ],
+        // Large list (> 8 v4 entries, L1 4096-entry table path) + < /12, /12, > /12, /32
+        &[
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.1.2.3/32",
+            "100.64.0.0/10",
+            "172.16.0.0/12",
+            "192.168.1.1/32",
+            "198.18.0.0/15",
+            "203.0.113.0/24",
+            "198.51.100.0/24",
+            "192.0.2.0/24",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "2001:db8::/32",
+            "2606:4700::/32",
+            "fc00::/7",
+            "::1/128",
+        ],
+        // IPv4 /0
+        &["0.0.0.0/0"],
+        // IPv6 /0
+        &["::/0"],
+        // Both /0
+        &["0.0.0.0/0", "::/0"],
+    ];
+
+    for raw_cidrs in cidr_sets {
+        let nets: Vec<IpNet> = raw_cidrs.iter().map(|s| s.parse().unwrap()).collect();
+        let idx = FallbackCidrIndex::build(nets.iter().copied());
+        for &ip in &test_ips {
+            let expected = nets.iter().any(|n| n.contains(&ip));
+            let actual = idx.contains(ip);
+            assert_eq!(
+                actual, expected,
+                "mismatch for cidrs={raw_cidrs:?} ip={ip}: index={actual}, IpNet::contains={expected}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn hedged_fallback_skips_fallback_for_fast_domestic_and_dispatches_fast_overseas() {
+    use fletch::config::FallbackFilterConfig;
+
+    let (_tmp, geo) = build_test_geo_db(&[], &[("cn", &["114.114.114.0/24"])]);
+    let prim_hits = Arc::new(AtomicUsize::new(0));
+    let fb_hits = Arc::new(AtomicUsize::new(0));
+
+    let prim_addr = spawn_custom_udp_dns(
+        Duration::from_millis(10),
+        prim_hits.clone(),
+        move |dom| match dom {
+            "overseas-fast.example" => MockDnsReply::A(Ipv4Addr::new(8, 8, 8, 8), 60),
+            "cidr-fast.example" => MockDnsReply::A(Ipv4Addr::new(198, 18, 0, 7), 60),
+            _ => MockDnsReply::A(Ipv4Addr::new(114, 114, 114, 114), 60),
+        },
+    )
+    .await;
+    let fb_addr = spawn_custom_udp_dns(Duration::from_millis(10), fb_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(1, 1, 1, 1), 60)
+    })
+    .await;
+
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{prim_addr}")],
+        fallback: vec![format!("udp://{fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec!["198.18.0.0/16".to_string()],
+            domain: vec![],
+        },
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    // Fast domestic lookup (10 ms primary RTT) must complete without ever querying fallback
+    let ips = resolver.resolve("domestic-1.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    assert_eq!(
+        fb_hits.load(Ordering::SeqCst),
+        0,
+        "fast domestic lookup must not query fallback upstream"
+    );
+
+    // Subsequent fast domestic lookup with warm UpHealth.ewma (~10 ms) also sends 0 fallback queries
+    let ips = resolver.resolve("domestic-2.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    assert_eq!(
+        fb_hits.load(Ordering::SeqCst),
+        0,
+        "warm fast domestic lookup must not query fallback upstream"
+    );
+
+    // Fast overseas lookup triggers fallback immediately after primary returns
+    let t0 = Instant::now();
+    let ips = resolver.resolve("overseas-fast.example").await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    assert_eq!(fb_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "fast overseas lookup should dispatch fallback immediately: took {elapsed:?}"
+    );
+
+    // Fast CIDR-filtered lookup also triggers fallback immediately
+    let ips = resolver.resolve("cidr-fast.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
+
+    // Slow domestic primary (> max hedge delay) starts hedged fallback concurrently,
+    // cancels it without waiting for slow fallback, and records no health penalty.
+    let slow_prim_hits = Arc::new(AtomicUsize::new(0));
+    let slow_fb_hits = Arc::new(AtomicUsize::new(0));
+    let slow_prim_addr =
+        spawn_custom_udp_dns(Duration::from_millis(80), slow_prim_hits.clone(), |_| {
+            MockDnsReply::A(Ipv4Addr::new(114, 114, 114, 114), 60)
+        })
+        .await;
+    let slow_fb_addr =
+        spawn_custom_udp_dns(Duration::from_millis(300), slow_fb_hits.clone(), |_| {
+            MockDnsReply::A(Ipv4Addr::new(1, 1, 1, 1), 60)
+        })
+        .await;
+    let slow_cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{slow_prim_addr}")],
+        fallback: vec![format!("udp://{slow_fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: vec![],
+            domain: vec!["+.after-hedge-cancel.example".to_string()],
+        },
+        ..Default::default()
+    };
+    let (_tmp2, geo2) = build_test_geo_db(&[], &[("cn", &["114.114.114.0/24"])]);
+    let slow_resolver = DnsResolver::new(&slow_cfg, &HashMap::new(), geo2, false);
+    let t_slow = Instant::now();
+    let ips = slow_resolver
+        .resolve("slow-domestic.example")
+        .await
+        .unwrap();
+    let d_slow = t_slow.elapsed();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    assert!(
+        slow_fb_hits.load(Ordering::SeqCst) >= 1,
+        "slow primary exceeding hedge timer should launch hedged fallback"
+    );
+    assert!(
+        d_slow < Duration::from_millis(200),
+        "slow domestic primary waited for 300ms hedged fallback: took {d_slow:?}"
+    );
+    let ips_after = slow_resolver
+        .resolve("ok.after-hedge-cancel.example")
+        .await
+        .unwrap();
+    assert_eq!(ips_after, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+}
+
+#[tokio::test]
+async fn fallback_filter_regression_zero_wasted_queries_and_indexed_scaling() {
+    use fletch::common::wildcard_domain_match;
+    use fletch::config::FallbackFilterConfig;
+    use fletch::dns::resolver::{FallbackCidrIndex, FallbackDomainIndex};
+    use ipnet::IpNet;
+    use std::hint::black_box;
+
+    // Part 1: 1,000 uncached fast domestic lookups must produce 0 fallback upstream hits
+    let (_tmp, geo) = build_test_geo_db(&[], &[("cn", &["114.114.114.0/24"])]);
+    let prim_hits = Arc::new(AtomicUsize::new(0));
+    let fb_hits = Arc::new(AtomicUsize::new(0));
+
+    let prim_addr = spawn_custom_udp_dns(Duration::ZERO, prim_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(114, 114, 114, 114), 60)
+    })
+    .await;
+    let fb_addr = spawn_custom_udp_dns(Duration::ZERO, fb_hits.clone(), |_| {
+        MockDnsReply::A(Ipv4Addr::new(1, 1, 1, 1), 60)
+    })
+    .await;
+
+    let raw_doms: Vec<String> = (0..1000)
+        .map(|i| match i % 4 {
+            0 => format!("+.blocked-{i}.example"),
+            1 => format!(".sub-blocked-{i}.example"),
+            2 => format!("*.star-blocked-{i}.example"),
+            _ => format!("exact-blocked-{i}.example"),
+        })
+        .collect();
+    let raw_cidrs: Vec<String> = (0..1000)
+        .map(|i| {
+            if i < 800 {
+                let b = (i / 256) as u8;
+                let c = (i % 256) as u8;
+                format!("198.{}.{}.0/24", 18 + b, c)
+            } else {
+                format!("2001:db8:{:x}::/48", i)
+            }
+        })
+        .collect();
+
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{prim_addr}")],
+        fallback: vec![format!("udp://{fb_addr}")],
+        fallback_filter: FallbackFilterConfig {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: raw_cidrs.clone(),
+            domain: raw_doms.clone(),
+        },
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+
+    for i in 0..1000 {
+        let host = format!("domestic-{i}.cn.example");
+        let ips = resolver.resolve(&host).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))]);
+    }
+    let fb_total = fb_hits.load(Ordering::SeqCst);
+    assert_eq!(
+        fb_total, 0,
+        "regression: 1,000 uncached fast domestic lookups sent {fb_total} fallback queries (expected 0)"
+    );
+
+    // Part 2: 1,000-entry domain & CIDR filter matching latency (linear baseline vs indexed)
+    let dom_idx = FallbackDomainIndex::build(raw_doms.iter().map(String::as_str));
+    let nets: Vec<IpNet> = raw_cidrs.iter().map(|s| s.parse().unwrap()).collect();
+    let cidr_idx = FallbackCidrIndex::build(nets.iter().copied());
+
+    let sample_doms: Vec<String> = (0..100)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("app.blocked-{}.example", (i * 8) % 1000)
+            } else {
+                format!("service-{i}.domestic.example")
+            }
+        })
+        .collect();
+    let sample_ips: Vec<IpAddr> = (0..100)
+        .map(|i| {
+            if i % 10 == 0 {
+                IpAddr::V4(Ipv4Addr::new(198, 19, (i % 250) as u8, 5))
+            } else if i % 10 == 5 {
+                format!("2001:db8:{:x}::1", 800 + (i % 200))
+                    .parse()
+                    .unwrap()
+            } else {
+                IpAddr::V4(Ipv4Addr::new(114, 114, 114, (i % 250) as u8))
+            }
+        })
+        .collect();
+
+    let iters = 100usize; // 10,000 total lookups each
+    let t_dom_lin = Instant::now();
+    let mut dom_lin_hits = 0usize;
+    for _ in 0..iters {
+        for d in &sample_doms {
+            if raw_doms
+                .iter()
+                .any(|p| wildcard_domain_match(p, black_box(d)))
+            {
+                dom_lin_hits += 1;
+            }
+        }
+    }
+    let dom_lin_dur = t_dom_lin.elapsed();
+
+    let t_dom_idx = Instant::now();
+    let mut dom_idx_hits = 0usize;
+    for _ in 0..iters {
+        for d in &sample_doms {
+            if dom_idx.matches(black_box(d)) {
+                dom_idx_hits += 1;
+            }
+        }
+    }
+    let dom_idx_dur = t_dom_idx.elapsed();
+    assert_eq!(dom_idx_hits, dom_lin_hits);
+
+    let t_cidr_lin = Instant::now();
+    let mut cidr_lin_hits = 0usize;
+    for _ in 0..iters {
+        for &ip in &sample_ips {
+            if nets.iter().any(|n| n.contains(&black_box(ip))) {
+                cidr_lin_hits += 1;
+            }
+        }
+    }
+    let cidr_lin_dur = t_cidr_lin.elapsed();
+
+    let t_cidr_idx = Instant::now();
+    let mut cidr_idx_hits = 0usize;
+    for _ in 0..iters {
+        for &ip in &sample_ips {
+            if cidr_idx.contains(black_box(ip)) {
+                cidr_idx_hits += 1;
+            }
+        }
+    }
+    let cidr_idx_dur = t_cidr_idx.elapsed();
+    assert_eq!(cidr_idx_hits, cidr_lin_hits);
+
+    eprintln!(
+        "BENCH 1000-entry fallback filters (10,000 lookups): dom linear={dom_lin_dur:?} indexed={dom_idx_dur:?}; cidr linear={cidr_lin_dur:?} indexed={cidr_idx_dur:?}; fb_hits/1000={fb_total}"
+    );
+    assert!(
+        dom_idx_dur * 5 < dom_lin_dur,
+        "indexed domain matcher should be >5x faster than linear scan: indexed={dom_idx_dur:?} linear={dom_lin_dur:?}"
+    );
+    assert!(
+        cidr_idx_dur * 5 < cidr_lin_dur,
+        "indexed CIDR matcher should be >5x faster than linear scan: indexed={cidr_idx_dur:?} linear={cidr_lin_dur:?}"
+    );
+}
+
 async fn spawn_blackhole_udp_dns() -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();

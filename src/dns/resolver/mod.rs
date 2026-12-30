@@ -9,11 +9,13 @@ use crate::{
     proxy::PacketRelay,
 };
 use crate::{
-    dns::fakeip::{wildcard_domain_match, FakeIpPool},
+    dns::fakeip::FakeIpPool,
     rules::{HostLower, RuleSetLookup},
 };
 pub(crate) use config_view::count_dns_geodata_dependencies;
-pub use config_view::{DnsConfigView, DnsServerSpec, UpstreamKind};
+pub use config_view::{
+    DnsConfigView, DnsServerSpec, FallbackCidrIndex, FallbackDomainIndex, UpstreamKind,
+};
 use config_view::{UpstreamKind as UK, *};
 use hickory_proto::op::{
     Message, MessageType,
@@ -843,6 +845,40 @@ impl DnsResolver {
                 e.exp = e.exp.checked_sub(d).unwrap_or(now);
             }
         }
+    }
+    fn fallback_hedge_delay(&self, srvs: &[Spec]) -> Duration {
+        const FB_HEDGE_MIN_MS: u64 = 35;
+        const FB_HEDGE_MAX_MS: u64 = 60;
+        const FB_HEDGE_DEFAULT_MS: u64 = 50;
+
+        if srvs.is_empty() {
+            return Duration::from_millis(FB_HEDGE_MIN_MS);
+        }
+        let now = Instant::now();
+        let hl = self.health.lock();
+        let mut best_healthy: Option<u32> = None;
+        let mut any_observed = false;
+        for s in srvs {
+            if let Some(h) = hl.get(&s.raw) {
+                any_observed = true;
+                let cooling = h.cd.is_some_and(|t| t > now) || h.fails > 0;
+                if !cooling {
+                    if let Some(ewma) = h.ewma {
+                        best_healthy = Some(best_healthy.map_or(ewma, |b| b.min(ewma)));
+                    }
+                }
+            }
+        }
+        drop(hl);
+        let ms = match best_healthy {
+            Some(ewma) if (ewma as u64) > FB_HEDGE_MAX_MS => FB_HEDGE_MIN_MS,
+            Some(ewma) => {
+                ((ewma as u64).saturating_mul(3) / 2 + 10).clamp(FB_HEDGE_MIN_MS, FB_HEDGE_MAX_MS)
+            }
+            None if any_observed => FB_HEDGE_MIN_MS,
+            None => FB_HEDGE_DEFAULT_MS,
+        };
+        Duration::from_millis(ms)
     }
     fn order_srvs(&self, srvs: &[Spec]) -> Vec<Spec> {
         if srvs.len() <= 1 {
@@ -1819,7 +1855,7 @@ async fn compute_scope(
             query_group(r, c, qh, &c.ns, sc, rs_override).await.ok(),
             None,
         )
-    } else if c.fb_doms.iter().any(|p| wildcard_domain_match(p, qh)) {
+    } else if c.fb_doms.matches(qh) {
         match query_group(r, c, qh, &c.fb, sc, rs_override).await {
             Ok((fb, frc, ft, fv)) if !fb.is_empty() || auth_rc(frc) => {
                 (None, Some(Ok((fb, frc, ft, fv))))
@@ -1830,20 +1866,32 @@ async fn compute_scope(
             ),
         }
     } else {
+        let hedge_delay = r.fallback_hedge_delay(&c.ns);
         let prim_fut = query_group(r, c, qh, &c.ns, sc, rs_override);
-        let fb_fut = query_group(r, c, qh, &c.fb, sc, rs_override);
+        let hedge_sleep = tokio::time::sleep(hedge_delay);
         tokio::pin!(prim_fut);
+        tokio::pin!(hedge_sleep);
+        let (prim, fb_started): (Option<QOut>, bool) = tokio::select! {
+            biased;
+            res = &mut prim_fut => (res.ok(), false),
+            _ = &mut hedge_sleep => (None, true),
+        };
+        let fb_fut = query_group(r, c, qh, &c.fb, sc, rs_override);
         tokio::pin!(fb_fut);
         let mut fb_buf: Option<Result<QOut>> = None;
-        let prim = loop {
-            tokio::select! {
-                res = &mut prim_fut => break res.ok(),
-                res = &mut fb_fut, if fb_buf.is_none() => fb_buf = Some(res),
+        let prim = if fb_started {
+            loop {
+                tokio::select! {
+                    res = &mut prim_fut => break res.ok(),
+                    res = &mut fb_fut, if fb_buf.is_none() => fb_buf = Some(res),
+                }
             }
+        } else {
+            prim
         };
         let need_fb = match &prim {
             Some((ips, _, _, None)) if !ips.is_empty() => ips.iter().any(|&ip| {
-                c.fb_cidrs.iter().any(|x| x.contains(&ip))
+                c.fb_cidrs.contains(ip)
                     || (c.fb_geoip
                         && !r.geo.match_geoip_bound(
                             &c.fb_code,
