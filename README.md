@@ -43,7 +43,7 @@ Independent, lightweight, clean-room Rust proxy kernel (**client + server in a s
 
 ## Performance Benchmarks
 
-### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box (`v0.22.0`)
+### 1. 3-Kernel Comparison: Fletch vs Mihomo vs sing-box (`v0.23.0`)
 
 Same-host Windows `x86_64` apples-to-apples comparison using standalone release OS processes in seeded randomized order (`SOCKS5 Driver -> Standalone Client Process -> Standalone Server Process -> Local TCP Target`, identical self-signed TLS 1.3 cert, `32 MiB` 1x median of 3 runs, `4 x 16 MiB` 4x median of 3 runs, `32` warm 64B echoes, `16 x 16` concurrent short requests):
 
@@ -51,60 +51,60 @@ Same-host Windows `x86_64` apples-to-apples comparison using standalone release 
 
 | Kernel | Language / Build | Binary Size | Active Client RSS | Active Server RSS |
 | :--- | :--- | ---: | ---: | ---: |
-| **Fletch `0.22.0`** | Rust (single LTO binary, `ring`) | **14.81 MiB** (`1.0x`) | **12.2 – 14.6 MiB** | **12.0 – 15.8 MiB** |
-| `Mihomo Meta v1.19.34` | Go 1.26 (`windows-amd64-v3`) | 58.30 MiB (`3.9x`) | 32.2 – 34.3 MiB | 32.9 – 35.0 MiB |
-| `sing-box 1.14.6` | Go 1.26 (`windows-amd64` + `libcronet.dll`) | 88.03 MiB (`5.9x`) | 44.1 – 46.3 MiB | 44.3 – 44.7 MiB |
+| **Fletch `0.23.0`** | Rust (single LTO binary, `ring`) | **15.71 MiB** (`1.0x`) | **13.1 – 15.0 MiB** | **12.5 – 15.7 MiB** |
+| `Mihomo Meta v1.19.34` | Go 1.26 (`windows-amd64-v3`) | 58.30 MiB (`3.7x`) | 33.2 – 34.4 MiB | 32.4 – 34.4 MiB |
+| `sing-box 1.14.6` | Go 1.26 (`windows-amd64` + `libcronet.dll`) | 88.03 MiB (`5.6x`) | 43.1 – 44.7 MiB | 43.5 – 45.1 MiB |
 
 #### End-to-End Speed & Latency
 
 | Protocol | Kernel | 1x Throughput | 4x Throughput | Warm TTFB P50 / P99 | 16-Conc QPS | Client RSS |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **VLESS + TLS + Vision** | **Fletch `0.22.0`** | **1,002.21 MB/s** | **2,793.92 MB/s** | 1.63 / 2.09 ms | 1,995 req/s | **13.6 MiB** |
-| | `sing-box 1.14.6` | 670.10 MB/s | 1,560.73 MB/s | 1.46 / 2.04 ms | **4,430 req/s** | 46.3 MiB |
-| | `Mihomo v1.19.34` | 551.47 MB/s | 1,000.74 MB/s | **1.25 / 1.55 ms** | 2,728 req/s | 32.2 MiB |
-| **AnyTLS v2** | **Fletch `0.22.0`** | 567.81 MB/s | 1,613.37 MB/s | **0.58** / 0.90 ms | 8,292 req/s | **12.9 MiB** |
-| | `sing-box 1.14.6` | **828.74 MB/s** | 2,124.11 MB/s | 0.60 / **0.74 ms** | **9,624 req/s** | 44.7 MiB |
-| | `Mihomo v1.19.34` | 717.83 MB/s | **2,480.75 MB/s** | 0.61 / 1.07 ms | 8,459 req/s | 33.3 MiB |
-| **Hysteria2** (QUIC BBR)\* | **Fletch `0.22.0`** | **536.42 MB/s** | **588.23 MB/s** | **0.60 / 0.71 ms** | **9,507 req/s** | **12.2 MiB** |
-| | `sing-box 1.14.6` | 15.87 MB/s | 16.61 MB/s | 0.76 / 0.99 ms | 9,054 req/s | 45.1 MiB |
-| | `Mihomo v1.19.34` | 15.78 MB/s | 16.76 MB/s | 0.66 / 0.80 ms | 9,162 req/s | 34.3 MiB |
-| **TUIC v5** (QUIC BBR)\* | **Fletch `0.22.0`** | **542.66 MB/s** | **626.82 MB/s** | **0.64** / 0.81 ms | **10,465 req/s** | **12.2 MiB** |
-| | `sing-box 1.14.6` | 15.90 MB/s | 16.71 MB/s | 0.66 / 0.78 ms | 8,319 req/s | 44.1 MiB |
-| | `Mihomo v1.19.34` | 16.39 MB/s | 17.03 MB/s | 0.65 / **0.76 ms** | 8,769 req/s | 33.8 MiB |
-| **Halo v1** (Fletch native) | `halo-tcp-splice` | 1,102.51 MB/s | 2,043.21 MB/s | 0.76 / 1.36 ms | 3,086 req/s | **14.1 MiB** |
-| | `halo-h2` | **1,282.98 MB/s** | **3,107.85 MB/s** | **0.61** / 1.46 ms | 6,219 req/s | 14.6 MiB |
-| | `halo-quic-bbr` | 563.82 MB/s | 1,740.13 MB/s | 0.63 / 1.17 ms | **10,483 req/s** | 14.2 MiB |
+| **VLESS + TLS + Vision** | **Fletch `0.23.0`** | **689.28 MB/s** | **2,051.20 MB/s** | **0.67 / 0.86 ms** | **5,598 req/s** | **14.7 MiB** |
+| | `sing-box 1.14.6` | 484.54 MB/s | 1,462.50 MB/s | 1.68 / 2.28 ms | 2,465 req/s | 44.5 MiB |
+| | `Mihomo v1.19.34` | 470.14 MB/s | 1,017.05 MB/s | 1.42 / 2.11 ms | 3,344 req/s | 33.2 MiB |
+| **AnyTLS v2** | **Fletch `0.23.0`** | **818.37 MB/s** | 1,036.76 MB/s | **0.60 / 0.79 ms** | 7,402 req/s | **14.5 MiB** |
+| | `sing-box 1.14.6` | 491.08 MB/s | **1,318.45 MB/s** | 0.68 / 0.88 ms | **7,741 req/s** | 43.1 MiB |
+| | `Mihomo v1.19.34` | 455.35 MB/s | 1,273.80 MB/s | 0.78 / 1.50 ms | 4,128 req/s | 33.2 MiB |
+| **Hysteria2** (QUIC BBR)\* | **Fletch `0.23.0`** | **199.11 MB/s** | **196.46 MB/s** | **0.64 / 0.82 ms** | 7,158 req/s | **13.1 MiB** |
+| | `sing-box 1.14.6` | 47.40 MB/s | 44.76 MB/s | 0.94 / 1.06 ms | **7,196 req/s** | 44.7 MiB |
+| | `Mihomo v1.19.34` | 23.93 MB/s | 28.43 MB/s | 0.74 / 0.91 ms | 5,256 req/s | 34.3 MiB |
+| **TUIC v5** (QUIC BBR)\* | **Fletch `0.23.0`** | **209.76 MB/s** | **202.60 MB/s** | **0.70** / 1.01 ms | 5,275 req/s | **13.2 MiB** |
+| | `sing-box 1.14.6` | 48.81 MB/s | 44.28 MB/s | 0.87 / 0.99 ms | 4,762 req/s | 44.1 MiB |
+| | `Mihomo v1.19.34` | 35.43 MB/s | 38.17 MB/s | 0.73 / **0.91 ms** | **6,702 req/s** | 34.4 MiB |
+| **Halo v1** (Fletch native) | `halo-tcp-splice` | 646.74 MB/s | 2,128.11 MB/s | **0.66 / 0.83 ms** | 4,054 req/s | 15.0 MiB |
+| | `halo-h2` | **859.64 MB/s** | **2,276.57 MB/s** | 0.72 / 1.12 ms | 8,094 req/s | 15.0 MiB |
+| | `halo-quic-bbr` | 209.41 MB/s | 653.12 MB/s | 0.72 / 1.25 ms | **8,164 req/s** | **14.7 MiB** |
 
-> \* **Note on Windows QUIC throughput**: Both `Mihomo` and `sing-box` use Go's `quic-go` (`sing-quic`), whose Windows pacing loop hits the default `15.625 ms` OS timer granularity (`~256 KiB / 15.6 ms ≈ 16–17 MB/s` on high-speed Windows loopback) and Winsock's `64 KiB` default UDP buffers. Fletch runs Rust `quinn` with explicit `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers (and 4-connection QUIC striping in `halo-quic-bbr`), sustaining `536–564 MB/s` (1x) and up to `1,740.13 MB/s` (4x) on the same Windows host. On Linux, `quic-go` throughput is significantly higher than on Windows.
+> \* **Note on Windows QUIC throughput**: Both `Mihomo` and `sing-box` use Go's `quic-go` (`sing-quic`), whose Windows pacing loop and Winsock's `64 KiB` default UDP buffers throttle loopback bulk transfers (`24–49 MB/s`). Fletch runs Rust `quinn` with explicit `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers, `1 ms` Windows timer resolution, and 4-connection QUIC striping in `halo-quic-bbr`, delivering `4.2x–8.3x` higher Windows QUIC throughput on the same host. On Linux, `quic-go` throughput is significantly higher than on Windows.
 
 Reproduce the 3-kernel comparison locally (set `MIHOMO_BIN` and `SINGBOX_BIN` if located elsewhere):
 ```bash
-cargo test --release --test benchmarks bench_v0171_three_kernel_comparison -- --ignored --nocapture --test-threads=1
+cargo test --release --features bench --test benchmarks -- --ignored --exact halo::bench_v0171_three_kernel_comparison --nocapture --test-threads=1
 ```
 
-### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix (`v0.22.0`)
+### 2. Halo v1 & Intra-Fletch Multi-Carrier Protocol Matrix (`v0.23.0`)
 
-In-process Windows `x86_64` loopback comparison (`Fletch 0.22.0` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
+In-process Windows `x86_64` loopback comparison (`Fletch 0.23.0` release LTO binary, randomized execution order against an identical local dual-mode TCP/UDP server — full methodology, L4 impairment matrix, and raw JSON in [docs/halo/benchmarks.md](docs/halo/benchmarks.md)):
 
 | Protocol | Cold TTFB P50 / P99 | Warm TTFB P50 / P99 | 1x Throughput | 4x Throughput | UDP RTT P50 / Jitter |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `direct` (baseline) | 0.27 / 0.35 ms | 0.17 / 0.27 ms | 4,369.67 MB/s | 9,238.94 MB/s | 0.02 / 0.01 ms |
-| `vless-reality-vision` | 0.79 / 1.00 ms | 0.74 / 0.88 ms | **1,896.81 MB/s** | **3,368.42 MB/s** | **0.05 / 0.02 ms** |
-| `halo-tcp-splice` | 2.16 / 3.01 ms | 0.31 / 2.19 ms | 1,783.64 MB/s | **2,433.65 MB/s** | 0.05 / 0.03 ms |
-| `halo-h2` | 1.52 / 2.25 ms | 0.34 / 12.52 ms | 552.00 MB/s | 1,729.71 MB/s | 0.07 / 0.03 ms |
-| `halo-auto-dynamic` | 1.64 / 1.75 ms | 0.32 / **0.42 ms** | 556.97 MB/s | **907.52 MB/s** | 0.06 / 0.02 ms |
-| `halo-quic-bbr` | 1.78 / 2.13 ms | 0.35 / 0.47 ms | 579.37 MB/s | 872.73 MB/s | 0.06 / 0.03 ms |
-| `halo-quic-cubic` | 1.66 / 1.85 ms | 0.32 / 0.79 ms | 542.14 MB/s | 796.86 MB/s | **0.05 / 0.02 ms** |
-| `tuic-v5` | 1.62 / 1.84 ms | **0.26** / 11.51 ms | 595.38 MB/s | 582.91 MB/s | **0.05 / 0.02 ms** |
-| `hysteria2-bbr` | 1.87 / 2.01 ms | 0.30 / 11.10 ms | 482.81 MB/s | 557.92 MB/s | **0.05 / 0.02 ms** |
+| `direct` (baseline) | 0.28 / 0.30 ms | 0.27 / 0.34 ms | 2,957.38 MB/s | 1,450.05 MB/s | 0.03 / 0.01 ms |
+| `vless-reality-vision` | 0.89 / 0.95 ms | 0.89 / 0.97 ms | **1,598.43 MB/s** | **3,239.13 MB/s** | **0.05 / 0.02 ms** |
+| `halo-tcp-splice` | 0.96 / 1.14 ms | 0.36 / 0.55 ms | 1,455.07 MB/s | **2,924.35 MB/s** | 0.06 / 0.02 ms |
+| `halo-h2` | 0.90 / 0.96 ms | 0.39 / 0.51 ms | **1,189.34 MB/s** | 1,671.49 MB/s | 0.09 / 0.04 ms |
+| `halo-auto-dynamic` | 0.99 / 1.31 ms | 0.39 / 0.46 ms | 262.41 MB/s | 614.28 MB/s | 0.08 / 0.04 ms |
+| `halo-quic-bbr` | 1.07 / 1.16 ms | 0.38 / 0.64 ms | 255.12 MB/s | 604.06 MB/s | 0.07 / 0.02 ms |
+| `halo-quic-cubic` | 0.98 / 1.11 ms | 0.37 / 0.47 ms | 261.21 MB/s | 566.00 MB/s | 0.09 / 0.04 ms |
+| `tuic-v5` | 0.98 / 1.11 ms | 0.36 / **0.41 ms** | 257.17 MB/s | 255.90 MB/s | 0.08 / 0.03 ms |
+| `hysteria2-bbr` | 1.20 / 1.40 ms | **0.36** / 0.43 ms | 262.05 MB/s | 256.99 MB/s | 0.06 / 0.02 ms |
 
-- **Halo steady-state wire overhead**: `1.0002x` (`0.02%` across `410.86 MB` payload, `602` `FastStream`s + `34` passthrough switches, `0` auth/replay/frame failures).
-- **Halo interactive QoS isolation**: `0.92 / 1.49 ms` interactive P50/P99 under `897.68 MB/s` of 4x concurrent bulk traffic (`0.32 / 0.59 ms` idle).
-- **Core engine & Smart v2 microbenchmarks**: RuleEngine 50k mixed rules `26.9 ns` (`43.5 ns` 5k domain); Smart v2 `derive_smart_bucket` `39.8 ns` (`@google`) / `45.9 ns` (`eTLD+1`) / `81.7 ns` (`.fgd` ASN) and `MemberSource` resolution `26.4 ns`; `fletch.fgd` zero-copy `mmap` GeoIP `25.9 ns` / GeoSite `49.7 ns`; Fake-IP wire fast-path `27.9 ns` (`35.90M qps`); Windows Socket-to-PID warm lookup `9.6 ns`; VMess x86 SHA-NI KDF `104.4 ns`.
+- **Halo steady-state wire overhead & auth scaling**: `1.0003x` (`0.03%` across `402.39 MB` payload, `582` `FastStream`s + `40` passthrough switches, `0` auth/replay/frame failures); Halo v2 `key_hint` O(1) auth holds flat at `302.7 ns` across `1,024` users (`252.8x` faster than legacy linear scan).
+- **Halo interactive QoS isolation**: `1.48 / 2.23 ms` interactive P50/P99 under `582.41 MB/s` of 4x concurrent bulk traffic (`0.37 / 0.43 ms` idle); all 11 protocols stay under `1.0 ms` Warm TTFB P99.
+- **Core engine, TUN & `0.23.0` microbenchmarks**: RuleEngine 50k mixed rules `14.4 ns` (`12,910x`); SmartEngine `RwLock` 256-member dial plan `1.29M ops/s` (`2.8 µs` P50); `fletch.fgd` zero-copy `mmap` GeoIP `25.5 ns` / GeoSite `48.7 ns` + `.dat` startup prewarm `0.09 ms` (`0` hot-path scans); DNS multiplexed UDP detour pool `51.2x` (`993 -> 19.4 ms`), Fake-IP wire fast-path `42.1 ns` (`23.78M qps`), real-IP cache wire hit `110.7 ns` (`9.03M qps`); Salamander GSO & Shadowsocks UDP `0.00 allocs/op` (`14.50 GB/s` / `0.19–2.01 µs`); 4-shard `smoltcp` TUN MTU 9000 `3,361 MB/s` & `SystemTcpNat` `32.0 Mpps`.
 
 Reproduce locally:
 ```bash
-cargo test --release --test benchmarks bench_v0171_halo -- --ignored --nocapture --test-threads=1
+cargo test --release --features bench --test benchmarks -- --ignored --exact halo::bench_v0171_halo_four_protocol_and_impairment_matrix --nocapture --test-threads=1
 ```
 
 ---
@@ -337,7 +337,7 @@ Options:
 | [`docs/server.md`](docs/server.md) | Multi-protocol server `listeners:`, TLS hot-reload, SSRF hardening (`block-private-egress`), and Linux `systemd`/BBR operations |
 | [`docs/smart.md`](docs/smart.md) | **Smart Selection v2** adaptive routing, bucketing, passive throughput scoring, hedged failover, and decision observability |
 | [`docs/api-and-cli.md`](docs/api-and-cli.md) | Controller REST/WebSocket API, GeoData `.fgd` v2 compiler, `keygen`, and `fletch bench` CLI reference |
-| [`docs/halo/overview.md`](docs/halo/overview.md) | Complete 13-file Halo v1 protocol specification, security analysis, test vectors, and `v0.22.0` benchmarks |
+| [`docs/halo/overview.md`](docs/halo/overview.md) | Complete 13-file Halo v1 protocol specification, security analysis, test vectors, and `v0.23.0` benchmarks |
 
 ### Halo v1 Protocol Reference
 
