@@ -2272,6 +2272,12 @@ fn controller_polling_cache_and_connections_benchmark() {
         conns[0].stats.upload.fetch_add(1, Ordering::Relaxed);
         tunnel.connections.snapshot_json_bytes(false, 0, None)
     });
+    let (conns_active_miss_us, conns_active_miss_allocs, conns_active_miss_bytes) =
+        bench_loop(200, || {
+            conns[0].stats.upload.fetch_add(1, Ordering::Relaxed);
+            tunnel.connections.traffic.add_upload(1);
+            tunnel.connections.snapshot_json_bytes(false, 0, None)
+        });
     let (conns_page_us, conns_page_allocs, conns_page_bytes) = bench_loop(500, || {
         tunnel.connections.snapshot_json_bytes(false, 0, Some(50))
     });
@@ -2315,6 +2321,10 @@ fn controller_polling_cache_and_connections_benchmark() {
         conns_old_us / conns_miss_us.max(0.001)
     );
     println!(
+        "GET /connections       active : {conns_active_miss_us:8.1} us/poll | {conns_active_miss_allocs:8.1} allocs | {conns_active_miss_bytes:10.0} B  ({:.1}x faster)",
+        conns_old_us / conns_active_miss_us.max(0.001)
+    );
+    println!(
         "GET /connections       limit50: {conns_page_us:8.1} us/poll | {conns_page_allocs:8.1} allocs | {conns_page_bytes:10.0} B  ({:.1}x faster)",
         conns_old_us / conns_page_us.max(0.001)
     );
@@ -2353,10 +2363,15 @@ fn controller_polling_cache_and_connections_benchmark() {
         conns_miss_allocs < conns_old_allocs * 0.1,
         "uncached /connections miss with pre-serialized fragments must cut allocations by >90% (old={conns_old_allocs}, miss={conns_miss_allocs})"
     );
+    assert!(
+        conns_active_miss_allocs < conns_old_allocs * 0.1,
+        "active-traffic /connections miss must cut allocations by >90% (old={conns_old_allocs}, active_miss={conns_active_miss_allocs})"
+    );
     assert!(rules_new_us < rules_old_us);
     assert!(proxies_new_us < proxies_old_us);
     assert!(conns_new_us < conns_old_us);
     assert!(conns_miss_us < conns_old_us);
+    assert!(conns_active_miss_us < conns_old_us);
     assert!(conns_sum_us < conns_new_us);
     assert!(dns_new_us < dns_old_us);
 }

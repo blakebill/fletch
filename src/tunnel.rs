@@ -478,30 +478,55 @@ impl ConnectionManager {
         if offset == 0 && limit.is_none() {
             let conn_gen_before = self.conn_gen.load(Acquire);
             let (upload_total, download_total) = self.traffic.totals();
-            let mut conn_upload_sum = 0u64;
-            let mut conn_download_sum = 0u64;
-            let mut active_connections = 0usize;
-            for entry in self.conns.iter() {
-                let c = entry.value();
-                conn_upload_sum = conn_upload_sum.wrapping_add(c.stats.upload.load(Relaxed));
-                conn_download_sum = conn_download_sum.wrapping_add(c.stats.download.load(Relaxed));
-                active_connections += 1;
-            }
-            let key_before: ConnSnapshotCacheKey = (
-                conn_gen_before,
-                upload_total,
-                download_total,
-                conn_upload_sum,
-                conn_download_sum,
-            );
-            if let Some((cached_key, cached_bytes)) = self.snapshot_json_cache.read().as_ref() {
-                if *cached_key == key_before {
-                    return cached_bytes.clone();
+
+            let mut prev_len_hint = 0usize;
+            let cached_candidate = {
+                let guard = self.snapshot_json_cache.read();
+                if let Some((cached_key, cached_bytes)) = guard.as_ref() {
+                    prev_len_hint = cached_bytes.len();
+                    if cached_key.0 == conn_gen_before
+                        && cached_key.1 == upload_total
+                        && cached_key.2 == download_total
+                    {
+                        Some((*cached_key, cached_bytes.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            let mut active_hint = 0usize;
+            if let Some((cached_key, cached_bytes)) = cached_candidate {
+                let mut conn_upload_sum = 0u64;
+                let mut conn_download_sum = 0u64;
+                for entry in self.conns.iter() {
+                    let c = entry.value();
+                    conn_upload_sum = conn_upload_sum.wrapping_add(c.stats.upload.load(Relaxed));
+                    conn_download_sum =
+                        conn_download_sum.wrapping_add(c.stats.download.load(Relaxed));
+                    active_hint += 1;
+                }
+                if cached_key.3 == conn_upload_sum && cached_key.4 == conn_download_sum {
+                    return cached_bytes;
                 }
             }
 
-            let mut buf = Vec::with_capacity(96 + active_connections * 256);
-            Self::write_snapshot_header(&mut buf, upload_total, download_total, active_connections);
+            // Max header length is 69 static bytes + 3 * 20 decimal digits = 129 bytes <= 144.
+            const HEADER_RESERVE: usize = 144;
+            let body_cap = if prev_len_hint > 0 {
+                prev_len_hint.saturating_add(HEADER_RESERVE)
+            } else if active_hint > 0 {
+                active_hint
+                    .saturating_mul(256)
+                    .saturating_add(HEADER_RESERVE)
+            } else {
+                256 + HEADER_RESERVE
+            };
+            let mut buf = Vec::with_capacity(HEADER_RESERVE + body_cap);
+            buf.resize(HEADER_RESERVE, 0);
+
             let mut streamed_upload_sum = 0u64;
             let mut streamed_download_sum = 0u64;
             let mut streamed_count = 0usize;
@@ -518,20 +543,31 @@ impl ConnectionManager {
                 streamed_count += 1;
             }
             buf.extend_from_slice(b"]}");
-            let bytes = Bytes::from(buf);
 
+            let body_end = buf.len();
+            Self::write_snapshot_header(&mut buf, upload_total, download_total, streamed_count);
+            let header_len = buf.len() - body_end;
+            let prefix_start = HEADER_RESERVE - header_len;
+            buf.copy_within(body_end.., prefix_start);
+            buf.truncate(body_end);
+            let bytes = Bytes::from(buf).slice(prefix_start..);
+
+            let key_built: ConnSnapshotCacheKey = (
+                conn_gen_before,
+                upload_total,
+                download_total,
+                streamed_upload_sum,
+                streamed_download_sum,
+            );
             let conn_gen_after = self.conn_gen.load(Acquire);
             let (up_after, down_after) = self.traffic.totals();
             if conn_gen_after == conn_gen_before
                 && up_after == upload_total
                 && down_after == download_total
-                && streamed_count == active_connections
-                && streamed_upload_sum == conn_upload_sum
-                && streamed_download_sum == conn_download_sum
             {
                 let mut slot = self.snapshot_json_cache.write();
-                if slot.as_ref().is_none_or(|(k, _)| *k < key_before) {
-                    *slot = Some((key_before, bytes.clone()));
+                if slot.as_ref().is_none_or(|(k, _)| *k < key_built) {
+                    *slot = Some((key_built, bytes.clone()));
                 }
             }
             return bytes;
