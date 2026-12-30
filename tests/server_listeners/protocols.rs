@@ -2883,3 +2883,109 @@ listeners:
 
     h.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadowsocks_udp_buffer_reuse_varying_sizes_roundtrip() {
+    use fletch::config::ProxyConfig;
+    use fletch::proxy::outbound::shadowsocks::ShadowsocksOutbound;
+    use fletch::proxy::OutboundHandler;
+
+    let udp_echo = start_udp_echo_server().await;
+    let (p_classic, p_xchacha, p_aes2022, p_aes2022_eih) =
+        (free_port(), free_port(), free_port(), free_port());
+    let (psk16_srv, psk16_usr, psk32) = (
+        b64::STANDARD.encode([0x41u8; 16]),
+        b64::STANDARD.encode([0x42u8; 16]),
+        b64::STANDARD.encode([0x43u8; 32]),
+    );
+
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: ss-classic-reuse
+    type: shadowsocks
+    listen: 127.0.0.1
+    port: {p_classic}
+    cipher: aes-128-gcm
+    password: classic-reuse-pw
+  - name: ss-xchacha-reuse
+    type: ss
+    listen: 127.0.0.1
+    port: {p_xchacha}
+    cipher: 2022-blake3-chacha20-poly1305
+    password: "{psk32}"
+  - name: ss-aes2022-reuse
+    type: ss
+    listen: 127.0.0.1
+    port: {p_aes2022}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{psk16_srv}"
+  - name: ss-aes2022-eih-reuse
+    type: ss
+    listen: 127.0.0.1
+    port: {p_aes2022_eih}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "{psk16_srv}"
+    users:
+      - username: alice
+        password: "{psk16_usr}"
+"#
+    ))
+    .await;
+
+    // Varying payload sizes: grow to high-water mark then shrink back to small/empty
+    // to verify reused send/enc/scratch buffers clear cleanly without leaking trailing bytes.
+    let sizes = [1usize, 64, 512, 1400, 4096, 16, 0, 2048, 7, 1200, 3];
+    let target = TargetAddr::Ip(udp_echo);
+    let mut recv_buf = vec![0u8; 8192];
+
+    for (port, cipher, pw) in [
+        (p_classic, "aes-128-gcm", "classic-reuse-pw".to_string()),
+        (p_xchacha, "2022-blake3-chacha20-poly1305", psk32),
+        (p_aes2022, "2022-blake3-aes-128-gcm", psk16_srv.clone()),
+        (
+            p_aes2022_eih,
+            "2022-blake3-aes-128-gcm",
+            format!("{psk16_srv}:{psk16_usr}"),
+        ),
+    ] {
+        let pcfg: ProxyConfig = serde_yaml::from_str(&format!(
+            "name: c-{port}\ntype: ss\nserver: 127.0.0.1\nport: {port}\ncipher: {cipher}\npassword: \"{pw}\"\nudp: true\n"
+        ))
+        .unwrap();
+        let outbound =
+            ShadowsocksOutbound::from_config_with_concurrency(&pcfg, h.dns.clone(), false).unwrap();
+        let relay = outbound
+            .dial_udp(&fletch::common::Metadata::from_target(
+                fletch::common::Network::Udp,
+                "test",
+                None,
+                target.clone(),
+            ))
+            .await
+            .unwrap()
+            .conn;
+
+        for (seq, &sz) in sizes.iter().enumerate() {
+            let payload: Vec<u8> = (0..sz)
+                .map(|i| ((i.wrapping_mul(31) + seq.wrapping_mul(17) + 1) & 0xff) as u8)
+                .collect();
+            let sent = relay.send_to(&payload, &target).await.unwrap();
+            assert_eq!(sent, sz, "cipher={cipher} seq={seq} size={sz}");
+
+            let (n, src) =
+                tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut recv_buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout for cipher={cipher} seq={seq} size={sz}"))
+                    .unwrap();
+            assert_eq!(src, target, "cipher={cipher} seq={seq} size={sz}");
+            assert_eq!(
+                &recv_buf[..n],
+                payload.as_slice(),
+                "payload mismatch for cipher={cipher} seq={seq} size={sz}"
+            );
+        }
+    }
+
+    h.shutdown().await;
+}

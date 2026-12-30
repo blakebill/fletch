@@ -2793,6 +2793,187 @@ fn shadowsocks_classic_udp_cached_peer_key_benchmark() {
     );
 }
 
+#[test]
+fn shadowsocks_udp_buffer_reuse_benchmark() {
+    use base64::{engine::general_purpose as b64, Engine as _};
+    use fletch::inbound::server::shadowsocks::ClassicSsUdpBenchHarness;
+    use fletch::proxy::outbound::shadowsocks::SsUdpOutboundBenchHarness;
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let peer: SocketAddr = "127.0.0.1:42345".parse().unwrap();
+    let target = TargetAddr::Ip("198.51.100.10:443".parse().unwrap());
+    let payload = vec![0x5Au8; 1200];
+    let iters = 500usize;
+
+    let psk16 = b64::STANDARD.encode([0x11u8; 16]);
+    let psk32 = b64::STANDARD.encode([0x22u8; 32]);
+
+    println!("\n========== SHADOWSOCKS UDP BUFFER REUSE BENCHMARK (1200B, 500 ITERS) ==========");
+    println!(
+        "{:<28} | {:<14} | {:>11} | {:>11} | {:>10} | {:>10}",
+        "Cipher", "Operation", "Before us", "After us", "Before alc", "After alc"
+    );
+    println!("{}", "-".repeat(98));
+
+    for (cipher, pw) in [
+        ("aes-128-gcm", "bench-classic-password".to_string()),
+        ("2022-blake3-chacha20-poly1305", psk32),
+        ("2022-blake3-aes-128-gcm", psk16),
+    ] {
+        let yaml = format!(
+            "mode: rule\nlog-level: silent\nlisteners:\n  - name: ss-reuse-bench\n    type: ss\n    listen: 127.0.0.1\n    port: 18389\n    cipher: {cipher}\n    password: \"{pw}\"\n"
+        );
+        let cfg = parse_and_validate_yaml(&yaml).unwrap();
+        let lcfg = cfg.listeners[0].clone();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+        let mut outbound = SsUdpOutboundBenchHarness::new(cipher, &pw).unwrap();
+        let csid = outbound.client_sid();
+
+        let mut srv_before = ClassicSsUdpBenchHarness::new(&lcfg).unwrap();
+        srv_before
+            .cache_single_key_session(tun.clone(), &lcfg, peer, csid)
+            .unwrap();
+        srv_before.warm_udp_salt_cache();
+        let mut srv_after = ClassicSsUdpBenchHarness::new(&lcfg).unwrap();
+        srv_after
+            .cache_single_key_session(tun, &lcfg, peer, csid)
+            .unwrap();
+        srv_after.warm_udp_salt_cache();
+
+        // Warm up reusable buffers once before measuring steady-state allocations.
+        let mut warm_req = outbound.encrypt_reused(&target, &payload).unwrap().to_vec();
+        let (w_addr, w_pl) = srv_after.decrypt_borrowed(peer, &mut warm_req).unwrap();
+        assert_eq!(w_addr, target);
+        assert_eq!(w_pl, payload.as_slice());
+        let w_resp = srv_after
+            .encrypt_resp_reused(peer, csid, 0, &target, &payload)
+            .unwrap();
+        assert!(!w_resp.is_empty());
+
+        // 1. Outbound encrypt: fresh BytesMut vs reused send_buf
+        let (a0, _) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let pkt = outbound
+                .encrypt_fresh(&target, black_box(&payload))
+                .unwrap();
+            black_box(&pkt[..]);
+        }
+        let out_before_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a1, _) = alloc_stats();
+        let out_before_allocs = a1.saturating_sub(a0) as f64 / iters as f64;
+
+        let (a2, _) = alloc_stats();
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let pkt = outbound
+                .encrypt_reused(&target, black_box(&payload))
+                .unwrap();
+            black_box(pkt);
+        }
+        let out_after_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a3, _) = alloc_stats();
+        let out_after_allocs = a3.saturating_sub(a2) as f64 / iters as f64;
+
+        println!(
+            "{cipher:<28} | {:<14} | {out_before_us:>11.2} | {out_after_us:>11.2} | {out_before_allocs:>10.2} | {out_after_allocs:>10.2}",
+            "outbound_enc"
+        );
+        assert_eq!(
+            a3.saturating_sub(a2),
+            0,
+            "{cipher} outbound encrypt_reused must perform zero steady-state heap allocations"
+        );
+
+        // 2. Inbound decrypt: allocating Vec vs borrowed slice
+        let mut reqs_before: Vec<Vec<u8>> = (0..iters)
+            .map(|_| outbound.encrypt_fresh(&target, &payload).unwrap().to_vec())
+            .collect();
+        let mut reqs_after: Vec<Vec<u8>> = (0..iters)
+            .map(|_| outbound.encrypt_fresh(&target, &payload).unwrap().to_vec())
+            .collect();
+
+        let (a0, _) = alloc_stats();
+        let t0 = Instant::now();
+        for pkt in &mut reqs_before {
+            let (addr, pl) = srv_before
+                .decrypt_allocating(peer, black_box(pkt.as_mut_slice()))
+                .unwrap();
+            assert_eq!(addr, target);
+            assert_eq!(pl.len(), payload.len());
+            black_box(pl);
+        }
+        let dec_before_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a1, _) = alloc_stats();
+        let dec_before_allocs = a1.saturating_sub(a0) as f64 / iters as f64;
+
+        let (a2, _) = alloc_stats();
+        let t1 = Instant::now();
+        for pkt in &mut reqs_after {
+            let (addr, pl) = srv_after
+                .decrypt_borrowed(peer, black_box(pkt.as_mut_slice()))
+                .unwrap();
+            assert_eq!(addr, target);
+            assert_eq!(pl.len(), payload.len());
+            black_box(pl);
+        }
+        let dec_after_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a3, _) = alloc_stats();
+        let dec_after_allocs = a3.saturating_sub(a2) as f64 / iters as f64;
+
+        println!(
+            "{cipher:<28} | {:<14} | {dec_before_us:>11.2} | {dec_after_us:>11.2} | {dec_before_allocs:>10.2} | {dec_after_allocs:>10.2}",
+            "inbound_dec"
+        );
+        assert_eq!(
+            a3.saturating_sub(a2),
+            0,
+            "{cipher} inbound decrypt_borrowed must perform zero steady-state heap allocations"
+        );
+
+        // 3. Inbound response encrypt: fresh BytesMut vs reused enc_buf
+        let (a0, _) = alloc_stats();
+        let t0 = Instant::now();
+        for pid in 1..=(iters as u64) {
+            let pkt = srv_before
+                .encrypt_resp_fresh(peer, csid, pid, &target, black_box(&payload))
+                .unwrap();
+            black_box(&pkt[..]);
+        }
+        let enc_before_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a1, _) = alloc_stats();
+        let enc_before_allocs = a1.saturating_sub(a0) as f64 / iters as f64;
+
+        let (a2, _) = alloc_stats();
+        let t1 = Instant::now();
+        for pid in 1..=(iters as u64) {
+            let pkt = srv_after
+                .encrypt_resp_reused(peer, csid, pid, &target, black_box(&payload))
+                .unwrap();
+            black_box(pkt);
+        }
+        let enc_after_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+        let (a3, _) = alloc_stats();
+        let enc_after_allocs = a3.saturating_sub(a2) as f64 / iters as f64;
+
+        println!(
+            "{cipher:<28} | {:<14} | {enc_before_us:>11.2} | {enc_after_us:>11.2} | {enc_before_allocs:>10.2} | {enc_after_allocs:>10.2}",
+            "inbound_enc"
+        );
+        assert_eq!(
+            a3.saturating_sub(a2),
+            0,
+            "{cipher} inbound encrypt_resp_reused must perform zero steady-state heap allocations"
+        );
+        let _ = &mut srv_before;
+    }
+    println!(
+        "==================================================================================================\n"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn log_hub_async_stdout_benchmark() {

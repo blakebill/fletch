@@ -487,13 +487,13 @@ impl Ss2022ReplayCache {
     }
 }
 
-type DecryptedSsUdpReq = (
+type DecryptedSsUdpReq<'a> = (
     Option<String>,
     Arc<SsAeadKey>,
     u64,
     u64,
     TargetAddr,
-    Vec<u8>,
+    &'a [u8],
 );
 
 struct SsUdpSession {
@@ -506,7 +506,7 @@ struct SsUdpSession {
     srv_pid: u64,
 }
 
-fn parse_ss2022_udp_req_body(body: &[u8]) -> Result<(TargetAddr, Vec<u8>)> {
+fn parse_ss2022_udp_req_body(body: &[u8]) -> Result<(TargetAddr, &[u8])> {
     if body.len() < 11 || body[0] != 0 || be64(&body[1..9]).abs_diff(unix_secs()) > 30 {
         bail!("bad SS2022 UDP header");
     }
@@ -515,7 +515,7 @@ fn parse_ss2022_udp_req_body(body: &[u8]) -> Result<(TargetAddr, Vec<u8>)> {
         bail!("SS2022 UDP pad OOB");
     }
     let (addr, c) = TargetAddr::parse_socks5_slice(&body[aoff..])?;
-    Ok((addr, body[aoff + c..].to_vec()))
+    Ok((addr, &body[aoff + c..]))
 }
 
 fn encrypt_ss_udp_resp(
@@ -525,31 +525,33 @@ fn encrypt_ss_udp_resp(
     cli_sid: u64,
     src: &TargetAddr,
     payload: &[u8],
-) -> Result<BytesMut> {
+    out: &mut BytesMut,
+) -> Result<()> {
+    out.clear();
     match &sess.crypto {
-        SsUdpSessCrypto::Classic => encrypt_classic_ss_udp(&sess.key, src, payload),
+        SsUdpSessCrypto::Classic => encrypt_classic_ss_udp(&sess.key, src, payload, out),
         SsUdpSessCrypto::XChaCha => {
             let cipher = auth
                 .udp_xchacha
                 .as_ref()
                 .ok_or_else(|| anyhow!("missing XChaCha cipher"))?;
-            let mut pkt = BytesMut::with_capacity(120 + payload.len() + AEAD_TAG_LEN);
-            pkt.resize(24, 0);
-            rand_bytes(&mut pkt[..24]);
-            let nonce = *XNonce::from_slice(&pkt[..24]);
-            pkt.put_u64(sess.srv_sid);
-            pkt.put_u64(srv_pid);
-            pkt.put_u8(1);
-            pkt.put_u64(unix_secs());
-            pkt.put_u64(cli_sid);
-            pkt.put_u16(0);
-            src.write_socks5(&mut pkt)?;
-            pkt.extend_from_slice(payload);
+            out.reserve(120 + payload.len() + AEAD_TAG_LEN);
+            out.resize(24, 0);
+            rand_bytes(&mut out[..24]);
+            let nonce = *XNonce::from_slice(&out[..24]);
+            out.put_u64(sess.srv_sid);
+            out.put_u64(srv_pid);
+            out.put_u8(1);
+            out.put_u64(unix_secs());
+            out.put_u64(cli_sid);
+            out.put_u16(0);
+            src.write_socks5(out)?;
+            out.extend_from_slice(payload);
             let tag = cipher
-                .encrypt_in_place_detached(&nonce, b"", &mut pkt[24..])
+                .encrypt_in_place_detached(&nonce, b"", &mut out[24..])
                 .map_err(|_| anyhow!("SS2022 XChaCha UDP enc"))?;
-            pkt.extend_from_slice(&tag);
-            Ok(pkt)
+            out.extend_from_slice(&tag);
+            Ok(())
         }
         SsUdpSessCrypto::Aes2022(st) => {
             let mut hdr = [0u8; 16];
@@ -557,29 +559,29 @@ fn encrypt_ss_udp_resp(
             hdr[8..16].copy_from_slice(&srv_pid.to_be_bytes());
             let mut hblk = aes::Block::from(hdr);
             st.tx_ecb.enc(&mut hblk);
-            let mut pkt = BytesMut::with_capacity(96 + payload.len() + AEAD_TAG_LEN);
-            pkt.extend_from_slice(&hblk);
-            let bo = pkt.len();
-            pkt.put_u8(1);
-            pkt.put_u64(unix_secs());
-            pkt.put_u64(cli_sid);
-            pkt.put_u16(0);
-            src.write_socks5(&mut pkt)?;
-            pkt.extend_from_slice(payload);
+            out.reserve(96 + payload.len() + AEAD_TAG_LEN);
+            out.extend_from_slice(&hblk);
+            let bo = out.len();
+            out.put_u8(1);
+            out.put_u64(unix_secs());
+            out.put_u64(cli_sid);
+            out.put_u16(0);
+            src.write_socks5(out)?;
+            out.extend_from_slice(payload);
             st.tx_body
-                .seal_in_place_append(arr(&hdr[4..]), &[], &mut pkt, bo)?;
-            Ok(pkt)
+                .seal_in_place_append(arr(&hdr[4..]), &[], out, bo)?;
+            Ok(())
         }
     }
 }
 
-fn decrypt_ss_udp_req(
+fn decrypt_ss_udp_req<'a>(
     auth: &SsServerAuth,
     sessions: &HashMap<SsUdpSessionKey, SsUdpSession>,
     peer: SocketAddr,
-    pkt: &mut [u8],
-    scratch: &mut Vec<u8>,
-) -> Result<DecryptedSsUdpReq> {
+    pkt: &'a mut [u8],
+    scratch: &'a mut Vec<u8>,
+) -> Result<DecryptedSsUdpReq<'a>> {
     match auth.kind {
         k if !k.is_2022() => {
             let sl = k.key_len();
@@ -597,6 +599,7 @@ fn decrypt_ss_udp_req(
                     auth.candidate_keys()
                         .filter(|(_, k)| !cached_key.is_some_and(|ck| Arc::ptr_eq(k, ck))),
                 );
+            let mut matched = None;
             for (uname, key) in candidates {
                 let buf: &mut [u8] = if single {
                     rest
@@ -610,15 +613,17 @@ fn decrypt_ss_udp_req(
                         bail!("replayed Shadowsocks UDP salt");
                     }
                     let (addr, c) = TargetAddr::parse_socks5_slice(p)?;
-                    return Ok((
-                        uname.map(str::to_string),
-                        key.clone(),
-                        0,
-                        0,
-                        addr,
-                        p[c..].to_vec(),
-                    ));
+                    matched = Some((uname.map(str::to_string), key.clone(), addr, c, p.len()));
+                    break;
                 }
+            }
+            if let Some((user, key, addr, start, end)) = matched {
+                let payload = if single {
+                    &rest[start..end]
+                } else {
+                    &scratch[start..end]
+                };
+                return Ok((user, key, 0, 0, addr, payload));
             }
             bail!("classic SS UDP auth failed")
         }
@@ -795,6 +800,7 @@ pub async fn start_shadowsocks_listener(
             );
             let mut buf = vec![0u8; 65535];
             let mut scratch = Vec::new();
+            let mut enc_buf = BytesMut::new();
             let mut sweep = tokio::time::interval(cfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -818,8 +824,8 @@ pub async fn start_shadowsocks_listener(
                                 SsUdpSessionKey::Classic(_) => 0,
                                 SsUdpSessionKey::Ss2022 { csid, .. } => csid,
                             };
-                            if let Ok(enc) = encrypt_ss_udp_resp(&auth, s, p, csid, &src, &data) {
-                                let _ = udp.send_to(&enc, s.peer).await;
+                            if encrypt_ss_udp_resp(&auth, s, p, csid, &src, &data, &mut enc_buf).is_ok() {
+                                let _ = udp.send_to(&enc_buf, s.peer).await;
                             }
                         }
                     }
@@ -884,7 +890,7 @@ pub async fn start_shadowsocks_listener(
                             }
                         };
                         entry.disp.touch();
-                        let _ = entry.disp.send(target, &payload).await;
+                        let _ = entry.disp.send(target, payload).await;
                     }
                 }
             }
@@ -913,6 +919,7 @@ pub struct ClassicSsUdpBenchHarness {
     auth: SsServerAuth,
     sessions: HashMap<SsUdpSessionKey, SsUdpSession>,
     scratch: Vec<u8>,
+    enc_buf: BytesMut,
 }
 
 #[doc(hidden)]
@@ -922,6 +929,7 @@ impl ClassicSsUdpBenchHarness {
             auth: SsServerAuth::from_listener(cfg)?,
             sessions: HashMap::new(),
             scratch: Vec::new(),
+            enc_buf: BytesMut::new(),
         })
     }
 
@@ -936,7 +944,9 @@ impl ClassicSsUdpBenchHarness {
             .users
             .get(user_idx)
             .ok_or_else(|| anyhow!("user_idx {user_idx} out of range"))?;
-        Ok(encrypt_classic_ss_udp(key, target, payload)?.to_vec())
+        let mut out = BytesMut::new();
+        encrypt_classic_ss_udp(key, target, payload, &mut out)?;
+        Ok(out.to_vec())
     }
 
     pub fn cache_peer(
@@ -970,6 +980,50 @@ impl ClassicSsUdpBenchHarness {
         Ok(())
     }
 
+    pub fn cache_single_key_session(
+        &mut self,
+        tun: Arc<Tunnel>,
+        cfg: &ListenerConfig,
+        peer: SocketAddr,
+        csid: u64,
+    ) -> Result<()> {
+        let key = self
+            .auth
+            .server_key
+            .clone()
+            .or_else(|| self.auth.users.first().map(|(_, k)| k.clone()))
+            .ok_or_else(|| anyhow!("missing Shadowsocks key"))?;
+        let (resp_tx, _resp_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let skey = if self.auth.kind.is_2022() {
+            SsUdpSessionKey::Ss2022 {
+                key_id: ss_key_id(&key),
+                csid,
+            }
+        } else {
+            SsUdpSessionKey::Classic(peer)
+        };
+        let sess = build_ss_udp_session(&tun, cfg, peer, None, key, csid, skey, &resp_tx, &cancel)
+            .ok_or_else(|| anyhow!("failed to build SS UDP session"))?;
+        self.sessions.insert(skey, sess);
+        Ok(())
+    }
+
+    /// Pre-fill Classic UDP salt LRU cache to capacity so steady-state benchmarks
+    /// measure per-packet allocations rather than initial LRU node growth.
+    pub fn warm_udp_salt_cache(&self) {
+        if let Some(cache) = &self.auth.udp_salt_replay {
+            let mut c = cache.lock();
+            let cap = c.cap().get();
+            for i in 0..cap {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                k[31] = 0xFF;
+                c.put(k, ());
+            }
+        }
+    }
+
     /// Baseline: uncached linear scan with a fresh per-packet scratch Vec.
     pub fn decrypt_uncached_fresh_scratch(
         &self,
@@ -979,7 +1033,7 @@ impl ClassicSsUdpBenchHarness {
         let mut scratch = Vec::new();
         let (user, _, _, _, addr, payload) =
             decrypt_ss_udp_req(&self.auth, &HashMap::new(), peer, pkt, &mut scratch)?;
-        Ok((user, addr, payload))
+        Ok((user, addr, payload.to_vec()))
     }
 
     /// Optimized: cached peer key fast-path with loop-scoped scratch buffer reuse.
@@ -990,6 +1044,91 @@ impl ClassicSsUdpBenchHarness {
     ) -> Result<(Option<String>, TargetAddr, Vec<u8>)> {
         let (user, _, _, _, addr, payload) =
             decrypt_ss_udp_req(&self.auth, &self.sessions, peer, pkt, &mut self.scratch)?;
-        Ok((user, addr, payload))
+        Ok((user, addr, payload.to_vec()))
+    }
+
+    /// Baseline: decrypt with fresh scratch and copy payload into a newly allocated Vec.
+    pub fn decrypt_allocating(
+        &self,
+        peer: SocketAddr,
+        pkt: &mut [u8],
+    ) -> Result<(TargetAddr, Vec<u8>)> {
+        let mut scratch = Vec::new();
+        let (_, _, _, _, addr, payload) =
+            decrypt_ss_udp_req(&self.auth, &self.sessions, peer, pkt, &mut scratch)?;
+        Ok((addr, payload.to_vec()))
+    }
+
+    /// Optimized: decrypt with borrowed payload slice directly from `pkt` or `self.scratch`.
+    pub fn decrypt_borrowed<'a>(
+        &'a mut self,
+        peer: SocketAddr,
+        pkt: &'a mut [u8],
+    ) -> Result<(TargetAddr, &'a [u8])> {
+        let (_, _, _, _, addr, payload) =
+            decrypt_ss_udp_req(&self.auth, &self.sessions, peer, pkt, &mut self.scratch)?;
+        Ok((addr, payload))
+    }
+
+    /// Baseline: encrypt server UDP response into a freshly allocated BytesMut.
+    pub fn encrypt_resp_fresh(
+        &self,
+        peer: SocketAddr,
+        csid: u64,
+        srv_pid: u64,
+        src: &TargetAddr,
+        payload: &[u8],
+    ) -> Result<BytesMut> {
+        let skey = self.session_key(peer, csid)?;
+        let sess = self
+            .sessions
+            .get(&skey)
+            .ok_or_else(|| anyhow!("session not cached"))?;
+        let mut out = BytesMut::new();
+        encrypt_ss_udp_resp(&self.auth, sess, srv_pid, csid, src, payload, &mut out)?;
+        Ok(out)
+    }
+
+    /// Optimized: encrypt server UDP response reusing `self.enc_buf`.
+    pub fn encrypt_resp_reused(
+        &mut self,
+        peer: SocketAddr,
+        csid: u64,
+        srv_pid: u64,
+        src: &TargetAddr,
+        payload: &[u8],
+    ) -> Result<&[u8]> {
+        let skey = self.session_key(peer, csid)?;
+        let sess = self
+            .sessions
+            .get(&skey)
+            .ok_or_else(|| anyhow!("session not cached"))?;
+        encrypt_ss_udp_resp(
+            &self.auth,
+            sess,
+            srv_pid,
+            csid,
+            src,
+            payload,
+            &mut self.enc_buf,
+        )?;
+        Ok(&self.enc_buf)
+    }
+
+    fn session_key(&self, peer: SocketAddr, csid: u64) -> Result<SsUdpSessionKey> {
+        if self.auth.kind.is_2022() {
+            let key = self
+                .auth
+                .server_key
+                .as_ref()
+                .or_else(|| self.auth.users.first().map(|(_, k)| k))
+                .ok_or_else(|| anyhow!("missing Shadowsocks key"))?;
+            Ok(SsUdpSessionKey::Ss2022 {
+                key_id: ss_key_id(key),
+                csid,
+            })
+        } else {
+            Ok(SsUdpSessionKey::Classic(peer))
+        }
     }
 }
