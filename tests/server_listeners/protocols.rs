@@ -2324,6 +2324,90 @@ listeners:
     h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tuic_v5_udp_tx_uni_stream_cap_drop_native_echo_and_shutdown() {
+    let udp_echo = start_udp_echo_server().await;
+    let p_tuic = free_port();
+    let uid = uuid::Uuid::new_v4();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: tuic-tx-cap
+    type: tuic
+    listen: 127.0.0.1
+    port: {p_tuic}
+    self-signed: true
+    users:
+      "{uid}": tuic-tx-cap-secret
+"#
+    ))
+    .await;
+
+    // Allow >64 concurrent server-initiated uni-streams with a small 512B per-stream window
+    // so 64 large replies open streams and stall inside write_all(), saturating
+    // TUIC_UNI_TX_MAX_INFLIGHT (64) without hitting MAX_STREAMS.
+    let (_ep, conn) = dial_raw_tuic_v5(p_tuic, uid, "tuic-tx-cap-secret", 128, Some(512)).await;
+
+    const TX_CAP: usize = 64;
+    let stall_payload = vec![0x5bu8; 4096];
+    let mut stalled_unis = Vec::with_capacity(TX_CAP);
+    for seq in 0..TX_CAP {
+        let pkt = encode_tuic_udp_pkt(1, (seq + 1) as u16, udp_echo, &stall_payload);
+        send_tuic_uni_pkt(&conn, &pkt).await;
+    }
+    for i in 0..TX_CAP {
+        let u = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
+            .await
+            .unwrap_or_else(|_| panic!("stalled uni-stream {i}/{TX_CAP} accept timeout"))
+            .expect("stalled uni-stream accept");
+        stalled_unis.push(u);
+    }
+    // Give the server TX task a moment to fill the 512B window on all 64 streams and park in write_all().
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1. Excess stream-mode replies beyond TUIC_UNI_TX_MAX_INFLIGHT must be dropped.
+    for seq in 0u16..8 {
+        let pkt = encode_tuic_udp_pkt(2, seq + 1, udp_echo, b"excess-stream-drop");
+        send_tuic_uni_pkt(&conn, &pkt).await;
+    }
+    let excess = tokio::time::timeout(Duration::from_millis(200), conn.accept_uni()).await;
+    assert!(
+        excess.is_err(),
+        "expected excess stream-mode replies to drop when TUIC_UNI_TX_MAX_INFLIGHT is saturated"
+    );
+
+    // 2. Native QUIC datagram replies must still echo promptly while all 64 uni-streams are stalled.
+    let t_nat = std::time::Instant::now();
+    let nat_pkt = encode_tuic_udp_pkt(3, 1, udp_echo, b"native-while-tx-saturated");
+    conn.send_datagram(nat_pkt).unwrap();
+    let raw_nat = tokio::time::timeout(Duration::from_millis(500), conn.read_datagram())
+        .await
+        .expect("native datagram blocked while uni-stream TX queue is saturated (>500ms)")
+        .expect("assoc 3 read_datagram");
+    let (aid_nat, body_nat) = decode_tuic_udp_v4_pkt(&raw_nat).expect("valid native reply");
+    assert_eq!(aid_nat, 3);
+    assert_eq!(body_nat, b"native-while-tx-saturated");
+    assert!(
+        t_nat.elapsed() < Duration::from_millis(500),
+        "native datagram echo took {:?} (expected <500ms)",
+        t_nat.elapsed()
+    );
+
+    // 3. Server shutdown while all 64 uni-streams are stalled must cancel pending sends cleanly
+    //    and complete well before the 2-second per-stream send timeout.
+    let t_shutdown = std::time::Instant::now();
+    h.shutdown().await;
+    tokio::time::timeout(Duration::from_millis(500), conn.closed())
+        .await
+        .expect("client connection did not observe server close promptly after shutdown");
+    assert!(
+        t_shutdown.elapsed() < Duration::from_millis(500),
+        "server shutdown with 64 stalled uni-streams took {:?} (expected <500ms)",
+        t_shutdown.elapsed()
+    );
+    drop(stalled_unis);
+}
+
 fn hpack_huffman_encode(input: &[u8]) -> Vec<u8> {
     const TABLE: &[(u8, u32, u8)] = &[
         (b'0', 0x00, 5),
