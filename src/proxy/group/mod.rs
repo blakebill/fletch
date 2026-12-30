@@ -2,7 +2,9 @@ pub mod smart;
 pub mod smart_engine;
 use crate::common::{stream::BoxedStream, Metadata, Network, TargetAddr};
 use crate::proxy::outbound::direct::MissingOutbound;
-use crate::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson};
+use crate::proxy::{
+    dial_relay_candidates_over, DelayHistory, DialedTcp, DialedUdp, OutboundHandler, ProxyInfoJson,
+};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
@@ -1285,57 +1287,20 @@ impl PolicyGroup {
             let hm = self.build_hop_meta(next, meta)?;
             if incoming.is_none() {
                 if let Some(cands) = hop.relay_candidates(&hm) {
-                    let mut last_err = None;
-                    for cand in cands.into_iter().take(3) {
-                        let t0 = std::time::Instant::now();
-                        let d0 = match cand.dial_tcp(&hm).await {
-                            Ok(d) => d,
-                            Err(e) => {
-                                hop.record_relay_feedback(
-                                    &hm,
-                                    cand.name(),
-                                    false,
-                                    t0.elapsed(),
-                                    Some(&e),
-                                );
-                                last_err = Some(e);
-                                continue;
-                            }
-                        };
-                        match self.dial_relay_from(rest, Some(d0.stream), meta).await {
-                            Ok(mut tail) => {
-                                hop.record_relay_feedback(
-                                    &hm,
-                                    cand.name(),
-                                    true,
-                                    t0.elapsed(),
-                                    None,
-                                );
-                                tail.chain.extend(d0.chain);
-                                if tail.chain.last().map(String::as_str) != Some(hop.name()) {
-                                    tail.chain.push(hop.name().into());
-                                }
-                                return Ok(tail);
-                            }
-                            Err(e) => {
-                                hop.record_relay_feedback(
-                                    &hm,
-                                    cand.name(),
-                                    false,
-                                    t0.elapsed(),
-                                    Some(&e),
-                                );
-                                last_err = Some(e);
-                            }
-                        }
-                    }
-                    return Err(last_err.unwrap_or_else(|| {
-                        anyhow!(
-                            "all relay candidates failed on '{}' in relay '{}'",
-                            hop.name(),
-                            self.base.name
-                        )
-                    }));
+                    return dial_relay_candidates_over(
+                        hop.as_ref(),
+                        &hm,
+                        cands,
+                        |stream| self.dial_relay_from(rest, Some(stream), meta),
+                        || {
+                            anyhow!(
+                                "all relay candidates failed on '{}' in relay '{}'",
+                                hop.name(),
+                                self.base.name
+                            )
+                        },
+                    )
+                    .await;
                 }
             }
             let d0 = match incoming {

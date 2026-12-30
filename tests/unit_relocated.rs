@@ -8351,3 +8351,469 @@ async fn dns_optimistic_cache_prefetches_and_serves_stale_in_background() {
     }
     assert!(expired_miss >= upstream_delay);
 }
+
+#[tokio::test]
+async fn relay_candidate_retry_feedback_empty_err_and_chain_dedup() {
+    use fletch::proxy::group::DynamicProviderLookup;
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler};
+    use fletch::rules::RuleSetLookup;
+    use fletch::tunnel::Tunnel;
+
+    struct NoopRuleSet;
+    impl RuleSetLookup for NoopRuleSet {
+        fn matches_rule_set(&self, _name: &str, _meta: &Metadata) -> bool {
+            false
+        }
+        fn needs_ip_resolution(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FeedbackEntry {
+        tag: String,
+        ok: bool,
+        has_err: bool,
+    }
+
+    #[derive(Clone)]
+    enum CandBehavior {
+        FailDial(String),
+        CloseImmediately,
+        Socks5Ok,
+        DuplexOk,
+    }
+
+    struct MockCandidate {
+        name: String,
+        behavior: CandBehavior,
+        chain: Vec<String>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl OutboundHandler for MockCandidate {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "MockCand"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            match &self.behavior {
+                CandBehavior::FailDial(msg) => bail!("{msg}"),
+                CandBehavior::CloseImmediately => {
+                    let (client, server) = tokio::io::duplex(64);
+                    drop(server);
+                    Ok(DialedTcp {
+                        stream: Box::new(client),
+                        chain: self.chain.clone(),
+                        needs_handshake_on_first_write: false,
+                    })
+                }
+                CandBehavior::Socks5Ok => {
+                    let (client, mut server) = tokio::io::duplex(256);
+                    tokio::spawn(async move {
+                        let mut greet = [0u8; 3];
+                        if server.read_exact(&mut greet).await.is_err() {
+                            return;
+                        }
+                        if server.write_all(&[0x05, 0x00]).await.is_err() {
+                            return;
+                        }
+                        let mut hdr = [0u8; 4];
+                        if server.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        let rem = match hdr[3] {
+                            0x01 => 4 + 2,
+                            0x04 => 16 + 2,
+                            0x03 => {
+                                let mut len = [0u8; 1];
+                                if server.read_exact(&mut len).await.is_err() {
+                                    return;
+                                }
+                                len[0] as usize + 2
+                            }
+                            _ => return,
+                        };
+                        let mut addr_buf = vec![0u8; rem];
+                        if server.read_exact(&mut addr_buf).await.is_err() {
+                            return;
+                        }
+                        let _ = server
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .await;
+                        let _ = server.flush().await;
+                        // Keep stream alive briefly while caller inspects DialedTcp
+                        let mut drain = [0u8; 16];
+                        let _ = server.read(&mut drain).await;
+                    });
+                    Ok(DialedTcp {
+                        stream: Box::new(client),
+                        chain: self.chain.clone(),
+                        needs_handshake_on_first_write: false,
+                    })
+                }
+                CandBehavior::DuplexOk => {
+                    let (client, mut server) = tokio::io::duplex(64);
+                    tokio::spawn(async move {
+                        let _ = server.write_all(b"OK").await;
+                        let _ = server.flush().await;
+                    });
+                    Ok(DialedTcp {
+                        stream: Box::new(client),
+                        chain: self.chain.clone(),
+                        needs_handshake_on_first_write: false,
+                    })
+                }
+            }
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            bail!("udp unsupported")
+        }
+    }
+
+    struct MockEntryGroup {
+        name: String,
+        candidates: RwLock<Vec<Arc<dyn OutboundHandler>>>,
+        feedback: RwLock<Vec<FeedbackEntry>>,
+    }
+
+    impl MockEntryGroup {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.into(),
+                candidates: RwLock::new(Vec::new()),
+                feedback: RwLock::new(Vec::new()),
+            }
+        }
+        fn set_candidates(&self, cands: Vec<Arc<dyn OutboundHandler>>) {
+            *self.candidates.write() = cands;
+        }
+        fn take_feedback(&self) -> Vec<FeedbackEntry> {
+            std::mem::take(&mut *self.feedback.write())
+        }
+    }
+
+    #[async_trait]
+    impl OutboundHandler for MockEntryGroup {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Smart"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            bail!("direct dial_tcp should not be called when relay_candidates is Some")
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            bail!("udp unsupported")
+        }
+        fn relay_candidates(&self, _m: &Metadata) -> Option<Vec<Arc<dyn OutboundHandler>>> {
+            Some(self.candidates.read().clone())
+        }
+        fn record_relay_feedback(
+            &self,
+            _m: &Metadata,
+            tag: &str,
+            ok: bool,
+            _el: Duration,
+            err: Option<&anyhow::Error>,
+        ) {
+            self.feedback.write().push(FeedbackEntry {
+                tag: tag.into(),
+                ok,
+                has_err: err.is_some(),
+            });
+        }
+    }
+
+    struct MockRelayExit {
+        name: String,
+    }
+
+    #[async_trait]
+    impl OutboundHandler for MockRelayExit {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "MockExit"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        fn relay_endpoint(&self, _m: &Metadata) -> Option<(String, u16)> {
+            Some(("127.0.0.1".into(), 1080))
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            bail!("mock exit only supports dial_tcp_over")
+        }
+        async fn dial_tcp_over(
+            &self,
+            mut stream: BoxedStream,
+            _meta: &Metadata,
+        ) -> anyhow::Result<DialedTcp> {
+            let mut buf = [0u8; 2];
+            stream
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| anyhow::anyhow!("continuation handshake failed: {e}"))?;
+            Ok(DialedTcp::simple(stream, &self.name))
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            bail!("udp unsupported")
+        }
+    }
+
+    struct StaticProv {
+        relay: Vec<Arc<dyn OutboundHandler>>,
+        all: Vec<Arc<dyn OutboundHandler>>,
+    }
+    impl DynamicProviderLookup for StaticProv {
+        fn provider_proxies(&self, name: &str) -> Vec<Arc<dyn OutboundHandler>> {
+            if name == "relay-p" {
+                self.relay.clone()
+            } else {
+                self.all.clone()
+            }
+        }
+        fn all_provider_proxies(&self) -> Vec<Arc<dyn OutboundHandler>> {
+            self.all.clone()
+        }
+    }
+
+    let mk_cand = |name: &str, behavior: CandBehavior, chain: Vec<&str>| {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let cand: Arc<dyn OutboundHandler> = Arc::new(MockCandidate {
+            name: name.into(),
+            behavior,
+            chain: chain.into_iter().map(String::from).collect(),
+            hits: hits.clone(),
+        });
+        (cand, hits)
+    };
+
+    let relay_entry = Arc::new(MockEntryGroup::new("Mock-Relay-Entry"));
+    let relay_exit = Arc::new(MockRelayExit {
+        name: "Mock-Relay-Exit".into(),
+    });
+    let dialer_entry = Arc::new(MockEntryGroup::new("Mock-Dialer-Entry"));
+
+    let yaml = r#"
+mode: rule
+log-level: silent
+proxy-providers:
+  relay-p:
+    type: file
+    path: ./relay-p.yaml
+  dialer-p:
+    type: file
+    path: ./dialer-p.yaml
+proxies:
+  - { name: Exit-Via-Dialer, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: Mock-Dialer-Entry }
+proxy-groups:
+  - name: Relay-Test
+    type: relay
+    use: [relay-p]
+rules:
+  - MATCH,DIRECT
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg: RawConfig = serde_yaml::from_str(yaml).unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    tun.set_providers(
+        Arc::new(StaticProv {
+            relay: vec![relay_entry.clone(), relay_exit.clone()],
+            all: vec![
+                relay_entry.clone(),
+                relay_exit.clone(),
+                dialer_entry.clone(),
+            ],
+        }),
+        Arc::new(NoopRuleSet),
+    );
+
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "test",
+        None,
+        TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80)),
+    );
+    let relay_ob = tun.get_proxy("Relay-Test").unwrap();
+    let dialer_ob = tun.get_proxy("Exit-Via-Dialer").unwrap();
+
+    // 1) Empty candidates: exact fallback error formatting for both relay and dialer-proxy.
+    relay_entry.set_candidates(vec![]);
+    let err = match relay_ob.dial_tcp(&meta).await {
+        Ok(_) => panic!("expected empty-candidate error for relay"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.to_string(),
+        "all relay candidates failed on 'Mock-Relay-Entry' in relay 'Relay-Test'"
+    );
+    assert!(relay_entry.take_feedback().is_empty());
+
+    dialer_entry.set_candidates(vec![]);
+    let err = match dialer_ob.dial_tcp(&meta).await {
+        Ok(_) => panic!("expected empty-candidate error for dialer-proxy"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.to_string(),
+        "all dialer-proxy 'Mock-Dialer-Entry' candidates failed for 'Exit-Via-Dialer'"
+    );
+    assert!(dialer_entry.take_feedback().is_empty());
+
+    // 2) Retry across hop dial failure + continuation failure + success on 3rd candidate,
+    //    verifying feedback order and chain attribution when hop name is absent at tail.
+    let (r1, r1_hits) = mk_cand(
+        "R1",
+        CandBehavior::FailDial("r1 dial err".into()),
+        vec!["R1"],
+    );
+    let (r2, r2_hits) = mk_cand("R2", CandBehavior::CloseImmediately, vec!["R2"]);
+    let (r3, r3_hits) = mk_cand("R3", CandBehavior::DuplexOk, vec!["R3"]);
+    relay_entry.set_candidates(vec![r1, r2, r3]);
+    let dialed = relay_ob.dial_tcp(&meta).await.expect("relay 3rd cand ok");
+    assert_eq!(r1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(r2_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(r3_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        dialed.chain,
+        vec!["Mock-Relay-Exit", "R3", "Mock-Relay-Entry", "Relay-Test"]
+    );
+    assert_eq!(
+        relay_entry.take_feedback(),
+        vec![
+            FeedbackEntry {
+                tag: "R1".into(),
+                ok: false,
+                has_err: true
+            },
+            FeedbackEntry {
+                tag: "R2".into(),
+                ok: false,
+                has_err: true
+            },
+            FeedbackEntry {
+                tag: "R3".into(),
+                ok: true,
+                has_err: false
+            },
+        ]
+    );
+
+    let (d1, d1_hits) = mk_cand(
+        "D1",
+        CandBehavior::FailDial("d1 dial err".into()),
+        vec!["D1"],
+    );
+    let (d2, d2_hits) = mk_cand("D2", CandBehavior::CloseImmediately, vec!["D2"]);
+    let (d3, d3_hits) = mk_cand("D3", CandBehavior::Socks5Ok, vec!["D3"]);
+    dialer_entry.set_candidates(vec![d1, d2, d3]);
+    let dialed = dialer_ob
+        .dial_tcp(&meta)
+        .await
+        .expect("dialer-proxy 3rd cand ok");
+    assert_eq!(d1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(d2_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(d3_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        dialed.chain,
+        vec!["Exit-Via-Dialer", "D3", "Mock-Dialer-Entry"]
+    );
+    assert_eq!(
+        dialer_entry.take_feedback(),
+        vec![
+            FeedbackEntry {
+                tag: "D1".into(),
+                ok: false,
+                has_err: true
+            },
+            FeedbackEntry {
+                tag: "D2".into(),
+                ok: false,
+                has_err: true
+            },
+            FeedbackEntry {
+                tag: "D3".into(),
+                ok: true,
+                has_err: false
+            },
+        ]
+    );
+
+    // 3) Tail chain deduplication: when candidate chain already ends with hop.name(),
+    //    hop.name() must not be appended a second time.
+    let (r_dedup, _) = mk_cand(
+        "R-Dedup",
+        CandBehavior::DuplexOk,
+        vec!["R-Dedup", "Mock-Relay-Entry"],
+    );
+    relay_entry.set_candidates(vec![r_dedup]);
+    let dialed = relay_ob.dial_tcp(&meta).await.expect("relay dedup ok");
+    assert_eq!(
+        dialed.chain,
+        vec![
+            "Mock-Relay-Exit",
+            "R-Dedup",
+            "Mock-Relay-Entry",
+            "Relay-Test"
+        ]
+    );
+    relay_entry.take_feedback();
+
+    let (d_dedup, _) = mk_cand(
+        "D-Dedup",
+        CandBehavior::Socks5Ok,
+        vec!["D-Dedup", "Mock-Dialer-Entry"],
+    );
+    dialer_entry.set_candidates(vec![d_dedup]);
+    let dialed = dialer_ob
+        .dial_tcp(&meta)
+        .await
+        .expect("dialer-proxy dedup ok");
+    assert_eq!(
+        dialed.chain,
+        vec!["Exit-Via-Dialer", "D-Dedup", "Mock-Dialer-Entry"]
+    );
+    dialer_entry.take_feedback();
+
+    // 4) Candidate cap (MAX_RELAY_CANDIDATES = 3): 4th candidate is never dialed
+    //    and the last error from the 3rd candidate is returned.
+    let (rc1, _) = mk_cand("RC1", CandBehavior::FailDial("err-1".into()), vec!["RC1"]);
+    let (rc2, _) = mk_cand("RC2", CandBehavior::FailDial("err-2".into()), vec!["RC2"]);
+    let (rc3, _) = mk_cand("RC3", CandBehavior::FailDial("err-3".into()), vec!["RC3"]);
+    let (rc4, rc4_hits) = mk_cand("RC4", CandBehavior::DuplexOk, vec!["RC4"]);
+    relay_entry.set_candidates(vec![rc1, rc2, rc3, rc4]);
+    let err = match relay_ob.dial_tcp(&meta).await {
+        Ok(_) => panic!("expected relay to stop after 3 candidates"),
+        Err(e) => e,
+    };
+    assert_eq!(err.to_string(), "err-3");
+    assert_eq!(rc4_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(relay_entry.take_feedback().len(), 3);
+
+    let (dc1, _) = mk_cand("DC1", CandBehavior::FailDial("derr-1".into()), vec!["DC1"]);
+    let (dc2, _) = mk_cand("DC2", CandBehavior::FailDial("derr-2".into()), vec!["DC2"]);
+    let (dc3, _) = mk_cand("DC3", CandBehavior::FailDial("derr-3".into()), vec!["DC3"]);
+    let (dc4, dc4_hits) = mk_cand("DC4", CandBehavior::Socks5Ok, vec!["DC4"]);
+    dialer_entry.set_candidates(vec![dc1, dc2, dc3, dc4]);
+    let err = match dialer_ob.dial_tcp(&meta).await {
+        Ok(_) => panic!("expected dialer-proxy to stop after 3 candidates"),
+        Err(e) => e,
+    };
+    assert_eq!(err.to_string(), "derr-3");
+    assert_eq!(dc4_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(dialer_entry.take_feedback().len(), 3);
+}
