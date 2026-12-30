@@ -1502,6 +1502,75 @@ impl Tunnel {
         };
         self.handle_tcp_stream_with_abort(c, m, Some(&af)).await
     }
+    async fn sniff_tcp_bytes(
+        client: &mut BoxedStream,
+        peek: &mut Vec<u8>,
+        snap: &RoutingSnapshot,
+        meta: &mut Metadata,
+        in_fake: bool,
+    ) {
+        let (mut chunk, dl) = (
+            [0u8; 2048],
+            tokio::time::Instant::now() + Duration::from_millis(80),
+        );
+        loop {
+            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() || peek.len() >= 8192 {
+                break;
+            }
+            let lim = (8192 - peek.len()).min(chunk.len());
+            match tokio::time::timeout(rem, client.read(&mut chunk[..lim])).await {
+                Ok(Ok(n)) if n > 0 => {
+                    peek.extend_from_slice(&chunk[..n]);
+                    if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, peek) {
+                        Self::apply_sniffed("TCP", meta, in_fake, h, o);
+                        break;
+                    }
+                    if !needs_more_sniff_bytes(peek) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    async fn stabilize_tcp_route(
+        &self,
+        snap: &mut Arc<RoutingSnapshot>,
+        raw_meta: &Metadata,
+        meta: &mut Metadata,
+        peek: &[u8],
+        mut in_fake: bool,
+        err_prefix: &str,
+    ) -> Result<RouteDecision> {
+        let mut re_eval = false;
+        let mut retries = 0usize;
+        loop {
+            if re_eval || self.config_generation() != snap.generation {
+                *snap = self.routing_snapshot();
+                *meta = raw_meta.clone();
+                let (inf, can) = self.pre_route_async(snap, meta, "TCP").await?;
+                in_fake = inf;
+                if can && !peek.is_empty() && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
+                    if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, peek) {
+                        Self::apply_sniffed("TCP", meta, in_fake, h, o);
+                    }
+                }
+            }
+            Self::finalize_fake_ip(meta, in_fake, "TCP")?;
+            let decision = self.resolve_route_decision(snap, meta).await;
+            if self.config_generation() == decision.generation {
+                return Ok(decision);
+            }
+            if retries >= 8 {
+                bail!(
+                    "{err_prefix} routing generation did not stabilize after {retries} concurrent config reloads"
+                );
+            }
+            re_eval = true;
+            retries += 1;
+        }
+    }
     pub async fn handle_proxy_tcp_stream(
         &self,
         mut client: BoxedStream,
@@ -1513,7 +1582,7 @@ impl Tunnel {
     ) -> Result<()> {
         let raw_meta = meta.clone();
         let mut snap = self.routing_snapshot();
-        let (mut in_fake, can_sniff) = match self.pre_route_async(&snap, &mut meta, "TCP").await {
+        let (in_fake, can_sniff) = match self.pre_route_async(&snap, &mut meta, "TCP").await {
             Ok(v) => v,
             Err(e) => {
                 write_proxy_err(&mut client, hs, "").await;
@@ -1542,73 +1611,19 @@ impl Tunnel {
             }
             write_proxy_ack(&mut client, hs).await?;
             ack_sent = true;
-            let (mut chunk, dl) = (
-                [0u8; 2048],
-                tokio::time::Instant::now() + Duration::from_millis(80),
-            );
-            loop {
-                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() || peek.len() >= 8192 {
-                    break;
-                }
-                let lim = (8192 - peek.len()).min(chunk.len());
-                match tokio::time::timeout(rem, client.read(&mut chunk[..lim])).await {
-                    Ok(Ok(n)) if n > 0 => {
-                        peek.extend_from_slice(&chunk[..n]);
-                        if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
-                            Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
-                            break;
-                        }
-                        if !needs_more_sniff_bytes(&peek) {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
+            Self::sniff_tcp_bytes(&mut client, &mut peek, &snap, &mut meta, in_fake).await;
         }
-        let mut re_eval = false;
-        let mut retries = 0usize;
-        let decision = loop {
-            if re_eval || self.config_generation() != snap.generation {
-                snap = self.routing_snapshot();
-                meta = raw_meta.clone();
-                let (inf, can) = match self.pre_route_async(&snap, &mut meta, "TCP").await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !ack_sent {
-                            write_proxy_err(&mut client, hs, "").await;
-                        }
-                        return Err(e);
-                    }
-                };
-                in_fake = inf;
-                if can && !peek.is_empty() && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
-                    if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
-                        Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
-                    }
-                }
-            }
-            if let Err(e) = Self::finalize_fake_ip(&mut meta, in_fake, "TCP") {
+        let decision = match self
+            .stabilize_tcp_route(&mut snap, &raw_meta, &mut meta, &peek, in_fake, "TCP proxy")
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
                 if !ack_sent {
                     write_proxy_err(&mut client, hs, "").await;
                 }
                 return Err(e);
             }
-            let decision = self.resolve_route_decision(&snap, &mut meta).await;
-            if self.config_generation() == decision.generation {
-                break decision;
-            }
-            if retries >= 8 {
-                if !ack_sent {
-                    write_proxy_err(&mut client, hs, "").await;
-                }
-                bail!(
-                    "TCP proxy routing generation did not stabilize after {retries} concurrent config reloads"
-                );
-            }
-            re_eval = true;
-            retries += 1;
         };
         let (ob, rt, rp) = (decision.handler, decision.rule_type, decision.rule_payload);
         let dialed = match ob.dial_tcp(&meta).await {
@@ -1688,62 +1703,15 @@ impl Tunnel {
     ) -> Result<()> {
         let raw_meta = meta.clone();
         let mut snap = self.routing_snapshot();
-        let (mut in_fake, can_sniff) = self.pre_route_async(&snap, &mut meta, "TCP").await?;
+        let (in_fake, can_sniff) = self.pre_route_async(&snap, &mut meta, "TCP").await?;
         let mut peek = Vec::new();
         if can_sniff && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
             peek.reserve(2048);
-            let (mut chunk, dl) = (
-                [0u8; 2048],
-                tokio::time::Instant::now() + Duration::from_millis(80),
-            );
-            loop {
-                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() || peek.len() >= 8192 {
-                    break;
-                }
-                let lim = (8192 - peek.len()).min(chunk.len());
-                match tokio::time::timeout(rem, client.read(&mut chunk[..lim])).await {
-                    Ok(Ok(n)) if n > 0 => {
-                        peek.extend_from_slice(&chunk[..n]);
-                        if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
-                            Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
-                            break;
-                        }
-                        if !needs_more_sniff_bytes(&peek) {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
+            Self::sniff_tcp_bytes(&mut client, &mut peek, &snap, &mut meta, in_fake).await;
         }
-        let mut re_eval = false;
-        let mut retries = 0usize;
-        let decision = loop {
-            if re_eval || self.config_generation() != snap.generation {
-                snap = self.routing_snapshot();
-                meta = raw_meta.clone();
-                let (inf, can) = self.pre_route_async(&snap, &mut meta, "TCP").await?;
-                in_fake = inf;
-                if can && !peek.is_empty() && snap.sniffer.should_sniff_tcp_port(meta.dst_port) {
-                    if let Some((h, o)) = snap.sniffer.sniff_tcp(meta.dst_port, &peek) {
-                        Self::apply_sniffed("TCP", &mut meta, in_fake, h, o);
-                    }
-                }
-            }
-            Self::finalize_fake_ip(&mut meta, in_fake, "TCP")?;
-            let decision = self.resolve_route_decision(&snap, &mut meta).await;
-            if self.config_generation() == decision.generation {
-                break decision;
-            }
-            if retries >= 8 {
-                bail!(
-                    "TCP routing generation did not stabilize after {retries} concurrent config reloads"
-                );
-            }
-            re_eval = true;
-            retries += 1;
-        };
+        let decision = self
+            .stabilize_tcp_route(&mut snap, &raw_meta, &mut meta, &peek, in_fake, "TCP")
+            .await?;
         if !peek.is_empty() {
             client = Box::new(PrefixedStream::new(peek, client));
         }
