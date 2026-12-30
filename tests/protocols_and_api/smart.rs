@@ -1181,3 +1181,305 @@ fn smart_engine_lazy_prior_reconciliation_and_lru_eviction() {
     assert!(buckets.contains(&"second.example".to_string()));
     assert!(buckets.contains(&"third.example".to_string()));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_engine_rwlock_concurrent_dial_plan_decay_and_bg_prior_sync() {
+    use fletch::proxy::group::smart::SmartGroup;
+    use fletch::proxy::group::MemberSource;
+    use fletch::proxy::OutboundHandler;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+
+    // 1. Exact equivalence between prepare_dial_plan top-K, select_top_idx, and select_for
+    //    including O(1) sticky + preferred promotion edge cases.
+    const MEMBERS: usize = 64;
+    let tags: Vec<String> = (0..MEMBERS).map(|i| format!("m{i:02}")).collect();
+    let eng = Arc::new(SmartEngine::new(&tags, SmartOptions::for_mode("balanced")));
+    for (i, tag) in tags.iter().enumerate() {
+        eng.record_for(
+            "equiv.example",
+            SmartNetwork::Tcp,
+            tag,
+            Outcome::Success,
+            20.0 + (i as f64) * 1.5,
+        );
+    }
+    // Promote both preferred (idx 3) and sticky (idx 0) — tests cur_pos remapping when sticky == 0
+    eng.set_preferred("m03");
+    eng.remember_host_for("equiv.example", SmartNetwork::Tcp, "m00");
+    let full = eng.select_for("equiv.example", SmartNetwork::Tcp);
+    let plan = eng.prepare_dial_plan("equiv.example", SmartNetwork::Tcp);
+    assert_eq!(plan.order.len(), MEMBERS);
+    assert_eq!(plan.soft_fail_thresholds.len(), MEMBERS);
+    assert_eq!(full[0].tag, "m03");
+    assert_eq!(full[1].tag, "m00");
+    for k in 0..16 {
+        assert_eq!(
+            tags[plan.order[k]], full[k].tag,
+            "prepare_dial_plan top-K mismatch at pos {k}"
+        );
+    }
+    assert_eq!(
+        eng.select_top_idx("equiv.example", SmartNetwork::Tcp),
+        Some(3),
+        "select_top_idx must match preferred top member"
+    );
+    // Clear preferred, keep sticky at idx 5
+    eng.set_preferred("");
+    eng.remember_host_for("equiv.example", SmartNetwork::Tcp, "m05");
+    let full_sticky = eng.select_for("equiv.example", SmartNetwork::Tcp);
+    let top_sticky = eng
+        .select_top_idx("equiv.example", SmartNetwork::Tcp)
+        .unwrap();
+    assert_eq!(tags[top_sticky], full_sticky[0].tag);
+
+    // 2. Concurrent stress test: parallel prepare_dial_plan + select_for + select_top_idx + writes
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut reader_joins = Vec::new();
+    for tid in 0..6usize {
+        let e = eng.clone();
+        let st = stop.clone();
+        reader_joins.push(tokio::spawn(async move {
+            let mut iters = 0usize;
+            while iters < 400 || !st.load(Ordering::Acquire) {
+                let bucket = format!("stress-{}.example", (tid * 7 + iters) % 32);
+                let p = e.prepare_dial_plan(&bucket, SmartNetwork::Tcp);
+                assert_eq!(p.order.len(), MEMBERS);
+                assert_eq!(p.soft_fail_thresholds.len(), MEMBERS);
+                let mut seen = [false; MEMBERS];
+                for &idx in &p.order {
+                    assert!(idx < MEMBERS);
+                    assert!(!seen[idx], "duplicate member idx {idx} in dial plan");
+                    seen[idx] = true;
+                }
+                if iters.is_multiple_of(8) {
+                    let top = e.select_top_idx(&bucket, SmartNetwork::Tcp);
+                    assert!(top.is_some_and(|i| i < MEMBERS));
+                }
+                if iters.is_multiple_of(32) {
+                    let _ = e.inspect_json("StressGroup", "balanced", 16);
+                    let _ = e.decisions_json("StressGroup", 16);
+                }
+                iters += 1;
+                if iters >= 2000 {
+                    break;
+                }
+            }
+        }));
+    }
+    let mut writer_joins = Vec::new();
+    for wid in 0..2usize {
+        let e = eng.clone();
+        let tags_w = tags.clone();
+        writer_joins.push(tokio::spawn(async move {
+            for op in 0..300usize {
+                let bucket = format!("stress-{}.example", (wid * 13 + op) % 32);
+                let tag = &tags_w[(wid * 17 + op) % MEMBERS];
+                let out = if op.is_multiple_of(11) {
+                    Outcome::Failure
+                } else {
+                    Outcome::Success
+                };
+                e.record_for(
+                    &bucket,
+                    SmartNetwork::Tcp,
+                    tag,
+                    out,
+                    15.0 + (op % 40) as f64,
+                );
+                e.remember_host_for(&bucket, SmartNetwork::Tcp, tag);
+                e.note_selection_decision(
+                    "StressGroup",
+                    &bucket,
+                    &bucket,
+                    SmartNetwork::Tcp,
+                    tag,
+                    None,
+                    Some(20.0),
+                );
+                if op.is_multiple_of(50) {
+                    let seq = (wid * 1000 + op + 1) as u64;
+                    e.sync_url_test_priors(&[(tag.as_str(), 25, seq)]);
+                }
+            }
+        }));
+    }
+    for j in writer_joins {
+        tokio::time::timeout(Duration::from_secs(10), j)
+            .await
+            .expect("writer task timed out (possible deadlock)")
+            .unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    for j in reader_joins {
+        tokio::time::timeout(Duration::from_secs(10), j)
+            .await
+            .expect("reader task timed out (possible deadlock)")
+            .unwrap();
+    }
+
+    // 3. Pure read-time decay stability across repeated prepare_dial_plan / select_for / inspect_json
+    let decay_eng = SmartEngine::new(
+        &["Dead".to_string(), "Alive".to_string()],
+        SmartOptions::for_mode("balanced"),
+    );
+    for _ in 0..3 {
+        decay_eng.record_for(
+            "decay.example",
+            SmartNetwork::Tcp,
+            "Dead",
+            Outcome::Failure,
+            0.0,
+        );
+    }
+    let p_before = decay_eng.snapshot(SmartNetwork::Tcp)[0].penalty;
+    assert!(p_before >= 3.5);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for _ in 0..300 {
+        let _ = decay_eng.prepare_dial_plan("decay.example", SmartNetwork::Tcp);
+        let _ = decay_eng.select_for("decay.example", SmartNetwork::Tcp);
+        let _ = decay_eng.select_top_idx("decay.example", SmartNetwork::Tcp);
+    }
+    let p_after = decay_eng.snapshot(SmartNetwork::Tcp)[0].penalty;
+    assert!(
+        p_after <= p_before && p_after > p_before * 0.95,
+        "read-time decay must not compound across repeated reads: before={p_before}, after={p_after}"
+    );
+
+    // 4. Non-blocking 500ms prior sync in SmartGroup::ensure_synced (while force sync stays inline)
+    use fletch::proxy::{DialedTcp, DialedUdp};
+    use parking_lot::RwLock;
+
+    struct SlowPriorOutbound {
+        name: String,
+        delay_ms: AtomicU16,
+        seq: AtomicU64,
+        slow_enabled: AtomicBool,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl OutboundHandler for SlowPriorOutbound {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn proto_type(&self) -> &str {
+            "Mock"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(&self, _meta: &Metadata) -> anyhow::Result<DialedTcp> {
+            anyhow::bail!("unused in test")
+        }
+        async fn dial_udp(&self, _meta: &Metadata) -> anyhow::Result<DialedUdp> {
+            anyhow::bail!("unused in test")
+        }
+        fn last_delay_with_seq(&self, _u: &str) -> Option<(u16, u64)> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if self.slow_enabled.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Some((
+                self.delay_ms.load(Ordering::Acquire),
+                self.seq.load(Ordering::Acquire),
+            ))
+        }
+    }
+
+    let m0 = Arc::new(SlowPriorOutbound {
+        name: "M0".into(),
+        delay_ms: AtomicU16::new(20),
+        seq: AtomicU64::new(1),
+        slow_enabled: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    });
+    let m1 = Arc::new(SlowPriorOutbound {
+        name: "M1".into(),
+        delay_ms: AtomicU16::new(80),
+        seq: AtomicU64::new(1),
+        slow_enabled: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    });
+    let mut reg: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
+    reg.insert("M0".into(), m0.clone());
+    reg.insert("M1".into(), m1.clone());
+    let source = MemberSource::new(
+        vec!["M0".into(), "M1".into()],
+        vec![],
+        false,
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        Arc::new(RwLock::new(reg)),
+        Arc::new(RwLock::new(None)),
+    );
+    let group = SmartGroup::new(
+        "SmartBgPrior".into(),
+        "balanced".into(),
+        "http://test.invalid/204".into(),
+        true,
+        false,
+        None,
+        source,
+        m0.clone(),
+    );
+    let meta = Metadata::from_target(
+        Network::Tcp,
+        "bg-prior-test",
+        None,
+        TargetAddr::Domain("bg.example.com".into(), 443),
+    );
+    // Initial sync (last == 0) runs inline
+    let _ = group.select_relay_member(&meta);
+    let snap0 = group.engine().snapshot(SmartNetwork::Tcp);
+    assert_eq!(snap0[0].url_test_latency_ms, 20);
+    assert_eq!(snap0[1].url_test_latency_ms, 80);
+
+    // Enable 120ms delay in last_delay_with_seq and update priors for periodic 500ms refresh
+    m0.delay_ms.store(200, Ordering::Release);
+    m0.seq.store(2, Ordering::Release);
+    m0.slow_enabled.store(true, Ordering::Release);
+    m1.delay_ms.store(10, Ordering::Release);
+    m1.seq.store(2, Ordering::Release);
+    m1.slow_enabled.store(true, Ordering::Release);
+
+    tokio::time::sleep(Duration::from_millis(520)).await;
+    let t0 = Instant::now();
+    let _ = group.select_relay_member(&meta);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(80),
+        "500ms periodic prior sync must be offloaded off the dial path, took {elapsed:?}"
+    );
+
+    // Wait for background task to apply updated priors
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = group.engine().snapshot(SmartNetwork::Tcp);
+        if snap[0].url_test_latency_ms == 200 && snap[1].url_test_latency_ms == 10 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background prior sync did not complete in time: {:?}",
+            snap.iter()
+                .map(|m| (&m.tag, m.url_test_latency_ms))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Force sync (sync_dynamic_members) must still execute inline immediately
+    m0.slow_enabled.store(false, Ordering::Release);
+    m1.slow_enabled.store(false, Ordering::Release);
+    m1.delay_ms.store(5, Ordering::Release);
+    m1.seq.store(3, Ordering::Release);
+    group.sync_dynamic_members();
+    let snap_force = group.engine().snapshot(SmartNetwork::Tcp);
+    assert_eq!(
+        snap_force[1].url_test_latency_ms, 5,
+        "force sync (sync_dynamic_members) must apply priors inline"
+    );
+}

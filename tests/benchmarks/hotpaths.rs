@@ -2064,6 +2064,81 @@ async fn smart_engine_saturated_lru_and_prior_sync_benchmark() {
     println!("=======================================================================\n");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_engine_concurrent_prepare_dial_plan_256_members_benchmark() {
+    use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
+
+    const MEMBERS: usize = 256;
+    const READER_TASKS: usize = 8;
+    const READS_PER_TASK: usize = 2_000;
+
+    let tags: Vec<String> = (0..MEMBERS).map(|i| format!("node-{i:03}")).collect();
+    let engine = Arc::new(SmartEngine::new(&tags, SmartOptions::for_mode("balanced")));
+
+    // Seed 256 members with varied latencies, sticky hosts, and target buckets
+    for (m, tag) in tags.iter().enumerate() {
+        engine.set_url_test_prior_seq(tag, 15 + (m as u16) * 2, 1);
+    }
+    for i in 0..256usize {
+        let bucket = format!("hot-{i:03}.example.com");
+        let primary = &tags[i % MEMBERS];
+        let secondary = &tags[(i + 7) % MEMBERS];
+        engine.record_for(
+            &bucket,
+            SmartNetwork::Tcp,
+            primary,
+            Outcome::Success,
+            18.0 + (i % 15) as f64,
+        );
+        engine.record_for(
+            &bucket,
+            SmartNetwork::Tcp,
+            secondary,
+            Outcome::Success,
+            35.0 + (i % 25) as f64,
+        );
+        engine.remember_host_for(&bucket, SmartNetwork::Tcp, primary);
+    }
+
+    // 1. Pure concurrent prepare_dial_plan across 8 tasks on 4 worker threads (256 members)
+    let wall_start = Instant::now();
+    let mut joins = Vec::with_capacity(READER_TASKS);
+    for tid in 0..READER_TASKS {
+        let eng = engine.clone();
+        joins.push(tokio::spawn(async move {
+            let mut lats_ns = Vec::with_capacity(READS_PER_TASK);
+            for op in 0..READS_PER_TASK {
+                let bucket = format!("hot-{:03}.example.com", (tid * 31 + op) % 256);
+                let t0 = Instant::now();
+                let plan = eng.prepare_dial_plan(&bucket, SmartNetwork::Tcp);
+                black_box(&plan.order);
+                lats_ns.push(t0.elapsed().as_nanos() as u64);
+            }
+            lats_ns
+        }));
+    }
+    let mut all_ns = Vec::with_capacity(READER_TASKS * READS_PER_TASK);
+    for j in joins {
+        all_ns.extend(j.await.unwrap());
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    all_ns.sort_unstable();
+    let pct_us = |p: f64| -> f64 {
+        let idx = ((all_ns.len() as f64) * p).min((all_ns.len() - 1) as f64) as usize;
+        all_ns[idx] as f64 / 1_000.0
+    };
+    let ops_per_sec = (READER_TASKS * READS_PER_TASK) as f64 / wall_secs;
+
+    println!("\n========== SMART ENGINE CONCURRENT PREPARE_DIAL_PLAN (256 MEMBERS) ==========");
+    println!(
+        "[Concurrent prepare_dial_plan ({READER_TASKS} tasks x {READS_PER_TASK} ops, {MEMBERS} members)]\n  Throughput : {ops_per_sec:.0} ops/s ({wall_secs:.3}s)\n  Latency    : P50={:.1}us P95={:.1}us P99={:.1}us",
+        pct_us(0.50),
+        pct_us(0.95),
+        pct_us(0.99),
+    );
+    println!("=============================================================================\n");
+}
+
 #[test]
 fn controller_polling_cache_and_connections_benchmark() {
     init_crypto_provider();

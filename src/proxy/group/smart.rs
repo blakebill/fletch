@@ -48,13 +48,14 @@ struct TcpObserveCtx {
 pub struct SmartGroup {
     base: GroupBase,
     mode: String,
-    test_url: String,
+    test_url: Arc<str>,
     geo: Option<Arc<GeoDatabase>>,
     engine: ArcSwap<SmartEngine>,
     sel: RwLock<String>,
     ep: AtomicU64,
     pg: AtomicU64,
     prior_ms: AtomicU64,
+    prior_syncing: Arc<AtomicBool>,
 }
 impl SmartGroup {
     #[allow(clippy::too_many_arguments)]
@@ -97,13 +98,14 @@ impl SmartGroup {
         Arc::new(Self {
             base: GroupBase::new(name, disable_udp, hidden, icon, source, fallback),
             mode,
-            test_url,
+            test_url: Arc::from(test_url),
             geo,
             engine: ArcSwap::from(engine),
             sel: RwLock::new(String::new()),
             ep: AtomicU64::new(res.epoch),
             pg: AtomicU64::new(res.provider_gen),
             prior_ms: AtomicU64::new(0),
+            prior_syncing: Arc::new(AtomicBool::new(false)),
         })
     }
     pub fn mode(&self) -> &str {
@@ -134,6 +136,17 @@ impl SmartGroup {
     fn bucket_and_host(&self, m: &Metadata) -> (String, String) {
         (derive_smart_bucket(m, self.geo.as_deref()), m.host_key())
     }
+    fn sync_priors_from_members(res: &ResolvedMembers, eng: &SmartEngine, test_url: &str) {
+        let mut updates = Vec::with_capacity(res.members.len());
+        for p in res.members.iter() {
+            if let Some((d, seq)) = p.last_delay_with_seq(test_url) {
+                updates.push((p.name(), d, seq));
+            }
+        }
+        if !updates.is_empty() {
+            eng.sync_url_test_priors(&updates);
+        }
+    }
     fn ensure_synced(&self, force: bool) -> Arc<ResolvedMembers> {
         let res = self.base.source.resolve_cached();
         let eng = self.engine.load();
@@ -146,25 +159,46 @@ impl SmartGroup {
         if !self.test_url.is_empty() {
             let now = crate::common::mono_ms();
             let last = self.prior_ms.load(Relaxed);
-            if (force || chg || last == 0 || now.saturating_sub(last) >= 500)
-                && (force
-                    || chg
-                    || self
-                        .prior_ms
-                        .compare_exchange(last, now, AcqRel, Relaxed)
-                        .is_ok())
+            if force || chg {
+                self.prior_ms.store(now, Relaxed);
+                Self::sync_priors_from_members(&res, &eng, &self.test_url);
+            } else if last == 0 {
+                if self
+                    .prior_ms
+                    .compare_exchange(0, now, AcqRel, Relaxed)
+                    .is_ok()
+                {
+                    Self::sync_priors_from_members(&res, &eng, &self.test_url);
+                }
+            } else if now.saturating_sub(last) >= 500
+                && self
+                    .prior_ms
+                    .compare_exchange(last, now, AcqRel, Relaxed)
+                    .is_ok()
             {
-                if force || chg {
-                    self.prior_ms.store(now, Relaxed);
-                }
-                let mut updates = Vec::with_capacity(res.members.len());
-                for p in res.members.iter() {
-                    if let Some((d, seq)) = p.last_delay_with_seq(&self.test_url) {
-                        updates.push((p.name(), d, seq));
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    if self
+                        .prior_syncing
+                        .compare_exchange(false, true, AcqRel, Relaxed)
+                        .is_ok()
+                    {
+                        let res_bg = res.clone();
+                        let eng_bg = self.engine.load_full();
+                        let url_bg = self.test_url.clone();
+                        let syncing_bg = self.prior_syncing.clone();
+                        handle.spawn(async move {
+                            struct ResetGuard(Arc<AtomicBool>);
+                            impl Drop for ResetGuard {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Release);
+                                }
+                            }
+                            let _guard = ResetGuard(syncing_bg);
+                            Self::sync_priors_from_members(&res_bg, &eng_bg, &url_bg);
+                        });
                     }
-                }
-                if !updates.is_empty() {
-                    eng.sync_url_test_priors(&updates);
+                } else {
+                    Self::sync_priors_from_members(&res, &eng, &self.test_url);
                 }
             }
         }
@@ -548,6 +582,7 @@ impl OutboundHandler for SmartGroup {
             ep: AtomicU64::new(0),
             pg: AtomicU64::new(0),
             prior_ms: AtomicU64::new(0),
+            prior_syncing: Arc::new(AtomicBool::new(false)),
         }))
     }
     fn export_smart_engine_any(&self) -> Option<Arc<dyn Any + Send + Sync>> {
