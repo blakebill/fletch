@@ -76,6 +76,89 @@ fn target_addr_wire_codecs_all_protocols() {
 }
 
 #[test]
+fn target_addr_write_tuic_stack_matches_write_tuic_and_rejects_invalid_domains() {
+    let cases = [
+        TargetAddr::Ip(SocketAddr::from(([1, 2, 3, 4], 443))),
+        TargetAddr::Ip(SocketAddr::new(
+            "2001:db8::1".parse::<IpAddr>().unwrap(),
+            8443,
+        )),
+        TargetAddr::Domain("example.com".to_string(), 443),
+        TargetAddr::Domain("a".repeat(255), 65535),
+    ];
+
+    for addr in &cases {
+        let mut heap = BytesMut::new();
+        addr.write_tuic(&mut heap).unwrap();
+
+        let mut stack = [0xAAu8; 260];
+        let n = addr.write_tuic_stack(&mut stack).unwrap();
+        assert_eq!(&stack[..n], &heap[..], "wire mismatch for {addr:?}");
+
+        let (parsed, consumed) = TargetAddr::parse_tuic_slice(&stack[..n]).unwrap();
+        assert_eq!(parsed.as_ref(), Some(addr));
+        assert_eq!(consumed, n);
+    }
+
+    for invalid in ["", "   \t ", &"b".repeat(256)] {
+        let addr = TargetAddr::Domain(invalid.to_string(), 53);
+        let mut heap = BytesMut::new();
+        let heap_err = addr.write_tuic(&mut heap).unwrap_err().to_string();
+
+        let mut stack = [0u8; 260];
+        let stack_err = addr.write_tuic_stack(&mut stack).unwrap_err().to_string();
+        assert_eq!(stack_err, heap_err);
+    }
+}
+
+#[test]
+fn quic_chunks_covers_empty_single_multi_and_overflow() {
+    use fletch::proxy::outbound::{quic_chunks, QuicChunks};
+
+    fn assert_send<T: Send>() {}
+    assert_send::<QuicChunks<'_>>();
+
+    // Empty payload still yields one empty slice (fc = 1, fid = 0)
+    let (fc, iter) = quic_chunks(&[], 1200, "Hy2").unwrap();
+    assert_eq!(fc, 1);
+    assert_eq!(iter.len(), 1);
+    let collected: Vec<&[u8]> = iter.collect();
+    assert_eq!(collected, vec![b"".as_slice()]);
+
+    // Single datagram (< max_p and == max_p)
+    let (fc, iter) = quic_chunks(b"hello", 10, "TUIC v5").unwrap();
+    assert_eq!(fc, 1);
+    assert_eq!(iter.len(), 1);
+    assert_eq!(iter.collect::<Vec<_>>(), vec![b"hello".as_slice()]);
+
+    let (fc, iter) = quic_chunks(b"abcdef", 6, "TUIC v5").unwrap();
+    assert_eq!(fc, 1);
+    assert_eq!(iter.len(), 1);
+    assert_eq!(iter.collect::<Vec<_>>(), vec![b"abcdef".as_slice()]);
+
+    // Multi-fragment
+    let (fc, iter) = quic_chunks(b"abcdefg", 3, "HALO").unwrap();
+    assert_eq!(fc, 3);
+    assert_eq!(iter.len(), 3);
+    assert_eq!(
+        iter.collect::<Vec<_>>(),
+        vec![b"abc".as_slice(), b"def".as_slice(), b"g".as_slice()]
+    );
+
+    // Exact 255-fragment boundary succeeds
+    let max_ok = vec![0x5Au8; 255 * 4];
+    let (fc, iter) = quic_chunks(&max_ok, 4, "TUIC v5").unwrap();
+    assert_eq!(fc, 255);
+    assert_eq!(iter.len(), 255);
+    assert_eq!(iter.count(), 255);
+
+    // 256 fragments fails before yielding
+    let too_many = vec![0x5Au8; 255 * 4 + 1];
+    let err = quic_chunks(&too_many, 4, "TUIC v5").err().unwrap();
+    assert!(err.to_string().contains("TUIC v5 UDP > 255 fragments"));
+}
+
+#[test]
 fn sniffer_http_and_tls_extract_host() {
     let http_req = b"GET /test HTTP/1.1\r\nHost: api.github.com:80\r\nUser-Agent: curl\r\n\r\n";
     assert_eq!(sniff_http_host(http_req).as_deref(), Some("api.github.com"));

@@ -246,6 +246,38 @@ pub(crate) fn parse_tuic_udp_packet(raw: &[u8]) -> Option<TuicUdpPacket<'_>> {
         payload: &raw[st..st + sz],
     })
 }
+fn build_tuic_udp_first_pkt<'a>(
+    conn: &quinn::Connection,
+    native: bool,
+    assoc_id: u16,
+    pid: u16,
+    target: &TargetAddr,
+    data: &'a [u8],
+) -> Result<(BytesMut, u8, super::QuicChunks<'a>)> {
+    let mut ab_buf = [0u8; 260];
+    let ab_len = target.write_tuic_stack(&mut ab_buf)?;
+    let ab = &ab_buf[..ab_len];
+    let max_c = if native {
+        conn.max_datagram_size()
+            .unwrap_or(1200)
+            .saturating_sub(10 + ab_len)
+            .max(64)
+    } else {
+        data.len().min(u16::MAX as usize).max(1)
+    };
+    let (ft, mut chunks) = quic_chunks(data, max_c, "TUIC v5")?;
+    let first = chunks.next().unwrap_or(&[]);
+    let mut pkt = BytesMut::with_capacity(10 + ab_len + first.len());
+    pkt.put_slice(&[TUIC_V5, CMD_PACKET]);
+    pkt.put_u16(assoc_id);
+    pkt.put_u16(pid);
+    pkt.put_u8(ft);
+    pkt.put_u8(0);
+    pkt.put_u16(first.len() as u16);
+    pkt.put_slice(ab);
+    pkt.put_slice(first);
+    Ok((pkt, ft, chunks))
+}
 pub(crate) async fn send_tuic_udp_packet(
     conn: &quinn::Connection,
     native: bool,
@@ -254,31 +286,25 @@ pub(crate) async fn send_tuic_udp_packet(
     target: &TargetAddr,
     data: &[u8],
 ) -> Result<()> {
-    let mut ab = BytesMut::with_capacity(64);
-    target.write_tuic(&mut ab)?;
-    let max_c = if native {
-        conn.max_datagram_size()
-            .unwrap_or(1200)
-            .saturating_sub(10 + ab.len())
-            .max(64)
+    let (first_pkt, ft, chunks) =
+        build_tuic_udp_first_pkt(conn, native, assoc_id, pid, target, data)?;
+    if native {
+        conn.send_datagram(first_pkt.freeze())
+            .map_err(|e| anyhow!("TUIC dgram: {e}"))?;
     } else {
-        data.len().min(u16::MAX as usize).max(1)
-    };
-    let chunks = quic_chunks(data, max_c, "TUIC v5")?;
-    let ft = chunks.len() as u8;
-    for (fid, ch) in chunks.into_iter().enumerate() {
-        let mut pkt = BytesMut::with_capacity(10 + ab.len() + ch.len());
+        let mut u = conn.open_uni().await?;
+        u.write_all(&first_pkt).await?;
+        u.finish()?;
+    }
+    for (fid, ch) in (1u8..).zip(chunks) {
+        let mut pkt = BytesMut::with_capacity(11 + ch.len());
         pkt.put_slice(&[TUIC_V5, CMD_PACKET]);
         pkt.put_u16(assoc_id);
         pkt.put_u16(pid);
         pkt.put_u8(ft);
-        pkt.put_u8(fid as u8);
+        pkt.put_u8(fid);
         pkt.put_u16(ch.len() as u16);
-        if fid == 0 {
-            pkt.put_slice(&ab);
-        } else {
-            pkt.put_u8(0xff);
-        }
+        pkt.put_u8(0xff);
         pkt.put_slice(ch);
         if native {
             conn.send_datagram(pkt.freeze())

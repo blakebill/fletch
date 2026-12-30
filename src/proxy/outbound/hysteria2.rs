@@ -179,9 +179,8 @@ pub(crate) fn send_hy2_udp_packet(
         .max(256)
         .saturating_sub(ov)
         .max(64);
-    let chs = quic_chunks(data, max_p, "Hy2")?;
-    let fc = chs.len() as u8;
-    for (i, ch) in chs.into_iter().enumerate() {
+    let (fc, chs) = quic_chunks(data, max_p, "Hy2")?;
+    for (i, ch) in chs.enumerate() {
         let mut pkt = BytesMut::with_capacity(ov + ch.len());
         pkt.put_u32(sid);
         pkt.put_u16(pid);
