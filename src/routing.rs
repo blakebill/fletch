@@ -3,6 +3,7 @@ use crate::config::RawConfig;
 use crate::dns::DnsResolver;
 use crate::geodata::GeoDatabase;
 use crate::proxy::{
+    dial_relay_candidates_over,
     group::{
         enter_sync_group_depth, run_with_group_depth, smart::SmartGroup, DynamicProviderLookup,
         GroupBase, GroupKind, MemberSource, PolicyGroup,
@@ -279,57 +280,20 @@ impl OutboundHandler for DialerProxyOutbound {
             );
             let underlying = self.resolve_dialer();
             if let Some(cands) = underlying.relay_candidates(&hop_meta) {
-                let mut last_err = None;
-                for cand in cands.into_iter().take(3) {
-                    let t0 = std::time::Instant::now();
-                    let d = match cand.dial_tcp(&hop_meta).await {
-                        Ok(d) => d,
-                        Err(e) => {
-                            underlying.record_relay_feedback(
-                                &hop_meta,
-                                cand.name(),
-                                false,
-                                t0.elapsed(),
-                                Some(&e),
-                            );
-                            last_err = Some(e);
-                            continue;
-                        }
-                    };
-                    match self.inner.dial_tcp_over(d.stream, meta).await {
-                        Ok(mut out) => {
-                            underlying.record_relay_feedback(
-                                &hop_meta,
-                                cand.name(),
-                                true,
-                                t0.elapsed(),
-                                None,
-                            );
-                            out.chain.extend(d.chain);
-                            if out.chain.last().map(String::as_str) != Some(underlying.name()) {
-                                out.chain.push(underlying.name().into());
-                            }
-                            return Ok(out);
-                        }
-                        Err(e) => {
-                            underlying.record_relay_feedback(
-                                &hop_meta,
-                                cand.name(),
-                                false,
-                                t0.elapsed(),
-                                Some(&e),
-                            );
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                return Err(last_err.unwrap_or_else(|| {
-                    anyhow::anyhow!(
-                        "all dialer-proxy '{}' candidates failed for '{}'",
-                        self.dialer_name,
-                        self.inner.name()
-                    )
-                }));
+                return dial_relay_candidates_over(
+                    underlying.as_ref(),
+                    &hop_meta,
+                    cands,
+                    |stream| self.inner.dial_tcp_over(stream, meta),
+                    || {
+                        anyhow::anyhow!(
+                            "all dialer-proxy '{}' candidates failed for '{}'",
+                            self.dialer_name,
+                            self.inner.name()
+                        )
+                    },
+                )
+                .await;
             }
             let d = underlying.dial_tcp(&hop_meta).await?;
             let mut out = self.inner.dial_tcp_over(d.stream, meta).await?;

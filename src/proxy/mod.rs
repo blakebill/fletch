@@ -256,3 +256,46 @@ pub trait OutboundHandler: Send + Sync {
         self.bind_routing_snapshot(dns_view, local_ports, rule_sets)
     }
 }
+
+pub(crate) const MAX_RELAY_CANDIDATES: usize = 3;
+
+pub(crate) async fn dial_relay_candidates_over<F, Fut, E>(
+    hop: &dyn OutboundHandler,
+    hop_meta: &Metadata,
+    candidates: Vec<Arc<dyn OutboundHandler>>,
+    mut dial_over: F,
+    empty_err: E,
+) -> Result<DialedTcp>
+where
+    F: FnMut(BoxedStream) -> Fut,
+    Fut: std::future::Future<Output = Result<DialedTcp>>,
+    E: FnOnce() -> anyhow::Error,
+{
+    let mut last_err = None;
+    for cand in candidates.into_iter().take(MAX_RELAY_CANDIDATES) {
+        let t0 = std::time::Instant::now();
+        let d = match cand.dial_tcp(hop_meta).await {
+            Ok(d) => d,
+            Err(e) => {
+                hop.record_relay_feedback(hop_meta, cand.name(), false, t0.elapsed(), Some(&e));
+                last_err = Some(e);
+                continue;
+            }
+        };
+        match dial_over(d.stream).await {
+            Ok(mut out) => {
+                hop.record_relay_feedback(hop_meta, cand.name(), true, t0.elapsed(), None);
+                out.chain.extend(d.chain);
+                if out.chain.last().map(String::as_str) != Some(hop.name()) {
+                    out.chain.push(hop.name().into());
+                }
+                return Ok(out);
+            }
+            Err(e) => {
+                hop.record_relay_feedback(hop_meta, cand.name(), false, t0.elapsed(), Some(&e));
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(empty_err))
+}
