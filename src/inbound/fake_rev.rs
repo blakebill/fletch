@@ -151,15 +151,7 @@ impl OutboundFakeRev {
         );
     }
 
-    fn record_shared_ip(&mut self, rip: IpAddr, fip: IpAddr, seq: u64) {
-        let cip = canon_ip(rip);
-        if let Some(e) = self.shared_ips.get_mut(&cip) {
-            e.last_seq.store(seq, Relaxed);
-            if e.state != SharedIpState::UniqueFake(fip) {
-                e.state = SharedIpState::AmbiguousOrReal;
-            }
-            return;
-        }
+    fn ensure_shared_ips_capacity(&mut self) {
         if self.shared_ips.len() >= MAX_FAKE_REV {
             let active = self.collect_active_fips();
             evict_oldest_quarter_by(&mut self.shared_ips, MAX_FAKE_REV, |_, v| {
@@ -171,6 +163,18 @@ impl OutboundFakeRev {
                 (tier, v.last_seq.load(Relaxed))
             });
         }
+    }
+
+    fn record_shared_ip(&mut self, rip: IpAddr, fip: IpAddr, seq: u64) {
+        let cip = canon_ip(rip);
+        if let Some(e) = self.shared_ips.get_mut(&cip) {
+            e.last_seq.store(seq, Relaxed);
+            if e.state != SharedIpState::UniqueFake(fip) {
+                e.state = SharedIpState::AmbiguousOrReal;
+            }
+            return;
+        }
+        self.ensure_shared_ips_capacity();
         self.shared_ips.insert(
             cip,
             SharedIpEntry {
@@ -187,17 +191,7 @@ impl OutboundFakeRev {
             e.last_seq.store(seq, Relaxed);
             return;
         }
-        if self.shared_ips.len() >= MAX_FAKE_REV {
-            let active = self.collect_active_fips();
-            evict_oldest_quarter_by(&mut self.shared_ips, MAX_FAKE_REV, |_, v| {
-                let tier: u8 = match v.state {
-                    SharedIpState::AmbiguousOrReal => 0,
-                    SharedIpState::UniqueFake(ip) if active.contains(&ip) => 2,
-                    SharedIpState::UniqueFake(_) => 1,
-                };
-                (tier, v.last_seq.load(Relaxed))
-            });
-        }
+        self.ensure_shared_ips_capacity();
         self.shared_ips.insert(
             cip,
             SharedIpEntry {
