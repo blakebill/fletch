@@ -254,6 +254,8 @@ use udp_stream::*;
 
 #[doc(hidden)]
 pub use quic_pool::verify_quic_pool_fast_lane_for_test;
+#[doc(hidden)]
+pub use udp_stream::HaloStreamUdpRelay;
 
 pub struct HaloOutbound {
     p: Arc<HaloDial>,
