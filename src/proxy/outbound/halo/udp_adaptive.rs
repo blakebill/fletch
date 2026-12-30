@@ -534,6 +534,52 @@ impl UdpRelayCore {
         g.as_ref().filter(|s| !s.dead.load(Acquire)).map(|s| s.id)
     }
 
+    fn transition_to_fallback(
+        &self,
+        reason: &'static str,
+        primary: Option<&Arc<HaloQuicUdpRelay>>,
+        refresh_switched_at: bool,
+        always_notify: bool,
+    ) {
+        let (prev, stale_tok) = {
+            let mut ph = self.phase.lock();
+            let prev = ph.state;
+            let stale = if prev == UDP_STATE_PROBING {
+                let t = ph.probe_token;
+                ph.probe_token = 0;
+                ph.probe_rem_pkts = 0;
+                t
+            } else {
+                0
+            };
+            ph.state = UDP_STATE_FALLBACK;
+            if refresh_switched_at || prev != UDP_STATE_FALLBACK {
+                ph.switched_at_ms = mono_ms();
+            }
+            (prev, stale)
+        };
+        if stale_tok != 0 {
+            if let Some(primary) = primary {
+                primary
+                    .conn
+                    .extra
+                    .release_probe_lease(self.relay_id, stale_tok);
+            } else {
+                let primary = self.primary.lock().clone();
+                primary
+                    .conn
+                    .extra
+                    .release_probe_lease(self.relay_id, stale_tok);
+            }
+        }
+        if prev != UDP_STATE_FALLBACK {
+            self.record_transition(udp_state_name(prev), "fallback", reason);
+        }
+        if always_notify || prev != UDP_STATE_FALLBACK {
+            self.switch_notify.notify_waiters();
+        }
+    }
+
     pub(super) fn try_reuse_live_fallback(
         &self,
         reason: &'static str,
@@ -541,34 +587,7 @@ impl UdpRelayCore {
         let existing = self.active_fb.lock().clone();
         if let Some(fb) = existing {
             if !fb.dead.load(Acquire) {
-                let (prev, stale_tok) = {
-                    let mut ph = self.phase.lock();
-                    let prev = ph.state;
-                    let stale = if prev == UDP_STATE_PROBING {
-                        let t = ph.probe_token;
-                        ph.probe_token = 0;
-                        ph.probe_rem_pkts = 0;
-                        t
-                    } else {
-                        0
-                    };
-                    ph.state = UDP_STATE_FALLBACK;
-                    if prev != UDP_STATE_FALLBACK {
-                        ph.switched_at_ms = mono_ms();
-                    }
-                    (prev, stale)
-                };
-                if stale_tok != 0 {
-                    let primary = self.primary.lock().clone();
-                    primary
-                        .conn
-                        .extra
-                        .release_probe_lease(self.relay_id, stale_tok);
-                }
-                if prev != UDP_STATE_FALLBACK {
-                    self.record_transition(udp_state_name(prev), "fallback", reason);
-                    self.switch_notify.notify_waiters();
-                }
+                self.transition_to_fallback(reason, None, false, false);
                 return Some(fb);
             }
             self.clear_active_if_matches(fb.id);
@@ -607,31 +626,7 @@ impl UdpRelayCore {
         });
         let prev_slot = self.active_fb.lock().replace(slot.clone());
         drop(prev_slot);
-        let (prev, stale_tok) = {
-            let mut ph = self.phase.lock();
-            let prev = ph.state;
-            let stale = if prev == UDP_STATE_PROBING {
-                let t = ph.probe_token;
-                ph.probe_token = 0;
-                ph.probe_rem_pkts = 0;
-                t
-            } else {
-                0
-            };
-            ph.state = UDP_STATE_FALLBACK;
-            ph.switched_at_ms = mono_ms();
-            (prev, stale)
-        };
-        if stale_tok != 0 {
-            primary
-                .conn
-                .extra
-                .release_probe_lease(self.relay_id, stale_tok);
-        }
-        if prev != UDP_STATE_FALLBACK {
-            self.record_transition(udp_state_name(prev), "fallback", reason);
-        }
-        self.switch_notify.notify_waiters();
+        self.transition_to_fallback(reason, Some(primary), true, true);
         Some(slot)
     }
 
