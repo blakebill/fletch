@@ -4039,3 +4039,217 @@ block-private-egress: false
     println!("==========================================================================================\n");
     echo_cancel.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_tuic_quic_stream_udp_throughput_and_latency() {
+    use fletch::config::{ListenerConfig, ProxyConfig};
+    use fletch::inbound::server::tuic::start_tuic_listener;
+    use fletch::proxy::outbound::tuic::TuicOutbound;
+    use fletch::proxy::OutboundHandler;
+
+    init_crypto_provider();
+
+    // Local UDP echo responder
+    let echo_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_cancel = CancellationToken::new();
+    {
+        let (sock, stop) = (echo_sock.clone(), echo_cancel.clone());
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    res = sock.recv_from(&mut buf) => match res {
+                        Ok((n, peer)) => {
+                            let _ = sock.send_to(&buf[..n], peer).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+    }
+
+    // Reserve a free UDP port for the TUIC listener
+    let tuic_port = {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tun_cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(tun_cfg, tmp.path()).unwrap();
+
+    let uid = uuid::Uuid::new_v4();
+    let lcfg: ListenerConfig = serde_yaml::from_str(&format!(
+        r#"
+name: bench-tuic
+type: tuic
+listen: 127.0.0.1
+port: {tuic_port}
+self-signed: true
+udp: true
+block-private-egress: false
+users:
+  "{uid}": bench-tuic-secret
+"#
+    ))
+    .unwrap();
+
+    let srv_cancel = CancellationToken::new();
+    start_tuic_listener(
+        SocketAddr::from(([127, 0, 0, 1], tuic_port)),
+        lcfg,
+        tmp.path(),
+        tun,
+        srv_cancel.clone(),
+    )
+    .await
+    .unwrap();
+
+    let pcfg: ProxyConfig = serde_yaml::from_str(&format!(
+        r#"
+name: bench-tuic-client
+type: tuic
+server: 127.0.0.1
+port: {tuic_port}
+uuid: "{uid}"
+password: bench-tuic-secret
+skip-cert-verify: true
+udp-relay-mode: quic
+udp: true
+"#
+    ))
+    .unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
+    let ob = TuicOutbound::from_config(&pcfg, dns).unwrap();
+    let target = TargetAddr::Ip(echo_addr);
+    let dial_meta = Metadata::from_target(Network::Udp, "bench", None, target.clone());
+
+    const ASSOCS: usize = 8;
+    const WARMUP_BURSTS: usize = 10;
+    const MEASURED_BURSTS: usize = 250;
+    const BURST_SIZE: usize = 5;
+    const TOTAL_PKTS: usize = ASSOCS * MEASURED_BURSTS * BURST_SIZE;
+    const PAYLOAD_LEN: usize = 256;
+
+    // Dial all associations and prime each one
+    let mut relays = Vec::with_capacity(ASSOCS);
+    for _ in 0..ASSOCS {
+        let dialed = ob.dial_udp(&dial_meta).await.unwrap();
+        let relay = dialed.conn;
+        let mut rbuf = [0u8; 2048];
+        relay
+            .send_to(&[0x42u8; PAYLOAD_LEN], &target)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut rbuf))
+            .await
+            .expect("TUIC prime recv timeout")
+            .unwrap();
+        assert_eq!(n, PAYLOAD_LEN);
+        relays.push(relay);
+    }
+
+    // Warmup
+    let mut warm_tasks = Vec::with_capacity(ASSOCS);
+    for relay in &relays {
+        let r = relay.clone();
+        let tgt = target.clone();
+        warm_tasks.push(tokio::spawn(async move {
+            let pkt = [0x55u8; PAYLOAD_LEN];
+            let mut rbuf = [0u8; 2048];
+            for _ in 0..WARMUP_BURSTS {
+                for _ in 0..BURST_SIZE {
+                    r.send_to(&pkt, &tgt).await.unwrap();
+                }
+                for _ in 0..BURST_SIZE {
+                    let (n, _) =
+                        tokio::time::timeout(Duration::from_secs(5), r.recv_from(&mut rbuf))
+                            .await
+                            .expect("TUIC warmup recv timeout")
+                            .unwrap();
+                    debug_assert_eq!(n, PAYLOAD_LEN);
+                }
+            }
+        }));
+    }
+    for t in warm_tasks {
+        t.await.unwrap();
+    }
+
+    // Measured run: 10,000 packets across 8 associations
+    let (a0, b0) = alloc_stats();
+    let wall_t0 = Instant::now();
+    let mut tasks = Vec::with_capacity(ASSOCS);
+    for relay in &relays {
+        let r = relay.clone();
+        let tgt = target.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut pkt = [0x77u8; PAYLOAD_LEN];
+            let mut rbuf = [0u8; 2048];
+            let mut lats = Vec::with_capacity(MEASURED_BURSTS * BURST_SIZE);
+            let mut send_times = [Instant::now(); BURST_SIZE];
+            for burst in 0..MEASURED_BURSTS {
+                for (slot, st) in send_times.iter_mut().enumerate() {
+                    let seq = ((burst * BURST_SIZE + slot) as u32).to_be_bytes();
+                    pkt[..4].copy_from_slice(&seq);
+                    pkt[4] = slot as u8;
+                    *st = Instant::now();
+                    r.send_to(&pkt, &tgt).await.unwrap();
+                }
+                for _ in 0..BURST_SIZE {
+                    let (n, _) =
+                        tokio::time::timeout(Duration::from_secs(5), r.recv_from(&mut rbuf))
+                            .await
+                            .expect("TUIC bench recv timeout")
+                            .unwrap();
+                    debug_assert_eq!(n, PAYLOAD_LEN);
+                    let slot = (rbuf[4] as usize).min(BURST_SIZE - 1);
+                    lats.push(send_times[slot].elapsed().as_micros() as u64);
+                }
+            }
+            lats
+        }));
+    }
+
+    let mut all_lats = Vec::with_capacity(TOTAL_PKTS);
+    for t in tasks {
+        all_lats.extend(t.await.unwrap());
+    }
+    let elapsed = wall_t0.elapsed();
+    let (a1, b1) = alloc_stats();
+
+    all_lats.sort_unstable();
+    let p50_us = percentile_us(&all_lats, 0.50);
+    let p95_us = percentile_us(&all_lats, 0.95);
+    let p99_us = percentile_us(&all_lats, 0.99);
+    let pps = TOTAL_PKTS as f64 / elapsed.as_secs_f64();
+    let us_per_pkt = elapsed.as_secs_f64() * 1_000_000.0 / TOTAL_PKTS as f64;
+    let allocs_per_pkt = a1.saturating_sub(a0) as f64 / TOTAL_PKTS as f64;
+    let bytes_per_pkt = b1.saturating_sub(b0) as f64 / TOTAL_PKTS as f64;
+
+    println!(
+        "\n========== TUIC v5 QUIC-STREAM UDP BENCHMARK ({TOTAL_PKTS} pkts, {ASSOCS} assocs, burst={BURST_SIZE}, payload={PAYLOAD_LEN}B) =========="
+    );
+    println!(
+        "elapsed={:.3}s | throughput={pps:.0} pkt/s | {us_per_pkt:.2} us/pkt | p50={p50_us:.3}ms p95={p95_us:.3}ms p99={p99_us:.3}ms | {allocs_per_pkt:.2} allocs/pkt | {bytes_per_pkt:.1} B/pkt",
+        elapsed.as_secs_f64()
+    );
+    println!("==========================================================================================\n");
+
+    drop(relays);
+    srv_cancel.cancel();
+    echo_cancel.cancel();
+}
