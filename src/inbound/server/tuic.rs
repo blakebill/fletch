@@ -24,7 +24,7 @@ use bytes::Bytes;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const TUIC_UNI_TX_MAX_INFLIGHT: usize = 64;
@@ -143,13 +143,14 @@ async fn handle_tuic_connection(
             {
                 let (tx_conn, tx_modes, tx_cancel) =
                     (dc.clone(), reply_modes.clone(), dcan.clone());
-                let uni_sem = Arc::new(Semaphore::new(TUIC_UNI_TX_MAX_INFLIGHT));
                 tokio::spawn(async move {
                     let mut next_pid: u16 = 1;
+                    let mut pending = FuturesUnordered::new();
                     loop {
                         let (assoc_id, data, src) = tokio::select! {
                             biased;
                             _ = tx_cancel.cancelled() => break,
+                            Some(_) = pending.next(), if !pending.is_empty() => continue,
                             r = resp_rx.recv() => match r {
                                 Some(v) => v,
                                 None => break,
@@ -164,20 +165,14 @@ async fn handle_tuic_connection(
                             let _ =
                                 send_tuic_udp_packet(&tx_conn, true, assoc_id, pid, &src, &data)
                                     .await;
-                        } else if let Ok(permit) = uni_sem.clone().try_acquire_owned() {
-                            let (uconn, ucan) = (tx_conn.clone(), tx_cancel.clone());
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                tokio::select! {
-                                    biased;
-                                    _ = ucan.cancelled() => {}
-                                    _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        send_tuic_udp_packet(
-                                            &uconn, false, assoc_id, pid, &src, &data,
-                                        ),
-                                    ) => {}
-                                }
+                        } else if pending.len() < TUIC_UNI_TX_MAX_INFLIGHT {
+                            let uconn = &tx_conn;
+                            pending.push(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    send_tuic_udp_packet(uconn, false, assoc_id, pid, &src, &data),
+                                )
+                                .await;
                             });
                         }
                     }
