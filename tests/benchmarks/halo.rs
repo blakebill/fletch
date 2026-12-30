@@ -22,6 +22,8 @@ async fn bench_v0171_halo_four_protocol_and_impairment_matrix() {
     use tokio::sync::Mutex;
 
     init_crypto_provider();
+    // Mirror the `fletch` binary runtime (main.rs acquires the 1 ms Windows timer guard).
+    let _timer_res = fletch::common::HighResTimerGuard::acquire();
 
     fn free_dual_port(used: &mut Vec<u16>) -> u16 {
         for _ in 0..256 {

@@ -133,6 +133,7 @@ async fn main() {
         print!("{}", generate_keygen_output(cmd));
         return;
     }
+    let _timer_res = fletch::common::HighResTimerGuard::acquire();
     if let Some(cmd) = args.bench_cmd {
         #[cfg(feature = "bench")]
         {

@@ -8168,3 +8168,89 @@ mod halo_config_validation_tests {
         }
     }
 }
+
+// =========================================================================
+// Windows 1 ms timer resolution guard
+// =========================================================================
+
+#[cfg(windows)]
+#[tokio::test]
+async fn high_res_timer_guard_shortens_sub_tick_tokio_sleeps() {
+    let guard = fletch::common::HighResTimerGuard::acquire();
+    if !guard.is_active() {
+        eprintln!("skipping: FLETCH_HIGH_RES_TIMER opt-out or timeBeginPeriod unavailable");
+        return;
+    }
+    let mut samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let t = Instant::now();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        samples.push(t.elapsed());
+    }
+    samples.sort_unstable();
+    let p50 = samples[samples.len() / 2];
+    // Without the guard the default 15.625 ms tick rounds sleep(1ms) up to ~15.5 ms.
+    assert!(
+        p50 < Duration::from_millis(8),
+        "sleep(1ms) p50 {p50:?} still quantized to the 15.6 ms system tick"
+    );
+    drop(guard);
+}
+
+/// Server-first protocols (SSH/SMTP banners) make the first-write lazy protocol header wait
+/// on `ReadFlushTimer` (5 ms). Measures time-to-banner through a Trojan (plain TCP) outbound
+/// with and without the 1 ms timer guard.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_first_lazy_header_flush_uses_high_res_timer() {
+    async fn banner_p50(ob: &Arc<dyn OutboundHandler>, dst: SocketAddr) -> Duration {
+        let mut samples = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let meta = Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(dst));
+            let t = Instant::now();
+            let mut s = ob.dial_tcp(&meta).await.expect("dial").stream;
+            let mut b = [0u8; 8];
+            s.read_exact(&mut b).await.expect("banner");
+            samples.push(t.elapsed());
+            assert_eq!(&b, b"BANNER!\n");
+        }
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                // sha224-hex(56) + CRLF + cmd + ATYP 0x01 + IPv4 + port + CRLF
+                let mut hdr = [0u8; 56 + 2 + 1 + 1 + 4 + 2 + 2];
+                if s.read_exact(&mut hdr).await.is_ok() {
+                    let _ = s.write_all(b"BANNER!\n").await;
+                    let mut sink = [0u8; 64];
+                    let _ = s.read(&mut sink).await;
+                }
+            });
+        }
+    });
+    let cfg: ProxyConfig = serde_yaml::from_str(&format!(
+        "name: trojan-plain\ntype: trojan\nserver: 127.0.0.1\nport: {}\npassword: pw\ntls: false\n",
+        srv.port()
+    ))
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let dns = DnsResolver::new(&DnsConfig::default(), &HashMap::new(), geo, false);
+    let ob = fletch::proxy::outbound::build_outbound(&cfg, dns, false).unwrap();
+    let dst: SocketAddr = "127.0.0.1:22".parse().unwrap();
+    let coarse = banner_p50(&ob, dst).await;
+    let guard = fletch::common::HighResTimerGuard::acquire();
+    if !guard.is_active() {
+        return;
+    }
+    let fine = banner_p50(&ob, dst).await;
+    eprintln!("server-first time-to-banner p50: default tick {coarse:?} -> 1 ms timer {fine:?}");
+    assert!(
+        fine < Duration::from_millis(12),
+        "server-first banner p50 {fine:?} still quantized to the 15.6 ms tick"
+    );
+}

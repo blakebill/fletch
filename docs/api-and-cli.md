@@ -249,6 +249,10 @@ Usage: fletch [OPTIONS] [CONFIG_FILE]
 | `--log-format <FMT>` | `--log-format=<text\|json>` | Select plain `text` (default) or structured `json` log output |
 | `--graceful-stdin` | — | Watch stdin for `QUIT`, `STOP`, or `EXIT` lines (case-insensitive) to trigger graceful shutdown—useful for desktop/GUI wrapper supervisors |
 
+#### Windows Timer Resolution
+
+On Windows, the kernel requests a 1 ms system timer resolution (`timeBeginPeriod(1)`, plus opting out of Windows 11 background timer-resolution throttling) for its lifetime. Without it, every sub-16 ms Tokio timer (QUIC pacing / ACK delay, first-write header flush, smoltcp TUN poll deadlines) is rounded up to the default 15.625 ms tick. Set the environment variable `FLETCH_HIGH_RES_TIMER=0` to opt out.
+
 #### Process Signals & Lifecycle
 
 - **Unix `SIGHUP`**: Reloads the active config file from disk (`load_config_from_file` -> `reload_config` -> `reload_providers`), preserving Smart Selection v2 learned telemetry and seamlessly rebinding listeners without exiting. Invalid configs are rejected with a warning log while keeping the running generation active.

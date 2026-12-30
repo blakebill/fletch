@@ -139,6 +139,80 @@ pub(crate) fn decode_base64_flex(raw: &str) -> anyhow::Result<Vec<u8>> {
         .ok_or_else(|| anyhow::anyhow!("invalid base64 encoding"))
 }
 
+/// Process-wide 1 ms timer resolution guard (Windows only; a no-op elsewhere).
+///
+/// Tokio's Windows driver waits on IOCP with millisecond timeouts that the default
+/// 15.625 ms system tick rounds up, so every `sleep(1..=15 ms)` — QUIC pacing and ACK
+/// delay, `ReadFlushTimer`, smoltcp TUN poll deadlines — really fires after ~15.6 ms.
+/// Go kernels avoid this via high-resolution waitable timers. Set
+/// `FLETCH_HIGH_RES_TIMER=0` to opt out (e.g. on battery-sensitive hosts).
+#[must_use = "the previous timer resolution is restored when the guard drops"]
+pub struct HighResTimerGuard {
+    active: bool,
+}
+impl HighResTimerGuard {
+    pub fn acquire() -> Self {
+        let opt_out = std::env::var("FLETCH_HIGH_RES_TIMER")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"));
+        Self {
+            active: !opt_out && sys_timer::begin(),
+        }
+    }
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            sys_timer::end();
+        }
+    }
+}
+#[cfg(windows)]
+mod sys_timer {
+    use windows_sys::Win32::{
+        Media::{timeBeginPeriod, timeEndPeriod},
+        System::Threading::{
+            GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        },
+    };
+    pub(super) fn begin() -> bool {
+        // Windows 11 may silently ignore resolution requests from background processes;
+        // explicitly opt this (windowless) kernel process out of that throttling.
+        let st = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        // SAFETY: plain Win32 calls with a valid, correctly sized struct pointer.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&st as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+            timeBeginPeriod(1) == 0
+        }
+    }
+    pub(super) fn end() {
+        // SAFETY: balanced with the successful `timeBeginPeriod(1)` in `begin`.
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+#[cfg(not(windows))]
+mod sys_timer {
+    pub(super) fn begin() -> bool {
+        false
+    }
+    pub(super) fn end() {}
+}
+
 /// Shared 1-based monotonic millisecond clock (0 can safely serve as an "unset" sentinel).
 #[inline]
 pub(crate) fn mono_ms() -> u64 {
