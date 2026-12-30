@@ -36,7 +36,7 @@ pre-commit run --hook-stage pre-push --all-files
 
 ## Static Checks & Lints
 
-Mirrors `test-linux` (`Validate shell scripts` and `Format and Clippy static checks`) and `test-windows` (`Clippy static checks`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
+Mirrors `lint-linux` (`Validate shell scripts` and `Format and Clippy static checks`) and `lint-windows` (`Clippy static checks (Windows amd64)`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
 
 ```bash
 # 1. Validate shell script syntax and ShellCheck rules
@@ -69,7 +69,7 @@ cargo clippy --profile ci-test --locked --all-targets -- -D warnings
 
 ## Feature-Gate Checks
 
-Mirrors `Check client, server, and bench feature gates` in `.github/workflows/ci.yml`:
+Mirrors `lint-linux` (`Check client, server, and bench feature gates`) in `.github/workflows/ci.yml`:
 
 ```bash
 # With explicit CI target (replace x86_64-unknown-linux-gnu with your target triple or omit --target for host)

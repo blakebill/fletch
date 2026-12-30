@@ -281,10 +281,6 @@ fn pack_bearer_b64<const N: usize, const OUT: usize>(raw: &[u8; N]) -> [u8; OUT]
     out
 }
 
-pub fn encode_0rtt_auth_token(master_key: &[u8; 32], sni_bind: &[u8; 32]) -> String {
-    encode_0rtt_auth_token_at(master_key, sni_bind, unix_secs(), rand_nonce())
-}
-
 pub fn encode_0rtt_auth_token_v2(master_key: &[u8; 32], sni_bind: &[u8; 32]) -> String {
     encode_0rtt_auth_token_v2_at(master_key, sni_bind, unix_secs(), rand_nonce())
 }

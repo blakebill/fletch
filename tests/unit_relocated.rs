@@ -7508,3 +7508,186 @@ async fn vless_xudp_server_handle_batches_queued_replies() {
     echo_cancel.cancel();
     let _ = srv_task.await;
 }
+
+mod halo_config_validation_tests {
+    use super::*;
+    use fletch::proxy::outbound::halo::HaloOutbound;
+    use fletch::proxy::outbound::validate_outbound_dry_run;
+    use fletch::transport::halo::HaloTelemetry;
+
+    fn make_halo_dns() -> (tempfile::TempDir, Arc<DnsResolver>) {
+        let dir = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(dir.path()));
+        let dns = DnsResolver::new(&Default::default(), &Default::default(), geo, false);
+        (dir, dns)
+    }
+
+    fn parse_halo_cfg(extra_yaml: &str) -> ProxyConfig {
+        let yaml =
+            format!("name: halo-test\ntype: halo\nserver: 127.0.0.1\nport: 443\n{extra_yaml}");
+        serde_yaml::from_str(&yaml).expect("valid halo yaml")
+    }
+
+    fn find_pool_snapshot(name: &str) -> serde_json::Value {
+        let pools = HaloTelemetry::global().pools_json();
+        pools["pools"]
+            .as_array()
+            .expect("pools array")
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("pool snapshot not found for '{name}'"))
+    }
+
+    fn assert_dry_and_build_err(dns: &Arc<DnsResolver>, extra_yaml: &str, expected: &str) {
+        let cfg = parse_halo_cfg(extra_yaml);
+        let dry_err = validate_outbound_dry_run(&cfg, false)
+            .expect_err("dry-run should reject invalid halo config")
+            .to_string();
+        let build_err = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), false)
+            .err()
+            .expect("constructor should reject invalid halo config")
+            .to_string();
+        assert_eq!(dry_err, expected);
+        assert_eq!(build_err, expected);
+    }
+
+    #[test]
+    fn halo_config_validation_parity_on_missing_or_blank_password() {
+        let (_dir, dns) = make_halo_dns();
+        for yaml in [
+            "",
+            "password: \"   \"\n",
+            // Missing password must take precedence over invalid flow and network.
+            "flow: bogus-flow\nnetwork: bogus-net\n",
+        ] {
+            assert_dry_and_build_err(&dns, yaml, "HALO 'halo-test' requires password");
+        }
+    }
+
+    #[test]
+    fn halo_config_validation_parity_on_invalid_flow_and_network() {
+        let (_dir, dns) = make_halo_dns();
+
+        // Invalid flow (also checks flow precedence over invalid network).
+        for yaml in [
+            "password: secret\nflow: invalid-flow\n",
+            "password: secret\nflow: Invalid-Flow\nnetwork: invalid-net\n",
+        ] {
+            assert_dry_and_build_err(
+                &dns,
+                yaml,
+                "HALO 'halo-test' unsupported flow 'invalid-flow'",
+            );
+        }
+
+        // Invalid network with valid flow.
+        assert_dry_and_build_err(
+            &dns,
+            "password: secret\nflow: halo-cdn\nnetwork: ws\n",
+            "HALO 'halo-test' unsupported network 'ws'",
+        );
+    }
+
+    #[test]
+    fn halo_config_validation_parity_for_cdn_and_splice_configs() {
+        let (_dir, dns) = make_halo_dns();
+        let cases = [
+            (
+                "halo-cdn-default",
+                "password: \"  secret  \"\nflow: halo-cdn\n",
+                "halo-cdn",
+                "h2",
+            ),
+            (
+                "halo-cdn-auto",
+                "password: secret\nflow: cdn\nnetwork: auto\n",
+                "halo-cdn",
+                "h2",
+            ),
+            (
+                "halo-cdn-explicit-quic",
+                "password: secret\nflow: halo-cdn\nnetwork: quic\n",
+                "halo-cdn",
+                "quic",
+            ),
+            (
+                "halo-splice-default",
+                "password: secret\nflow: halo-splice\n",
+                "halo-splice",
+                "auto",
+            ),
+            (
+                "halo-splice-tcp",
+                "password: secret\nflow: splice\nnetwork: tcp\n",
+                "halo-splice",
+                "tcp",
+            ),
+            (
+                "halo-auto-h3",
+                "password: secret\nnetwork: h3\n",
+                "auto",
+                "quic",
+            ),
+        ];
+
+        for (name, extra, expected_flow, expected_carrier) in cases {
+            let yaml = format!("name: {name}\ntype: halo\nserver: example.com\nport: 443\n{extra}");
+            let cfg: ProxyConfig = serde_yaml::from_str(&yaml).expect("valid halo yaml");
+            validate_outbound_dry_run(&cfg, false)
+                .unwrap_or_else(|e| panic!("dry-run failed for {name}: {e}"));
+            let outbound = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), false)
+                .unwrap_or_else(|e| panic!("constructor failed for {name}: {e}"));
+            let snap = find_pool_snapshot(name);
+            assert_eq!(
+                snap["flow"].as_str(),
+                Some(expected_flow),
+                "flow for {name}"
+            );
+            assert_eq!(
+                snap["carrier"].as_str(),
+                Some(expected_carrier),
+                "carrier for {name}"
+            );
+            drop(outbound);
+        }
+    }
+
+    #[test]
+    fn halo_config_validation_parity_for_custom_alpn_salamander_and_congestion() {
+        let (_dir, dns) = make_halo_dns();
+        let cases = [
+            (
+                "halo-custom-cubic",
+                "password: secret\nsni: edge.example.com\nskip-cert-verify: true\nalpn:\n  - h3\n  - halo-v2\nobfs: salamander\nobfs-password: sal-secret\ncongestion-controller: CUBIC\n",
+                "cubic",
+            ),
+            (
+                "halo-custom-newreno",
+                "password: secret\nalpn: []\ncongestion-controller: newreno\n",
+                "newreno",
+            ),
+            (
+                "halo-default-cc",
+                "password: secret\n",
+                "bbr",
+            ),
+        ];
+
+        for (name, extra, expected_cc) in cases {
+            let yaml = format!("name: {name}\ntype: halo\nserver: example.com\nport: 443\n{extra}");
+            let cfg: ProxyConfig = serde_yaml::from_str(&yaml).expect("valid halo yaml");
+            validate_outbound_dry_run(&cfg, true)
+                .unwrap_or_else(|e| panic!("dry-run failed for {name}: {e}"));
+            let outbound = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), true)
+                .unwrap_or_else(|e| panic!("constructor failed for {name}: {e}"));
+            let snap = find_pool_snapshot(name);
+            assert_eq!(
+                snap["congestionController"].as_str(),
+                Some(expected_cc),
+                "congestionController for {name}"
+            );
+            drop(outbound);
+        }
+    }
+}
