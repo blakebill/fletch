@@ -14,6 +14,72 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate shell scripts
+        run: bash scripts/lint-shell.sh
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint-linux-amd64
+
+      - name: Format and Clippy static checks
+        run: |
+          test -f LICENSE
+          head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
+          test ! -e assets/wintun_amd64.dll
+          test ! -e assets/wintun_arm64.dll
+          cargo fmt --check -- --config newline_style=Unix
+          cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+
+      - name: Check client, server, and bench feature gates
+        run: |
+          cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features client
+          cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features server
+          cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench
+
+  lint-windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint-windows-amd64
+
+      - name: Clippy static checks (Windows amd64)
+        shell: pwsh
+        run: |
+          cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
+
   test-windows:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -25,12 +91,10 @@ jobs:
             runner: windows-2025
             target: x86_64-pc-windows-msvc
             pe_machine: 34404
-            run_lints: true
           - win_arch: arm64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             pe_machine: 43620
-            run_lints: false
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +104,6 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
@@ -73,17 +136,6 @@ jobs:
           }
           clang --version
           if ($LASTEXITCODE -ne 0) { throw "clang --version failed with exit code $LASTEXITCODE" }
-          $global:LASTEXITCODE = 0
-          exit 0
-
-      - name: Clippy static checks (Windows ${{ matrix.win_arch }})
-        if: matrix.run_lints
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          cargo clippy --profile ci-test --locked --target $env:TARGET --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
           exit 0
 
@@ -148,47 +200,24 @@ jobs:
           - deb_arch: amd64
             runner: ubuntu-24.04
             gnu_target: x86_64-unknown-linux-gnu
-            run_lints: true
           - deb_arch: arm64
             runner: ubuntu-24.04-arm
             gnu_target: aarch64-unknown-linux-gnu
-            run_lints: false
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Validate shell scripts
-        run: bash scripts/lint-shell.sh
-
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt, clippy
           targets: ${{ matrix.gnu_target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-${{ matrix.deb_arch }}
-
-      - name: Format and Clippy static checks
-        if: matrix.run_lints
-        run: |
-          test -f LICENSE
-          head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
-          test ! -e assets/wintun_amd64.dll
-          test ! -e assets/wintun_arm64.dll
-          cargo fmt --check -- --config newline_style=Unix
-          cargo clippy --profile ci-test --locked --target ${{ matrix.gnu_target }} --all-targets -- -D warnings
-
-      - name: Check client, server, and bench feature gates
-        if: matrix.run_lints
-        run: |
-          cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features client
-          cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --no-default-features --features server
-          cargo check --profile ci-test --locked --target ${{ matrix.gnu_target }} --features bench
 
       - name: Build binary, tests, and verify Debian package (${{ matrix.deb_arch }})
         env:
