@@ -449,19 +449,92 @@ async fn geo_op(s: HubState, compile: bool) -> Response {
         ),
     }
 }
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct TunConfigResponse {
+    enable: bool,
+    device: String,
+    stack: String,
+    mtu: u32,
+    auto_route: bool,
+    strict_route: bool,
+    auto_detect_interface: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct ConfigResponse {
+    port: u16,
+    socks_port: u16,
+    mixed_port: u16,
+    redir_port: u16,
+    tproxy_port: u16,
+    routing_mark: u32,
+    interface_name: String,
+    allow_lan: bool,
+    bind_address: String,
+    mode: &'static str,
+    log_level: &'static str,
+    ipv6: bool,
+    tun: TunConfigResponse,
+}
 async fn get_configs(State(s): S) -> impl IntoResponse {
-    let c = s.tunnel.config.read().clone();
-    Json(
-        json!({ "port": c.port, "socks-port": c.socks_port, "mixed-port": c.mixed_port,
-        "redir-port": c.redir_port, "tproxy-port": c.tproxy_port,
-        "routing-mark": c.routing_mark, "interface-name": c.interface_name,
-        "allow-lan": c.allow_lan, "bind-address": c.bind_address,
-        "mode": s.tunnel.get_mode().as_str(), "log-level": LogHub::global().level().as_str(),
-        "ipv6": c.ipv6, "tun": { "enable": s.tunnel.effective_tun_enabled(),
-            "device": c.tun.device, "stack": s.tunnel.get_tun_stack(), "mtu": s.tunnel.get_tun_mtu(),
-            "auto-route": c.tun.auto_route, "strict-route": c.tun.strict_route,
-            "auto-detect-interface": c.tun.auto_detect_interface } }),
-    )
+    let (
+        port,
+        socks_port,
+        mixed_port,
+        redir_port,
+        tproxy_port,
+        routing_mark,
+        interface_name,
+        allow_lan,
+        bind_address,
+        ipv6,
+        tun_device,
+        tun_auto_route,
+        tun_strict_route,
+        tun_auto_detect_interface,
+    ) = {
+        let c = s.tunnel.config.read();
+        (
+            c.port,
+            c.socks_port,
+            c.mixed_port,
+            c.redir_port,
+            c.tproxy_port,
+            c.routing_mark,
+            c.interface_name.clone(),
+            c.allow_lan,
+            c.bind_address.clone(),
+            c.ipv6,
+            c.tun.device.clone(),
+            c.tun.auto_route,
+            c.tun.strict_route,
+            c.tun.auto_detect_interface,
+        )
+    };
+    Json(ConfigResponse {
+        port,
+        socks_port,
+        mixed_port,
+        redir_port,
+        tproxy_port,
+        routing_mark,
+        interface_name,
+        allow_lan,
+        bind_address,
+        mode: s.tunnel.get_mode().as_str(),
+        log_level: LogHub::global().level().as_str(),
+        ipv6,
+        tun: TunConfigResponse {
+            enable: s.tunnel.effective_tun_enabled(),
+            device: tun_device,
+            stack: s.tunnel.get_tun_stack(),
+            mtu: s.tunnel.get_tun_mtu(),
+            auto_route: tun_auto_route,
+            strict_route: tun_strict_route,
+            auto_detect_interface: tun_auto_detect_interface,
+        },
+    })
 }
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case", default)]
