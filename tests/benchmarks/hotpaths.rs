@@ -5067,3 +5067,97 @@ udp: true
     srv_cancel.cancel();
     echo_cancel.cancel();
 }
+
+// ---- Salamander QUIC obfuscation: GSO batch send path (allocations + ns/op) ----
+#[test]
+fn salamander_gso_send_path_allocations_benchmark() {
+    use fletch::proxy::outbound::SalamanderUdpSocket;
+    use quinn::udp::{RecvMeta, Transmit};
+    use quinn::{AsyncUdpSocket, UdpPoller};
+    use std::io::IoSliceMut;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Debug)]
+    struct ReadyPoller;
+    impl UdpPoller for ReadyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[derive(Debug)]
+    struct NullUdp(AtomicUsize);
+    impl AsyncUdpSocket for NullUdp {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(ReadyPoller)
+        }
+        fn try_send(&self, t: &Transmit) -> std::io::Result<()> {
+            black_box(t.contents);
+            self.0.fetch_add(t.contents.len(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            _: &mut [IoSliceMut<'_>],
+            _: &mut [RecvMeta],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+        fn max_transmit_segments(&self) -> usize {
+            10
+        }
+    }
+
+    let inner = Arc::new(NullUdp(AtomicUsize::new(0)));
+    let sal = SalamanderUdpSocket::new(inner.clone(), b"bench-salamander".to_vec());
+    let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    // (label, payload bytes, GSO segment size)
+    let cases = [
+        ("1x1200B single", 1200usize, None),
+        ("3x1200B GSO", 3 * 1200, Some(1200usize)),
+        ("10x1452B GSO", 10 * 1452, Some(1452usize)),
+    ];
+    let mut report = String::from("[Salamander GSO send path]");
+    let mut rows = Vec::with_capacity(cases.len());
+    for (label, len, seg) in cases {
+        let payload = vec![0xA5u8; len];
+        let tx = Transmit {
+            destination: dst,
+            ecn: None,
+            contents: &payload,
+            segment_size: seg,
+            src_ip: None,
+        };
+        for _ in 0..256 {
+            sal.try_send(black_box(&tx)).unwrap();
+        }
+        const ITERS: usize = 20_000;
+        let (c0, b0) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            sal.try_send(black_box(&tx)).unwrap();
+        }
+        let ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+        let (c1, b1) = alloc_stats();
+        let allocs = (c1 - c0) as f64 / ITERS as f64;
+        let bytes = (b1 - b0) as f64 / ITERS as f64;
+        report.push_str(&format!(
+            "\n  {label:<16}: {ns:8.1} ns/op | {allocs:.2} allocs/op | {bytes:8.0} alloc B/op | {:.2} GB/s",
+            len as f64 / ns
+        ));
+        rows.push((label, allocs, bytes));
+    }
+    println!("{report}");
+    for (label, allocs, bytes) in rows {
+        assert!(
+            allocs < 0.01,
+            "Salamander {label} send path allocates {allocs:.2}/op ({bytes:.0} B/op)"
+        );
+    }
+    assert!(inner.0.load(Ordering::Relaxed) > 0);
+}
+

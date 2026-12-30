@@ -50,6 +50,12 @@ fn obf_into(pw: &[u8], payload: &[u8], dst: &mut [u8]) {
     dst[8..].copy_from_slice(payload);
     xor_key32(&mut dst[8..], &k);
 }
+/// Retained per-thread capacity for the Salamander TX scratch buffer (a 10-segment GSO
+/// batch at MTU ~1500 needs ~15 KiB; anything far larger is released after use).
+const SAL_TX_KEEP_CAP: usize = 256 * 1024;
+thread_local! {
+    static SAL_TX_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 #[derive(Debug)]
 pub struct SalamanderUdpSocket {
     inner: Arc<dyn AsyncUdpSocket>,
@@ -65,46 +71,38 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         self.inner.clone().create_io_poller()
     }
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
-        if let Some(seg_sz) = t.segment_size.filter(|&s| s > 0 && t.contents.len() > s) {
-            let num_segs = t.contents.len().div_ceil(seg_sz);
-            let tot = t.contents.len() + num_segs * 8;
-            let (mut stack, mut heap);
-            let obf: &mut [u8] = if tot <= 4096 {
-                stack = [0u8; 4096];
-                &mut stack[..tot]
-            } else {
-                heap = vec![0u8; tot];
-                &mut heap
-            };
-            let mut off = 0usize;
-            for seg in t.contents.chunks(seg_sz) {
-                let out_len = seg.len() + 8;
-                obf_into(&self.password, seg, &mut obf[off..off + out_len]);
-                off += out_len;
+        let seg_sz = t.segment_size.filter(|&s| s > 0 && t.contents.len() > s);
+        let num_segs = seg_sz.map_or(1, |s| t.contents.len().div_ceil(s));
+        let tot = t.contents.len() + num_segs * 8;
+        // Reused per-thread scratch: no per-datagram heap allocation or zero-fill (every
+        // byte of `obf` is overwritten by `obf_into`, so only growth zero-fills).
+        SAL_TX_BUF.with_borrow_mut(|buf| {
+            if buf.len() < tot {
+                buf.resize(tot, 0);
             }
-            return self.inner.try_send(&Transmit {
+            let obf = &mut buf[..tot];
+            match seg_sz {
+                Some(s) => {
+                    let mut off = 0usize;
+                    for seg in t.contents.chunks(s) {
+                        let out_len = seg.len() + 8;
+                        obf_into(&self.password, seg, &mut obf[off..off + out_len]);
+                        off += out_len;
+                    }
+                }
+                None => obf_into(&self.password, t.contents, obf),
+            }
+            let res = self.inner.try_send(&Transmit {
                 destination: t.destination,
                 ecn: t.ecn,
                 contents: obf,
-                segment_size: Some(seg_sz + 8),
+                segment_size: seg_sz.map(|s| s + 8),
                 src_ip: t.src_ip,
             });
-        }
-        let (tot, mut stack, mut heap) = (8 + t.contents.len(), [0u8; 2048], Vec::new());
-        let obf: &[u8] = if tot <= 2048 {
-            obf_into(&self.password, t.contents, &mut stack[..tot]);
-            &stack[..tot]
-        } else {
-            heap.resize(tot, 0);
-            obf_into(&self.password, t.contents, &mut heap);
-            &heap
-        };
-        self.inner.try_send(&Transmit {
-            destination: t.destination,
-            ecn: t.ecn,
-            contents: obf,
-            segment_size: None,
-            src_ip: t.src_ip,
+            if buf.len() > SAL_TX_KEEP_CAP {
+                *buf = Vec::new();
+            }
+            res
         })
     }
     fn poll_recv(
