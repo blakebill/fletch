@@ -97,22 +97,6 @@ impl ValidationReport {
         });
     }
 
-    pub fn push_warning_at(
-        &mut self,
-        path: Option<String>,
-        line: Option<usize>,
-        column: Option<usize>,
-        message: impl Into<String>,
-    ) {
-        self.diagnostics.push(Diagnostic {
-            severity: DiagnosticSeverity::Warning,
-            path,
-            line,
-            column,
-            message: message.into(),
-        });
-    }
-
     pub fn errors(&self) -> impl Iterator<Item = &Diagnostic> {
         self.diagnostics
             .iter()
@@ -144,14 +128,6 @@ impl ValidationReport {
     pub fn format_human(&self) -> String {
         let mut lines = Vec::with_capacity(self.diagnostics.len());
         for d in &self.diagnostics {
-            lines.push(d.to_string());
-        }
-        lines.join("\n")
-    }
-
-    pub fn format_errors(&self) -> String {
-        let mut lines = Vec::new();
-        for d in self.errors() {
             lines.push(d.to_string());
         }
         lines.join("\n")

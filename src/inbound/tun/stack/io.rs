@@ -249,34 +249,6 @@ impl TunTxSink {
             }
         }
     }
-    #[cfg_attr(not(windows), allow(clippy::ptr_arg))]
-    pub async fn send_udp_one(
-        &self,
-        src: SocketAddr,
-        dst: SocketAddr,
-        payload: &[u8],
-        #[cfg_attr(not(windows), allow(unused_variables))] scratch: &mut Vec<u8>,
-    ) -> bool {
-        match self {
-            Self::Channel(tx) => match build_udp_ip_packet(src, dst, payload) {
-                Some(r) => tx.send(r).await.is_ok(),
-                None => true,
-            },
-            #[cfg(windows)]
-            _ => {
-                let need = (if src.is_ipv4() { 20 } else { 40 }) + 8 + payload.len();
-                if scratch.len() < need {
-                    scratch.resize(need, 0);
-                }
-                match write_udp_ip_packet_into(scratch, src, dst, payload) {
-                    Some(n) => self
-                        .with_wt(|s| s.send_udp_packet(&scratch[..n]).is_ok())
-                        .unwrap_or(false),
-                    None => true,
-                }
-            }
-        }
-    }
     #[cfg(windows)]
     fn try_send_wintun_fast(
         &self,
