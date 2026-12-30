@@ -7004,6 +7004,19 @@ mod halo_config_validation_tests {
             .unwrap_or_else(|| panic!("pool snapshot not found for '{name}'"))
     }
 
+    fn assert_dry_and_build_err(dns: &Arc<DnsResolver>, extra_yaml: &str, expected: &str) {
+        let cfg = parse_halo_cfg(extra_yaml);
+        let dry_err = validate_outbound_dry_run(&cfg, false)
+            .expect_err("dry-run should reject invalid halo config")
+            .to_string();
+        let build_err = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), false)
+            .err()
+            .expect("constructor should reject invalid halo config")
+            .to_string();
+        assert_eq!(dry_err, expected);
+        assert_eq!(build_err, expected);
+    }
+
     #[test]
     fn halo_config_validation_parity_on_missing_or_blank_password() {
         let (_dir, dns) = make_halo_dns();
@@ -7013,16 +7026,7 @@ mod halo_config_validation_tests {
             // Missing password must take precedence over invalid flow and network.
             "flow: bogus-flow\nnetwork: bogus-net\n",
         ] {
-            let cfg = parse_halo_cfg(yaml);
-            let dry_err = validate_outbound_dry_run(&cfg, false)
-                .expect_err("dry-run should reject missing password")
-                .to_string();
-            let build_err = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), false)
-                .err()
-                .expect("constructor should reject missing password")
-                .to_string();
-            assert_eq!(dry_err, "HALO 'halo-test' requires password");
-            assert_eq!(build_err, dry_err);
+            assert_dry_and_build_err(&dns, yaml, "HALO 'halo-test' requires password");
         }
     }
 
@@ -7035,29 +7039,19 @@ mod halo_config_validation_tests {
             "password: secret\nflow: invalid-flow\n",
             "password: secret\nflow: Invalid-Flow\nnetwork: invalid-net\n",
         ] {
-            let cfg = parse_halo_cfg(yaml);
-            let dry_err = validate_outbound_dry_run(&cfg, false)
-                .expect_err("dry-run should reject unsupported flow")
-                .to_string();
-            let build_err = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), false)
-                .err()
-                .expect("constructor should reject unsupported flow")
-                .to_string();
-            assert_eq!(dry_err, "HALO 'halo-test' unsupported flow 'invalid-flow'");
-            assert_eq!(build_err, dry_err);
+            assert_dry_and_build_err(
+                &dns,
+                yaml,
+                "HALO 'halo-test' unsupported flow 'invalid-flow'",
+            );
         }
 
         // Invalid network with valid flow.
-        let cfg = parse_halo_cfg("password: secret\nflow: halo-cdn\nnetwork: ws\n");
-        let dry_err = validate_outbound_dry_run(&cfg, false)
-            .expect_err("dry-run should reject unsupported network")
-            .to_string();
-        let build_err = HaloOutbound::from_config_with_concurrency(&cfg, dns.clone(), false)
-            .err()
-            .expect("constructor should reject unsupported network")
-            .to_string();
-        assert_eq!(dry_err, "HALO 'halo-test' unsupported network 'ws'");
-        assert_eq!(build_err, dry_err);
+        assert_dry_and_build_err(
+            &dns,
+            "password: secret\nflow: halo-cdn\nnetwork: ws\n",
+            "HALO 'halo-test' unsupported network 'ws'",
+        );
     }
 
     #[test]
