@@ -1776,6 +1776,100 @@ fn decay_penalty_value(
     let p = penalty * 0.5_f64.powf(el.as_secs_f64() / half_life.as_secs_f64().max(1.0));
     (if p < 0.05 { 0.0 } else { p }, true)
 }
+#[derive(Clone, Copy)]
+struct PriorHealthState {
+    alive: bool,
+    consecutive_fails: i32,
+    penalty: f64,
+    last_failure: Option<Instant>,
+    last_penalty_decay: Option<Instant>,
+    success_since_fail: i32,
+}
+impl PriorHealthState {
+    #[inline]
+    fn from_member(m: &MemberStats) -> Self {
+        Self {
+            alive: m.alive,
+            consecutive_fails: m.consecutive_fails,
+            penalty: m.penalty,
+            last_failure: m.last_failure,
+            last_penalty_decay: m.last_penalty_decay,
+            success_since_fail: m.success_since_fail,
+        }
+    }
+    #[inline]
+    fn write_back(self, m: &mut MemberStats) {
+        m.alive = self.alive;
+        m.consecutive_fails = self.consecutive_fails;
+        m.penalty = self.penalty;
+        m.last_failure = self.last_failure;
+        m.last_penalty_decay = self.last_penalty_decay;
+        m.success_since_fail = self.success_since_fail;
+    }
+    #[inline]
+    fn apply_offline(&mut self, t: Instant, fail_pen: f64) {
+        self.alive = false;
+        self.consecutive_fails = self.consecutive_fails.max(3);
+        self.penalty = self.penalty.max(fail_pen);
+        (
+            self.last_failure,
+            self.last_penalty_decay,
+            self.success_since_fail,
+        ) = (Some(t), Some(t), 0);
+    }
+    #[inline]
+    fn apply_recover(&mut self, t: Instant) {
+        if !self.alive || self.consecutive_fails > 0 {
+            self.alive = true;
+            self.consecutive_fails = 0;
+            self.penalty *= 0.25;
+            if self.penalty < 0.05 {
+                (self.penalty, self.last_penalty_decay) = (0.0, None);
+            } else {
+                self.last_penalty_decay = Some(t);
+            }
+        }
+    }
+    #[inline]
+    fn reconcile_epoch(&mut self, local_prior_gen: u64, ep: &PriorEpoch, opts: &SmartOptions) {
+        if local_prior_gen >= ep.prior_gen {
+            return;
+        }
+        let fail_pen = opts.penalty_base * 4.0;
+        let has_off = ep.offline_gen > local_prior_gen;
+        let has_rec = ep.recover_gen > local_prior_gen;
+        match (has_off, has_rec) {
+            (true, true) => {
+                if ep.offline_gen < ep.recover_gen {
+                    if let Some(t) = ep.last_offline {
+                        self.apply_offline(t, fail_pen);
+                    }
+                    if let Some(t) = ep.last_recover {
+                        self.apply_recover(t);
+                    }
+                } else {
+                    if let Some(t) = ep.last_recover {
+                        self.apply_recover(t);
+                    }
+                    if let Some(t) = ep.last_offline {
+                        self.apply_offline(t, fail_pen);
+                    }
+                }
+            }
+            (true, false) => {
+                if let Some(t) = ep.last_offline {
+                    self.apply_offline(t, fail_pen);
+                }
+            }
+            (false, true) => {
+                if let Some(t) = ep.last_recover {
+                    self.apply_recover(t);
+                }
+            }
+            (false, false) => {}
+        }
+    }
+}
 #[inline]
 fn effective_local(
     l: &MemberStats,
@@ -1783,125 +1877,19 @@ fn effective_local(
     now: Instant,
     opts: &SmartOptions,
 ) -> LocalEffective {
-    let mut alive = l.alive;
-    let mut consecutive_fails = l.consecutive_fails;
-    let mut penalty = l.penalty;
-    let mut last_failure = l.last_failure;
-    let mut last_penalty_decay = l.last_penalty_decay;
-    if l.prior_gen < ep.prior_gen {
-        let fail_pen = opts.penalty_base * 4.0;
-        let apply_off = |alive: &mut bool,
-                         cf: &mut i32,
-                         pen: &mut f64,
-                         lf: &mut Option<Instant>,
-                         lpd: &mut Option<Instant>,
-                         t: Instant| {
-            *alive = false;
-            *cf = (*cf).max(3);
-            *pen = (*pen).max(fail_pen);
-            *lf = Some(t);
-            *lpd = Some(t);
-        };
-        let apply_rec = |alive: &mut bool,
-                         cf: &mut i32,
-                         pen: &mut f64,
-                         lpd: &mut Option<Instant>,
-                         t: Instant| {
-            if !*alive || *cf > 0 {
-                *alive = true;
-                *cf = 0;
-                *pen *= 0.25;
-                if *pen < 0.05 {
-                    *pen = 0.0;
-                    *lpd = None;
-                } else {
-                    *lpd = Some(t);
-                }
-            }
-        };
-        let has_off = ep.offline_gen > l.prior_gen;
-        let has_rec = ep.recover_gen > l.prior_gen;
-        match (has_off, has_rec) {
-            (true, true) => {
-                if ep.offline_gen < ep.recover_gen {
-                    if let Some(t) = ep.last_offline {
-                        apply_off(
-                            &mut alive,
-                            &mut consecutive_fails,
-                            &mut penalty,
-                            &mut last_failure,
-                            &mut last_penalty_decay,
-                            t,
-                        );
-                    }
-                    if let Some(t) = ep.last_recover {
-                        apply_rec(
-                            &mut alive,
-                            &mut consecutive_fails,
-                            &mut penalty,
-                            &mut last_penalty_decay,
-                            t,
-                        );
-                    }
-                } else {
-                    if let Some(t) = ep.last_recover {
-                        apply_rec(
-                            &mut alive,
-                            &mut consecutive_fails,
-                            &mut penalty,
-                            &mut last_penalty_decay,
-                            t,
-                        );
-                    }
-                    if let Some(t) = ep.last_offline {
-                        apply_off(
-                            &mut alive,
-                            &mut consecutive_fails,
-                            &mut penalty,
-                            &mut last_failure,
-                            &mut last_penalty_decay,
-                            t,
-                        );
-                    }
-                }
-            }
-            (true, false) => {
-                if let Some(t) = ep.last_offline {
-                    apply_off(
-                        &mut alive,
-                        &mut consecutive_fails,
-                        &mut penalty,
-                        &mut last_failure,
-                        &mut last_penalty_decay,
-                        t,
-                    );
-                }
-            }
-            (false, true) => {
-                if let Some(t) = ep.last_recover {
-                    apply_rec(
-                        &mut alive,
-                        &mut consecutive_fails,
-                        &mut penalty,
-                        &mut last_penalty_decay,
-                        t,
-                    );
-                }
-            }
-            (false, false) => {}
-        }
-    }
+    let mut state = PriorHealthState::from_member(l);
+    state.reconcile_epoch(l.prior_gen, ep, opts);
     let eff_penalty = decay_penalty_value(
-        penalty,
-        last_penalty_decay,
-        last_failure,
+        state.penalty,
+        state.last_penalty_decay,
+        state.last_failure,
         now,
         opts.penalty_half_life,
     )
     .0;
     LocalEffective {
-        alive,
-        consecutive_fails,
+        alive: state.alive,
+        consecutive_fails: state.consecutive_fails,
         penalty: eff_penalty,
     }
 }
@@ -1917,58 +1905,24 @@ fn reset_member_on_egress_change(m: &mut MemberStats) {
 }
 #[inline]
 fn apply_prior_offline(l: &mut MemberStats, t: Instant, fail_pen: f64) {
-    l.alive = false;
-    l.consecutive_fails = l.consecutive_fails.max(3);
-    l.penalty = l.penalty.max(fail_pen);
-    (l.last_failure, l.last_penalty_decay, l.success_since_fail) = (Some(t), Some(t), 0);
+    let mut state = PriorHealthState::from_member(l);
+    state.apply_offline(t, fail_pen);
+    state.write_back(l);
 }
 #[inline]
 fn apply_prior_recover(l: &mut MemberStats, t: Instant) {
-    if !l.alive || l.consecutive_fails > 0 {
-        l.alive = true;
-        l.consecutive_fails = 0;
-        l.penalty *= 0.25;
-        l.clamp(t);
-    }
+    let mut state = PriorHealthState::from_member(l);
+    state.apply_recover(t);
+    state.write_back(l);
 }
 #[inline]
 fn reconcile_local(l: &mut MemberStats, ep: &PriorEpoch, opts: &SmartOptions) {
     if l.prior_gen >= ep.prior_gen {
         return;
     }
-    let fail_pen = opts.penalty_base * 4.0;
-    let has_off = ep.offline_gen > l.prior_gen;
-    let has_rec = ep.recover_gen > l.prior_gen;
-    match (has_off, has_rec) {
-        (true, true) => {
-            if ep.offline_gen < ep.recover_gen {
-                if let Some(t) = ep.last_offline {
-                    apply_prior_offline(l, t, fail_pen);
-                }
-                if let Some(t) = ep.last_recover {
-                    apply_prior_recover(l, t);
-                }
-            } else {
-                if let Some(t) = ep.last_recover {
-                    apply_prior_recover(l, t);
-                }
-                if let Some(t) = ep.last_offline {
-                    apply_prior_offline(l, t, fail_pen);
-                }
-            }
-        }
-        (true, false) => {
-            if let Some(t) = ep.last_offline {
-                apply_prior_offline(l, t, fail_pen);
-            }
-        }
-        (false, true) => {
-            if let Some(t) = ep.last_recover {
-                apply_prior_recover(l, t);
-            }
-        }
-        (false, false) => {}
-    }
+    let mut state = PriorHealthState::from_member(l);
+    state.reconcile_epoch(l.prior_gen, ep, opts);
+    state.write_back(l);
     l.prior_gen = ep.prior_gen;
 }
 fn with_key<R>(tgt: &str, net: SmartNetwork, f: impl FnOnce(Option<&str>) -> R) -> R {
@@ -1991,4 +1945,100 @@ fn with_key<R>(tgt: &str, net: SmartNetwork, f: impl FnOnce(Option<&str>) -> R) 
         *d = s.to_ascii_lowercase();
     }
     f(Some(std::str::from_utf8(&b[..=t.len()]).unwrap_or("")))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_local_matches_reconcile_local_across_all_prior_epochs() {
+        let opts = SmartOptions::for_mode("balanced");
+        let base = Instant::now();
+        let (t1, t2, now) = (
+            base + Duration::from_secs(10),
+            base + Duration::from_secs(20),
+            base + Duration::from_secs(35),
+        );
+        let mk = |alive, cf, pen, gen| {
+            let mut m = MemberStats::new("m0".into(), 1.0);
+            (m.alive, m.consecutive_fails, m.penalty, m.prior_gen) = (alive, cf, pen, gen);
+            (m.last_failure, m.last_penalty_decay, m.success_since_fail) =
+                (Some(base), Some(base), 5);
+            m
+        };
+        let ep = |pg, og, rg, lo, lr| PriorEpoch {
+            prior_gen: pg,
+            offline_gen: og,
+            recover_gen: rg,
+            last_offline: lo,
+            last_recover: lr,
+        };
+        let cases = [
+            // Already-current prior_gen (equal and greater), and (false, false)
+            (
+                mk(true, 0, 0.0, 2),
+                ep(2, 2, 1, Some(t1), Some(t2)),
+                true,
+                0,
+            ),
+            (mk(true, 0, 0.0, 3), ep(2, 2, 0, Some(t1), None), true, 0),
+            (
+                mk(true, 0, 0.2, 1),
+                ep(2, 1, 1, Some(t1), Some(t2)),
+                true,
+                0,
+            ),
+            // Offline-only (true, false)
+            (mk(true, 0, 0.2, 1), ep(2, 2, 1, Some(t1), None), false, 3),
+            // Recover-only (false, true): above clamp, below 0.05 clamp, and already healthy
+            (mk(false, 4, 2.0, 1), ep(2, 1, 2, None, Some(t1)), true, 0),
+            (mk(false, 3, 0.1, 1), ep(2, 1, 2, None, Some(t1)), true, 0),
+            (mk(true, 0, 1.0, 1), ep(2, 1, 2, None, Some(t1)), true, 0),
+            // Both (true, true): offline-then-recover and recover-then-offline
+            (
+                mk(true, 0, 0.0, 1),
+                ep(3, 2, 3, Some(t1), Some(t2)),
+                true,
+                0,
+            ),
+            (
+                mk(false, 4, 2.0, 1),
+                ep(3, 3, 2, Some(t2), Some(t1)),
+                false,
+                3,
+            ),
+        ];
+        for (i, (m, ep, exp_alive, exp_cf)) in cases.into_iter().enumerate() {
+            let eff = effective_local(&m, &ep, now, &opts);
+            let mut rec = m.clone();
+            reconcile_local(&mut rec, &ep, &opts);
+            assert_eq!(
+                (eff.alive, eff.consecutive_fails),
+                (rec.alive, rec.consecutive_fails),
+                "case {i}"
+            );
+            assert_eq!(
+                (eff.alive, eff.consecutive_fails),
+                (exp_alive, exp_cf),
+                "case {i}"
+            );
+            assert_eq!(
+                eff.penalty.to_bits(),
+                rec.decayed_penalty(now, &opts).to_bits(),
+                "case {i}"
+            );
+            assert_eq!(rec.prior_gen, m.prior_gen.max(ep.prior_gen), "case {i}");
+        }
+        let mut m = mk(true, 0, 0.0, 0);
+        apply_prior_offline(&mut m, t1, opts.penalty_base * 4.0);
+        assert!(!m.alive && m.consecutive_fails == 3 && m.success_since_fail == 0);
+        m.penalty = 0.12;
+        apply_prior_recover(&mut m, t2);
+        assert!(
+            m.alive
+                && m.consecutive_fails == 0
+                && m.penalty == 0.0
+                && m.last_penalty_decay.is_none()
+        );
+    }
 }
