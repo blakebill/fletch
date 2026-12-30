@@ -8351,3 +8351,236 @@ async fn dns_optimistic_cache_prefetches_and_serves_stale_in_background() {
     }
     assert!(expired_miss >= upstream_delay);
 }
+
+// =========================================================================
+// DNS HTTP/3 cooldown helper and cached resolution paths
+// =========================================================================
+
+#[test]
+fn dns_h3_cooldown_generation_pruning_and_stale_gen_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let resolver = DnsResolver::new(&DnsConfig::default(), &HashMap::new(), geo, false);
+
+    let gen1 = resolver.debug_current_doh_gen();
+    resolver.debug_note_h3_slow_race("slow-a", gen1);
+    resolver.debug_record_h3_failure("fail-a", gen1);
+    assert!(resolver.debug_h3_in_cooldown("slow-a", gen1));
+    assert!(resolver.debug_h3_in_cooldown("fail-a", gen1));
+    assert_eq!(resolver.debug_h3_cooldown_snapshot().len(), 2);
+
+    // Bump egress generation (changes gen.0 without clearing h3_cooldown directly).
+    fletch::dns::bump_egress_generation();
+    let gen2 = resolver.debug_current_doh_gen();
+    assert_ne!(gen1, gen2);
+
+    // Calls with stale generation are ignored and do not insert new entries.
+    resolver.debug_note_h3_slow_race("ignored-slow", gen1);
+    resolver.debug_record_h3_failure("ignored-fail", gen1);
+    let snap = resolver.debug_h3_cooldown_snapshot();
+    assert_eq!(snap.len(), 2);
+    assert!(!snap.iter().any(|(k, ..)| k.starts_with("ignored-")));
+
+    // Updating with the current generation prunes all stale-generation entries.
+    resolver.debug_note_h3_slow_race("fresh-b", gen2);
+    let snap = resolver.debug_h3_cooldown_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].0, "fresh-b");
+    assert_eq!(snap[0].1, 0);
+    assert!(snap[0].2);
+    assert!(resolver.debug_h3_in_cooldown("fresh-b", gen2));
+
+    // Also verify stale-generation pruning via record_h3_failure.
+    fletch::dns::bump_egress_generation();
+    let gen3 = resolver.debug_current_doh_gen();
+    resolver.debug_record_h3_failure("fresh-c", gen3);
+    let snap = resolver.debug_h3_cooldown_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].0, "fresh-c");
+    assert_eq!(snap[0].1, 1);
+    assert!(!snap[0].2);
+}
+
+#[test]
+fn dns_h3_cooldown_doh_max_eviction_and_existing_key_update() {
+    const DOH_MAX: usize = 32;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let resolver = DnsResolver::new(&DnsConfig::default(), &HashMap::new(), geo, false);
+    let gen = resolver.debug_current_doh_gen();
+
+    // Fill to DOH_MAX with active failure cooldowns (30s each).
+    for i in 0..DOH_MAX {
+        resolver.debug_record_h3_failure(&format!("k-{i:02}"), gen);
+    }
+    assert_eq!(resolver.debug_h3_cooldown_snapshot().len(), DOH_MAX);
+
+    // Updating an existing key at capacity must NOT evict any entries.
+    resolver.debug_backdate_h3_cooldown("k-05", Duration::from_secs(35));
+    assert!(!resolver.debug_h3_in_cooldown("k-05", gen));
+    resolver.debug_note_h3_slow_race("k-05", gen);
+    let snap = resolver.debug_h3_cooldown_snapshot();
+    assert_eq!(snap.len(), DOH_MAX);
+    let k05 = snap.iter().find(|(k, ..)| k == "k-05").unwrap();
+    assert_eq!(k05.1, 1);
+    assert!(k05.2);
+
+    // Inserting a new key at capacity first prunes expired entries before evicting active ones.
+    resolver.debug_backdate_h3_cooldown("k-03", Duration::from_secs(35));
+    resolver.debug_backdate_h3_cooldown("k-04", Duration::from_secs(35));
+    resolver.debug_note_h3_slow_race("new-after-expired", gen);
+    let snap = resolver.debug_h3_cooldown_snapshot();
+    assert_eq!(snap.len(), DOH_MAX - 1);
+    assert!(!snap.iter().any(|(k, ..)| k == "k-03" || k == "k-04"));
+    assert!(snap.iter().any(|(k, ..)| k == "new-after-expired"));
+
+    // Refill back to DOH_MAX with all entries active.
+    resolver.debug_record_h3_failure("refill", gen);
+    assert_eq!(resolver.debug_h3_cooldown_snapshot().len(), DOH_MAX);
+
+    // Make k-07 have the earliest (but still active) until timestamp, and make sure k-05 and
+    // new-after-expired (which had 2s probe windows) are not earlier by converting them to
+    // 30s failure cooldowns first.
+    resolver.debug_record_h3_failure("k-05", gen);
+    resolver.debug_record_h3_failure("new-after-expired", gen);
+    resolver.debug_backdate_h3_cooldown("k-07", Duration::from_secs(20));
+    assert!(resolver.debug_h3_in_cooldown("k-07", gen));
+
+    // Inserting a new key when all DOH_MAX entries are active evicts the earliest-until entry (k-07).
+    resolver.debug_record_h3_failure("evictor-fail", gen);
+    let snap = resolver.debug_h3_cooldown_snapshot();
+    assert_eq!(snap.len(), DOH_MAX);
+    assert!(!snap.iter().any(|(k, ..)| k == "k-07"));
+    assert!(snap.iter().any(|(k, ..)| k == "evictor-fail"));
+}
+
+#[test]
+fn dns_h3_cooldown_probing_and_failure_backoff_transitions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let resolver = DnsResolver::new(&DnsConfig::default(), &HashMap::new(), geo, false);
+    let gen = resolver.debug_current_doh_gen();
+
+    let entry_of = |key: &str| {
+        resolver
+            .debug_h3_cooldown_snapshot()
+            .into_iter()
+            .find(|(k, ..)| k == key)
+            .unwrap()
+    };
+
+    // Slow race on fresh key creates a probing entry with fails=0 and ~2s window.
+    resolver.debug_note_h3_slow_race("ep", gen);
+    let (_, fails, probing, rem) = entry_of("ep");
+    assert_eq!(fails, 0);
+    assert!(probing);
+    assert!(rem > Duration::ZERO && rem <= Duration::from_secs(2));
+
+    // Another slow race while still within cooldown is a no-op.
+    resolver.debug_backdate_h3_cooldown("ep", Duration::from_millis(800));
+    let before = entry_of("ep").3;
+    resolver.debug_note_h3_slow_race("ep", gen);
+    let after = entry_of("ep").3;
+    assert!(after <= before);
+
+    // Failure while probing MUST NOT return early: clears probing, increments fails to 1, sets 30s.
+    resolver.debug_record_h3_failure("ep", gen);
+    let (_, fails, probing, rem) = entry_of("ep");
+    assert_eq!(fails, 1);
+    assert!(!probing);
+    assert!(rem > Duration::from_secs(25) && rem <= Duration::from_secs(30));
+
+    // Repeated failure while active and not probing is a no-op (fails stays 1).
+    resolver.debug_record_h3_failure("ep", gen);
+    let (_, fails, probing, _) = entry_of("ep");
+    assert_eq!(fails, 1);
+    assert!(!probing);
+
+    // Once expired, slow race sets probing=true while preserving fails=1.
+    resolver.debug_backdate_h3_cooldown("ep", Duration::from_secs(35));
+    resolver.debug_note_h3_slow_race("ep", gen);
+    let (_, fails, probing, rem) = entry_of("ep");
+    assert_eq!(fails, 1);
+    assert!(probing);
+    assert!(rem > Duration::ZERO && rem <= Duration::from_secs(2));
+
+    // Failure during that probe advances fails to 2 and doubles backoff to 60s.
+    resolver.debug_record_h3_failure("ep", gen);
+    let (_, fails, probing, rem) = entry_of("ep");
+    assert_eq!(fails, 2);
+    assert!(!probing);
+    assert!(rem > Duration::from_secs(55) && rem <= Duration::from_secs(60));
+}
+
+#[test]
+fn dns_try_resolve_cached_and_direct_cached_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "hosts.example.test".to_string(),
+        StringOrVec::One("10.1.2.3".to_string()),
+    );
+    let resolver = DnsResolver::new(&DnsConfig::default(), &hosts, geo, false);
+
+    // IP literals (IPv4, trailing dot, bracketed IPv6) resolve on both paths without cache entries.
+    let v4: IpAddr = "192.0.2.10".parse().unwrap();
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    assert_eq!(resolver.try_resolve_cached("192.0.2.10"), Some(vec![v4]));
+    assert_eq!(
+        resolver.try_resolve_direct_cached("192.0.2.10."),
+        Some(vec![v4])
+    );
+    assert_eq!(resolver.try_resolve_cached("[2001:db8::1]"), Some(vec![v6]));
+    assert_eq!(
+        resolver.try_resolve_direct_cached("[2001:db8::1]"),
+        Some(vec![v6])
+    );
+
+    // Empty and dot-only hostnames return None on both paths.
+    for empty in ["", ".", "..."] {
+        assert_eq!(resolver.try_resolve_cached(empty), None);
+        assert_eq!(resolver.try_resolve_direct_cached(empty), None);
+    }
+
+    // Hosts entries resolve on both paths with case and trailing-dot normalization.
+    let host_ip: IpAddr = "10.1.2.3".parse().unwrap();
+    assert_eq!(
+        resolver.try_resolve_cached("HOSTS.EXAMPLE.TEST."),
+        Some(vec![host_ip])
+    );
+    assert_eq!(
+        resolver.try_resolve_direct_cached("HOSTS.EXAMPLE.TEST."),
+        Some(vec![host_ip])
+    );
+
+    // Standard and direct cache keys are isolated from each other.
+    let std_ip: IpAddr = "198.51.100.1".parse().unwrap();
+    let dir_ip: IpAddr = "198.51.100.2".parse().unwrap();
+    resolver.debug_put_cached("std.example.test", vec![std_ip], 120);
+    resolver.debug_put_cached("direct:dir.example.test", vec![dir_ip], 120);
+
+    assert_eq!(
+        resolver.try_resolve_cached("STD.EXAMPLE.TEST."),
+        Some(vec![std_ip])
+    );
+    assert_eq!(resolver.try_resolve_direct_cached("std.example.test"), None);
+
+    assert_eq!(
+        resolver.try_resolve_direct_cached("DIR.EXAMPLE.TEST."),
+        Some(vec![dir_ip])
+    );
+    assert_eq!(resolver.try_resolve_cached("dir.example.test"), None);
+
+    // Negative / empty IP list cache entries return None on both paths.
+    resolver.debug_put_cached("neg.example.test", vec![], 30);
+    resolver.debug_put_cached("direct:neg.example.test", vec![], 30);
+    assert_eq!(resolver.try_resolve_cached("neg.example.test"), None);
+    assert_eq!(resolver.try_resolve_direct_cached("neg.example.test"), None);
+
+    // Flushing cache invalidates both standard and direct cached entries.
+    resolver.flush_cache();
+    assert_eq!(resolver.try_resolve_cached("std.example.test"), None);
+    assert_eq!(resolver.try_resolve_direct_cached("dir.example.test"), None);
+}

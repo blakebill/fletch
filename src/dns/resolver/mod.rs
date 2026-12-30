@@ -677,18 +677,20 @@ impl DnsResolver {
             None => false,
         }
     }
-    pub(super) fn note_h3_slow_race(&self, key: &str, gen: DohGen) {
+    fn update_h3_cooldown(
+        &self,
+        key: &str,
+        gen: DohGen,
+        on_existing: impl FnOnce(&mut H3Cooldown, Instant),
+        on_insert: impl FnOnce(Instant) -> H3Cooldown,
+    ) {
         if gen != self.current_doh_gen() {
             return;
         }
         let (now, mut map) = (Instant::now(), self.h3_cooldown.lock());
         map.retain(|_, e| e.g == gen);
         if let Some(e) = map.get_mut(key) {
-            if now < e.until {
-                return;
-            }
-            e.until = now + Duration::from_secs(2);
-            e.probing = true;
+            on_existing(e, now);
             return;
         }
         if map.len() >= DOH_MAX {
@@ -699,9 +701,20 @@ impl DnsResolver {
                 }
             }
         }
-        map.insert(
-            key.to_string(),
-            H3Cooldown {
+        map.insert(key.to_string(), on_insert(now));
+    }
+    pub(super) fn note_h3_slow_race(&self, key: &str, gen: DohGen) {
+        self.update_h3_cooldown(
+            key,
+            gen,
+            |e, now| {
+                if now < e.until {
+                    return;
+                }
+                e.until = now + Duration::from_secs(2);
+                e.probing = true;
+            },
+            |now| H3Cooldown {
                 fails: 0,
                 until: now + Duration::from_secs(2),
                 g: gen,
@@ -710,33 +723,20 @@ impl DnsResolver {
         );
     }
     pub(super) fn record_h3_failure(&self, key: &str, gen: DohGen) {
-        if gen != self.current_doh_gen() {
-            return;
-        }
-        let (now, mut map) = (Instant::now(), self.h3_cooldown.lock());
-        map.retain(|_, e| e.g == gen);
-        if let Some(e) = map.get_mut(key) {
-            if !e.probing && now < e.until {
-                return;
-            }
-            e.probing = false;
-            e.fails = e.fails.saturating_add(1);
-            let secs = (H3_COOLDOWN_BASE.as_secs() << e.fails.saturating_sub(1).min(4))
-                .min(H3_COOLDOWN_MAX.as_secs());
-            e.until = now + Duration::from_secs(secs);
-            return;
-        }
-        if map.len() >= DOH_MAX {
-            map.retain(|_, e| e.until > now);
-            if map.len() >= DOH_MAX {
-                if let Some(ev) = map.iter().min_by_key(|x| x.1.until).map(|x| x.0.clone()) {
-                    map.remove(&ev);
+        self.update_h3_cooldown(
+            key,
+            gen,
+            |e, now| {
+                if !e.probing && now < e.until {
+                    return;
                 }
-            }
-        }
-        map.insert(
-            key.to_string(),
-            H3Cooldown {
+                e.probing = false;
+                e.fails = e.fails.saturating_add(1);
+                let secs = (H3_COOLDOWN_BASE.as_secs() << e.fails.saturating_sub(1).min(4))
+                    .min(H3_COOLDOWN_MAX.as_secs());
+                e.until = now + Duration::from_secs(secs);
+            },
+            |now| H3Cooldown {
                 fails: 1,
                 until: now + H3_COOLDOWN_BASE,
                 g: gen,
@@ -787,10 +787,11 @@ impl DnsResolver {
         }
         out
     }
-    pub(crate) fn try_resolve_cached_with_view(
+    fn resolve_cached_with_view(
         &self,
         view: &DnsConfigView,
         host: &str,
+        key_prefix: Option<&str>,
     ) -> Option<Vec<IpAddr>> {
         let bare = strip_b(host).trim_end_matches('.');
         if let Ok(ip) = bare.parse::<IpAddr>() {
@@ -800,13 +801,23 @@ impl DnsResolver {
         if let Some(ips) = host_chain_norm(view, &h).1 {
             return Some(ips.to_vec());
         }
-        (!h.is_empty())
-            .then(|| {
-                self.get_cached_for_gen(&h, view.gen)
-                    .map(|(ips, _, _)| ips.to_vec())
-            })
-            .flatten()
+        if h.is_empty() {
+            return None;
+        }
+        let key = match key_prefix {
+            Some(prefix) => Cow::Owned(format!("{prefix}{h}")),
+            None => Cow::Borrowed(h.as_str()),
+        };
+        self.get_cached_for_gen(&key, view.gen)
+            .map(|(ips, _, _)| ips.to_vec())
             .filter(|v| !v.is_empty())
+    }
+    pub(crate) fn try_resolve_cached_with_view(
+        &self,
+        view: &DnsConfigView,
+        host: &str,
+    ) -> Option<Vec<IpAddr>> {
+        self.resolve_cached_with_view(view, host, None)
     }
     pub fn try_resolve_cached(&self, host: &str) -> Option<Vec<IpAddr>> {
         let view = self.current_config_view();
@@ -817,21 +828,7 @@ impl DnsResolver {
         view: &DnsConfigView,
         host: &str,
     ) -> Option<Vec<IpAddr>> {
-        let bare = strip_b(host).trim_end_matches('.');
-        if let Ok(ip) = bare.parse::<IpAddr>() {
-            return Some(vec![ip]);
-        }
-        let h = norm_dom(bare);
-        if let Some(ips) = host_chain_norm(view, &h).1 {
-            return Some(ips.to_vec());
-        }
-        (!h.is_empty())
-            .then(|| {
-                self.get_cached_for_gen(&format!("direct:{h}"), view.gen)
-                    .map(|(ips, _, _)| ips.to_vec())
-            })
-            .flatten()
-            .filter(|v| !v.is_empty())
+        self.resolve_cached_with_view(view, host, Some("direct:"))
     }
     pub fn try_resolve_direct_cached(&self, host: &str) -> Option<Vec<IpAddr>> {
         let view = self.current_config_view();
@@ -861,6 +858,56 @@ impl DnsResolver {
                 e.exp = e.exp.checked_sub(d).unwrap_or(now);
             }
         }
+    }
+    #[doc(hidden)]
+    pub fn debug_current_doh_gen(&self) -> (u64, u64, u64) {
+        self.current_doh_gen()
+    }
+    #[doc(hidden)]
+    pub fn debug_h3_in_cooldown(&self, key: &str, gen: (u64, u64, u64)) -> bool {
+        self.h3_in_cooldown(key, gen)
+    }
+    #[doc(hidden)]
+    pub fn debug_note_h3_slow_race(&self, key: &str, gen: (u64, u64, u64)) {
+        self.note_h3_slow_race(key, gen);
+    }
+    #[doc(hidden)]
+    pub fn debug_record_h3_failure(&self, key: &str, gen: (u64, u64, u64)) {
+        self.record_h3_failure(key, gen);
+    }
+    #[doc(hidden)]
+    pub fn debug_h3_cooldown_snapshot(&self) -> Vec<(String, u32, bool, Duration)> {
+        let now = Instant::now();
+        let map = self.h3_cooldown.lock();
+        map.iter()
+            .map(|(k, e)| {
+                (
+                    k.clone(),
+                    e.fails,
+                    e.probing,
+                    e.until.saturating_duration_since(now),
+                )
+            })
+            .collect()
+    }
+    #[doc(hidden)]
+    pub fn debug_backdate_h3_cooldown(&self, key: &str, by: Duration) {
+        let mut map = self.h3_cooldown.lock();
+        if let Some(e) = map.get_mut(key) {
+            e.until = e.until.checked_sub(by).unwrap_or(e.until);
+        }
+    }
+    #[doc(hidden)]
+    pub fn debug_put_cached(&self, key: &str, ips: Vec<IpAddr>, ttl_s: u32) {
+        let rc = if ips.is_empty() { NXDomain } else { NoError };
+        self.put_cached(
+            self.cfg.load().gen,
+            self.cache_epoch.load(Acquire),
+            key.to_string(),
+            ips.into(),
+            rc,
+            Some(ttl_s),
+        );
     }
     fn fallback_hedge_delay(&self, srvs: &[Spec]) -> Duration {
         const FB_HEDGE_MIN_MS: u64 = 35;
