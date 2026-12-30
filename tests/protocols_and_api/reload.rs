@@ -170,8 +170,9 @@ async fn regression_v0172_network_n1_n2_n3_n4_n8_n11() {
             false,
         );
         let d1 = dns.clone();
+        arm_notify!(slow_seen, slow_seen_fut);
         let old_task = tokio::spawn(async move { d1.resolve("reload-race.test").await });
-        tokio::time::timeout(Duration::from_secs(2), slow_seen.notified())
+        tokio::time::timeout(Duration::from_secs(2), slow_seen_fut)
             .await
             .expect("slow upstream must receive pre-reload query");
 
@@ -1686,11 +1687,12 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
 
     // Case 1: Slow pre-reload response finishes after reload (empty cache stays clean)
     let ep0 = tun_e.dns.cache_epoch();
+    arm_notify!(dns_a_arrived, dns_a_arrived_1);
     let slow1 = tokio::spawn({
         let d = tun_e.dns.clone();
         async move { d.resolve("epoch.k3.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(2), dns_a_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(2), dns_a_arrived_1)
         .await
         .expect("K3(e1): slow DNS A query must arrive");
     tun_e
@@ -1719,11 +1721,12 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
         .await
         .unwrap();
     dns_a_hold.store(true, Ordering::Release);
+    arm_notify!(dns_a_arrived, dns_a_arrived_2);
     let slow2 = tokio::spawn({
         let d = tun_e.dns.clone();
         async move { d.resolve("epoch.k3.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(2), dns_a_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(2), dns_a_arrived_2)
         .await
         .expect("K3(e2): slow DNS A query must arrive");
     tun_e
@@ -1753,11 +1756,12 @@ async fn regression_k3_single_generation_routing_rollback_and_dns_epoch_isolatio
         .unwrap();
     dns_a_hold.store(true, Ordering::Release);
     let ep_pre_flush = tun_e.dns.cache_epoch();
+    arm_notify!(dns_a_arrived, dns_a_arrived_3);
     let slow3 = tokio::spawn({
         let d = tun_e.dns.clone();
         async move { d.resolve("flush.k3.test").await }
     });
-    tokio::time::timeout(Duration::from_secs(2), dns_a_arrived.notified())
+    tokio::time::timeout(Duration::from_secs(2), dns_a_arrived_3)
         .await
         .expect("K3(e3): slow DNS A query must arrive");
     tun_e.dns.flush_cache();

@@ -2085,9 +2085,12 @@ async fn dns_bootstrap_leader_cancellation_recovers_waiters() {
     let resolver = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
 
     // Spawn leader and wait until its bootstrap query reaches the mock server.
+    let first_hit_fut = first_hit.notified();
+    tokio::pin!(first_hit_fut);
+    first_hit_fut.as_mut().enable();
     let leader_r = resolver.clone();
     let leader = tokio::spawn(async move { leader_r.resolve("leader.cancel.invalid").await });
-    tokio::time::timeout(Duration::from_secs(2), first_hit.notified())
+    tokio::time::timeout(Duration::from_secs(2), first_hit_fut)
         .await
         .expect("leader did not reach mock bootstrap server");
 
