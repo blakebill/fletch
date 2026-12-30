@@ -2045,6 +2045,172 @@ listeners:
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tuic_v5_uni_stream_multiplexer_stalled_and_backpressure() {
+    let udp_echo = start_udp_echo_server().await;
+    let p_tuic = free_port();
+    let uid = uuid::Uuid::new_v4();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: tuic-mux
+    type: tuic
+    listen: 127.0.0.1
+    port: {p_tuic}
+    self-signed: true
+    users:
+      "{uid}": tuic-mux-secret
+"#
+    ))
+    .await;
+
+    let (_ep, conn) = dial_raw_tuic_v5(p_tuic, uid, "tuic-mux-secret", 512, None).await;
+
+    // Prime auth with one normal packet so OnceAuthGate is guaranteed populated
+    let prime_pkt = encode_tuic_udp_pkt(1, 1, udp_echo, b"prime-mux");
+    send_tuic_uni_pkt(&conn, &prime_pkt).await;
+    let mut s_prime = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
+        .await
+        .expect("prime accept_uni timeout")
+        .expect("prime accept_uni");
+    let raw_prime = tokio::time::timeout(Duration::from_secs(2), s_prime.read_to_end(4096))
+        .await
+        .expect("prime read timeout")
+        .expect("prime read");
+    let (aid_p, body_p) = decode_tuic_udp_v4_pkt(&raw_prime).expect("valid prime reply");
+    assert_eq!(aid_p, 1);
+    assert_eq!(body_p, b"prime-mux");
+
+    // Part A: Stalled partial uni-streams (no FIN) must not block healthy packets or oversized rejection.
+    let mut stalled_streams = Vec::with_capacity(280);
+    for _ in 0..32 {
+        let mut u = conn.open_uni().await.unwrap();
+        u.write_all(&[0x05, 0x02, 0x00, 0x01]).await.unwrap();
+        // Deliberately do NOT call finish() so the server holds it in FuturesUnordered
+        stalled_streams.push(u);
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Healthy packets on assoc 10 must echo promptly despite 32 stalled streams
+    for seq in 0u16..10 {
+        let payload = format!("healthy-a-{seq}");
+        let pkt = encode_tuic_udp_pkt(10, seq + 1, udp_echo, payload.as_bytes());
+        send_tuic_uni_pkt(&conn, &pkt).await;
+        let mut r = tokio::time::timeout(Duration::from_millis(500), conn.accept_uni())
+            .await
+            .expect("healthy packet blocked by stalled uni-streams")
+            .expect("healthy accept_uni");
+        let raw = tokio::time::timeout(Duration::from_millis(500), r.read_to_end(4096))
+            .await
+            .expect("healthy read timeout")
+            .expect("healthy read");
+        let (aid, body) = decode_tuic_udp_v4_pkt(&raw).expect("valid healthy reply");
+        assert_eq!(aid, 10);
+        assert_eq!(body, payload.as_bytes());
+    }
+
+    // Oversized uni-stream (> 66,048 bytes) must be stopped by the server without disrupting traffic
+    {
+        let mut big = conn.open_uni().await.unwrap();
+        let mut oversized = vec![0x41u8; 66_048 + 512];
+        oversized[0] = 0x05;
+        oversized[1] = 0x02;
+        let _ = big.write_all(&oversized).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(2), big.stopped()).await;
+        assert!(
+            matches!(stopped, Ok(Ok(Some(_)))),
+            "expected server to stop oversized uni-stream, got {stopped:?}"
+        );
+    }
+
+    // Part B: Exceed the 256 slow-stream cap (256 + 16 extra = 272 total stalled streams).
+    // Excess streams must receive STOP_SENDING while fast-path healthy packets still echo.
+    for _ in stalled_streams.len()..272 {
+        let mut u = conn.open_uni().await.unwrap();
+        u.write_all(&[0x05, 0x02]).await.unwrap();
+        stalled_streams.push(u);
+    }
+
+    let mut stopped_count = 0usize;
+    for s in stalled_streams.iter_mut().skip(256) {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), s.stopped()).await,
+            Ok(Ok(Some(_)))
+        ) {
+            stopped_count += 1;
+        }
+    }
+    assert!(
+        stopped_count >= 10,
+        "expected excess slow uni-streams above 256 cap to be stopped, got {stopped_count}/16"
+    );
+
+    // Even with the slow-stream set completely full (256 stalled), a complete fast-path
+    // CMD_PACKET uni-stream must still process inline and echo promptly.
+    let fast_pkt = encode_tuic_udp_pkt(20, 1, udp_echo, b"fast-path-while-full");
+    send_tuic_uni_pkt(&conn, &fast_pkt).await;
+    let mut r_fast = tokio::time::timeout(Duration::from_millis(500), conn.accept_uni())
+        .await
+        .expect("fast-path packet blocked while slow-stream set is full")
+        .expect("fast-path accept_uni");
+    let raw_fast = tokio::time::timeout(Duration::from_millis(500), r_fast.read_to_end(4096))
+        .await
+        .expect("fast-path read timeout")
+        .expect("fast-path read");
+    let (aid_f, body_f) = decode_tuic_udp_v4_pkt(&raw_fast).expect("valid fast-path reply");
+    assert_eq!(aid_f, 20);
+    assert_eq!(body_f, b"fast-path-while-full");
+
+    // Release stalled streams and verify CMD_DISSOCIATE + burst backpressure stays healthy
+    for mut s in stalled_streams {
+        let _ = s.reset(0u32.into());
+    }
+    send_tuic_dissociate(&conn, 20).await;
+
+    // Part C: Rapid burst exceeding the 256-slot inbound UDP channel must not wedge the loop.
+    for seq in 0u16..350 {
+        let pkt = encode_tuic_udp_pkt(30, seq + 1, udp_echo, b"burst-backpressure");
+        send_tuic_uni_pkt(&conn, &pkt).await;
+    }
+    // Drain whatever replies arrived from the burst, then verify a fresh probe on assoc 31 echoes.
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < drain_deadline {
+        match tokio::time::timeout(Duration::from_millis(30), conn.accept_uni()).await {
+            Ok(Ok(mut u)) => {
+                let _ = tokio::time::timeout(Duration::from_millis(50), u.read_to_end(4096)).await;
+            }
+            _ => break,
+        }
+    }
+    let probe_pkt = encode_tuic_udp_pkt(31, 1, udp_echo, b"post-burst-probe");
+    send_tuic_uni_pkt(&conn, &probe_pkt).await;
+    let probe_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut got_probe = false;
+    while std::time::Instant::now() < probe_deadline {
+        if let Ok(Ok(mut u)) =
+            tokio::time::timeout(Duration::from_millis(200), conn.accept_uni()).await
+        {
+            if let Ok(Ok(raw)) =
+                tokio::time::timeout(Duration::from_millis(200), u.read_to_end(4096)).await
+            {
+                if let Some((aid, body)) = decode_tuic_udp_v4_pkt(&raw) {
+                    if aid == 31 && body == b"post-burst-probe" {
+                        got_probe = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        got_probe,
+        "expected post-burst probe on assoc 31 to echo after backpressure burst"
+    );
+
+    conn.close(0u32.into(), b"done");
+    h.shutdown().await;
+}
+
 fn hpack_huffman_encode(input: &[u8]) -> Vec<u8> {
     const TABLE: &[(u8, u32, u8)] = &[
         (b'0', 0x00, 5),

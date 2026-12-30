@@ -7,9 +7,10 @@ use super::{
     QuicEndpointPool,
 };
 use dashmap::DashMap;
+use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use {
     std::sync::atomic::{AtomicU16, Ordering},
-    tokio::sync::{mpsc, Mutex, Semaphore},
+    tokio::sync::{mpsc, Mutex},
     uuid::Uuid,
 };
 pub(crate) const TUIC_V5: u8 = 0x05;
@@ -18,6 +19,202 @@ pub(crate) const CMD_CONNECT: u8 = 0x01;
 pub(crate) const CMD_PACKET: u8 = 0x02;
 pub(crate) const CMD_DISSOCIATE: u8 = 0x03;
 pub(crate) const CMD_HEARTBEAT: u8 = 0x04;
+pub(crate) const TUIC_UNI_MAX_LEN: usize = 66_048;
+pub(crate) const TUIC_UNI_MAX_INFLIGHT: usize = 256;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ServerUniState {
+    NeedMore,
+    Complete,
+    Invalid,
+}
+
+#[inline]
+fn server_uni_state(buf: &[u8]) -> ServerUniState {
+    if buf.is_empty() {
+        return ServerUniState::NeedMore;
+    }
+    if buf[0] != TUIC_V5 {
+        return ServerUniState::Invalid;
+    }
+    if buf.len() < 2 {
+        return ServerUniState::NeedMore;
+    }
+    match buf[1] {
+        CMD_AUTH => {
+            if buf.len() >= 50 {
+                ServerUniState::Complete
+            } else {
+                ServerUniState::NeedMore
+            }
+        }
+        CMD_DISSOCIATE => {
+            if buf.len() >= 4 {
+                ServerUniState::Complete
+            } else {
+                ServerUniState::NeedMore
+            }
+        }
+        CMD_HEARTBEAT => ServerUniState::Complete,
+        CMD_PACKET => ServerUniState::NeedMore,
+        _ => ServerUniState::Invalid,
+    }
+}
+
+#[inline]
+fn server_uni_eof_valid(buf: &[u8]) -> bool {
+    if buf.len() < 2 || buf[0] != TUIC_V5 {
+        return false;
+    }
+    match buf[1] {
+        CMD_PACKET | CMD_HEARTBEAT => true,
+        CMD_AUTH => buf.len() >= 50,
+        CMD_DISSOCIATE => buf.len() >= 4,
+        _ => false,
+    }
+}
+
+pub(crate) enum UniFastRead {
+    Complete(Bytes),
+    Pending(BytesMut, quinn::RecvStream),
+    Failed,
+}
+
+pub(crate) fn try_read_tuic_uni_fast(
+    mut stream: quinn::RecvStream,
+    max_len: usize,
+    server_mode: bool,
+) -> UniFastRead {
+    let first = match stream.read_chunk(max_len + 1, true).now_or_never() {
+        Some(Ok(Some(ch))) => ch,
+        Some(Ok(None)) => {
+            return if server_mode {
+                UniFastRead::Failed
+            } else {
+                UniFastRead::Complete(Bytes::new())
+            };
+        }
+        Some(Err(_)) => return UniFastRead::Failed,
+        None => return UniFastRead::Pending(BytesMut::new(), stream),
+    };
+    if first.bytes.len() > max_len {
+        let _ = stream.stop(0u32.into());
+        return UniFastRead::Failed;
+    }
+    if server_mode {
+        match server_uni_state(&first.bytes) {
+            ServerUniState::Invalid => {
+                let _ = stream.stop(0u32.into());
+                return UniFastRead::Failed;
+            }
+            ServerUniState::Complete => return UniFastRead::Complete(first.bytes),
+            ServerUniState::NeedMore => {}
+        }
+    }
+    let rem = max_len - first.bytes.len();
+    match stream.read_chunk(rem + 1, true).now_or_never() {
+        Some(Ok(None)) => {
+            if server_mode && !server_uni_eof_valid(&first.bytes) {
+                return UniFastRead::Failed;
+            }
+            UniFastRead::Complete(first.bytes)
+        }
+        Some(Err(_)) => UniFastRead::Failed,
+        None => {
+            let mut buf = BytesMut::with_capacity(first.bytes.len());
+            buf.extend_from_slice(&first.bytes);
+            UniFastRead::Pending(buf, stream)
+        }
+        Some(Ok(Some(second))) => {
+            let total = first.bytes.len() + second.bytes.len();
+            if total > max_len {
+                let _ = stream.stop(0u32.into());
+                return UniFastRead::Failed;
+            }
+            let mut buf = BytesMut::with_capacity(total);
+            buf.extend_from_slice(&first.bytes);
+            buf.extend_from_slice(&second.bytes);
+            loop {
+                if server_mode {
+                    match server_uni_state(&buf) {
+                        ServerUniState::Invalid => {
+                            let _ = stream.stop(0u32.into());
+                            return UniFastRead::Failed;
+                        }
+                        ServerUniState::Complete => return UniFastRead::Complete(buf.freeze()),
+                        ServerUniState::NeedMore => {}
+                    }
+                }
+                let rem = max_len - buf.len();
+                match stream.read_chunk(rem + 1, true).now_or_never() {
+                    Some(Ok(None)) => {
+                        if server_mode && !server_uni_eof_valid(&buf) {
+                            return UniFastRead::Failed;
+                        }
+                        return UniFastRead::Complete(buf.freeze());
+                    }
+                    Some(Ok(Some(ch))) => {
+                        if buf.len() + ch.bytes.len() > max_len {
+                            let _ = stream.stop(0u32.into());
+                            return UniFastRead::Failed;
+                        }
+                        buf.extend_from_slice(&ch.bytes);
+                    }
+                    Some(Err(_)) => return UniFastRead::Failed,
+                    None => return UniFastRead::Pending(buf, stream),
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn read_tuic_uni_slow(
+    mut buf: BytesMut,
+    mut stream: quinn::RecvStream,
+    max_len: usize,
+    server_mode: bool,
+    timeout: Duration,
+) -> Option<Bytes> {
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            if server_mode {
+                match server_uni_state(&buf) {
+                    ServerUniState::Invalid => {
+                        let _ = stream.stop(0u32.into());
+                        return None;
+                    }
+                    ServerUniState::Complete => return Some(buf.split().freeze()),
+                    ServerUniState::NeedMore => {}
+                }
+            }
+            let rem = max_len.saturating_sub(buf.len());
+            match stream.read_chunk(rem + 1, true).await {
+                Ok(Some(ch)) => {
+                    if buf.len() + ch.bytes.len() > max_len {
+                        let _ = stream.stop(0u32.into());
+                        return None;
+                    }
+                    buf.extend_from_slice(&ch.bytes);
+                }
+                Ok(None) => {
+                    if server_mode && !server_uni_eof_valid(&buf) {
+                        return None;
+                    }
+                    return Some(buf.split().freeze());
+                }
+                Err(_) => return None,
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = stream.stop(0u32.into());
+            None
+        }
+    }
+}
 #[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) struct TuicUdpPacket<'a> {
     pub assoc_id: u16,
@@ -272,22 +469,39 @@ impl TuicOutbound {
                 ds.clear();
             });
         } else {
-            let sem = Arc::new(Semaphore::new(256));
             tokio::spawn(async move {
-                while let Ok(mut u) = dc.accept_uni().await {
-                    let Ok(p) = sem.clone().try_acquire_owned() else {
-                        let _ = u.stop(0u32.into());
-                        continue;
-                    };
-                    let ds = ds.clone();
-                    tokio::spawn(async move {
-                        let _p = p;
-                        if let Ok(Ok(raw)) =
-                            tokio::time::timeout(secs(5), u.read_to_end(66_048)).await
-                        {
-                            dispatch_tuic_udp(&ds, Bytes::from(raw));
+                let mut pending = FuturesUnordered::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(res) = pending.next(), if !pending.is_empty() => {
+                            if let Some(pkt) = res {
+                                dispatch_tuic_udp(&ds, pkt);
+                            }
                         }
-                    });
+                        r = dc.accept_uni() => match r {
+                            Ok(u) => {
+                                match try_read_tuic_uni_fast(u, TUIC_UNI_MAX_LEN, false) {
+                                    UniFastRead::Complete(pkt) => dispatch_tuic_udp(&ds, pkt),
+                                    UniFastRead::Pending(buf, mut stream) => {
+                                        if pending.len() >= TUIC_UNI_MAX_INFLIGHT {
+                                            let _ = stream.stop(0u32.into());
+                                        } else {
+                                            pending.push(read_tuic_uni_slow(
+                                                buf,
+                                                stream,
+                                                TUIC_UNI_MAX_LEN,
+                                                false,
+                                                secs(5),
+                                            ));
+                                        }
+                                    }
+                                    UniFastRead::Failed => {}
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
                 ds.clear();
             });

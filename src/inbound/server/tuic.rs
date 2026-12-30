@@ -10,8 +10,9 @@ use crate::{
         apply_quic_congestion, base_quic_transport,
         hysteria2::QuicBiStream,
         tuic::{
-            parse_tuic_udp_packet, send_tuic_udp_packet, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE,
-            CMD_HEARTBEAT, CMD_PACKET, TUIC_V5,
+            parse_tuic_udp_packet, read_tuic_uni_slow, send_tuic_udp_packet,
+            try_read_tuic_uni_fast, UniFastRead, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE,
+            CMD_HEARTBEAT, CMD_PACKET, TUIC_UNI_MAX_INFLIGHT, TUIC_UNI_MAX_LEN, TUIC_V5,
         },
         FragAssembler,
     },
@@ -19,13 +20,16 @@ use crate::{
     tunnel::Tunnel,
 };
 use anyhow::{anyhow, bail, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 const TUIC_UNI_TX_MAX_INFLIGHT: usize = 64;
+const TUIC_UNI_CTRL_RESERVE: usize = 16;
+const TUIC_PREAUTH_PKT_CAP: usize = 64;
 
 struct TuicAuth {
     users: HashMap<[u8; 16], (String, String)>,
@@ -52,11 +56,6 @@ async fn wait_tuic_auth(auth: &TuicConnAuth, to: Duration) -> Result<String> {
         .await
         .map_err(|_| anyhow!("TUIC auth wait timeout"))?
         .ok_or_else(|| anyhow!("TUIC not authenticated"))
-}
-
-enum TuicUdpEvent {
-    Packet(Bytes, bool),
-    Dissociate(u16),
 }
 
 struct TuicUdpSession {
@@ -117,8 +116,9 @@ async fn handle_tuic_connection(
         });
     }
 
-    let udp_tx = if auth.udp {
-        let (tx, mut rx) = mpsc::channel::<TuicUdpEvent>(256);
+    let (udp_tx, dissoc_tx) = if auth.udp {
+        let (tx, mut rx) = mpsc::channel::<(Bytes, bool)>(256);
+        let (dtx, mut drx) = mpsc::channel::<u16>(256);
         let (dc, dca, dcfg, dtun, dcan) = (
             conn.clone(),
             conn_auth.clone(),
@@ -188,18 +188,22 @@ async fn handle_tuic_connection(
             let mut sessions: HashMap<u16, TuicUdpSession> = HashMap::new();
             let mut sweep = tokio::time::interval(dcfg.udp_sweep_interval());
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut dissoc_closed = false;
             loop {
                 tokio::select! {
                     biased;
                     _ = dcan.cancelled() => break,
                     _ = sweep.tick() => sweep_tuic_sessions(&mut sessions, &reply_modes),
-                    ev = rx.recv() => match ev {
-                        None => break,
-                        Some(TuicUdpEvent::Dissociate(id)) => {
+                    res = drx.recv(), if !dissoc_closed => match res {
+                        Some(id) => {
                             sessions.remove(&id);
                             reply_modes.write().remove(&id);
                         }
-                        Some(TuicUdpEvent::Packet(pkt, is_nat)) => {
+                        None => dissoc_closed = true,
+                    },
+                    ev = rx.recv() => match ev {
+                        None => break,
+                        Some((pkt, is_nat)) => {
                             let Some(p) = parse_tuic_udp_packet(&pkt) else {
                                 continue;
                             };
@@ -244,110 +248,128 @@ async fn handle_tuic_connection(
             sessions.clear();
             reply_modes.write().clear();
         });
-        Some(tx)
+        (Some(tx), Some(dtx))
     } else {
-        None
+        (None, None)
     };
 
     // Uni-stream task: CMD_AUTH, CMD_PACKET (QUIC stream mode), CMD_DISSOCIATE, CMD_HEARTBEAT
     {
-        let (uc, ua, uca, utx, ucan) = (
+        let (uc, ua, uca, utx, udtx, ucan) = (
             conn.clone(),
             auth.clone(),
             conn_auth.clone(),
             udp_tx.clone(),
+            dissoc_tx,
             conn_cancel.clone(),
         );
         tokio::spawn(async move {
-            loop {
-                let mut u = tokio::select! {
-                    biased;
-                    _ = ucan.cancelled() => break,
-                    r = uc.accept_uni() => match r {
-                        Ok(s) => s,
-                        Err(_) => break,
-                    }
-                };
-                let (c, a, ca, tx, cc) = (
-                    uc.clone(),
-                    ua.clone(),
-                    uca.clone(),
-                    utx.clone(),
-                    ucan.clone(),
-                );
-                tokio::spawn(async move {
-                    let mut hdr = [0u8; 2];
-                    if tokio::time::timeout(Duration::from_secs(8), u.read_exact(&mut hdr))
-                        .await
-                        .is_err()
-                        || hdr[0] != TUIC_V5
-                    {
-                        return;
-                    }
-                    match hdr[1] {
-                        CMD_AUTH => {
-                            let mut body = [0u8; 48];
-                            if !matches!(
-                                tokio::time::timeout(HS_TIMEOUT, u.read_exact(&mut body)).await,
-                                Ok(Ok(_))
-                            ) {
+            let mut pending = FuturesUnordered::new();
+            let mut pre_auth_pkts: Vec<Bytes> = Vec::new();
+            let handle_frame = |pkt: Bytes, pre_auth_pkts: &mut Vec<Bytes>| {
+                if pkt.len() < 2 || pkt[0] != TUIC_V5 {
+                    return;
+                }
+                match pkt[1] {
+                    CMD_AUTH => {
+                        if pkt.len() < 50 {
+                            return;
+                        }
+                        let uuid: [u8; 16] = pkt[2..18].try_into().unwrap();
+                        let tok = &pkt[18..50];
+                        if let Some((uname, pw)) = ua.users.get(&uuid) {
+                            let mut exp = [0u8; 32];
+                            if uc
+                                .export_keying_material(&mut exp, &uuid, pw.as_bytes())
+                                .is_ok()
+                                && exp
+                                    .iter()
+                                    .zip(tok.iter())
+                                    .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+                                    == 0
+                            {
+                                uca.set(uname.clone());
+                                if let Some(tx) = &utx {
+                                    for queued in pre_auth_pkts.drain(..) {
+                                        let _ = tx.try_send((queued, false));
+                                    }
+                                } else {
+                                    pre_auth_pkts.clear();
+                                }
                                 return;
                             }
-                            let uuid: [u8; 16] = body[..16].try_into().unwrap();
-                            let tok = &body[16..48];
-                            if let Some((uname, pw)) = a.users.get(&uuid) {
-                                let mut exp = [0u8; 32];
-                                if c.export_keying_material(&mut exp, &uuid, pw.as_bytes())
-                                    .is_ok()
-                                    && exp
-                                        .iter()
-                                        .zip(tok.iter())
-                                        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
-                                        == 0
-                                {
-                                    ca.set(uname.clone());
-                                    return;
-                                }
-                            }
-                            c.close(0x102u32.into(), b"auth failed");
-                            cc.cancel();
                         }
-                        CMD_PACKET => {
-                            if let Some(tx) = tx {
-                                if wait_tuic_auth(&ca, Duration::from_secs(8)).await.is_err() {
-                                    return;
-                                }
-                                if let Ok(Ok(rest)) = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    u.read_to_end(66_048),
-                                )
-                                .await
-                                {
-                                    let mut full = BytesMut::with_capacity(2 + rest.len());
-                                    full.put_slice(&hdr);
-                                    full.put_slice(&rest);
-                                    let _ =
-                                        tx.send(TuicUdpEvent::Packet(full.freeze(), false)).await;
-                                }
-                            }
-                        }
-                        CMD_DISSOCIATE => {
-                            let mut ab = [0u8; 2];
-                            if tokio::time::timeout(HS_TIMEOUT, u.read_exact(&mut ab))
-                                .await
-                                .is_ok_and(|r| r.is_ok())
-                            {
-                                if let Some(tx) = tx {
-                                    let _ = tx
-                                        .send(TuicUdpEvent::Dissociate(u16::from_be_bytes(ab)))
-                                        .await;
-                                }
-                            }
-                        }
-                        CMD_HEARTBEAT => {}
-                        _ => {}
+                        uc.close(0x102u32.into(), b"auth failed");
+                        uca.mark_rejected();
+                        ucan.cancel();
                     }
-                });
+                    CMD_PACKET => {
+                        if let Some(tx) = &utx {
+                            if uca.get().is_some() {
+                                let _ = tx.try_send((pkt, false));
+                            } else if pre_auth_pkts.len() < TUIC_PREAUTH_PKT_CAP {
+                                pre_auth_pkts.push(pkt);
+                            }
+                        }
+                    }
+                    CMD_DISSOCIATE => {
+                        if pkt.len() >= 4 {
+                            if let Some(dtx) = &udtx {
+                                let _ = dtx.try_send(u16::from_be_bytes([pkt[2], pkt[3]]));
+                            }
+                        }
+                    }
+                    CMD_HEARTBEAT => {}
+                    _ => {}
+                }
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ucan.cancelled() => break,
+                    Some(res) = pending.next(), if !pending.is_empty() => {
+                        if let Some(pkt) = res {
+                            handle_frame(pkt, &mut pre_auth_pkts);
+                        }
+                    }
+                    r = uc.accept_uni() => match r {
+                        Ok(u) => {
+                            match try_read_tuic_uni_fast(u, TUIC_UNI_MAX_LEN, true) {
+                                UniFastRead::Complete(pkt) => {
+                                    handle_frame(pkt, &mut pre_auth_pkts);
+                                }
+                                UniFastRead::Pending(buf, mut stream) => {
+                                    let is_ctrl = uca.get().is_none()
+                                        || (buf.len() >= 2
+                                            && matches!(buf[1], CMD_AUTH | CMD_DISSOCIATE));
+                                    let cap = if is_ctrl {
+                                        TUIC_UNI_MAX_INFLIGHT + TUIC_UNI_CTRL_RESERVE
+                                    } else {
+                                        TUIC_UNI_MAX_INFLIGHT
+                                    };
+                                    if pending.len() >= cap {
+                                        let _ = stream.stop(0u32.into());
+                                    } else {
+                                        let to = if buf.len() >= 2 && buf[1] == CMD_PACKET {
+                                            Duration::from_secs(5)
+                                        } else {
+                                            Duration::from_secs(8)
+                                        };
+                                        pending.push(read_tuic_uni_slow(
+                                            buf,
+                                            stream,
+                                            TUIC_UNI_MAX_LEN,
+                                            true,
+                                            to,
+                                        ));
+                                    }
+                                }
+                                UniFastRead::Failed => {}
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         });
     }
@@ -365,7 +387,7 @@ async fn handle_tuic_connection(
                         Err(_) => break,
                     }
                 };
-                let _ = tx.try_send(TuicUdpEvent::Packet(d, true));
+                let _ = tx.try_send((d, true));
             }
         });
     }
