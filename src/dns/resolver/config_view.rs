@@ -1,4 +1,4 @@
-use crate::common::Network;
+use crate::common::{wc_bytes, HostLower, Network};
 use crate::dns::fakeip::{rhash_step, wildcard_domain_match, FakeIpPool, H_SEED};
 use crate::{
     config::{DnsConfig, StringOrVec},
@@ -11,7 +11,10 @@ use std::net::{
     Ipv6Addr,
 };
 use std::sync::Arc;
-use std::{cmp::Reverse, collections::HashMap};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 use std::{path::PathBuf, time::Instant};
 
 #[derive(Debug, Clone)]
@@ -383,6 +386,288 @@ impl PolicyTable {
         }
         best
     }
+
+    #[inline(always)]
+    pub(super) fn matches(&self, d: &[u8]) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let arena = self.arena.as_bytes();
+        let mut h = H_SEED;
+        let mut i = d.len();
+        while i > 0 {
+            i -= 1;
+            h = rhash_step(h, d[i]);
+            if i != 0 && d[i - 1] != b'.' {
+                continue;
+            }
+            let fh = h ^ (h >> 32);
+            let (bw, bm) = pol_bloom_bit(fh);
+            if (self.bloom[bw] & bm) != bm {
+                continue;
+            }
+            let key = &d[i..];
+            let mut j = ((fh >> 12) as usize) & mask;
+            loop {
+                let s = self.slots[j];
+                if s.len == 0 {
+                    break;
+                }
+                let o = s.off as usize;
+                let l = s.len as usize;
+                if l == key.len() && &arena[o..o + l] == key {
+                    if i == 0 {
+                        if s.exact != u32::MAX || s.plus != u32::MAX {
+                            return true;
+                        }
+                    } else if s.plus != u32::MAX
+                        || s.dot != u32::MAX
+                        || (s.star != u32::MAX && !d[..i - 1].contains(&b'.'))
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                j = (j + 1) & mask;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct FallbackDomainIndex {
+    table: PolicyTable,
+    globs: Vec<Box<[u8]>>,
+}
+
+impl FallbackDomainIndex {
+    pub fn build<'a>(pats: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut entries = Vec::new();
+        let mut globs = Vec::new();
+        for raw in pats {
+            let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            let (kind, rest) = if let Some(r) = norm.strip_prefix("+.") {
+                (POL_PL, r)
+            } else if let Some(r) = norm.strip_prefix('.') {
+                (POL_DT, r)
+            } else if let Some(r) = norm.strip_prefix("*.").filter(|x| !x.contains(['*', '?'])) {
+                (POL_ST, r)
+            } else {
+                (POL_EX, norm.as_str())
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            if rest.contains(['*', '?']) || rest.len() > u16::MAX as usize {
+                globs.push(norm.into_bytes().into_boxed_slice());
+            } else {
+                entries.push((rest.to_string(), kind, 0));
+            }
+        }
+        Self {
+            table: PolicyTable::build(entries),
+            globs,
+        }
+    }
+
+    #[inline]
+    pub fn matches(&self, dom: &str) -> bool {
+        if self.table.slots.is_empty() && self.globs.is_empty() {
+            return false;
+        }
+        let hl = HostLower::from_raw(dom);
+        let db = hl.as_str().as_bytes();
+        if db.is_empty() {
+            return false;
+        }
+        self.table.matches(db) || self.globs.iter().any(|p| wc_bytes(p, db))
+    }
+}
+
+#[inline]
+fn cidr_mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^ (x >> 33)
+}
+
+#[inline]
+fn cidr_v4_key(ip: u32, plen: u32) -> u64 {
+    (1u64 << plen) | ((ip as u64) >> (32 - plen))
+}
+
+#[derive(Default)]
+struct FallbackCidrV4 {
+    l1: Option<Box<[u32; 4096]>>,
+    pmask: u32,
+    has_zero: bool,
+    table: Vec<u64>,
+}
+
+impl FallbackCidrV4 {
+    fn build(es: Vec<(u32, u8)>) -> Self {
+        let mut has_zero = false;
+        let mut pmask = 0u32;
+        let nz = es.iter().filter(|e| e.1 > 0 && e.1 <= 32).count();
+        let cap = if nz == 0 {
+            0
+        } else {
+            ((nz * 10) / 6 + 1).next_power_of_two().max(16)
+        };
+        let mut table = vec![0u64; cap];
+        let mut l1: Option<Box<[u32; 4096]>> =
+            (nz > 8).then(|| vec![0u32; 4096].into_boxed_slice().try_into().unwrap());
+        for (net, plen) in es {
+            if plen == 0 {
+                has_zero = true;
+                continue;
+            }
+            if plen > 32 {
+                continue;
+            }
+            let bit = 1u32 << (plen - 1);
+            pmask |= bit;
+            if let Some(ref mut a) = l1 {
+                let s = (net >> 20) as usize;
+                let n = if plen < 12 { 1usize << (12 - plen) } else { 1 };
+                for b in s..s + n {
+                    a[b] |= bit;
+                }
+            }
+            let key = cidr_v4_key(net, plen as u32);
+            let mask = cap - 1;
+            let mut pos = (cidr_mix64(key) as usize) & mask;
+            while table[pos] != 0 && table[pos] != key {
+                pos = (pos + 1) & mask;
+            }
+            table[pos] = key;
+        }
+        Self {
+            l1,
+            pmask,
+            has_zero,
+            table,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, ip: u32) -> bool {
+        if self.has_zero {
+            return true;
+        }
+        if self.table.is_empty() {
+            return false;
+        }
+        let mut pm = self
+            .l1
+            .as_ref()
+            .map_or(self.pmask, |a| a[(ip >> 20) as usize]);
+        let mask = self.table.len() - 1;
+        while pm != 0 {
+            let plen = pm.trailing_zeros() + 1;
+            pm &= pm - 1;
+            let key = cidr_v4_key(ip, plen);
+            let mut pos = (cidr_mix64(key) as usize) & mask;
+            while self.table[pos] != 0 {
+                if self.table[pos] == key {
+                    return true;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct FallbackCidrV6 {
+    has_zero: bool,
+    pfxs: Vec<u8>,
+    set: HashSet<(u128, u8)>,
+}
+
+impl FallbackCidrV6 {
+    fn build(es: Vec<(u128, u8)>) -> Self {
+        let mut has_zero = false;
+        let mut pfxs = Vec::new();
+        let mut set = HashSet::with_capacity(es.len());
+        for (net, plen) in es {
+            if plen == 0 {
+                has_zero = true;
+                continue;
+            }
+            if plen <= 128 {
+                pfxs.push(plen);
+                set.insert((net, plen));
+            }
+        }
+        pfxs.sort_unstable();
+        pfxs.dedup();
+        Self {
+            has_zero,
+            pfxs,
+            set,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, ip: u128) -> bool {
+        if self.has_zero {
+            return true;
+        }
+        if self.pfxs.is_empty() {
+            return false;
+        }
+        for &p in &self.pfxs {
+            let m = if p >= 128 {
+                ip
+            } else {
+                ip & (u128::MAX << (128 - p))
+            };
+            if self.set.contains(&(m, p)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct FallbackCidrIndex {
+    v4: FallbackCidrV4,
+    v6: FallbackCidrV6,
+}
+
+impl FallbackCidrIndex {
+    pub fn build(nets: impl IntoIterator<Item = IpNet>) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for net in nets {
+            match net {
+                IpNet::V4(n) => v4.push((n.network().to_bits(), n.prefix_len())),
+                IpNet::V6(n) => v6.push((n.network().to_bits(), n.prefix_len())),
+            }
+        }
+        Self {
+            v4: FallbackCidrV4::build(v4),
+            v6: FallbackCidrV6::build(v6),
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => self.v4.contains(v4.to_bits()),
+            IpAddr::V6(v6) => self.v6.contains(v6.to_bits()),
+        }
+    }
 }
 
 enum Mat {
@@ -482,8 +767,8 @@ pub struct DnsConfigView {
     pub(super) fb_code: String,
     pub(super) fb_geoip_priv: bool,
     pub(super) fb_geoip_bind: CachedGeoIpBinding,
-    pub(super) fb_cidrs: Vec<IpNet>,
-    pub(super) fb_doms: Vec<String>,
+    pub(super) fb_cidrs: FallbackCidrIndex,
+    pub(super) fb_doms: FallbackDomainIndex,
     pub(super) fakeip_state: arc_swap::ArcSwap<crate::dns::fakeip::FakeIpGenState>,
 }
 impl DnsConfigView {
@@ -723,16 +1008,8 @@ pub(super) fn build_cfg(
         fb_code,
         fb_geoip_priv,
         fb_geoip_bind,
-        fb_cidrs: ff
-            .ipcidr
-            .iter()
-            .filter_map(|s| s.trim().parse().ok())
-            .collect(),
-        fb_doms: ff
-            .domain
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect(),
+        fb_cidrs: FallbackCidrIndex::build(ff.ipcidr.iter().filter_map(|s| s.trim().parse().ok())),
+        fb_doms: FallbackDomainIndex::build(ff.domain.iter().map(String::as_str)),
         fakeip_state,
     })
 }
