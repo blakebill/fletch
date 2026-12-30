@@ -36,6 +36,8 @@ const MID_READ_SLAB_CAP: usize = 32 * 1024;
 pub(crate) const READ_SLAB_CAP: usize = 128 * 1024;
 pub(crate) const SMALL_CAP: usize = 4096;
 pub(crate) const MAX_Q: usize = 4 * 1024 * 1024;
+const STREAM_WAKE_THRESHOLD: usize = MAX_Q - 65_536;
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MUX_STREAMS: usize = 4;
 const WRITE_CHAN_CAP: usize = 128;
 pub(crate) const CTRL_CHAN_CAP: usize = 256;
@@ -211,11 +213,33 @@ pub(crate) fn send_fin_on_drop(
         let _ = try_send_ctrl_frame(ctrl_tx, cancel, fin);
     }
 }
+pub(crate) struct AnyTlsQueue {
+    queued: AtomicUsize,
+    drained: Notify,
+}
+impl AnyTlsQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queued: AtomicUsize::new(0),
+            drained: Notify::new(),
+        })
+    }
+    #[inline]
+    pub(crate) fn on_dequeue(&self, n: usize) {
+        if self.queued.fetch_sub(n, AcqRel) > STREAM_WAKE_THRESHOLD {
+            self.drained.notify_one();
+        }
+    }
+    #[inline]
+    pub(crate) fn on_close(&self) {
+        self.drained.notify_one();
+    }
+}
 pub(crate) struct AnyTlsChan<M> {
     pub(crate) tx: mpsc::UnboundedSender<M>,
-    pub(crate) queued: Arc<AtomicUsize>,
+    pub(crate) queue: Arc<AnyTlsQueue>,
 }
-pub(crate) fn dispatch_psh_frame<M>(
+pub(crate) async fn dispatch_psh_frame<M>(
     streams: &DashMap<u32, AnyTlsChan<M>>,
     ctrl_tx: &mpsc::Sender<Bytes>,
     cancel: &CancellationToken,
@@ -223,17 +247,44 @@ pub(crate) fn dispatch_psh_frame<M>(
     payload: Bytes,
     wrap: impl FnOnce(Bytes) -> M,
 ) -> bool {
-    let entry = streams.get(&sid).map(|r| (r.tx.clone(), r.queued.clone()));
-    if let Some((tx, qb)) = entry {
-        let pl = payload.len();
-        if qb.fetch_add(pl, AcqRel) + pl > MAX_Q {
-            qb.fetch_sub(pl, AcqRel);
-            streams.remove(&sid);
-            return try_send_ctrl_frame(ctrl_tx, cancel, encode_frame(CMD_FIN, sid, &[]));
-        } else if tx.send(wrap(payload)).is_err() {
-            qb.fetch_sub(pl, AcqRel);
-            streams.remove(&sid);
+    let Some((tx, q)) = streams.get(&sid).map(|r| (r.tx.clone(), r.queue.clone())) else {
+        return true;
+    };
+    let pl = payload.len();
+    if q.queued.load(Acquire) + pl > MAX_Q {
+        let mut deadline = tokio::time::Instant::now() + STREAM_STALL_TIMEOUT;
+        let mut last_q = q.queued.load(Acquire);
+        loop {
+            let notified = q.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if tx.is_closed() {
+                streams.remove_if(&sid, |_, ch| Arc::ptr_eq(&ch.queue, &q));
+                return true;
+            }
+            let cur = q.queued.load(Acquire);
+            if cur + pl <= MAX_Q {
+                break;
+            }
+            if cur < last_q {
+                last_q = cur;
+                deadline = tokio::time::Instant::now() + STREAM_STALL_TIMEOUT;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                _ = tokio::time::sleep_until(deadline) => {
+                    streams.remove_if(&sid, |_, ch| Arc::ptr_eq(&ch.queue, &q));
+                    return try_send_ctrl_frame(ctrl_tx, cancel, encode_frame(CMD_FIN, sid, &[]));
+                }
+                _ = &mut notified => {}
+            }
         }
+    }
+    q.queued.fetch_add(pl, AcqRel);
+    if tx.send(wrap(payload)).is_err() {
+        q.queued.fetch_sub(pl, AcqRel);
+        streams.remove_if(&sid, |_, ch| Arc::ptr_eq(&ch.queue, &q));
     }
     true
 }
@@ -487,9 +538,12 @@ impl AnyTlsSession {
                                 sid,
                                 payload,
                                 StreamMsg::Data,
-                            ) {
+                            )
+                            .await
+                            {
                                 break 'read;
                             }
+                            sr.rx_ms.store(mono_ms(), Relaxed);
                         }
                         CMD_SYNACK => {
                             if payload.is_empty() {
@@ -556,12 +610,12 @@ impl AnyTlsSession {
             .map(|_| lease.session.next_sid.fetch_add(1, Relaxed))
             .find(|&id| id != 0 && !sh.streams.contains_key(&id))
             .ok_or_else(|| anyhow!("AnyTLS exhausted SIDs"))?;
-        let ((rx_tx, rx), queued) = (mpsc::unbounded_channel(), Arc::new(AtomicUsize::new(0)));
+        let ((rx_tx, rx), queue) = (mpsc::unbounded_channel(), AnyTlsQueue::new());
         sh.streams.insert(
             sid,
             AnyTlsChan {
                 tx: rx_tx,
-                queued: queued.clone(),
+                queue: queue.clone(),
             },
         );
         let mut init = BytesMut::with_capacity(78 + ab.len());
@@ -574,7 +628,7 @@ impl AnyTlsSession {
             sid,
             wtx: PollSender::new(s.write_tx.clone()),
             shared: s.shared.clone(),
-            queued,
+            queue,
             rx,
             read_buf: BytesMut::new(),
             init,
@@ -592,7 +646,7 @@ pub struct AnyTlsStream {
     sid: u32,
     wtx: PollSender<Bytes>,
     shared: Arc<SessionShared>,
-    queued: Arc<AtomicUsize>,
+    queue: Arc<AnyTlsQueue>,
     rx: mpsc::UnboundedReceiver<StreamMsg>,
     read_buf: BytesMut,
     init: BytesMut,
@@ -633,7 +687,11 @@ impl AnyTlsStream {
 }
 impl Drop for AnyTlsStream {
     fn drop(&mut self) {
-        self.shared.streams.remove(&self.sid);
+        self.rx.close();
+        self.queue.on_close();
+        self.shared
+            .streams
+            .remove_if(&self.sid, |_, ch| Arc::ptr_eq(&ch.queue, &self.queue));
         if !self.fin && self.init.is_empty() {
             send_fin_on_drop(
                 self.sid,
@@ -685,7 +743,7 @@ impl AsyncRead for AnyTlsStream {
                 Ready(Some(StreamMsg::Data(d))) => {
                     self.est = true;
                     self.oto = None;
-                    self.queued.fetch_sub(d.len(), AcqRel);
+                    self.queue.on_dequeue(d.len());
                     put_or_spill(&d, &mut self.read_buf, buf);
                     return Ready(Ok(()));
                 }

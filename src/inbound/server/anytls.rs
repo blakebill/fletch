@@ -7,9 +7,9 @@ use crate::{
     config::ListenerConfig,
     proxy::outbound::anytls::{
         dispatch_psh_frame, encode_frame, pop_anytls_frame, reserve_anytls_read_slab,
-        send_fin_on_drop, spawn_anytls_writer, try_send_ctrl_frame, AnyTlsChan, PaddingScheme,
-        CMD_ALERT, CMD_FIN, CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH, CMD_SETTINGS, CMD_SYN,
-        CMD_SYNACK, CMD_UPDATE_PAD, CTRL_CHAN_CAP, DEFAULT_PAD, INIT_READ_SLAB_CAP,
+        send_fin_on_drop, spawn_anytls_writer, try_send_ctrl_frame, AnyTlsChan, AnyTlsQueue,
+        PaddingScheme, CMD_ALERT, CMD_FIN, CMD_HEART_REQ, CMD_HEART_RESP, CMD_PSH, CMD_SETTINGS,
+        CMD_SYN, CMD_SYNACK, CMD_UPDATE_PAD, CTRL_CHAN_CAP, DEFAULT_PAD, INIT_READ_SLAB_CAP,
     },
     transport::{copy_buf, io_err, put_or_spill, timed, tls::accept_tls},
     tunnel::Tunnel,
@@ -25,7 +25,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, Ordering::*},
         Arc,
     },
     task::{
@@ -93,7 +93,7 @@ struct AnyTlsServerStream {
     sid: u32,
     sess: Arc<AnyTlsServerSession>,
     wtx: PollSender<Bytes>,
-    queued: Arc<AtomicUsize>,
+    queue: Arc<AnyTlsQueue>,
     rx: mpsc::UnboundedReceiver<Bytes>,
     rbuf: BytesMut,
     eof: bool,
@@ -102,9 +102,11 @@ struct AnyTlsServerStream {
 
 impl Drop for AnyTlsServerStream {
     fn drop(&mut self) {
+        self.rx.close();
+        self.queue.on_close();
         self.sess
             .streams
-            .remove_if(&self.sid, |_, ch| Arc::ptr_eq(&ch.queued, &self.queued));
+            .remove_if(&self.sid, |_, ch| Arc::ptr_eq(&ch.queue, &self.queue));
         if !self.fin {
             send_fin_on_drop(self.sid, &self.wtx, &self.sess.ctrl_tx, &self.sess.cancel);
         }
@@ -122,7 +124,7 @@ impl AsyncRead for AnyTlsServerStream {
         }
         match self.rx.poll_recv(cx) {
             Ready(Some(d)) => {
-                self.queued.fetch_sub(d.len(), AcqRel);
+                self.queue.on_dequeue(d.len());
                 put_or_spill(&d, &mut self.rbuf, dst);
                 Ready(Ok(()))
             }
@@ -367,19 +369,19 @@ async fn handle_anytls_conn(
                         continue;
                     }
                     let (rx_tx, rx) = mpsc::unbounded_channel();
-                    let queued = Arc::new(AtomicUsize::new(0));
+                    let queue = AnyTlsQueue::new();
                     sess.streams.insert(
                         sid,
                         AnyTlsChan {
                             tx: rx_tx,
-                            queued: queued.clone(),
+                            queue: queue.clone(),
                         },
                     );
                     let st = AnyTlsServerStream {
                         sid,
                         sess: sess.clone(),
                         wtx: PollSender::new(sess.write_tx.clone()),
-                        queued,
+                        queue,
                         rx,
                         rbuf: BytesMut::new(),
                         eof: false,
@@ -406,7 +408,9 @@ async fn handle_anytls_conn(
                         sid,
                         payload,
                         |b| b,
-                    ) {
+                    )
+                    .await
+                    {
                         break 'read;
                     }
                 }

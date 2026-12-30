@@ -1469,6 +1469,119 @@ listeners:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anytls_mux_4x_bulk_backpressure_completes_without_truncation() {
+    const STREAM_BYTES: usize = 8 * 1024 * 1024;
+    let bulk_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bulk_addr = bulk_ln.local_addr().unwrap();
+    let bulk_sd = CancellationToken::new();
+    let srv_sd = bulk_sd.clone();
+    tokio::spawn(async move {
+        let block = Arc::new(vec![0x5Au8; 64 * 1024]);
+        loop {
+            let (mut s, _) = tokio::select! {
+                biased;
+                _ = srv_sd.cancelled() => break,
+                r = bulk_ln.accept() => match r {
+                    Ok(v) => v,
+                    Err(_) => break,
+                },
+            };
+            let _ = s.set_nodelay(true);
+            let blk = block.clone();
+            tokio::spawn(async move {
+                let mut req = [0u8; 4];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let mut rem = u32::from_be_bytes(req) as usize;
+                while rem > 0 {
+                    let n = rem.min(blk.len());
+                    if s.write_all(&blk[..n]).await.is_err() {
+                        return;
+                    }
+                    rem -= n;
+                }
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let p_any = free_port();
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: any-bp
+    type: anytls
+    listen: 127.0.0.1
+    port: {p_any}
+    self-signed: true
+    users:
+      alice: anytls-bp-pass
+"#
+    ))
+    .await;
+
+    let ob = h.outbound(&format!(
+        "name: any-bp-cli\ntype: anytls\nserver: 127.0.0.1\nport: {p_any}\npassword: anytls-bp-pass\nsni: localhost\nskip-cert-verify: true\nmax-streams-per-session: 4\n"
+    ));
+
+    // Warm the shared AnyTLS v2 session first so all 4 streams multiplex on one TLS connection.
+    {
+        let meta = Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(bulk_addr));
+        let mut s = ob.dial_tcp(&meta).await.unwrap().stream;
+        s.write_all(&64u32.to_be_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = [0u8; 64];
+        s.read_exact(&mut buf).await.unwrap();
+        assert!(buf.iter().all(|&b| b == 0x5A));
+    }
+
+    let mut handles = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let obc = ob.clone();
+        handles.push(tokio::spawn(async move {
+            let meta = Metadata::from_target(Network::Tcp, "Test", None, TargetAddr::Ip(bulk_addr));
+            let mut s = obc.dial_tcp(&meta).await.expect("dial_tcp").stream;
+            s.write_all(&(STREAM_BYTES as u32).to_be_bytes())
+                .await
+                .unwrap();
+            s.flush().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut got = 0usize;
+            let mut paused = false;
+            while got < STREAM_BYTES {
+                let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("stream {idx} timed out at {got}/{STREAM_BYTES}"))
+                    .unwrap_or_else(|e| {
+                        panic!("stream {idx} read error at {got}/{STREAM_BYTES}: {e}")
+                    });
+                assert!(
+                    n > 0,
+                    "stream {idx} hit premature EOF at {got}/{STREAM_BYTES}"
+                );
+                assert!(buf[..n].iter().all(|&b| b == 0x5A));
+                got += n;
+                // Deliberately pause stream 0 after 64 KiB so its RX queue exceeds MAX_Q (4 MiB)
+                // while streams 1..3 pump at full speed over the shared AnyTLS session.
+                if idx == 0 && !paused && got >= 64 * 1024 {
+                    paused = true;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            }
+            assert_eq!(got, STREAM_BYTES);
+            let _ = s.shutdown().await;
+        }));
+    }
+    for jh in handles {
+        jh.await.unwrap();
+    }
+
+    bulk_sd.cancel();
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anytls_server_closes_stalled_session_on_control_queue_overflow() {
     use bytes::{BufMut, BytesMut};
     use sha2::{Digest, Sha256};
