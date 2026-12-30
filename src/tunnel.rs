@@ -801,6 +801,7 @@ impl Tunnel {
             None,
             None,
         );
+        geo.prewarm_bound_dat();
         if let Some(warn) = initial_snap.geo_deps.audit(&geo).format_warning() {
             crate::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
         }
@@ -1063,13 +1064,14 @@ impl Tunnel {
             let next_snap = Arc::new(RoutingSnapshot::from_config_with_dns_view(
                 next_gen,
                 &cfg,
-                geo,
+                geo.clone(),
                 dns,
                 dns_view.clone(),
                 local_ports,
                 staged_dp,
                 staged_rp_build,
             ));
+            geo.prewarm_bound_dat();
             (cfg, dns_view, next_snap)
         })
         .await?;

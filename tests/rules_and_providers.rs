@@ -957,24 +957,21 @@ fn lazy_mmdb_zero_startup_and_dynamic_on_demand_load() {
     let gi_dat = build_geoip_dat(&[("CN", &["1.0.1.0/24".parse().unwrap()], false)]);
     std::fs::write(tmp.path().join("geoip.dat"), &gi_dat).unwrap();
 
-    // 1. Startup must NOT eagerly open or map either country.mmdb or ASN.mmdb
+    // 1. Startup eagerly mounts country.mmdb and ASN.mmdb when fletch.fgd does not provide them
     let geo = GeoDatabase::open(tmp.path());
-    assert!(!geo.has_country_mmdb_loaded());
-    assert!(!geo.has_asn_mmdb_loaded());
+    assert!(geo.has_country_mmdb_loaded());
+    assert!(geo.has_asn_mmdb_loaded());
 
-    // 2. Queries served by geoip.dat must keep BOTH mmdb files completely unloaded
+    // 2. Queries served by geoip.dat match accurately without blocking on MMDB loads
     assert!(geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(1, 0, 1, 5))));
     assert!(!geo.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-    assert!(!geo.has_country_mmdb_loaded());
-    assert!(!geo.has_asn_mmdb_loaded());
 
-    // 3. Querying an ISO country missing from geoip.dat dynamically mounts country.mmdb on demand
+    // 3. Querying an ISO country missing from geoip.dat uses preloaded country.mmdb
     assert!(geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
     assert!(!geo.match_geoip("JP", IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1))));
     assert!(geo.has_country_mmdb_loaded());
-    assert!(!geo.has_asn_mmdb_loaded());
 
-    // 4. Querying IP-ASN dynamically mounts ASN.mmdb on demand
+    // 4. Querying IP-ASN uses preloaded ASN.mmdb
     assert_eq!(
         geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
         Some(13335)
@@ -1154,8 +1151,8 @@ fn raw_dlc_apnic_csv_compile_and_staged_hot_reload() {
     assert!(!stage_fgd.exists());
     assert!(!workdir.join("ASN.mmdb.stage").exists());
     assert!(geo.match_geosite("github", "api.github.com"));
-    // ASN was unloaded during swap and dynamically re-mounts the new ASN.mmdb on demand!
-    assert!(!geo.has_asn_mmdb_loaded());
+    // ASN.mmdb is eagerly refreshed off-thread during reload before returning
+    assert!(geo.has_asn_mmdb_loaded());
     assert_eq!(
         geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
         Some(15169)
@@ -2707,4 +2704,402 @@ rules:
         !stdout2.contains("[geodata]"),
         "expected no [geodata] warning, stdout={stdout2}"
     );
+}
+
+#[test]
+fn dat_singleflight_deduplicates_16_concurrent_cold_misses() {
+    use tokio::sync::Barrier;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Build a sizable geosite.dat and geoip.dat so concurrent tasks overlap inside scan/compile
+    let mut gs_entries: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+    for i in 0..80usize {
+        let domains: Vec<(u64, String)> = (0..120usize)
+            .map(|j| (2u64, format!("h{j}.pad-{i}.example.net")))
+            .collect();
+        gs_entries.push((format!("pad-{i}"), domains));
+    }
+    let mut target_doms: Vec<(u64, String)> = (0..500usize)
+        .map(|j| (2u64, format!("sub{j}.cold-site.example")))
+        .collect();
+    target_doms.push((2u64, "google.com".to_string()));
+    gs_entries.push(("coldsite".to_string(), target_doms));
+    type DomEntry<'a> = (u64, &'a str, &'a [&'a str]);
+    let gs_refs: Vec<(&str, Vec<DomEntry<'_>>)> = gs_entries
+        .iter()
+        .map(|(cat, doms)| {
+            (
+                cat.as_str(),
+                doms.iter()
+                    .map(|(t, v)| (*t, v.as_str(), &[][..]))
+                    .collect(),
+            )
+        })
+        .collect();
+    let gs_slice: Vec<(&str, &[DomEntry<'_>])> = gs_refs
+        .iter()
+        .map(|(cat, doms)| (*cat, doms.as_slice()))
+        .collect();
+    std::fs::write(tmp.path().join("geosite.dat"), build_geosite_dat(&gs_slice)).unwrap();
+
+    let mut gi_entries: Vec<(String, Vec<IpNet>)> = Vec::new();
+    for i in 0..60usize {
+        let a = 11 + (i / 4) as u8;
+        let b_base = ((i % 4) * 50) as u8;
+        let cidrs: Vec<IpNet> = (0..40u8)
+            .map(|j| {
+                IpNet::V4(ipnet::Ipv4Net::new(Ipv4Addr::new(a, b_base + j, 0, 0), 24).unwrap())
+            })
+            .collect();
+        gi_entries.push((format!("p{i:02}"), cidrs));
+    }
+    let mut cn_cidrs: Vec<IpNet> = (0..200u8)
+        .map(|j| IpNet::V4(ipnet::Ipv4Net::new(Ipv4Addr::new(1, j, 0, 0), 24).unwrap()))
+        .collect();
+    cn_cidrs.push("223.5.5.0/24".parse().unwrap());
+    gi_entries.push(("CN".to_string(), cn_cidrs));
+    let gi_slice: Vec<(&str, &[IpNet], bool)> = gi_entries
+        .iter()
+        .map(|(cat, cidrs)| (cat.as_str(), cidrs.as_slice(), false))
+        .collect();
+    std::fs::write(tmp.path().join("geoip.dat"), build_geoip_dat(&gi_slice)).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        assert_eq!(geo.dat_scan_count(), 0);
+        assert_eq!(geo.dat_compile_count(), 0);
+
+        // 16 parallel tasks hit the same cold legacy geosite category simultaneously
+        let barrier = Arc::new(Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let b = barrier.clone();
+            let g = geo.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let hit = g.match_geosite("coldsite", "www.google.com");
+                let miss = g.match_geosite("coldsite", "not-matching.invalid");
+                (hit, miss)
+            }));
+        }
+        for h in handles {
+            let (hit, miss) = h.await.unwrap();
+            assert!(hit, "all 16 concurrent tasks must observe geosite match");
+            assert!(!miss);
+        }
+        assert_eq!(
+            geo.dat_scan_count(),
+            1,
+            "geosite.dat must be scanned exactly once across 16 concurrent misses"
+        );
+        assert_eq!(
+            geo.dat_compile_count(),
+            1,
+            "geosite FGD compilation must execute exactly once across 16 concurrent misses"
+        );
+
+        // 16 parallel tasks hit the same cold legacy geoip category simultaneously
+        let barrier_ip = Arc::new(Barrier::new(16));
+        let mut ip_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let b = barrier_ip.clone();
+            let g = geo.clone();
+            ip_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let hit = g.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)));
+                let miss = g.match_geoip("CN", IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)));
+                (hit, miss)
+            }));
+        }
+        for h in ip_handles {
+            let (hit, miss) = h.await.unwrap();
+            assert!(hit, "all 16 concurrent tasks must observe geoip match");
+            assert!(!miss);
+        }
+        assert_eq!(
+            geo.dat_scan_count(),
+            2,
+            "geoip.dat must be scanned exactly once across 16 concurrent misses"
+        );
+        assert_eq!(
+            geo.dat_compile_count(),
+            2,
+            "geoip FGD compilation must execute exactly once across 16 concurrent misses"
+        );
+    });
+}
+
+#[test]
+fn reload_concurrent_asn_and_geoip_do_not_stall() {
+    use fletch::geodata::fgd::{compile_fgd_v2_bytes, FgdGeoIpInput};
+    use fletch::geodata::CachedGeoIpBinding;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path();
+
+    // Initial fletch.fgd (CN -> 1.0.1.0/24) + ASN.mmdb (0.0.0.0/1 -> AS13335)
+    let gi_v1 = FgdGeoIpInput::from_cidrs(&["1.0.1.0/24".parse().unwrap()], false);
+    let (fgd_v1, _, _) = compile_fgd_v2_bytes(&[], &[("cn".to_string(), gi_v1)]);
+    std::fs::write(workdir.join("fletch.fgd"), &fgd_v1).unwrap();
+
+    let mut asn_v1 = Vec::new();
+    mmdb_map_header(1, &mut asn_v1);
+    mmdb_utf8("autonomous_system_number", &mut asn_v1);
+    mmdb_u32(13335, &mut asn_v1);
+    std::fs::write(
+        workdir.join("ASN.mmdb"),
+        build_minimal_mmdb("GeoLite2-ASN", &asn_v1),
+    )
+    .unwrap();
+
+    let geo = Arc::new(GeoDatabase::open(workdir));
+    assert!(geo.has_asn_mmdb_loaded());
+    let binding = Arc::new(CachedGeoIpBinding::default());
+    geo.bind_geoip_into("CN", &binding);
+    assert_eq!(
+        geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        Some(13335)
+    );
+    assert!(geo.match_geoip_bound("CN", false, IpAddr::V4(Ipv4Addr::new(1, 0, 1, 5)), &binding));
+
+    // Stage fletch.fgd.stage (CN -> 223.5.5.0/24) + ASN.mmdb.stage (0.0.0.0/1 -> AS15169)
+    let gi_v2 = FgdGeoIpInput::from_cidrs(&["223.5.5.0/24".parse().unwrap()], false);
+    let (fgd_v2, _, _) = compile_fgd_v2_bytes(&[], &[("cn".to_string(), gi_v2)]);
+    let mut asn_v2 = Vec::new();
+    mmdb_map_header(1, &mut asn_v2);
+    mmdb_utf8("autonomous_system_number", &mut asn_v2);
+    mmdb_u32(15169, &mut asn_v2);
+    let asn_v2_bytes = build_minimal_mmdb("GeoLite2-ASN", &asn_v2);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let g = geo.clone();
+            let b = binding.clone();
+            let s = stop.clone();
+            readers.push(tokio::spawn(async move {
+                let mut max_op = Duration::ZERO;
+                let mut iters = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    let asn = g.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+                    let _gi = g.match_geoip_bound(
+                        "CN",
+                        false,
+                        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                        &b,
+                    );
+                    let dt = t0.elapsed();
+                    if dt > max_op {
+                        max_op = dt;
+                    }
+                    assert!(
+                        matches!(asn, Some(13335) | Some(15169)),
+                        "concurrent lookup_asn must never observe None gap during reload, got {asn:?}"
+                    );
+                    iters += 1;
+                    tokio::task::yield_now().await;
+                }
+                (iters, max_op)
+            }));
+        }
+
+        // Perform 5 back-to-back staged reloads off-thread via spawn_blocking while readers hammer lookups
+        for round in 0..5u32 {
+            let (fgd_bytes, asn_bytes) = if round % 2 == 0 {
+                (fgd_v2.clone(), asn_v2_bytes.clone())
+            } else {
+                (
+                    fgd_v1.clone(),
+                    build_minimal_mmdb("GeoLite2-ASN", &asn_v1),
+                )
+            };
+            std::fs::write(workdir.join("fletch.fgd.stage"), &fgd_bytes).unwrap();
+            std::fs::write(workdir.join("ASN.mmdb.stage"), &asn_bytes).unwrap();
+            let g = geo.clone();
+            let rep = tokio::task::spawn_blocking(move || g.reload_staged_or_active_fgd())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rep.crc32_ok);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            let (iters, max_op) = h.await.unwrap();
+            assert!(iters > 0);
+            assert!(
+                max_op < Duration::from_millis(50),
+                "concurrent lookup_asn/match_geoip_bound stalled during reload: max_op={max_op:?}"
+            );
+        }
+
+        // Final round (round=4, even) activated v2
+        assert_eq!(
+            geo.lookup_asn(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+            Some(15169)
+        );
+        assert!(geo.match_geoip_bound(
+            "CN",
+            false,
+            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+            &binding
+        ));
+    });
+}
+
+#[test]
+fn startup_and_reload_prewarm_bound_dat_single_pass() {
+    use fletch::geodata::fgd::{compile_fgd_v2_bytes, FgdGeoSiteV2Entry, FgdGeoSiteV2Input};
+    use fletch::geodata::{CachedGeoIpBinding, CachedGeoSiteBinding};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gs_dat = build_geosite_dat(&[
+        ("google", &[(2, "google.com", &[])]),
+        ("github", &[(2, "github.com", &[])]),
+        ("cn", &[(2, "baidu.com", &[])]),
+    ]);
+    let gi_dat = build_geoip_dat(&[
+        ("CN", &["223.5.5.0/24".parse().unwrap()], false),
+        ("US", &["8.8.8.0/24".parse().unwrap()], false),
+    ]);
+    std::fs::write(tmp.path().join("geosite.dat"), &gs_dat).unwrap();
+    std::fs::write(tmp.path().join("geoip.dat"), &gi_dat).unwrap();
+
+    let geo = GeoDatabase::open(tmp.path());
+    let b_google = CachedGeoSiteBinding::default();
+    let b_github = CachedGeoSiteBinding::default();
+    let b_cn_site = CachedGeoSiteBinding::default();
+    let b_cn_ip = CachedGeoIpBinding::default();
+    let b_us_ip = CachedGeoIpBinding::default();
+
+    geo.bind_geosite_into("google@!cn", &b_google);
+    geo.bind_geosite_into("github", &b_github);
+    geo.bind_geosite_into("cn", &b_cn_site);
+    geo.bind_geoip_into("CN", &b_cn_ip);
+    geo.bind_geoip_into("US", &b_us_ip);
+
+    // Single-pass batch prewarm scans geosite.dat once and geoip.dat once for all 5 bound categories
+    geo.prewarm_bound_dat();
+    assert_eq!(geo.dat_scan_count(), 2);
+    assert_eq!(geo.dat_compile_count(), 5);
+
+    // Hot-path lookups trigger ZERO additional .dat scans or compilations
+    for _ in 0..100 {
+        assert!(geo.match_geosite_bound("google@!cn", "www.google.com", &b_google));
+        assert!(geo.match_geosite_bound("github", "api.github.com", &b_github));
+        assert!(geo.match_geosite_bound("cn", "www.baidu.com", &b_cn_site));
+        assert!(geo.match_geoip_bound(
+            "CN",
+            false,
+            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+            &b_cn_ip
+        ));
+        assert!(geo.match_geoip_bound(
+            "US",
+            false,
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            &b_us_ip
+        ));
+    }
+    assert_eq!(geo.dat_scan_count(), 2);
+    assert_eq!(geo.dat_compile_count(), 5);
+
+    // Stage a partial fletch.fgd containing only "cn" geosite; reload must prewarm remaining bound .dat categories
+    let mut cn_in = FgdGeoSiteV2Input::default();
+    cn_in.suffixes.push(FgdGeoSiteV2Entry {
+        value: "qq.com".to_string(),
+        attr_mask: 0,
+    });
+    let (staged_fgd, _, _) = compile_fgd_v2_bytes(&[("cn".to_string(), cn_in)], &[]);
+    std::fs::write(tmp.path().join("fletch.fgd.stage"), &staged_fgd).unwrap();
+
+    let rep = geo.reload_staged_or_active_fgd().unwrap();
+    assert!(rep.crc32_ok);
+    let scans_after_reload = geo.dat_scan_count();
+    let compiles_after_reload = geo.dat_compile_count();
+    // Reload ran 1 geosite.dat pass (for google+github, skipping cn now in FGD) + 1 geoip.dat pass (for cn+us)
+    assert_eq!(scans_after_reload, 4);
+    assert_eq!(compiles_after_reload, 9);
+
+    // Subsequent lookups hit FGD for "cn" and prewarmed .dat caches for others with ZERO extra scans
+    assert!(geo.match_geosite_bound("cn", "www.qq.com", &b_cn_site));
+    assert!(geo.match_geosite_bound("google@!cn", "www.google.com", &b_google));
+    assert!(geo.match_geosite_bound("github", "api.github.com", &b_github));
+    assert!(geo.match_geoip_bound(
+        "CN",
+        false,
+        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &b_cn_ip
+    ));
+    assert!(geo.match_geoip_bound("US", false, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), &b_us_ip));
+    assert_eq!(geo.dat_scan_count(), scans_after_reload);
+    assert_eq!(geo.dat_compile_count(), compiles_after_reload);
+}
+
+#[test]
+fn block_in_place_guard_safe_across_runtime_flavors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gs_dat = build_geosite_dat(&[
+        ("c1", &[(2, "c1.example", &[])]),
+        ("c2", &[(2, "c2.example", &[])]),
+        ("c3", &[(2, "c3.example", &[])]),
+        ("c4", &[(2, "c4.example", &[])]),
+    ]);
+    std::fs::write(tmp.path().join("geosite.dat"), &gs_dat).unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    // 1. Non-Tokio thread
+    let g1 = geo.clone();
+    std::thread::spawn(move || {
+        assert!(g1.match_geosite("c1", "a.c1.example"));
+    })
+    .join()
+    .unwrap();
+
+    // 2. current_thread Tokio runtime (must NOT call block_in_place, which would panic)
+    let rt_cur = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_cur.block_on(async {
+        assert!(geo.match_geosite("c2", "a.c2.example"));
+    });
+
+    // 3. multi_thread Tokio worker and spawn_blocking
+    let rt_mt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_mt.block_on(async {
+        let g3 = geo.clone();
+        tokio::spawn(async move {
+            assert!(g3.match_geosite("c3", "a.c3.example"));
+        })
+        .await
+        .unwrap();
+
+        let g4 = geo.clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(g4.match_geosite("c4", "a.c4.example"));
+        })
+        .await
+        .unwrap();
+    });
 }

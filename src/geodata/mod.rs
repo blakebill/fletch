@@ -1,7 +1,7 @@
 pub mod fgd;
 pub mod raw_compile;
 use anyhow::{anyhow, bail, Result};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use fgd::{
     compile_fgd_v2_bytes, drain_arc, normalize_ip, FgdCompileStats, FgdFile, FgdGeoIpHandle,
     FgdGeoIpInput, FgdGeoSiteHandle, FgdGeoSiteV2Entry, FgdGeoSiteV2Input, FgdInspectReport,
@@ -11,18 +11,98 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use parking_lot::{Mutex, RwLock};
 pub use raw_compile::{compile_fgd_from_raw, verify_asn_mmdb, RawBuildOptions};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
 use std::{
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
-    sync::Arc,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 const MISSING: u32 = u32::MAX;
+const DAT_CACHE_CAPACITY: usize = 512;
 type Mmdb = maxminddb::Reader<MmapBuf>;
-type LazyMmdb = RwLock<Option<Option<Arc<Mmdb>>>>;
+type DatCacheEntry = Arc<OnceLock<Option<Arc<FgdFile>>>>;
+
+#[inline]
+fn run_blocking_if_multithread<R>(f: impl FnOnce() -> R) -> R {
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+struct MmdbSlot {
+    reader: ArcSwapOption<Mmdb>,
+    probed: AtomicBool,
+    load_lock: Mutex<()>,
+}
+
+impl MmdbSlot {
+    fn new(reader: Option<Arc<Mmdb>>, probed: bool) -> Self {
+        Self {
+            reader: ArcSwapOption::new(reader),
+            probed: AtomicBool::new(probed),
+            load_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_loaded(&self) -> bool {
+        self.reader.load().is_some()
+    }
+
+    fn swap_and_drain(&self, next: Option<Arc<Mmdb>>, probed: bool) {
+        let old = self.reader.swap(next);
+        self.probed.store(probed, Ordering::Release);
+        if let Some(a) = old {
+            drain_arc(a);
+        }
+    }
+
+    fn get_or_load(&self, workdir: &Path, a: &str, b: &str, lbl: &str) -> Option<Arc<Mmdb>> {
+        if let Some(r) = self.reader.load_full() {
+            return Some(r);
+        }
+        if self.probed.load(Ordering::Acquire) {
+            return None;
+        }
+        run_blocking_if_multithread(|| {
+            let _g = self.load_lock.lock();
+            if let Some(r) = self.reader.load_full() {
+                return Some(r);
+            }
+            if self.probed.load(Ordering::Acquire) {
+                return None;
+            }
+            let ld = load_mmdb_pair(workdir, a, b);
+            if ld.is_some() {
+                crate::klog_info!("Dynamically mounted {lbl} (mmap)");
+            }
+            self.reader.store(ld.clone());
+            self.probed.store(true, Ordering::Release);
+            ld
+        })
+    }
+}
+
+#[derive(Default)]
+struct DatCacheTable {
+    entries: RwLock<HashMap<String, DatCacheEntry>>,
+}
+
+impl DatCacheTable {
+    fn from_prewarmed(entries: HashMap<String, DatCacheEntry>) -> Self {
+        Self {
+            entries: RwLock::new(entries),
+        }
+    }
+}
 #[inline]
 fn pack_gi(g: u32, idx: u32) -> u64 {
     ((g as u64) << 32) | (idx as u64)
@@ -255,10 +335,14 @@ pub struct GeoDatabase {
     next_fgd_gen: AtomicU32,
     geoip_path: PathBuf,
     geosite_path: PathBuf,
-    country_mmdb: LazyMmdb,
-    asn_mmdb: LazyMmdb,
-    geosite_cache: RwLock<HashMap<String, Option<Arc<FgdFile>>>>,
-    geoip_cache: RwLock<HashMap<String, Option<Arc<FgdFile>>>>,
+    country_mmdb: MmdbSlot,
+    asn_mmdb: MmdbSlot,
+    geosite_cache: ArcSwap<DatCacheTable>,
+    geoip_cache: ArcSwap<DatCacheTable>,
+    bound_geosite_codes: Mutex<BTreeSet<String>>,
+    bound_geoip_codes: Mutex<BTreeSet<String>>,
+    dat_scan_count: AtomicU64,
+    dat_compile_count: AtomicU64,
 }
 impl GeoDatabase {
     pub fn open(workdir: &Path) -> Self {
@@ -283,6 +367,26 @@ impl GeoDatabase {
                 }
             })
             .flatten();
+        let fgd_has_geoip = fgd.as_ref().is_some_and(|f| f.geoip_count() > 0);
+        let fgd_has_asn = fgd.as_ref().is_some_and(|f| f.has_asn());
+        let country_mmdb = if fgd_has_geoip {
+            MmdbSlot::new(None, false)
+        } else {
+            let ld = load_mmdb_pair(workdir, "country.mmdb", "Country.mmdb");
+            if ld.is_some() {
+                crate::klog_info!("Mounted country.mmdb (mmap)");
+            }
+            MmdbSlot::new(ld, true)
+        };
+        let asn_mmdb = if fgd_has_asn {
+            MmdbSlot::new(None, false)
+        } else {
+            let ld = load_mmdb_pair(workdir, "ASN.mmdb", "GeoLite2-ASN.mmdb");
+            if ld.is_some() {
+                crate::klog_info!("Mounted ASN.mmdb (mmap)");
+            }
+            MmdbSlot::new(ld, true)
+        };
         Self {
             workdir: workdir.to_path_buf(),
             fgd_path,
@@ -291,10 +395,14 @@ impl GeoDatabase {
             next_fgd_gen: AtomicU32::new(2),
             geoip_path: workdir.join("geoip.dat"),
             geosite_path: workdir.join("geosite.dat"),
-            country_mmdb: RwLock::new(None),
-            asn_mmdb: RwLock::new(None),
-            geosite_cache: RwLock::new(HashMap::new()),
-            geoip_cache: RwLock::new(HashMap::new()),
+            country_mmdb,
+            asn_mmdb,
+            geosite_cache: ArcSwap::from_pointee(DatCacheTable::default()),
+            geoip_cache: ArcSwap::from_pointee(DatCacheTable::default()),
+            bound_geosite_codes: Mutex::new(BTreeSet::new()),
+            bound_geoip_codes: Mutex::new(BTreeSet::new()),
+            dat_scan_count: AtomicU64::new(0),
+            dat_compile_count: AtomicU64::new(0),
         }
     }
     pub fn workdir(&self) -> &Path {
@@ -304,10 +412,16 @@ impl GeoDatabase {
         self.fgd.load().as_ref().map_or(0, |f| f.generation as u64)
     }
     pub fn has_country_mmdb_loaded(&self) -> bool {
-        matches!(*self.country_mmdb.read(), Some(Some(_)))
+        self.country_mmdb.is_loaded()
     }
     pub fn has_asn_mmdb_loaded(&self) -> bool {
-        matches!(*self.asn_mmdb.read(), Some(Some(_)))
+        self.asn_mmdb.is_loaded()
+    }
+    pub fn dat_scan_count(&self) -> u64 {
+        self.dat_scan_count.load(Ordering::Relaxed)
+    }
+    pub fn dat_compile_count(&self) -> u64 {
+        self.dat_compile_count.load(Ordering::Relaxed)
     }
     pub fn backend_asn_info(&self) -> (bool, u64) {
         self.fgd
@@ -360,22 +474,8 @@ impl GeoDatabase {
             ),
         }
     }
-    fn get_mmdb(&self, slot: &LazyMmdb, a: &str, b: &str, lbl: &str) -> Option<Arc<Mmdb>> {
-        if let Some(ref r) = *slot.read() {
-            return r.clone();
-        }
-        let mut wg = slot.write();
-        if let Some(ref r) = *wg {
-            return r.clone();
-        }
-        let ld = load_mmdb(&self.workdir.join(a))
-            .or_else(|| load_mmdb(&self.workdir.join(b)))
-            .map(Arc::new);
-        if ld.is_some() {
-            crate::klog_info!("Dynamically mounted {lbl} (mmap)");
-        }
-        *wg = Some(ld.clone());
-        ld
+    fn get_mmdb(&self, slot: &MmdbSlot, a: &str, b: &str, lbl: &str) -> Option<Arc<Mmdb>> {
+        slot.get_or_load(&self.workdir, a, b, lbl)
     }
     pub fn backend_info(&self) -> (&'static str, usize, usize) {
         if let Some(f) = &*self.fgd.load() {
@@ -419,11 +519,165 @@ impl GeoDatabase {
         let _ = std::fs::remove_file(stage);
         Ok(mem)
     }
-    fn clear_caches(&self, has_gi: bool) {
-        self.geosite_cache.write().clear();
-        self.geoip_cache.write().clear();
-        if has_gi {
-            *self.country_mmdb.write() = None;
+    fn refresh_mmdbs_for_fgd(&self, fgd: Option<&FgdFile>) {
+        let fgd_has_geoip = fgd.is_some_and(|f| f.geoip_count() > 0);
+        let fgd_has_asn = fgd.is_some_and(|f| f.has_asn());
+        if fgd_has_geoip {
+            self.country_mmdb.swap_and_drain(None, false);
+        } else {
+            let ld = load_mmdb_pair(&self.workdir, "country.mmdb", "Country.mmdb");
+            self.country_mmdb.swap_and_drain(ld, true);
+        }
+        if fgd_has_asn {
+            self.asn_mmdb.swap_and_drain(None, false);
+        } else {
+            let ld = load_mmdb_pair(&self.workdir, "ASN.mmdb", "GeoLite2-ASN.mmdb");
+            self.asn_mmdb.swap_and_drain(ld, true);
+        }
+    }
+    fn prewarm_geosite_entries(
+        &self,
+        targets: &BTreeSet<String>,
+    ) -> HashMap<String, DatCacheEntry> {
+        let mut out = HashMap::with_capacity(targets.len());
+        if targets.is_empty() {
+            return out;
+        }
+        let mut found: HashMap<String, Option<Arc<FgdFile>>> =
+            HashMap::with_capacity(targets.len());
+        if self.geosite_path.exists() {
+            self.dat_scan_count.fetch_add(1, Ordering::Relaxed);
+            let _ = scan_dat_batch(&self.geosite_path, targets, |code, raw| {
+                self.dat_compile_count.fetch_add(1, Ordering::Relaxed);
+                let compiled = decode_geosite(raw)
+                    .ok()
+                    .and_then(|d| {
+                        FgdFile::from_bytes(compile_fgd_v2_bytes(&[(code.to_string(), d)], &[]).0)
+                            .ok()
+                    })
+                    .map(Arc::new);
+                found.insert(code.to_string(), compiled);
+                Ok(())
+            });
+        }
+        for key in targets {
+            let val = found.remove(key).flatten();
+            let cell = OnceLock::new();
+            let _ = cell.set(val);
+            out.insert(key.clone(), Arc::new(cell));
+        }
+        out
+    }
+    fn prewarm_geoip_entries(&self, targets: &BTreeSet<String>) -> HashMap<String, DatCacheEntry> {
+        let mut out = HashMap::with_capacity(targets.len());
+        if targets.is_empty() {
+            return out;
+        }
+        let mut found: HashMap<String, Option<Arc<FgdFile>>> =
+            HashMap::with_capacity(targets.len());
+        if self.geoip_path.exists() {
+            self.dat_scan_count.fetch_add(1, Ordering::Relaxed);
+            let _ = scan_dat_batch(&self.geoip_path, targets, |code, raw| {
+                self.dat_compile_count.fetch_add(1, Ordering::Relaxed);
+                let compiled = decode_geoip(raw)
+                    .ok()
+                    .and_then(|d| {
+                        FgdFile::from_bytes(compile_fgd_v2_bytes(&[], &[(code.to_string(), d)]).0)
+                            .ok()
+                    })
+                    .map(Arc::new);
+                found.insert(code.to_string(), compiled);
+                Ok(())
+            });
+        }
+        for key in targets {
+            let val = found.remove(key).flatten();
+            let cell = OnceLock::new();
+            let _ = cell.set(val);
+            out.insert(key.clone(), Arc::new(cell));
+        }
+        out
+    }
+    fn rebuild_prewarmed_dat_caches(&self, fgd: Option<&FgdFile>) {
+        let needed_gs: BTreeSet<String> = self
+            .bound_geosite_codes
+            .lock()
+            .iter()
+            .filter(|code| fgd.is_none_or(|f| f.resolve_geosite(code).is_none()))
+            .take(DAT_CACHE_CAPACITY)
+            .cloned()
+            .collect();
+        let needed_gi: BTreeSet<String> = self
+            .bound_geoip_codes
+            .lock()
+            .iter()
+            .filter(|code| fgd.is_none_or(|f| f.resolve_geoip(code).is_none()))
+            .take(DAT_CACHE_CAPACITY)
+            .cloned()
+            .collect();
+        let gs_entries = self.prewarm_geosite_entries(&needed_gs);
+        let gi_entries = self.prewarm_geoip_entries(&needed_gi);
+        self.geosite_cache
+            .store(Arc::new(DatCacheTable::from_prewarmed(gs_entries)));
+        self.geoip_cache
+            .store(Arc::new(DatCacheTable::from_prewarmed(gi_entries)));
+    }
+    pub fn prewarm_bound_dat(&self) {
+        let fgd = self.fgd.load_full();
+        let fgd_ref = fgd.as_deref();
+
+        let gs_table = self.geosite_cache.load_full();
+        let missing_gs: BTreeSet<String> = {
+            let existing = gs_table.entries.read();
+            self.bound_geosite_codes
+                .lock()
+                .iter()
+                .filter(|code| {
+                    fgd_ref.is_none_or(|f| f.resolve_geosite(code).is_none())
+                        && !existing.contains_key(code.as_str())
+                })
+                .take(DAT_CACHE_CAPACITY)
+                .cloned()
+                .collect()
+        };
+        if !missing_gs.is_empty() {
+            let warmed = self.prewarm_geosite_entries(&missing_gs);
+            let mut w = gs_table.entries.write();
+            for (k, cell) in warmed {
+                if w.len() >= DAT_CACHE_CAPACITY && !w.contains_key(&k) {
+                    if let Some(ev) = w.keys().next().cloned() {
+                        w.remove(&ev);
+                    }
+                }
+                w.entry(k).or_insert(cell);
+            }
+        }
+
+        let gi_table = self.geoip_cache.load_full();
+        let missing_gi: BTreeSet<String> = {
+            let existing = gi_table.entries.read();
+            self.bound_geoip_codes
+                .lock()
+                .iter()
+                .filter(|code| {
+                    fgd_ref.is_none_or(|f| f.resolve_geoip(code).is_none())
+                        && !existing.contains_key(code.as_str())
+                })
+                .take(DAT_CACHE_CAPACITY)
+                .cloned()
+                .collect()
+        };
+        if !missing_gi.is_empty() {
+            let warmed = self.prewarm_geoip_entries(&missing_gi);
+            let mut w = gi_table.entries.write();
+            for (k, cell) in warmed {
+                if w.len() >= DAT_CACHE_CAPACITY && !w.contains_key(&k) {
+                    if let Some(ev) = w.keys().next().cloned() {
+                        w.remove(&ev);
+                    }
+                }
+                w.entry(k).or_insert(cell);
+            }
         }
     }
     pub fn compile_and_activate_fgd(&self, output: Option<&Path>) -> Result<FgdCompileStats> {
@@ -438,7 +692,8 @@ impl GeoDatabase {
         let mut stats = compile_fgd_from_dat(&self.geoip_path, &self.geosite_path, &stage)?;
         let staged_file = FgdFile::from_bytes(std::fs::read(&stage)?)?;
         let mapped = self.replace_and_mount_fgd(&stage, staged_file)?;
-        self.clear_caches(mapped.geoip_count() > 0);
+        self.refresh_mmdbs_for_fgd(Some(&mapped));
+        self.rebuild_prewarmed_dat_caches(Some(&mapped));
         stats.output_path = out.to_string_lossy().into_owned();
         Ok(stats)
     }
@@ -462,9 +717,14 @@ impl GeoDatabase {
             None
         };
         let has_asn = asn_s.exists();
-        if has_asn && load_mmdb(&asn_s).is_none() {
-            bail!("invalid staged ASN.mmdb");
-        }
+        let staged_asn_mem = if has_asn {
+            let bytes = std::fs::read(&asn_s)?;
+            let reader = Mmdb::from_source(MmapBuf::from_vec(bytes))
+                .map_err(|_| anyhow!("invalid staged ASN.mmdb"))?;
+            Some(Arc::new(reader))
+        } else {
+            None
+        };
         if staged.is_none() && !self.fgd_path.exists() && !has_asn {
             bail!(
                 "no fletch.fgd, fletch.fgd.stage, or ASN.mmdb.stage in {}",
@@ -477,16 +737,13 @@ impl GeoDatabase {
         if let Some(ref f) = pre {
             f.verify_checksum()?;
         }
-        if has_asn {
-            let old_asn = self.asn_mmdb.write().take();
-            if let Some(Some(a)) = old_asn {
-                drain_arc(a);
-            }
+        if let Some(mem_asn) = staged_asn_mem {
+            // Swap in the owned in-memory reader and drain any old mmap before replacing on disk
+            // so Windows file replacement succeeds with zero stall or None gap for concurrent readers.
+            self.asn_mmdb.swap_and_drain(Some(mem_asn), true);
             if let Err(e) = crate::common::atomic_replace_file(&asn_s, &w.join("ASN.mmdb")) {
-                let restored = load_mmdb(&w.join("ASN.mmdb"))
-                    .or_else(|| load_mmdb(&w.join("GeoLite2-ASN.mmdb")))
-                    .map(Arc::new);
-                *self.asn_mmdb.write() = restored.map(Some);
+                let restored = load_mmdb_pair(w, "ASN.mmdb", "GeoLite2-ASN.mmdb");
+                self.asn_mmdb.swap_and_drain(restored, true);
                 return Err(e.into());
             }
         }
@@ -504,7 +761,9 @@ impl GeoDatabase {
                 ..Default::default()
             }
         };
-        self.clear_caches(rep.geoip_categories > 0);
+        let active_fgd = self.fgd.load_full();
+        self.refresh_mmdbs_for_fgd(active_fgd.as_deref());
+        self.rebuild_prewarmed_dat_caches(active_fgd.as_deref());
         crate::klog_info!(
             "Hot-reloaded FGD v{} (gs={}, gi={}, {}B, asn={has_asn})",
             rep.format_version,
@@ -517,6 +776,11 @@ impl GeoDatabase {
     pub fn bind_geosite_into(&self, code: &str, b: &CachedGeoSiteBinding) {
         let t = code.trim();
         if !t.is_empty() {
+            let full = t.to_ascii_lowercase();
+            let base = full.split('@').next().unwrap_or("").trim();
+            if !base.is_empty() {
+                self.bound_geosite_codes.lock().insert(base.to_string());
+            }
             if let Some(f) = &*self.fgd.load() {
                 b.store(f.generation, f.resolve_geosite(t));
             }
@@ -527,6 +791,7 @@ impl GeoDatabase {
         if t.is_empty() || t.eq_ignore_ascii_case("PRIVATE") {
             return;
         }
+        self.bound_geoip_codes.lock().insert(t.to_ascii_lowercase());
         if let Some(f) = &*self.fgd.load() {
             let i = f.resolve_geoip(t).map_or(MISSING, |h| h.entry_idx);
             b.0.store(pack_gi(f.generation, i), Ordering::Release);
@@ -577,33 +842,62 @@ impl GeoDatabase {
         }
         self.match_geosite_legacy(t, domain)
     }
-    fn load_dat_cached(
-        cache: &RwLock<HashMap<String, Option<Arc<FgdFile>>>>,
+    fn init_dat_cell(
+        &self,
+        cell: &OnceLock<Option<Arc<FgdFile>>>,
         path: &Path,
         key: &str,
         build: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Option<Arc<FgdFile>> {
-        if let Some(c) = cache.read().get(key) {
-            return c.clone();
+        if let Some(cached) = cell.get() {
+            return cached.clone();
         }
-        let mut loaded = None;
-        if path.exists() {
-            let mut f = Some(build);
-            let _ = scan_dat(path, Some(key), |_, raw| {
-                if let Some(b) = f.take() {
-                    loaded = FgdFile::from_bytes(b(raw)?).ok().map(Arc::new);
+        run_blocking_if_multithread(|| {
+            cell.get_or_init(|| {
+                let mut loaded = None;
+                if path.exists() {
+                    self.dat_scan_count.fetch_add(1, Ordering::Relaxed);
+                    let mut f = Some(build);
+                    let _ = scan_dat(path, Some(key), |_, raw| {
+                        if let Some(b) = f.take() {
+                            self.dat_compile_count.fetch_add(1, Ordering::Relaxed);
+                            loaded = FgdFile::from_bytes(b(raw)?).ok().map(Arc::new);
+                        }
+                        Ok(())
+                    });
                 }
-                Ok(())
-            });
+                loaded
+            })
+            .clone()
+        })
+    }
+    fn load_dat_cached(
+        &self,
+        cache: &ArcSwap<DatCacheTable>,
+        path: &Path,
+        key: &str,
+        build: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Option<Arc<FgdFile>> {
+        let table = cache.load();
+        if let Some(cell) = table.entries.read().get(key).cloned() {
+            return self.init_dat_cell(&cell, path, key, build);
         }
-        let mut w = cache.write();
-        if w.len() >= 512 && !w.contains_key(key) {
-            if let Some(ev) = w.keys().next().cloned() {
-                w.remove(&ev);
+        let cell = {
+            let mut w = table.entries.write();
+            if let Some(existing) = w.get(key) {
+                Arc::clone(existing)
+            } else {
+                if w.len() >= DAT_CACHE_CAPACITY {
+                    if let Some(ev) = w.keys().next().cloned() {
+                        w.remove(&ev);
+                    }
+                }
+                let entry = Arc::new(OnceLock::new());
+                w.insert(key.into(), Arc::clone(&entry));
+                entry
             }
-        }
-        w.insert(key.into(), loaded.clone());
-        loaded
+        };
+        self.init_dat_cell(&cell, path, key, build)
     }
     fn match_geosite_legacy(&self, code: &str, domain: &str) -> bool {
         let full = code.trim().to_ascii_lowercase();
@@ -611,7 +905,7 @@ impl GeoDatabase {
         if base.is_empty() {
             return false;
         }
-        Self::load_dat_cached(&self.geosite_cache, &self.geosite_path, base, |raw| {
+        self.load_dat_cached(&self.geosite_cache, &self.geosite_path, base, |raw| {
             Ok(compile_fgd_v2_bytes(&[(base.into(), decode_geosite(raw)?)], &[]).0)
         })
         .and_then(|f| f.match_geosite(&full, domain))
@@ -637,10 +931,11 @@ impl GeoDatabase {
         if key.is_empty() {
             return false;
         }
-        if let Some(res) = Self::load_dat_cached(&self.geoip_cache, &self.geoip_path, &key, |raw| {
-            Ok(compile_fgd_v2_bytes(&[], &[(key.clone(), decode_geoip(raw)?)]).0)
-        })
-        .and_then(|f| f.match_geoip(&key, ip))
+        if let Some(res) = self
+            .load_dat_cached(&self.geoip_cache, &self.geoip_path, &key, |raw| {
+                Ok(compile_fgd_v2_bytes(&[], &[(key.clone(), decode_geoip(raw)?)]).0)
+            })
+            .and_then(|f| f.match_geoip(&key, ip))
         {
             return res;
         }
@@ -684,6 +979,11 @@ fn load_mmdb(p: &Path) -> Option<Mmdb> {
                 .and_then(|b| Mmdb::from_source(b).ok())
         })
         .flatten()
+}
+fn load_mmdb_pair(workdir: &Path, a: &str, b: &str) -> Option<Arc<Mmdb>> {
+    load_mmdb(&workdir.join(a))
+        .or_else(|| load_mmdb(&workdir.join(b)))
+        .map(Arc::new)
 }
 fn is_non_global_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
@@ -857,6 +1157,39 @@ fn scan_dat(
                 }
                 Some(_) => {}
                 None => cb(&code, entry)?,
+            }
+        }
+    }
+    Ok(())
+}
+fn scan_dat_batch(
+    p: &Path,
+    targets: &BTreeSet<String>,
+    mut cb: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if targets.is_empty() || std::fs::metadata(p)?.len() == 0 {
+        return Ok(());
+    }
+    let mut remaining: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let (mapped, mut pos) = (MmapBuf::open(p)?, 0usize);
+    let data = mapped.as_slice();
+    while pos < data.len() {
+        if data[pos] != 0x0a {
+            bail!("invalid geodata tag 0x{:02x}", data[pos]);
+        }
+        pos += 1;
+        let len = rd_varint(data, &mut pos)?;
+        if len > 64 << 20 {
+            bail!("entry too large: {len}");
+        }
+        let entry = pb_slice(data, &mut pos, len)?;
+        if let Some(code) = pb_field1(entry)? {
+            let low = code.trim().to_ascii_lowercase();
+            if remaining.remove(low.as_str()) {
+                cb(&low, entry)?;
+                if remaining.is_empty() {
+                    return Ok(());
+                }
             }
         }
     }

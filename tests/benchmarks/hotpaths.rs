@@ -4039,3 +4039,286 @@ block-private-egress: false
     println!("==========================================================================================\n");
     echo_cancel.cancel();
 }
+
+#[test]
+#[ignore]
+fn bench_geodata_cold_miss_singleflight_and_prewarm() {
+    use tokio::sync::Barrier;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Build realistic multi-megabyte legacy geosite.dat and geoip.dat with target categories near EOF
+    let mut gs_entries: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+    for i in 0..200usize {
+        let domains: Vec<(u64, String)> = (0..300usize)
+            .map(|j| (2u64, format!("d{j}.filler-cat-{i}.example.net")))
+            .collect();
+        gs_entries.push((format!("filler-{i}"), domains));
+    }
+    let target_domains: Vec<(u64, String)> = (0..3000usize)
+        .map(|j| {
+            if j == 0 {
+                (2u64, "google.com".to_string())
+            } else {
+                (2u64, format!("svc{j}.google-bench.example"))
+            }
+        })
+        .collect();
+    gs_entries.push(("google".to_string(), target_domains));
+    type DomEntry<'a> = (u64, &'a str, &'a [&'a str]);
+    let gs_refs: Vec<(&str, Vec<DomEntry<'_>>)> = gs_entries
+        .iter()
+        .map(|(cat, doms)| {
+            (
+                cat.as_str(),
+                doms.iter()
+                    .map(|(t, v)| (*t, v.as_str(), &[][..]))
+                    .collect(),
+            )
+        })
+        .collect();
+    let gs_slice: Vec<(&str, &[DomEntry<'_>])> = gs_refs
+        .iter()
+        .map(|(cat, doms)| (*cat, doms.as_slice()))
+        .collect();
+    let gs_bytes = build_geosite_dat(&gs_slice);
+    std::fs::write(tmp.path().join("geosite.dat"), &gs_bytes).unwrap();
+
+    let mut gi_entries: Vec<(String, Vec<IpNet>)> = Vec::new();
+    for i in 0..160usize {
+        let a = 11 + (i / 4) as u8;
+        let b_base = ((i % 4) * 60) as u8;
+        let cidrs: Vec<IpNet> = (0..60u8)
+            .map(|j| {
+                IpNet::V4(ipnet::Ipv4Net::new(Ipv4Addr::new(a, b_base + j, 0, 0), 24).unwrap())
+            })
+            .collect();
+        gi_entries.push((format!("f{i:03}"), cidrs));
+    }
+    let mut cn_cidrs: Vec<IpNet> = Vec::with_capacity(2049);
+    for a in 0..8u8 {
+        for b in 0..255u8 {
+            cn_cidrs.push(IpNet::V4(
+                ipnet::Ipv4Net::new(Ipv4Addr::new(1 + a, b, 0, 0), 24).unwrap(),
+            ));
+        }
+    }
+    cn_cidrs.push("223.5.5.0/24".parse().unwrap());
+    gi_entries.push(("CN".to_string(), cn_cidrs));
+    let gi_slice: Vec<(&str, &[IpNet], bool)> = gi_entries
+        .iter()
+        .map(|(cat, cidrs)| (cat.as_str(), cidrs.as_slice(), false))
+        .collect();
+    let gi_bytes = build_geoip_dat(&gi_slice);
+    std::fs::write(tmp.path().join("geoip.dat"), &gi_bytes).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    println!(
+        "\n==================== Geodata 64-Task Cold-Miss & Startup Prewarm Benchmark ===================="
+    );
+    println!(
+        "  Fixture sizes: geosite.dat = {} KB, geoip.dat = {} KB",
+        gs_bytes.len() / 1024,
+        gi_bytes.len() / 1024
+    );
+
+    // Scenario A: 64 concurrent ad-hoc cold-miss routing + DNS/FakeIP lookups on unprewarmed GeoDatabase
+    rt.block_on(async {
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let engine = Arc::new(RuleEngine::compile(
+            &[
+                "GEOSITE,google,PROXY".to_string(),
+                "GEOIP,CN,DIRECT".to_string(),
+                "MATCH,FINAL".to_string(),
+            ],
+            geo.clone(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_p = stop.clone();
+        let probe = tokio::spawn(async move {
+            let mut lags_us = Vec::with_capacity(2048);
+            let mut iv = tokio::time::interval(Duration::from_millis(1));
+            iv.tick().await;
+            let mut last = Instant::now();
+            while !stop_p.load(Ordering::Relaxed) {
+                iv.tick().await;
+                let now = Instant::now();
+                let lag = now.duration_since(last).saturating_sub(Duration::from_millis(1));
+                lags_us.push(lag.as_micros() as u64);
+                last = now;
+            }
+            lags_us
+        });
+
+        let barrier = Arc::new(Barrier::new(64));
+        let t_wall = Instant::now();
+        let mut handles = Vec::with_capacity(64);
+        for i in 0..64usize {
+            let b = barrier.clone();
+            let eng = engine.clone();
+            let g = geo.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let t0 = Instant::now();
+                if i % 2 == 0 {
+                    let meta = Metadata::from_target(
+                        Network::Tcp,
+                        "socks",
+                        None,
+                        TargetAddr::Domain("www.google.com".to_string(), 443),
+                    );
+                    let (act, _, _) = eng.match_rule_sync(&meta, None);
+                    assert_eq!(act, "PROXY");
+                } else {
+                    let mut meta = Metadata::from_target(
+                        Network::Tcp,
+                        "socks",
+                        None,
+                        TargetAddr::Ip(SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                            443,
+                        )),
+                    );
+                    meta.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)));
+                    let (act, _, _) = eng.match_rule_sync(&meta, None);
+                    assert_eq!(act, "DIRECT");
+                    assert!(g.match_geosite("google", "mail.google.com"));
+                }
+                t0.elapsed().as_micros() as u64
+            }));
+        }
+        let mut lats = Vec::with_capacity(64);
+        for h in handles {
+            lats.push(h.await.unwrap());
+        }
+        let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+        stop.store(true, Ordering::Relaxed);
+        let mut lags = probe.await.unwrap();
+        lats.sort_unstable();
+        lags.sort_unstable();
+        let p50 = percentile_us(&lats, 0.50);
+        let p99 = percentile_us(&lats, 0.99);
+        let max_lat_ms = lats.last().copied().unwrap_or(0) as f64 / 1000.0;
+        let poll_p99 = percentile_us(&lags, 0.99);
+        let poll_max_ms = lags.last().copied().unwrap_or(0) as f64 / 1000.0;
+        let scans = geo.dat_scan_count();
+        let compiles = geo.dat_compile_count();
+        println!(
+            "  [A] 64 concurrent ad-hoc cold misses: wall={wall_ms:.2}ms p50={p50:.3}ms p99={p99:.3}ms max={max_lat_ms:.3}ms | worker poll_delay p99={poll_p99:.3}ms max={poll_max_ms:.3}ms | scans={scans} compiles={compiles}"
+        );
+        assert_eq!(scans, 2, "singleflight must scan each .dat file exactly once");
+        assert_eq!(
+            compiles, 2,
+            "singleflight must compile each category exactly once"
+        );
+    });
+
+    // Scenario B: 64 concurrent lookups after Tunnel::from_config startup binding
+    let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - 119.29.29.29
+  fallback:
+    - 1.1.1.1
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+  nameserver-policy:
+    "geosite:google": 8.8.8.8
+  fake-ip-filter:
+    - "geosite:google"
+rules:
+  - GEOSITE,google,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    rt.block_on(async {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_p = stop.clone();
+        let probe = tokio::spawn(async move {
+            let mut lags_us = Vec::with_capacity(2048);
+            let mut iv = tokio::time::interval(Duration::from_millis(1));
+            iv.tick().await;
+            let mut last = Instant::now();
+            while !stop_p.load(Ordering::Relaxed) {
+                iv.tick().await;
+                let now = Instant::now();
+                let lag = now.duration_since(last).saturating_sub(Duration::from_millis(1));
+                lags_us.push(lag.as_micros() as u64);
+                last = now;
+            }
+            lags_us
+        });
+
+        let scans_before = tun.geo.dat_scan_count();
+        let barrier = Arc::new(Barrier::new(64));
+        let t_wall = Instant::now();
+        let mut handles = Vec::with_capacity(64);
+        for i in 0..64usize {
+            let b = barrier.clone();
+            let t = tun.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let t0 = Instant::now();
+                let snap = t.routing_snapshot();
+                if i % 2 == 0 {
+                    let meta = Metadata::from_target(
+                        Network::Tcp,
+                        "socks",
+                        None,
+                        TargetAddr::Domain("www.google.com".to_string(), 443),
+                    );
+                    let (act, _, _) = snap.rules.match_rule_sync(&meta, None);
+                    assert_eq!(act, "DIRECT");
+                } else {
+                    let mut meta = Metadata::from_target(
+                        Network::Tcp,
+                        "socks",
+                        None,
+                        TargetAddr::Ip(SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                            443,
+                        )),
+                    );
+                    meta.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)));
+                    let (act, _, _) = snap.rules.match_rule_sync(&meta, None);
+                    assert_eq!(act, "DIRECT");
+                }
+                t0.elapsed().as_micros() as u64
+            }));
+        }
+        let mut lats = Vec::with_capacity(64);
+        for h in handles {
+            lats.push(h.await.unwrap());
+        }
+        let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+        stop.store(true, Ordering::Relaxed);
+        let mut lags = probe.await.unwrap();
+        lats.sort_unstable();
+        lags.sort_unstable();
+        let p50 = percentile_us(&lats, 0.50);
+        let p99 = percentile_us(&lats, 0.99);
+        let max_lat_ms = lats.last().copied().unwrap_or(0) as f64 / 1000.0;
+        let poll_p99 = percentile_us(&lags, 0.99);
+        let poll_max_ms = lags.last().copied().unwrap_or(0) as f64 / 1000.0;
+        let extra_scans = tun.geo.dat_scan_count() - scans_before;
+        println!(
+            "  [B] 64 concurrent post-Tunnel::from_config lookups: wall={wall_ms:.2}ms p50={p50:.3}ms p99={p99:.3}ms max={max_lat_ms:.3}ms | worker poll_delay p99={poll_p99:.3}ms max={poll_max_ms:.3}ms | hot_path_scans={extra_scans}"
+        );
+        assert_eq!(
+            extra_scans, 0,
+            "prewarmed bound categories must perform zero hot-path .dat scans"
+        );
+    });
+    println!("==========================================================================================\n");
+}
