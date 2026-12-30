@@ -13,6 +13,7 @@ pub use raw_compile::{compile_fgd_from_raw, verify_asn_mmdb, RawBuildOptions};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 use std::{
@@ -1101,10 +1102,9 @@ fn pb_field1<'a>(buf: &'a [u8]) -> Result<Option<std::borrow::Cow<'a, str>>> {
     }
     Ok(None)
 }
-fn scan_dat(
+fn for_each_dat_entry(
     p: &Path,
-    flt: Option<&str>,
-    mut cb: impl FnMut(&str, &[u8]) -> Result<()>,
+    mut on_entry: impl FnMut(&str, &[u8]) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
     if std::fs::metadata(p)?.len() == 0 {
         return Ok(());
@@ -1122,50 +1122,49 @@ fn scan_dat(
         }
         let entry = pb_slice(data, &mut pos, len)?;
         if let Some(code) = pb_field1(entry)? {
-            match flt {
-                Some(t) if code.eq_ignore_ascii_case(t) => {
-                    cb(&code, entry)?;
-                    return Ok(());
-                }
-                Some(_) => {}
-                None => cb(&code, entry)?,
+            if on_entry(&code, entry)?.is_break() {
+                return Ok(());
             }
         }
     }
     Ok(())
+}
+fn scan_dat(
+    p: &Path,
+    flt: Option<&str>,
+    mut cb: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    for_each_dat_entry(p, |code, entry| {
+        match flt {
+            Some(t) if code.eq_ignore_ascii_case(t) => {
+                cb(code, entry)?;
+                return Ok(ControlFlow::Break(()));
+            }
+            Some(_) => {}
+            None => cb(code, entry)?,
+        }
+        Ok(ControlFlow::Continue(()))
+    })
 }
 fn scan_dat_batch(
     p: &Path,
     targets: &BTreeSet<String>,
     mut cb: impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    if targets.is_empty() || std::fs::metadata(p)?.len() == 0 {
+    if targets.is_empty() {
         return Ok(());
     }
     let mut remaining: HashSet<&str> = targets.iter().map(String::as_str).collect();
-    let (mapped, mut pos) = (MmapBuf::open(p)?, 0usize);
-    let data = mapped.as_slice();
-    while pos < data.len() {
-        if data[pos] != 0x0a {
-            bail!("invalid geodata tag 0x{:02x}", data[pos]);
-        }
-        pos += 1;
-        let len = rd_varint(data, &mut pos)?;
-        if len > 64 << 20 {
-            bail!("entry too large: {len}");
-        }
-        let entry = pb_slice(data, &mut pos, len)?;
-        if let Some(code) = pb_field1(entry)? {
-            let low = code.trim().to_ascii_lowercase();
-            if remaining.remove(low.as_str()) {
-                cb(&low, entry)?;
-                if remaining.is_empty() {
-                    return Ok(());
-                }
+    for_each_dat_entry(p, |code, entry| {
+        let low = code.trim().to_ascii_lowercase();
+        if remaining.remove(low.as_str()) {
+            cb(&low, entry)?;
+            if remaining.is_empty() {
+                return Ok(ControlFlow::Break(()));
             }
         }
-    }
-    Ok(())
+        Ok(ControlFlow::Continue(()))
+    })
 }
 fn decode_geoip(buf: &[u8]) -> Result<FgdGeoIpInput> {
     let (mut pos, mut cidrs, mut rev) = (0, vec![], false);
