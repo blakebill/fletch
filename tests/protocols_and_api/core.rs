@@ -6680,6 +6680,116 @@ fn test_connection_manager_snapshot_json_cache_and_equivalence() {
     );
 }
 
+#[test]
+fn test_connection_manager_snapshot_json_cold_and_traffic_miss_paths() {
+    use fletch::tunnel::ConnectionManager;
+    use std::sync::atomic::Ordering;
+
+    // 1. Cold-cache miss with pre-registered active connections (never polled while empty)
+    let mgr = ConnectionManager::new();
+    let mut registered = Vec::new();
+    for i in 0..4u16 {
+        let mut meta = Metadata::from_target(
+            Network::Tcp,
+            "Mixed",
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42000 + i)),
+            TargetAddr::Domain(format!("cold-{i}.example.com"), 443),
+        );
+        meta.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i + 1) as u8)));
+        let c = mgr.register_with_gen(
+            &meta,
+            "DOMAIN-SUFFIX".into(),
+            "example.com".into(),
+            vec!["PROXY".into()],
+            i as u64 + 1,
+        );
+        c.stats
+            .upload
+            .fetch_add((i as u64 + 1) * 100, Ordering::Relaxed);
+        c.stats
+            .download
+            .fetch_add((i as u64 + 1) * 250, Ordering::Relaxed);
+        registered.push(c);
+    }
+    mgr.traffic.add_upload(1000);
+    mgr.traffic.add_download(2500);
+
+    let cold = mgr.snapshot_json_bytes(false, 0, None);
+    let cold_v: serde_json::Value = serde_json::from_slice(&cold).unwrap();
+    let expected_v: serde_json::Value = serde_json::to_value(mgr.snapshot()).unwrap();
+    assert_eq!(cold_v["uploadTotal"], 1000);
+    assert_eq!(cold_v["downloadTotal"], 2500);
+    assert_eq!(cold_v["activeConnections"], 4);
+    assert_eq!(cold_v["connections"].as_array().unwrap().len(), 4);
+    assert_eq!(cold_v["uploadTotal"], expected_v["uploadTotal"]);
+    assert_eq!(cold_v["downloadTotal"], expected_v["downloadTotal"]);
+    assert_eq!(cold_v["activeConnections"], expected_v["activeConnections"]);
+    assert_eq!(
+        cold.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr(),
+        "second poll after cold-cache miss must hit cache"
+    );
+
+    // 2. Active-traffic miss: both per-connection stats and global TrafficCounters advance
+    registered[0].stats.upload.fetch_add(512, Ordering::Relaxed);
+    mgr.traffic.add_upload(512);
+    let active_up = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(active_up.as_ptr(), cold.as_ptr());
+    let active_up_v: serde_json::Value = serde_json::from_slice(&active_up).unwrap();
+    assert_eq!(active_up_v["uploadTotal"], 1512);
+    assert_eq!(active_up_v["downloadTotal"], 2500);
+    assert_eq!(active_up_v["activeConnections"], 4);
+    assert_eq!(
+        active_up.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr(),
+        "idle poll after active-traffic upload miss must hit cache"
+    );
+
+    registered[1]
+        .stats
+        .download
+        .fetch_add(1024, Ordering::Relaxed);
+    mgr.traffic.add_download(1024);
+    let active_down = mgr.snapshot_json_bytes(false, 0, None);
+    assert_ne!(active_down.as_ptr(), active_up.as_ptr());
+    let active_down_v: serde_json::Value = serde_json::from_slice(&active_down).unwrap();
+    assert_eq!(active_down_v["uploadTotal"], 1512);
+    assert_eq!(active_down_v["downloadTotal"], 3524);
+    assert_eq!(active_down_v["activeConnections"], 4);
+    assert_eq!(
+        active_down.as_ptr(),
+        mgr.snapshot_json_bytes(false, 0, None).as_ptr(),
+        "idle poll after active-traffic download miss must hit cache"
+    );
+
+    // 3. Large u64 totals near u64::MAX fit cleanly within the 144-byte reserved header prefix
+    let mgr_large = ConnectionManager::new();
+    let meta_large = Metadata::from_target(
+        Network::Tcp,
+        "Mixed",
+        None,
+        TargetAddr::Domain("large.example.com".into(), 443),
+    );
+    let _c_large = mgr_large.register(&meta_large, "MATCH".into(), String::new(), vec![]);
+    let large_up = u64::MAX - 10;
+    let large_down = u64::MAX - 20;
+    mgr_large.traffic.add_upload(large_up);
+    mgr_large.traffic.add_download(large_down);
+
+    let large_bytes = mgr_large.snapshot_json_bytes(false, 0, None);
+    assert_eq!(
+        large_bytes.as_ref(),
+        serde_json::to_vec(&mgr_large.snapshot())
+            .unwrap()
+            .as_slice(),
+        "max-width decimal header totals must match snapshot() byte-for-byte"
+    );
+    assert_eq!(
+        large_bytes.as_ptr(),
+        mgr_large.snapshot_json_bytes(false, 0, None).as_ptr()
+    );
+}
+
 #[tokio::test]
 async fn test_dns_records_json_bytes_cache_equivalence_and_http_route() {
     use fletch::hub::start_controller;
