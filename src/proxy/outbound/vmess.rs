@@ -1,6 +1,6 @@
 use super::{
-    prelude::*, AeadChunkCore, AeadCodec, AeadStream, PerTargetStreamUdpRelay, RingAead,
-    SubstreamDialer,
+    is_delay_probe, prelude::*, AeadChunkCore, AeadCodec, AeadStream, PerTargetStreamUdpRelay,
+    RingAead, StreamStandby, SubstreamDialer,
 };
 use {
     super::{AEAD_TAG_LEN, WRITE_BATCH_SIZE},
@@ -793,10 +793,14 @@ struct VmessDial {
     sec: VmessSecurity,
     tr: StreamTransportOptions,
     dns: Arc<DnsResolver>,
+    standby: Option<StreamStandby>,
 }
 impl VmessDial {
-    async fn open(&self, t: &TargetAddr, udp: bool) -> Result<VmessStream> {
-        let s = self.core.dial_stream(&self.dns, &self.tr).await?;
+    async fn open(&self, t: &TargetAddr, udp: bool, replenish: bool) -> Result<VmessStream> {
+        let s = match &self.standby {
+            Some(sb) => sb.dial(replenish).await?,
+            None => self.core.dial_stream(&self.dns, &self.tr).await?,
+        };
         VmessStream::connect_with(s, &self.cmd_key, &self.auth_c, self.sec, t, udp).await
     }
 }
@@ -824,14 +828,17 @@ impl VmessOutbound {
     ) -> Result<Arc<Self>> {
         let (id, tr, sec) = Self::validate_config(cfg, conc)?;
         let (cmd_key, auth_c) = vmess_cmd_key_and_aes(id.as_bytes());
+        let core = OutboundCore::from_config(cfg, true);
+        let standby = StreamStandby::for_proxy(cfg, &core, &tr, &dns);
         Ok(Arc::new(Self {
             p: Arc::new(VmessDial {
-                core: OutboundCore::from_config(cfg, true),
+                core,
                 cmd_key,
                 auth_c,
                 sec,
                 tr,
                 dns,
+                standby,
             }),
         }))
     }
@@ -841,7 +848,11 @@ impl OutboundHandler for VmessOutbound {
     impl_outbound_core!(relay p.core, "Vmess");
     async fn dial_tcp(&self, m: &Metadata) -> Result<DialedTcp> {
         Ok(DialedTcp::simple(
-            Box::new(self.p.open(&m.target_addr(), false).await?),
+            Box::new(
+                self.p
+                    .open(&m.target_addr(), false, !is_delay_probe(m))
+                    .await?,
+            ),
             &self.p.core.name,
         ))
     }
@@ -861,11 +872,11 @@ impl OutboundHandler for VmessOutbound {
     async fn dial_udp(&self, m: &Metadata) -> Result<DialedUdp> {
         self.p.core.require_udp("VMess")?;
         let (target, p) = (m.target_addr(), self.p.clone());
-        let init = self.p.open(&target, true).await?;
+        let init = self.p.open(&target, true, true).await?;
         let max_p = init.st.max_udp_payload();
         let d: SubstreamDialer<_> = Box::new(move |t| {
             let p = p.clone();
-            Box::pin(async move { p.open(&t, true).await })
+            Box::pin(async move { p.open(&t, true, true).await })
         });
         Ok(DialedUdp::simple(
             Arc::new(PerTargetStreamUdpRelay::new_with_initial(

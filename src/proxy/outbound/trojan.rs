@@ -1,4 +1,4 @@
-use super::{prelude::*, FramedStreamUdpRelay, UdpStreamCodec};
+use super::{prelude::*, FramedStreamUdpRelay, StreamStandby, UdpStreamCodec};
 use {
     crate::transport::StreamTransportOptions,
     sha2::{Digest, Sha224},
@@ -8,6 +8,7 @@ pub struct TrojanOutbound {
     pw_hash: [u8; 56],
     tr: StreamTransportOptions,
     dns: Arc<DnsResolver>,
+    standby: Option<StreamStandby>,
 }
 impl TrojanOutbound {
     pub(crate) fn validate_config(cfg: &ProxyConfig, conc: bool) -> Result<StreamTransportOptions> {
@@ -27,11 +28,14 @@ impl TrojanOutbound {
         let mut pw_hash = [0u8; 56];
         pw_hash.copy_from_slice(&hex.as_bytes()[..56]);
         let tr = Self::validate_config(cfg, conc)?;
+        let core = OutboundCore::from_config(cfg, true);
+        let standby = StreamStandby::for_proxy(cfg, &core, &tr, &dns);
         Ok(Arc::new(Self {
-            core: OutboundCore::from_config(cfg, true),
+            core,
             pw_hash,
             tr,
             dns,
+            standby,
         }))
     }
     fn build_hdr(&self, cmd: u8, target: &TargetAddr) -> Result<BytesMut> {
@@ -51,19 +55,25 @@ impl TrojanOutbound {
             RespHeaderMode::None,
         ))))
     }
+    async fn dial_carrier(&self, replenish: bool) -> Result<BoxS> {
+        match &self.standby {
+            Some(sb) => sb.dial(replenish).await,
+            None => self.core.dial_stream(&self.dns, &self.tr).await,
+        }
+    }
 }
 #[async_trait]
 impl OutboundHandler for TrojanOutbound {
     impl_outbound_core!(relay core, "Trojan");
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        self.finish_tcp(self.core.dial_stream(&self.dns, &self.tr).await?, meta)
+        self.finish_tcp(self.dial_carrier(!super::is_delay_probe(meta)).await?, meta)
     }
     async fn dial_tcp_over(&self, s: BoxS, meta: &Metadata) -> Result<DialedTcp> {
         self.finish_tcp(self.core.wrap_stream(s, &self.tr).await?, meta)
     }
     async fn dial_udp(&self, meta: &Metadata) -> Result<DialedUdp> {
         self.core.require_udp("Trojan")?;
-        let mut s = self.core.dial_stream(&self.dns, &self.tr).await?;
+        let mut s = self.dial_carrier(true).await?;
         s.write_all(&self.build_hdr(3, &meta.target_addr())?)
             .await?;
         s.flush().await?;

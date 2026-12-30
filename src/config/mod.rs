@@ -193,7 +193,8 @@ cfg_struct!(ProxyConfig {
     plugin_opts: Option<HashMap<String, Value>>, ws_opts: Option<WsOpts>, h2_opts: Option<H2Opts>,
     http_opts: Option<HttpOpts>, grpc_opts: Option<GrpcOpts>, reality_opts: Option<RealityOpts>,
     (idle_session_check_interval, idle_session_timeout): Option<u64>,
-    min_idle_session: Option<usize>, #[serde(flatten)] extra: HashMap<String, Value> });
+    min_idle_session: Option<usize>, pre_connect: Option<usize>,
+    #[serde(flatten)] extra: HashMap<String, Value> });
 impl ProxyConfig {
     pub fn effective_sni(&self) -> String {
         [self.sni.as_deref(), self.servername.as_deref()]

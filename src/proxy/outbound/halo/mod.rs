@@ -1,8 +1,9 @@
 pub(crate) mod priority_stream;
 use super::{
     apply_quic_congestion, build_quic_client_config, dial_quic_connection_0rtt,
-    halo_quic_transport, mono_ms, new_quic_client_udp, open_h3_ctrl_uni, parse_salamander_pw,
-    prelude::*, FragAssembler, QuicConn, SalamanderUdpSocket,
+    halo_quic_transport, is_delay_probe, mono_ms, new_quic_client_udp, open_h3_ctrl_uni,
+    parse_salamander_pw, prelude::*, FragAssembler, QuicConn, SalamanderUdpSocket, StandbyLimits,
+    StandbyPool,
 };
 use crate::transport::{
     clean_path, format_uri_host,
@@ -52,10 +53,6 @@ const POOL_IDLE_TIMEOUT_MS: u64 = 180_000;
 const POOL_REAP_TICK_MS: u64 = 15_000;
 const MAX_CLIENT_UDP_QUEUED_BYTES: usize = 4 << 20;
 
-#[inline]
-fn is_delay_probe(meta: &Metadata) -> bool {
-    meta.inbound_type == "DelayProbe"
-}
 const UDP_FALLBACK_STREAM_AID: u16 = 1;
 const UDP_PID_REORDER_MARGIN: u32 = 4;
 const UDP_PID_EVAL_STEP: u32 = 16;
@@ -68,9 +65,11 @@ const UDP_TARGET_ADDR_REFRESH_MS: u64 = 15_000;
 const UDP_TRANSITION_LOG_CAP: usize = 32;
 const QUIC_STATS_SAMPLE_MS: u64 = 250;
 const QUIC_STRIKE_DECAY_MS: u64 = 10_000;
-const TCP_STANDBY_MAX: usize = 6;
-const TCP_STANDBY_LOW_WATERMARK: usize = 4;
-const TCP_STANDBY_TTL_MS: u64 = 8_000;
+const TCP_STANDBY_LIMITS: StandbyLimits = StandbyLimits {
+    max: 6,
+    low_watermark: 4,
+    ttl_ms: 8_000,
+};
 
 static NEXT_HALO_QUIC_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HALO_UDP_RELAY_ID: AtomicU64 = AtomicU64::new(1);
@@ -242,7 +241,6 @@ fn try_claim_slot(
 mod dial;
 mod h2_pool;
 mod quic_pool;
-mod tcp_pool;
 mod udp_adaptive;
 mod udp_quic;
 mod udp_stream;
@@ -250,7 +248,6 @@ mod udp_stream;
 use dial::*;
 use h2_pool::*;
 use quic_pool::*;
-use tcp_pool::*;
 use udp_adaptive::*;
 use udp_quic::*;
 use udp_stream::*;
@@ -267,7 +264,7 @@ impl Drop for HaloOutbound {
         self.p.shutdown.cancel();
         self.p.quic_pool.drain_all();
         self.p.h2_pool.drain_all();
-        self.p.tcp_standby.clear();
+        self.p.tcp_standby.close();
     }
 }
 
@@ -447,7 +444,7 @@ impl HaloOutbound {
             quic_pool,
             quic_health,
             h2_pool: HaloH2Pool::new(pool_idle_timeout_ms),
-            tcp_standby: HaloTcpStandbyPool::new(),
+            tcp_standby: StandbyPool::new(TCP_STANDBY_LIMITS),
             pool_reap_tick_ms,
             idle_reaper_running: Arc::new(AtomicBool::new(false)),
             shutdown: CancellationToken::new(),

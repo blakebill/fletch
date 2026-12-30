@@ -144,6 +144,7 @@ Used by `vless`, `trojan`, `vmess` (and TLS fields by `halo`, `hysteria2`, `tuic
 | `h2-opts` | `{ path: "/", host: ["..."] }`. |
 | `grpc-opts` | `{ grpc-service-name: "GunService" }`. |
 | `http-opts` | `{ method: "GET", path: ["/"], headers: { Host: ["..."] } }` (also read by `httpupgrade`). |
+| `pre-connect` | Standby pool of pre-handshaked carriers (TCP + TLS/REALITY) for `vless`, `trojan`, and `vmess` over `network: tcp`, so a new connection skips 2+ RTTs of setup. Default `4` for TLS, `0` (off) for REALITY (opt in with an explicit count; pools of idle handshakes are a traffic-analysis signal), max `8`, `0` disables. Refills only after real (non delay-probe) dials; standbys expire after `3 s` (below Xray's default `4 s` handshake timeout) or on network changes and are closed promptly, so idle outbounds hold no extra connections. |
 
 ### Protocol Examples & Specifics
 

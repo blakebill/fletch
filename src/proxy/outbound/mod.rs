@@ -7,6 +7,7 @@ mod quic;
 mod quic_bbr;
 pub mod shadowsocks;
 pub mod socks5;
+mod standby;
 pub mod trojan;
 pub mod tuic;
 mod udp_relay;
@@ -27,6 +28,9 @@ pub(crate) use quic::{
 #[cfg(feature = "server")]
 pub(crate) use quic::{halo_quic_server_transport, parse_salamander_pw_opt};
 pub use quic::{QuicBiStream, SalamanderUdpSocket};
+pub(crate) use standby::{
+    is_delay_probe, pre_connect_limits, StandbyLimits, StandbyPool, StreamStandby,
+};
 #[doc(hidden)]
 pub use udp_relay::{
     FramedStreamUdpRelay, PerTargetStreamUdpRelay, SubstreamDialer, UdpStreamCodec,

@@ -1,4 +1,7 @@
-use super::{prelude::*, PerTargetStreamUdpRelay, SubstreamDialer};
+use super::{
+    is_delay_probe, pre_connect_limits, prelude::*, PerTargetStreamUdpRelay, StandbyPool,
+    SubstreamDialer,
+};
 use crate::common::udp_frame::encode_vless_xudp_frame;
 use crate::transport::reality::{
     parse_reality_public_key, parse_reality_short_id, BrowserFingerprint,
@@ -90,6 +93,13 @@ struct VlessDial {
     flow: u8,
     use_xudp: bool,
     dns: Arc<DnsResolver>,
+    standby: Option<Arc<StandbyPool<VlessOuter>>>,
+}
+/// Handshaked VLESS carrier (TLS / REALITY [+ stream network]) before the VLESS header.
+#[allow(clippy::large_enum_variant)]
+enum VlessOuter {
+    Vision(VisionOuterStream),
+    Stream(BoxS),
 }
 impl VlessDial {
     fn build_hdr(&self, cmd: u8, target: Option<&TargetAddr>) -> Result<BytesMut> {
@@ -110,25 +120,13 @@ impl VlessDial {
         }
         Ok(b)
     }
-    async fn wrap(
-        &self,
-        raw: BoxS,
-        cmd: u8,
-        target: Option<&TargetAddr>,
-        to: Duration,
-    ) -> Result<BoxS> {
-        let hdr = self.build_hdr(cmd, target)?;
-        let mk = |s, h| Box::new(LazyHeaderStream::new(s, h, RespHeaderMode::Vless(None))) as BoxS;
+    async fn connect_outer(&self, raw: BoxS, to: Duration) -> Result<VlessOuter> {
         if let Some(ro) = &self.reality {
             let rtls = RealityTlsStream::connect(raw, ro, to).await?;
             if self.flow >= FLOW_VISION {
-                return Ok(Box::new(VisionStream::new(
-                    VisionOuterStream::Reality(rtls),
-                    self.uuid,
-                    hdr,
-                )));
+                return Ok(VlessOuter::Vision(VisionOuterStream::Reality(rtls)));
             }
-            return Ok(mk(
+            return Ok(VlessOuter::Stream(
                 wrap_stream_network(
                     Box::new(rtls),
                     &self.core.server,
@@ -138,7 +136,6 @@ impl VlessDial {
                     to,
                 )
                 .await?,
-                hdr,
             ));
         }
         if self.flow >= FLOW_VISION {
@@ -147,23 +144,62 @@ impl VlessDial {
                 alpn: self.tr.alpn.clone(),
                 skip_cert_verify: self.tr.skip_cert_verify,
             };
-            return Ok(Box::new(VisionStream::new(
-                VisionOuterStream::Rustls(RustlsRecordStream::connect(raw, &o, to).await?),
-                self.uuid,
-                hdr,
+            return Ok(VlessOuter::Vision(VisionOuterStream::Rustls(
+                RustlsRecordStream::connect(raw, &o, to).await?,
             )));
         }
-        Ok(mk(
+        Ok(VlessOuter::Stream(
             wrap_stream_transport(raw, &self.core.server, self.core.port, &self.tr, to).await?,
-            hdr,
         ))
     }
-    async fn dial(&self, cmd: u8, target: Option<&TargetAddr>) -> Result<BoxS> {
+    fn finish(&self, outer: VlessOuter, hdr: BytesMut) -> BoxS {
+        match outer {
+            VlessOuter::Vision(o) => Box::new(VisionStream::new(o, self.uuid, hdr)),
+            VlessOuter::Stream(s) => {
+                Box::new(LazyHeaderStream::new(s, hdr, RespHeaderMode::Vless(None)))
+            }
+        }
+    }
+    async fn wrap(
+        &self,
+        raw: BoxS,
+        cmd: u8,
+        target: Option<&TargetAddr>,
+        to: Duration,
+    ) -> Result<BoxS> {
+        let hdr = self.build_hdr(cmd, target)?;
+        Ok(self.finish(self.connect_outer(raw, to).await?, hdr))
+    }
+    async fn dial_outer(&self) -> Result<VlessOuter> {
         let tcp = self
             .core
             .dial_tcp(&self.dns, self.tr.tcp_concurrent, secs(10))
             .await?;
-        self.wrap(Box::new(tcp), cmd, target, secs(10)).await
+        self.connect_outer(Box::new(tcp), secs(10)).await
+    }
+    async fn dial(
+        self: &Arc<Self>,
+        cmd: u8,
+        target: Option<&TargetAddr>,
+        replenish: bool,
+    ) -> Result<BoxS> {
+        let hdr = self.build_hdr(cmd, target)?;
+        let outer = match &self.standby {
+            Some(pool) => {
+                let weak = Arc::downgrade(self);
+                pool.acquire(replenish, move || {
+                    let d = weak.upgrade();
+                    async move {
+                        d.ok_or_else(|| anyhow!("VLESS outbound dropped"))?
+                            .dial_outer()
+                            .await
+                    }
+                })
+                .await?
+            }
+            None => self.dial_outer().await?,
+        };
+        Ok(self.finish(outer, hdr))
     }
 }
 async fn drain_buf(w: &mut WriteHalf<BoxS>, buf: &mut BytesMut) -> Result<()> {
@@ -274,6 +310,13 @@ impl PacketRelay for XudpStreamRelay {
 pub struct VlessOutbound {
     p: Arc<VlessDial>,
 }
+impl Drop for VlessOutbound {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.p.standby {
+            pool.close();
+        }
+    }
+}
 impl VlessOutbound {
     #[allow(clippy::type_complexity)]
     pub(crate) fn validate_config(
@@ -341,6 +384,7 @@ impl VlessOutbound {
         conc: bool,
     ) -> Result<Arc<Self>> {
         let (uuid, tr, reality, flow, use_xudp) = Self::validate_config(cfg, conc)?;
+        let standby = pre_connect_limits(cfg, &tr, reality.is_some()).map(StandbyPool::new);
         Ok(Arc::new(Self {
             p: Arc::new(VlessDial {
                 core: OutboundCore::from_config(cfg, true),
@@ -350,6 +394,7 @@ impl VlessOutbound {
                 flow,
                 use_xudp,
                 dns,
+                standby,
             }),
         }))
     }
@@ -358,10 +403,11 @@ impl VlessOutbound {
 impl OutboundHandler for VlessOutbound {
     impl_outbound_core!(relay p.core, "Vless");
     async fn dial_tcp(&self, meta: &Metadata) -> Result<DialedTcp> {
-        Ok(self
-            .p
-            .core
-            .lazy_tcp(self.p.dial(1, Some(&meta.target_addr())).await?))
+        Ok(self.p.core.lazy_tcp(
+            self.p
+                .dial(1, Some(&meta.target_addr()), !is_delay_probe(meta))
+                .await?,
+        ))
     }
     async fn dial_tcp_over(&self, s: BoxS, meta: &Metadata) -> Result<DialedTcp> {
         Ok(self.p.core.lazy_tcp(
@@ -377,16 +423,16 @@ impl OutboundHandler for VlessOutbound {
             bail!("XTLS Vision blocks UDP 443; use xtls-rprx-vision-udp443");
         }
         if self.p.use_xudp {
-            let relay = XudpStreamRelay::new(self.p.dial(3, None).await?, target, b443);
+            let relay = XudpStreamRelay::new(self.p.dial(3, None, true).await?, target, b443);
             return Ok(DialedUdp::simple(Arc::new(relay), &self.p.core.name));
         }
-        let mut init = self.p.dial(2, Some(&target)).await?;
+        let mut init = self.p.dial(2, Some(&target), true).await?;
         init.flush().await?;
         let p = self.p.clone();
         let dialer: SubstreamDialer<BoxS> = Box::new(move |t| {
             let p = p.clone();
             Box::pin(async move {
-                let mut s = p.dial(2, Some(&t)).await?;
+                let mut s = p.dial(2, Some(&t), true).await?;
                 s.flush().await?;
                 Ok(s)
             })

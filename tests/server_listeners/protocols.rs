@@ -3155,3 +3155,295 @@ listeners:
 
     h.shutdown().await;
 }
+
+/// Accepting TCP forwarder that counts accepted and currently open client connections.
+async fn counting_tcp_forwarder(
+    dst_port: u16,
+) -> (
+    u16,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = ln.local_addr().unwrap().port();
+    let (accepted, active) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (acc, act) = (accepted.clone(), active.clone());
+    tokio::spawn(async move {
+        while let Ok((mut cli, _)) = ln.accept().await {
+            acc.fetch_add(1, Ordering::SeqCst);
+            act.fetch_add(1, Ordering::SeqCst);
+            let act = act.clone();
+            tokio::spawn(async move {
+                if let Ok(mut srv) = TcpStream::connect(("127.0.0.1", dst_port)).await {
+                    let _ = tokio::io::copy_bidirectional(&mut cli, &mut srv).await;
+                }
+                act.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (port, accepted, active)
+}
+
+async fn wait_count(c: &std::sync::atomic::AtomicUsize, pred: impl Fn(usize) -> bool, ms: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+    while !pred(c.load(std::sync::atomic::Ordering::SeqCst)) && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn echo_dial_ms(ob: &Arc<dyn OutboundHandler>, echo: SocketAddr, inbound: &str) -> f64 {
+    let meta = Metadata::from_target(Network::Tcp, inbound, None, TargetAddr::Ip(echo));
+    let t = std::time::Instant::now();
+    let mut s = ob.dial_tcp(&meta).await.expect("dial_tcp").stream;
+    s.write_all(b"pre-connect").await.unwrap();
+    s.flush().await.unwrap();
+    let mut got = [0u8; 11];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+        .await
+        .expect("echo timeout")
+        .expect("echo read");
+    assert_eq!(&got, b"pre-connect");
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let _ = s.shutdown().await;
+    ms
+}
+
+/// `pre-connect` standby pool for TLS stream outbounds: Trojan / VLESS Vision / VMess TLS
+/// reuse pre-handshaked carriers, delay probes never refill, and expired standbys are reaped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_outbound_pre_connect_standby_pool_reuses_and_reaps() {
+    use std::sync::atomic::Ordering;
+    let echo = start_tcp_echo_server().await;
+    let uid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let (p_tr, p_vl, p_vm) = (free_port(), free_port(), free_port());
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: sb-trojan
+    type: trojan
+    listen: 127.0.0.1
+    port: {p_tr}
+    self-signed: true
+    password: sb-pw
+  - name: sb-vless
+    type: vless
+    listen: 127.0.0.1
+    port: {p_vl}
+    self-signed: true
+    uuid: "{uid}"
+    flow: xtls-rprx-vision
+  - name: sb-vmess
+    type: vmess
+    listen: 127.0.0.1
+    port: {p_vm}
+    tls: true
+    self-signed: true
+    uuid: "{uid}"
+"#
+    ))
+    .await;
+    let protos = [
+        (
+            "trojan",
+            p_tr,
+            "type: trojan\npassword: sb-pw\n".to_string(),
+        ),
+        (
+            "vless-vision",
+            p_vl,
+            format!("type: vless\nuuid: \"{uid}\"\nflow: xtls-rprx-vision\ntls: true\n"),
+        ),
+        (
+            "vmess-tls",
+            p_vm,
+            format!("type: vmess\nuuid: \"{uid}\"\ncipher: aes-128-gcm\ntls: true\n"),
+        ),
+    ];
+    for (i, (label, port, body)) in protos.into_iter().enumerate() {
+        let (fwd, accepted, active) = counting_tcp_forwarder(port).await;
+        let yaml = |name: &str, extra: &str| {
+            format!(
+                "name: {name}\nserver: 127.0.0.1\nport: {fwd}\nskip-cert-verify: true\n{body}{extra}"
+            )
+        };
+        let plain = h.outbound(&yaml(&format!("{label}-nopool"), "pre-connect: 0\n"));
+        let mut cold = Vec::new();
+        for _ in 0..8 {
+            cold.push(echo_dial_ms(&plain, echo, "Test").await);
+        }
+        drop(plain);
+        wait_count(&active, |n| n == 0, 3000).await;
+        let base = accepted.load(Ordering::SeqCst);
+        assert_eq!(
+            base, 8,
+            "{label}: pre-connect: 0 must dial exactly once per request"
+        );
+
+        let pooled = h.outbound(&yaml(&format!("{label}-pool"), ""));
+        // First real dial misses and fills the pool (default 4 standbys) in the background.
+        echo_dial_ms(&pooled, echo, "Test").await;
+        wait_count(&accepted, |n| n >= base + 1 + 4, 3000).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            base + 1 + 4,
+            "{label}: standby fill"
+        );
+        let mut warm = Vec::new();
+        for _ in 0..8 {
+            warm.push(echo_dial_ms(&pooled, echo, "Test").await);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        cold.sort_by(f64::total_cmp);
+        warm.sort_by(f64::total_cmp);
+        eprintln!(
+            "[pre-connect] {label}: dial+echo p50 no-pool {:.2} ms -> pooled {:.2} ms",
+            cold[cold.len() / 2],
+            warm[warm.len() / 2]
+        );
+        if i == 0 {
+            // Idle outbound: every standby expires (3 s TTL) and is closed by the reaper.
+            wait_count(&active, |n| n == 0, 6000).await;
+            assert_eq!(active.load(Ordering::SeqCst), 0, "{label}: standbys reaped");
+            // Delay probes take a fresh connection and never trigger a refill.
+            let before = accepted.load(Ordering::SeqCst);
+            echo_dial_ms(&pooled, echo, "DelayProbe").await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                before + 1,
+                "{label}: probe refill"
+            );
+        }
+        drop(pooled);
+        wait_count(&active, |n| n == 0, 3000).await;
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "{label}: drop closes standbys"
+        );
+    }
+    h.shutdown().await;
+}
+
+/// TCP forwarder adding a fixed one-way delay per direction (order-preserving), to model RTT.
+async fn delayed_tcp_forwarder(dst_port: u16, one_way: Duration) -> u16 {
+    async fn pipe(
+        mut r: tokio::net::tcp::OwnedReadHalf,
+        mut w: tokio::net::tcp::OwnedWriteHalf,
+        one_way: Duration,
+    ) {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let writer = tokio::spawn(async move {
+            while let Some((due, buf)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                if w.write_all(&buf).await.is_err() {
+                    return;
+                }
+            }
+            let _ = w.shutdown().await;
+        });
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = r.read(&mut buf).await {
+            if n == 0
+                || tx
+                    .send((tokio::time::Instant::now() + one_way, buf[..n].to_vec()))
+                    .is_err()
+            {
+                break;
+            }
+        }
+        drop(tx);
+        let _ = writer.await;
+    }
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = ln.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((cli, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let _ = cli.set_nodelay(true);
+                let Ok(srv) = TcpStream::connect(("127.0.0.1", dst_port)).await else {
+                    return;
+                };
+                let _ = srv.set_nodelay(true);
+                let ((cr, cw), (sr, sw)) = (cli.into_split(), srv.into_split());
+                tokio::join!(pipe(cr, sw, one_way), pipe(sr, cw, one_way));
+            });
+        }
+    });
+    port
+}
+
+/// With a real RTT, a pooled carrier saves the TCP and TLS round trips of every new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_outbound_pre_connect_saves_round_trips_under_rtt() {
+    let echo = start_tcp_echo_server().await;
+    let uid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let (p_tr, p_vl) = (free_port(), free_port());
+    let h = ServerTestHarness::start(&format!(
+        r#"
+listeners:
+  - name: rtt-trojan
+    type: trojan
+    listen: 127.0.0.1
+    port: {p_tr}
+    self-signed: true
+    password: rtt-pw
+  - name: rtt-vless
+    type: vless
+    listen: 127.0.0.1
+    port: {p_vl}
+    self-signed: true
+    uuid: "{uid}"
+    flow: xtls-rprx-vision
+"#
+    ))
+    .await;
+    let one_way = Duration::from_millis(15);
+    // Precise delay emulation on Windows (default 15.6 ms tick would distort the RTT).
+    let _timer_res = fletch::common::HighResTimerGuard::acquire();
+    for (label, port, body) in [
+        (
+            "trojan",
+            p_tr,
+            "type: trojan\npassword: rtt-pw\n".to_string(),
+        ),
+        (
+            "vless-vision",
+            p_vl,
+            format!("type: vless\nuuid: \"{uid}\"\nflow: xtls-rprx-vision\ntls: true\n"),
+        ),
+    ] {
+        let fwd = delayed_tcp_forwarder(port, one_way).await;
+        let mk = |name: &str, extra: &str| {
+            h.outbound(&format!(
+                "name: {name}\nserver: 127.0.0.1\nport: {fwd}\nskip-cert-verify: true\n{body}{extra}"
+            ))
+        };
+        let (plain, pooled) = (
+            mk(&format!("{label}-rtt-nopool"), "pre-connect: 0\n"),
+            mk(&format!("{label}-rtt-pool"), ""),
+        );
+        let (mut cold, mut warm) = (Vec::new(), Vec::new());
+        echo_dial_ms(&pooled, echo, "Test").await;
+        for _ in 0..6 {
+            cold.push(echo_dial_ms(&plain, echo, "Test").await);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            warm.push(echo_dial_ms(&pooled, echo, "Test").await);
+        }
+        cold.sort_by(f64::total_cmp);
+        warm.sort_by(f64::total_cmp);
+        let (c, w) = (cold[cold.len() / 2], warm[warm.len() / 2]);
+        eprintln!(
+            "[pre-connect RTT {} ms] {label}: dial+first-echo p50 no-pool {c:.1} ms -> pooled {w:.1} ms",
+            one_way.as_millis() * 2
+        );
+        assert!(
+            w < c * 0.6,
+            "{label}: pooled {w:.1} ms vs no-pool {c:.1} ms"
+        );
+    }
+    h.shutdown().await;
+}

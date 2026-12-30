@@ -27,7 +27,7 @@ pub(super) struct HaloDial {
     pub(super) quic_pool: Arc<HaloQuicPool>,
     pub(super) quic_health: Arc<QuicHealthMonitor>,
     pub(super) h2_pool: HaloH2Pool,
-    pub(super) tcp_standby: HaloTcpStandbyPool,
+    pub(super) tcp_standby: Arc<StandbyPool<(RustlsRecordStream<BoxS>, [u8; 32])>>,
     pub(super) pool_reap_tick_ms: u64,
     pub(super) idle_reaper_running: Arc<AtomicBool>,
     pub(super) shutdown: CancellationToken,
@@ -1133,7 +1133,7 @@ impl HaloDial {
                     || dial.quic_pool.fast_prewarming.load(Acquire)
                     || dial.h2_pool.dialing.load(Acquire) > 0
                     || dial.h2_pool.prewarming.load(Acquire)
-                    || dial.tcp_standby.replenishing.load(Acquire);
+                    || dial.tcp_standby.is_replenishing();
                 if rem == 0 && !busy {
                     // Release flag then double-check so a concurrent push cannot miss reaping.
                     drop(guard.take());
@@ -1868,63 +1868,13 @@ impl HaloDial {
         if self.shutdown.is_cancelled() {
             return;
         }
-        let cur = self.tcp_standby.len_live();
-        if cur > TCP_STANDBY_LOW_WATERMARK || cur >= TCP_STANDBY_MAX {
-            return;
-        }
-        if self
-            .tcp_standby
-            .replenishing
-            .compare_exchange(false, true, AcqRel, Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let guard = OwnedFlagGuard(self.tcp_standby.replenishing.clone());
         let weak = Arc::downgrade(self);
-        let sd = self.shutdown.clone();
-        tokio::spawn(async move {
-            let _flag = guard;
-            let Some(dial) = weak.upgrade() else {
-                return;
-            };
-            for _ in 0..2 {
-                if sd.is_cancelled() {
-                    break;
-                }
-                let need = TCP_STANDBY_MAX.saturating_sub(dial.tcp_standby.len_live());
-                if need == 0 {
-                    break;
-                }
-                let mut handles = Vec::with_capacity(need);
-                for _ in 0..need {
-                    let d = dial.clone();
-                    let sdc = sd.clone();
-                    handles.push(tokio::spawn(async move {
-                        let eg = crate::dns::current_egress_generation();
-                        let res = tokio::select! {
-                            biased;
-                            _ = sdc.cancelled() => return,
-                            r = d.dial_raw_tls_http1() => r,
-                        };
-                        if let Ok((tls, ekm)) = res {
-                            if !sdc.is_cancelled() {
-                                d.tcp_standby.push(TcpStandbyEntry {
-                                    tls,
-                                    ekm,
-                                    created_ms: mono_ms(),
-                                    egress_gen: eg,
-                                });
-                            }
-                        }
-                    }));
-                }
-                for h in handles {
-                    let _ = h.await;
-                }
-                if dial.tcp_standby.len_live() > TCP_STANDBY_LOW_WATERMARK {
-                    break;
-                }
+        self.tcp_standby.spawn_replenish(move || {
+            let d = weak.upgrade();
+            async move {
+                d.ok_or_else(|| anyhow!("Halo outbound dropped"))?
+                    .dial_raw_tls_http1()
+                    .await
             }
         });
     }
