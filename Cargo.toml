@@ -86,7 +86,7 @@ smoltcp = { version = "0.14", optional = true, default-features = false, feature
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_Media",
