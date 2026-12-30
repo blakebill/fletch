@@ -23,10 +23,12 @@ pub(crate) use aead::{
 pub(crate) use quic::{
     apply_quic_congestion, base_quic_transport, build_quic_client_config, dial_quic_connection,
     dial_quic_connection_0rtt, halo_quic_transport, new_quic_client_udp, open_h3_ctrl_uni,
-    parse_salamander_pw, quic_chunks, FragAssembler, OwnedQuicBiStream, QuicConn, QuicEndpointPool,
+    parse_salamander_pw, FragAssembler, OwnedQuicBiStream, QuicConn, QuicEndpointPool,
 };
 #[cfg(feature = "server")]
 pub(crate) use quic::{halo_quic_server_transport, parse_salamander_pw_opt};
+#[doc(hidden)]
+pub use quic::{quic_chunks, QuicChunks};
 pub use quic::{QuicBiStream, SalamanderUdpSocket};
 pub(crate) use standby::{
     is_delay_probe, pre_connect_limits, StandbyLimits, StandbyPool, StreamStandby,

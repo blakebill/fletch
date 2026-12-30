@@ -286,12 +286,8 @@ pub(crate) fn for_each_halo_quic_dgram(
         pkt.put_slice(ch);
         pkt.freeze()
     };
-    if data.len() <= max_p {
-        return emit(build(0, 1, data));
-    }
-    let chunks = quic_chunks(data, max_p, "HALO")?;
-    let fc = chunks.len() as u8;
-    for (i, ch) in chunks.into_iter().enumerate() {
+    let (fc, chunks) = quic_chunks(data, max_p, "HALO")?;
+    for (i, ch) in chunks.enumerate() {
         emit(build(i as u8, fc, ch))?;
     }
     Ok(())

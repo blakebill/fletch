@@ -379,16 +379,43 @@ impl FragAssembler {
         Some((out, e.addr))
     }
 }
-pub(crate) fn quic_chunks<'a>(data: &'a [u8], max_p: usize, label: &str) -> Result<Vec<&'a [u8]>> {
-    let ch: Vec<&[u8]> = if data.is_empty() {
-        vec![&[]]
-    } else {
-        data.chunks(max_p).collect()
-    };
-    if ch.len() > 255 {
+pub enum QuicChunks<'a> {
+    Single(Option<&'a [u8]>),
+    Many(std::slice::Chunks<'a, u8>),
+}
+impl<'a> Iterator for QuicChunks<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(slot) => slot.take(),
+            Self::Many(chunks) => chunks.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Single(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(chunks) => chunks.size_hint(),
+        }
+    }
+}
+impl ExactSizeIterator for QuicChunks<'_> {}
+pub fn quic_chunks<'a>(data: &'a [u8], max_p: usize, label: &str) -> Result<(u8, QuicChunks<'a>)> {
+    if data.len() <= max_p {
+        return Ok((1, QuicChunks::Single(Some(data))));
+    }
+    let chunks = data.chunks(max_p);
+    let fc = chunks.len();
+    if fc > 255 {
         bail!("{label} UDP > 255 fragments");
     }
-    Ok(ch)
+    Ok((fc as u8, QuicChunks::Many(chunks)))
 }
 pub(crate) struct QuicConn<S> {
     pub _ep: Endpoint,
