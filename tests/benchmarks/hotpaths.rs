@@ -5161,3 +5161,82 @@ fn salamander_gso_send_path_allocations_benchmark() {
     assert!(inner.0.load(Ordering::Relaxed) > 0);
 }
 
+// ---- DNS real-IP cache hit latency (resolve() and wire fast-path) ----
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dns_real_ip_cache_hit_latency_benchmark() {
+    use fletch::config::DnsConfig;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{rdata::A, Name, RData, Record, RecordType};
+    use std::collections::HashMap;
+    use tokio::net::UdpSocket;
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let up = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let Ok(req) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let q = req.queries()[0].clone();
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .set_op_code(OpCode::Query)
+                .set_recursion_desired(true)
+                .set_recursion_available(true);
+            resp.add_query(q.clone());
+            resp.add_answer(Record::from_rdata(
+                q.name().clone(),
+                300,
+                RData::A(A(Ipv4Addr::new(198, 51, 100, 9))),
+            ));
+            let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{up}")],
+        ..DnsConfig::default()
+    };
+    let dns = DnsResolver::new(&cfg, &HashMap::new(), geo, false);
+    let t = Instant::now();
+    dns.resolve("hit.example").await.unwrap();
+    let miss_us = t.elapsed().as_secs_f64() * 1e6;
+
+    const ITERS: usize = 50_000;
+    let mut resolve_ns = f64::MAX;
+    for _ in 0..3 {
+        let t = Instant::now();
+        for _ in 0..ITERS {
+            black_box(dns.resolve(black_box("hit.example")).await.unwrap());
+        }
+        resolve_ns = resolve_ns.min(t.elapsed().as_nanos() as f64 / ITERS as f64);
+    }
+    let mut q = Message::new();
+    q.set_id(1)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true);
+    q.add_query(Query::query(
+        Name::from_ascii("hit.example.").unwrap(),
+        RecordType::A,
+    ));
+    let wire = q.to_vec().unwrap();
+    let mut out = [0u8; 512];
+    assert!(dns.try_handle_dns_wire_fast(&wire, &mut out).is_some());
+    let mut wire_ns = f64::MAX;
+    for _ in 0..3 {
+        let t = Instant::now();
+        for _ in 0..ITERS {
+            black_box(dns.try_handle_dns_wire_fast(black_box(&wire), black_box(&mut out)));
+        }
+        wire_ns = wire_ns.min(t.elapsed().as_nanos() as f64 / ITERS as f64);
+    }
+    println!(
+        "[DNS real-IP cache]\n  Cold upstream miss          : {miss_us:.1} us\n  resolve() fresh hit         : {resolve_ns:.1} ns/op\n  Wire fast-path cache hit    : {wire_ns:.1} ns/op ({:.2} M qps)",
+        1e3 / wire_ns
+    );
+}

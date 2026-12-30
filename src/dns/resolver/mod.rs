@@ -212,7 +212,23 @@ struct CacheEnt {
     rc: RC,
     exp: Instant,
     stale: Instant,
+    refresh_at: Instant,
     cfg_gen: u64,
+}
+/// Expired positive answers (TTL >= 30 s) stay servable for this long while a background
+/// refresh runs (RFC 8767 serve-stale / optimistic caching).
+const CACHE_STALE_SERVE: Duration = Duration::from_secs(300);
+/// TTL handed to clients for a stale answer so they re-ask once the refresh has landed.
+const CACHE_STALE_REPLY_TTL: u32 = 1;
+/// Backoff between background refresh attempts for the same entry.
+const CACHE_REFRESH_RETRY: Duration = Duration::from_secs(5);
+struct CacheHit {
+    ips: Arc<[IpAddr]>,
+    rc: RC,
+    ttl: u32,
+    stale: bool,
+    /// This caller won the (backoff-guarded) right to start a background refresh.
+    refresh: bool,
 }
 #[derive(Clone, Default)]
 struct UpHealth {
@@ -1409,30 +1425,47 @@ impl DnsResolver {
                     .map(|v| ("policy", v))
             })
     }
-    fn cache_raw_for_gen(&self, k: &str, gen: u64) -> Option<(Arc<[IpAddr]>, RC, u32, bool)> {
+    fn cache_raw_for_gen(&self, k: &str, gen: u64, claim_refresh: bool) -> Option<CacheHit> {
         let (mut c, now) = (self.cache.lock(), Instant::now());
-        let e = c.get(k)?;
+        let e = c.get_mut(k)?;
         if e.cfg_gen != gen {
             return None;
         }
-        if e.exp > now {
-            return Some((
-                e.ips.clone(),
-                e.rc,
-                (e.exp - now).as_secs().clamp(1, 3600) as u32,
-                false,
-            ));
+        let fresh = e.exp > now;
+        if !fresh && e.stale <= now {
+            c.pop(k);
+            return None;
         }
-        if e.stale > now {
-            return Some((e.ips.clone(), e.rc, 0, true));
+        // Prefetch inside the last ~10% of the TTL, or refresh an expired-but-servable entry.
+        let refresh = claim_refresh && e.stale > e.exp && now >= e.refresh_at;
+        if refresh {
+            e.refresh_at = now + CACHE_REFRESH_RETRY;
         }
-        c.pop(k);
-        None
+        Some(CacheHit {
+            ips: e.ips.clone(),
+            rc: e.rc,
+            ttl: if fresh {
+                (e.exp - now).as_secs().clamp(1, 3600) as u32
+            } else {
+                0
+            },
+            stale: !fresh,
+            refresh,
+        })
     }
     fn get_cached_for_gen(&self, k: &str, gen: u64) -> Option<(Arc<[IpAddr]>, RC, u32)> {
-        self.cache_raw_for_gen(k, gen)
-            .filter(|x| !x.3)
-            .map(|(i, r, t, _)| (i, r, t))
+        self.cache_raw_for_gen(k, gen, false)
+            .filter(|h| !h.stale)
+            .map(|h| (h.ips, h.rc, h.ttl))
+    }
+    /// Test/bench hook: ages every cache entry by `by` (expiry, stale and prefetch deadlines).
+    #[doc(hidden)]
+    pub fn debug_age_cache(&self, by: Duration) {
+        let mut c = self.cache.lock();
+        for (_, e) in c.iter_mut() {
+            let back = |t: Instant| t.checked_sub(by).unwrap_or(t);
+            (e.exp, e.stale, e.refresh_at) = (back(e.exp), back(e.stale), back(e.refresh_at));
+        }
     }
     fn put_cached(
         &self,
@@ -1454,10 +1487,13 @@ impl DnsResolver {
             return;
         };
         let exp = Instant::now() + Duration::from_secs(secs);
-        let stale = if !ips.is_empty() && rc == NoError && secs >= 30 {
-            exp + Duration::from_secs(300)
+        let (stale, refresh_at) = if !ips.is_empty() && rc == NoError && secs >= 30 {
+            (
+                exp + CACHE_STALE_SERVE,
+                exp - Duration::from_secs((secs / 10).clamp(2, 60)),
+            )
         } else {
-            exp
+            (exp, exp)
         };
         let mut cache = self.cache.lock();
         if self.cfg.load().gen != gen || self.cache_epoch.load(Acquire) != ep {
@@ -1470,6 +1506,7 @@ impl DnsResolver {
                 rc,
                 exp,
                 stale,
+                refresh_at,
                 cfg_gen: gen,
             },
         );
@@ -1612,7 +1649,15 @@ impl DnsResolver {
         if matches!(qt, 64 | 65) {
             return None;
         }
-        let (ips, rc, ttl) = self.get_cached_for_gen(qn, cfg.gen)?;
+        let hit = self.cache_raw_for_gen(qn, cfg.gen, true)?;
+        if hit.refresh {
+            spawn_cache_refresh(self, cfg.gen, qn, Sc::Std);
+        }
+        if hit.stale {
+            // The async path serves the stale answer (refresh already claimed above).
+            return None;
+        }
+        let (ips, rc, ttl) = (hit.ips, hit.rc, hit.ttl);
         let rcb = match rc {
             NoError => 0,
             NXDomain => 3,
@@ -1771,35 +1816,101 @@ async fn resolve_scope(
     rs_override: Option<&dyn RuleSetLookup>,
 ) -> Result<(FOut, u8)> {
     let epoch0 = r.cache_epoch.load(Acquire);
-    let (ck, clbl): (Cow<'_, str>, &'static str) = match sc {
-        Sc::Std => (Cow::Borrowed(h), "cache"),
-        Sc::Proxy => (Cow::Owned(format!("proxy:{h}")), "proxy-server-cache"),
-        _ => (Cow::Owned(format!("direct:{h}")), "direct-cache"),
+    let (ck, clbl, stale_lbl) = scope_cache_key(h, sc);
+    let to_out = |ips: Arc<[IpAddr]>, rc: RC, ttl: u32| -> Result<Option<FOut>> {
+        if sc == Sc::Std || !ips.is_empty() {
+            return Ok(Some(FOut {
+                ips,
+                src: "cache",
+                up: clbl.into(),
+                rc,
+                ttl,
+            }));
+        }
+        if rc == NXDomain {
+            bail!("cached NXDomain for {ck}");
+        }
+        Ok(None)
     };
-    let check = || match r.get_cached_for_gen(&ck, cfg.gen) {
-        Some((ips, rc, ttl)) if sc == Sc::Std || !ips.is_empty() => Ok(Some(FOut {
-            ips,
-            src: "cache",
-            up: clbl.into(),
-            rc,
-            ttl,
-        })),
-        Some((_, NXDomain, _)) => bail!("cached NXDomain for {ck}"),
-        _ => Ok(None),
-    };
-    if let Some(o) = check()? {
-        return Ok((o, 1));
+    // Background refreshes re-run the scope without rule-set overrides, so only claim
+    // prefetch/stale refreshes (and serve stale answers) for override-free lookups.
+    let plain = rs_override.is_none();
+    if let Some(hit) = r.cache_raw_for_gen(&ck, cfg.gen, plain) {
+        if hit.refresh {
+            spawn_cache_refresh(r, cfg.gen, h, sc);
+        }
+        if !hit.stale {
+            if let Some(o) = to_out(hit.ips, hit.rc, hit.ttl)? {
+                return Ok((o, 1));
+            }
+        } else if plain && !hit.ips.is_empty() {
+            return Ok((
+                FOut {
+                    ips: hit.ips,
+                    src: "cache",
+                    up: stale_lbl.into(),
+                    rc: hit.rc,
+                    ttl: CACHE_STALE_REPLY_TTL,
+                },
+                1,
+            ));
+        }
     }
-    let fk_base = if sc == Sc::Std {
-        format!("s:{h}")
-    } else {
-        ck.as_ref().to_string()
+    let check = || match r.get_cached_for_gen(&ck, cfg.gen) {
+        Some((ips, rc, ttl)) => to_out(ips, rc, ttl),
+        None => Ok(None),
     };
-    let fk = format!("{}:{}:{fk_base}", cfg.gen, epoch0);
+    let fk = scope_flight_key(cfg.gen, epoch0, h, sc, &ck);
     r.run_inflight(fk, check, || {
         compute_scope(r, cfg, epoch0, h, &ck, sc, rs_override)
     })
     .await
+}
+fn scope_cache_key(h: &str, sc: Sc) -> (Cow<'_, str>, &'static str, &'static str) {
+    match sc {
+        Sc::Std => (Cow::Borrowed(h), "cache", "cache-stale"),
+        Sc::Proxy => (
+            Cow::Owned(format!("proxy:{h}")),
+            "proxy-server-cache",
+            "proxy-server-stale",
+        ),
+        _ => (
+            Cow::Owned(format!("direct:{h}")),
+            "direct-cache",
+            "direct-stale",
+        ),
+    }
+}
+fn scope_flight_key(gen: u64, epoch: u64, h: &str, sc: Sc, ck: &str) -> String {
+    if sc == Sc::Std {
+        format!("{gen}:{epoch}:s:{h}")
+    } else {
+        format!("{gen}:{epoch}:{ck}")
+    }
+}
+/// Refreshes one cache entry in the background, coalesced with any foreground lookup of
+/// the same name through the shared singleflight map (the leader always re-queries).
+fn spawn_cache_refresh(r: &DnsResolver, gen: u64, h: &str, sc: Sc) {
+    let (Some(me), Ok(rt)) = (r.self_weak.read().upgrade(), Handle::try_current()) else {
+        return;
+    };
+    let h = h.to_string();
+    rt.spawn(async move {
+        let cfg = me.current_config_view();
+        if cfg.gen != gen {
+            return;
+        }
+        let epoch0 = me.cache_epoch.load(Acquire);
+        let ck = scope_cache_key(&h, sc).0;
+        let fk = scope_flight_key(gen, epoch0, &h, sc, &ck);
+        let _ = me
+            .run_inflight(
+                fk,
+                || Ok(None),
+                || compute_scope(&me, &cfg, epoch0, &h, &ck, sc, None),
+            )
+            .await;
+    });
 }
 async fn compute_scope(
     r: &DnsResolver,
@@ -1990,21 +2101,6 @@ async fn resolve_pub(r: &DnsResolver, dom: &str, hl: &str, sc: Sc) -> Result<Vec
     if let Some(ips) = host_chain_norm(&cfg, hl).1 {
         r.rec_ips(dom, 0, "hosts", ips, "hosts", 0, false);
         return Ok(ips.to_vec());
-    }
-    if sc == Sc::Proxy {
-        if let Some((ips, _, _, true)) = r
-            .cache_raw_for_gen(&format!("proxy:{hl}"), cfg.gen)
-            .filter(|x| !x.0.is_empty())
-        {
-            r.rec_ips(dom, 0, "cache", &ips, "proxy-server-stale", 0, true);
-            if let (Some(me), Ok(rt)) = (r.self_weak.read().upgrade(), Handle::try_current()) {
-                let (cfg_bg, h) = (cfg.clone(), hl.to_string());
-                rt.spawn(async move {
-                    let _ = resolve_scope(&me, &cfg_bg, &h, Sc::Proxy, None).await;
-                });
-            }
-            return Ok(ips.to_vec());
-        }
     }
     resolve_pub_with_view(r, &cfg, None, dom, hl, sc).await
 }

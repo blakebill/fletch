@@ -8254,3 +8254,100 @@ async fn server_first_lazy_header_flush_uses_high_res_timer() {
         "server-first banner p50 {fine:?} still quantized to the 15.6 ms tick"
     );
 }
+
+// =========================================================================
+// DNS optimistic cache: prefetch + serve-stale with background refresh
+// =========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dns_optimistic_cache_prefetches_and_serves_stale_in_background() {
+    async fn wait_hits(hits: &AtomicUsize, want: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hits.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            want,
+            "background refresh count"
+        );
+        // The mock counts a query on receipt; let the delayed answer land in the cache.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let ip = Ipv4Addr::new(203, 0, 113, 7);
+    let upstream_delay = Duration::from_millis(40);
+    let up = spawn_udp_dns_server(ip, upstream_delay, hits.clone()).await;
+    let cfg = DnsConfig {
+        enable: true,
+        nameserver: vec![format!("udp://{up}")],
+        ..Default::default()
+    };
+    let r = make_test_resolver(&cfg, None);
+    let want = vec![IpAddr::V4(ip)];
+
+    let t = Instant::now();
+    assert_eq!(r.resolve("opt.example").await.unwrap(), want);
+    let cold = t.elapsed();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Fresh hit far from expiry: no upstream traffic.
+    let t = Instant::now();
+    assert_eq!(r.resolve("opt.example").await.unwrap(), want);
+    let fresh = t.elapsed();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Inside the last 10% of the 60 s TTL: answer from cache and prefetch once.
+    r.debug_age_cache(Duration::from_secs(55));
+    let t = Instant::now();
+    assert_eq!(r.resolve("opt.example").await.unwrap(), want);
+    let prefetch = t.elapsed();
+    assert_eq!(r.resolve("opt.example").await.unwrap(), want);
+    wait_hits(&hits, 2).await;
+
+    // Expired but within the serve-stale window: instant stale answer + one refresh.
+    r.debug_age_cache(Duration::from_secs(90));
+    let t = Instant::now();
+    assert_eq!(r.resolve("opt.example").await.unwrap(), want);
+    let stale = t.elapsed();
+    wait_hits(&hits, 3).await;
+
+    // Wire path: a stale entry is answered with TTL 1 so clients re-ask after the refresh.
+    r.debug_age_cache(Duration::from_secs(90));
+    let mut q = Message::new();
+    q.set_id(7)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true);
+    q.add_query(hickory_proto::op::Query::query(
+        hickory_proto::rr::Name::from_ascii("opt.example.").unwrap(),
+        hickory_proto::rr::RecordType::A,
+    ));
+    let t = Instant::now();
+    let resp =
+        Message::from_vec(&r.handle_dns_packet(&q.to_vec().unwrap()).await.unwrap()).unwrap();
+    let stale_wire = t.elapsed();
+    assert_eq!(resp.answers().len(), 1);
+    assert_eq!(resp.answers()[0].ttl(), 1);
+    wait_hits(&hits, 4).await;
+
+    // Beyond the serve-stale window the entry is gone and the lookup pays the upstream RTT.
+    r.debug_age_cache(Duration::from_secs(60 + 301));
+    let t = Instant::now();
+    assert_eq!(r.resolve("opt.example").await.unwrap(), want);
+    let expired_miss = t.elapsed();
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+    eprintln!(
+        "[DNS optimistic cache] upstream delay {upstream_delay:?} | cold miss {cold:?} | fresh hit {fresh:?} | prefetch-window hit {prefetch:?} | stale hit {stale:?} | stale wire {stale_wire:?} | past-stale miss {expired_miss:?}"
+    );
+    for (label, d) in [
+        ("prefetch-window hit", prefetch),
+        ("stale hit", stale),
+        ("stale wire", stale_wire),
+    ] {
+        assert!(d < Duration::from_millis(20), "{label} took {d:?}");
+    }
+    assert!(expired_miss >= upstream_delay);
+}
