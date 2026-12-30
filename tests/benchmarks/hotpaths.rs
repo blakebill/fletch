@@ -4460,7 +4460,7 @@ block-private-egress: false
             cancel.clone(),
         ));
         let relay: Arc<dyn PacketRelay> =
-            Arc::new(XudpStreamRelay::spawn(cli, target.clone(), false));
+            Arc::new(XudpStreamRelay::new(cli, target.clone(), false));
 
         let mut rbuf = [0u8; 2048];
         relay.send_to(&payload, &target).await.unwrap();
@@ -4511,7 +4511,7 @@ block-private-egress: false
     // 2. Multi-sender (4 concurrent tasks) client XUDP write burst (10,000 datagrams)
     {
         let (cli, cli_counts, mut srv, _srv_counts) = counting_loopback_pair().await;
-        let relay = Arc::new(XudpStreamRelay::spawn(cli, target.clone(), false));
+        let relay = Arc::new(XudpStreamRelay::new(cli, target.clone(), false));
 
         // Drain server side and count decoded XUDP frames
         let drain_task = tokio::spawn(async move {

@@ -1,12 +1,5 @@
-use super::{
-    prelude::*,
-    udp_relay::{recv_queued_or_wait, write_or_drain},
-    PerTargetStreamUdpRelay, SubstreamDialer,
-};
-use crate::common::udp_frame::{
-    encode_vless_xudp_frame, UDP_STREAM_WRITER_QUEUE_CAP, UDP_STREAM_WRITE_BATCH_BYTES,
-    UDP_STREAM_WRITE_BATCH_PKTS,
-};
+use super::{prelude::*, PerTargetStreamUdpRelay, SubstreamDialer};
+use crate::common::udp_frame::encode_vless_xudp_frame;
 use crate::transport::reality::{
     parse_reality_public_key, parse_reality_short_id, BrowserFingerprint,
 };
@@ -19,9 +12,8 @@ use crate::transport::{wrap_stream_network, wrap_stream_transport, StreamTranspo
 use {
     tokio::{
         io::{ReadHalf, WriteHalf},
-        sync::{mpsc, Mutex},
+        sync::Mutex,
     },
-    tokio_util::sync::CancellationToken,
     uuid::Uuid,
 };
 pub(crate) const FLOW_NONE: u8 = 0;
@@ -174,77 +166,30 @@ impl VlessDial {
         self.wrap(Box::new(tcp), cmd, target, secs(10)).await
     }
 }
-async fn run_xudp_writer(
-    mut w: WriteHalf<BoxS>,
-    mut rx: mpsc::Receiver<(Bytes, TargetAddr)>,
-    gid: [u8; 8],
-    cancel: CancellationToken,
-    err_slot: Arc<parking_lot::Mutex<Option<String>>>,
-) {
-    let mut batch = BytesMut::with_capacity(4096);
-    let mut sent = false;
-    while let Some(first) = recv_queued_or_wait(&mut rx, &cancel).await {
-        batch.clear();
-        let mut batch_cnt = 0usize;
-        let mut cur = Some(first);
-        while let Some((data, target)) = cur.take() {
-            let (status, gid_opt) = if !sent {
-                (1u8, Some(&gid))
-            } else {
-                (2u8, None)
-            };
-            if encode_vless_xudp_frame(&mut batch, 1, status, &target, gid_opt, &data).is_ok() {
-                sent = true;
-                batch_cnt += 1;
-            }
-            if batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS && batch.len() < UDP_STREAM_WRITE_BATCH_BYTES
-            {
-                cur = rx.try_recv().ok();
-            }
+async fn drain_buf(w: &mut WriteHalf<BoxS>, buf: &mut BytesMut) -> Result<()> {
+    while !buf.is_empty() {
+        let n = w.write(buf).await?;
+        if n == 0 {
+            bail!("XUDP write zero");
         }
-        if batch.is_empty() {
-            continue;
-        }
-        let res = write_or_drain(&cancel, async {
-            w.write_all(&batch).await?;
-            w.flush().await
-        })
-        .await;
-        if batch.capacity() > 64 * 1024 {
-            batch = BytesMut::with_capacity(4096);
-        }
-        if let Err(e) = res {
-            *err_slot.lock() = Some(format!("VLESS XUDP write failed: {e}"));
-            break;
-        }
+        buf.advance(n);
     }
+    Ok(())
 }
 #[doc(hidden)]
 pub struct XudpStreamRelay {
     rx: Mutex<(ReadHalf<BoxS>, BytesMut, TargetAddr)>,
-    tx: mpsc::Sender<(Bytes, TargetAddr)>,
-    err: Arc<parking_lot::Mutex<Option<String>>>,
-    cancel: CancellationToken,
+    tx: Mutex<(WriteHalf<BoxS>, BytesMut, bool)>,
+    gid: [u8; 8],
     block_443: bool,
 }
-impl Drop for XudpStreamRelay {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
 impl XudpStreamRelay {
-    pub fn spawn(stream: BoxS, initial_target: TargetAddr, block_443: bool) -> Self {
+    pub fn new(stream: BoxS, initial_target: TargetAddr, block_443: bool) -> Self {
         let (r, w) = tokio::io::split(stream);
-        let (tx, wrx) = mpsc::channel(UDP_STREAM_WRITER_QUEUE_CAP);
-        let err = Arc::new(parking_lot::Mutex::new(None));
-        let cancel = CancellationToken::new();
-        let gid: [u8; 8] = rand::random();
-        tokio::spawn(run_xudp_writer(w, wrx, gid, cancel.clone(), err.clone()));
         Self {
             rx: Mutex::new((r, BytesMut::with_capacity(16 * 1024), initial_target)),
-            tx,
-            err,
-            cancel,
+            tx: Mutex::new((w, BytesMut::with_capacity(2048), false)),
+            gid: rand::random(),
             block_443,
         }
     }
@@ -258,24 +203,25 @@ impl PacketRelay for XudpStreamRelay {
         if data.len() > u16::MAX as usize {
             bail!("XUDP > 65535B");
         }
-        if let TargetAddr::Domain(d, _) = target {
-            if d.trim().is_empty() || d.len() > 255 {
-                bail!("invalid VLESS domain: {d}");
-            }
+        let (w, buf, sent) = &mut *self.tx.lock().await;
+        drain_buf(w, buf).await?;
+        if buf.capacity() > 64 * 1024 {
+            *buf = BytesMut::with_capacity(2048);
+        } else {
+            buf.clear();
         }
-        if self
-            .tx
-            .send((Bytes::copy_from_slice(data), target.clone()))
-            .await
-            .is_err()
-        {
-            let msg = self
-                .err
-                .lock()
-                .clone()
-                .unwrap_or_else(|| "VLESS XUDP writer closed".to_string());
-            bail!("{msg}");
-        }
+        let is_new = !*sent;
+        encode_vless_xudp_frame(
+            buf,
+            1,
+            if is_new { 1 } else { 2 },
+            target,
+            is_new.then_some(&self.gid),
+            data,
+        )?;
+        *sent = true;
+        drain_buf(w, buf).await?;
+        w.flush().await?;
         Ok(data.len())
     }
     async fn recv_from(&self, out: &mut [u8]) -> Result<(usize, TargetAddr)> {
@@ -431,7 +377,7 @@ impl OutboundHandler for VlessOutbound {
             bail!("XTLS Vision blocks UDP 443; use xtls-rprx-vision-udp443");
         }
         if self.p.use_xudp {
-            let relay = XudpStreamRelay::spawn(self.p.dial(3, None).await?, target, b443);
+            let relay = XudpStreamRelay::new(self.p.dial(3, None).await?, target, b443);
             return Ok(DialedUdp::simple(Arc::new(relay), &self.p.core.name));
         }
         let mut init = self.p.dial(2, Some(&target)).await?;

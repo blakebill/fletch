@@ -763,7 +763,7 @@ impl KeywordIndex {
         }
     }
 }
-struct CidrIndexV4 {
+pub(crate) struct CidrIndexV4 {
     l1: Option<Box<[u32; 4096]>>,
     pmask: u32,
     zero: Option<u32>,
@@ -771,10 +771,22 @@ struct CidrIndexV4 {
     min_idx: usize,
     max_idx: usize,
 }
+impl Default for CidrIndexV4 {
+    fn default() -> Self {
+        Self {
+            l1: None,
+            pmask: 0,
+            zero: None,
+            table: Vec::new(),
+            min_idx: usize::MAX,
+            max_idx: 0,
+        }
+    }
+}
 impl CidrIndexV4 {
-    fn build(es: Vec<(u32, u8, u32)>) -> Self {
+    pub(crate) fn build(es: Vec<(u32, u8, u32)>) -> Self {
         let (mut min_idx, mut max_idx, mut zero, mut pmask) = (usize::MAX, 0, None, 0u32);
-        let nz = es.iter().filter(|e| e.1 > 0).count();
+        let nz = es.iter().filter(|e| e.1 > 0 && e.1 <= 32).count();
         let cap = if nz == 0 {
             0
         } else {
@@ -785,6 +797,9 @@ impl CidrIndexV4 {
             (nz > 8).then(|| vec![0u32; 4096].into_boxed_slice().try_into().unwrap()),
         );
         for (net, plen, idx) in es {
+            if plen > 32 {
+                continue;
+            }
             min_idx = min_idx.min(idx as usize);
             max_idx = max_idx.max(idx as usize);
             if plen == 0 {
@@ -821,6 +836,34 @@ impl CidrIndexV4 {
         }
     }
     #[inline]
+    pub(crate) fn contains(&self, ip: u32) -> bool {
+        if self.zero.is_some() {
+            return true;
+        }
+        if self.table.is_empty() {
+            return false;
+        }
+        let (mut pm, mask) = (
+            self.l1
+                .as_ref()
+                .map_or(self.pmask, |a| a[(ip >> 20) as usize]),
+            self.table.len() - 1,
+        );
+        while pm != 0 {
+            let plen = pm.trailing_zeros() + 1;
+            pm &= pm - 1;
+            let key = v4_key(ip, plen);
+            let mut pos = (mix64(key) as usize) & mask;
+            while self.table[pos] != 0 {
+                if (self.table[pos] & KEY33_MASK) == key {
+                    return true;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        false
+    }
+    #[inline]
     fn find_best(&self, ip: u32) -> Option<usize> {
         let mut best = self.zero.map(|i| i as usize);
         if self.table.is_empty() {
@@ -849,23 +892,33 @@ impl CidrIndexV4 {
         best
     }
 }
-struct CidrIndexV6 {
+pub(crate) struct CidrIndexV6 {
     pfxs: Vec<u8>,
     map: HashMap<(u128, u8), u32>,
     min_idx: usize,
     max_idx: usize,
 }
+impl Default for CidrIndexV6 {
+    fn default() -> Self {
+        Self {
+            pfxs: Vec::new(),
+            map: HashMap::new(),
+            min_idx: usize::MAX,
+            max_idx: 0,
+        }
+    }
+}
 impl CidrIndexV6 {
-    fn build(es: Vec<(u128, u8, u32)>) -> Self {
+    pub(crate) fn build(es: Vec<(u128, u8, u32)>) -> Self {
         let (mut pfxs, mut lo, mut hi, mut map) =
             (vec![], usize::MAX, 0, HashMap::with_capacity(es.len()));
         for (n, p, i) in es {
             if p <= 128 {
                 pfxs.push(p);
+                lo = lo.min(i as usize);
+                hi = hi.max(i as usize);
+                map.entry((n, p)).or_insert(i);
             }
-            lo = lo.min(i as usize);
-            hi = hi.max(i as usize);
-            map.entry((n, p)).or_insert(i);
         }
         pfxs.sort_unstable();
         pfxs.dedup();
@@ -875,6 +928,19 @@ impl CidrIndexV6 {
             min_idx: lo,
             max_idx: hi,
         }
+    }
+    #[inline]
+    pub(crate) fn contains(&self, ip: u128) -> bool {
+        self.pfxs.iter().any(|&p| {
+            let m = if p == 0 {
+                0
+            } else if p >= 128 {
+                ip
+            } else {
+                ip & (u128::MAX << (128 - p))
+            };
+            self.map.contains_key(&(m, p))
+        })
     }
     #[inline]
     fn find_best(&self, ip: u128) -> Option<usize> {

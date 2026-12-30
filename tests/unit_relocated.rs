@@ -7601,11 +7601,12 @@ async fn vless_xudp_client_relay_batching_ordering_errors_and_drop() {
     const BURST: usize = 16;
     let target = TargetAddr::Ip("127.0.0.1:9999".parse().unwrap());
 
-    // 1. Burst of 16 queued packets coalesces into exactly 1 write_all and 1 flush,
-    //    with status 1 + 8-byte gid on frame 0 and status 2 without gid on frames 1..16.
+    // 1. Direct zero-spawn burst of 16 packets preserves strict status=1+gid on frame 0
+    //    and status=2 without gid on frames 1..16, propagates write errors immediately,
+    //    and drops the underlying stream synchronously on drop(relay).
     {
         let (stream, mut peer, counts, dropped) = tracked_pair();
-        let relay = XudpStreamRelay::spawn(Box::new(stream), target.clone(), true);
+        let relay = XudpStreamRelay::new(Box::new(stream), target.clone(), true);
 
         // Upfront validation: block_443, oversized payload, invalid domain
         assert!(relay
@@ -7652,51 +7653,36 @@ async fn vless_xudp_client_relay_batching_ordering_errors_and_drop() {
                 assert!(gid.is_none(), "subsequent frame {i} must not carry gid");
             }
         }
-        assert_eq!(
-            counts.writes.load(Ordering::SeqCst),
-            1,
-            "16 queued XUDP packets must coalesce into 1 write_all"
+        assert!(
+            counts.writes.load(Ordering::SeqCst) >= BURST,
+            "zero-spawn XUDP relay writes each frame directly"
         );
         assert_eq!(
             counts.flushes.load(Ordering::SeqCst),
-            1,
-            "16 queued XUDP packets must coalesce into 1 flush"
+            BURST,
+            "zero-spawn XUDP relay flushes each send_to directly"
         );
 
-        // Write failure propagation through the error slot
+        // Immediate write error propagation when peer closes
         drop(peer);
-        let mut saw_err = None;
-        for _ in 0..16 {
-            match relay.send_to(b"after-close", &target).await {
-                Err(e) => {
-                    saw_err = Some(e.to_string());
-                    break;
-                }
-                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-            }
-        }
-        let err_msg = saw_err.expect("write failure must propagate through error slot");
         assert!(
-            err_msg.contains("VLESS XUDP write failed") || err_msg.contains("writer closed"),
-            "unexpected error message: {err_msg}"
+            relay.send_to(b"after-close", &target).await.is_err(),
+            "write failure must propagate directly"
         );
 
-        // Dropping relay stops the writer task and drops the stream cleanly
+        // Dropping relay releases the stream synchronously with zero background tasks
         drop(relay);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !dropped.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dropping XudpStreamRelay must stop writer task and drop stream");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "dropping zero-spawn XudpStreamRelay must drop stream synchronously"
+        );
     }
 
     // 2. Concurrent send_to callers preserve strict first-frame New+gid ordering
-    //    and drop cleanly even while idle.
+    //    and drop synchronously even while idle.
     {
         let (stream, mut peer, counts, dropped) = tracked_pair();
-        let relay = Arc::new(XudpStreamRelay::spawn(
+        let relay = Arc::new(XudpStreamRelay::new(
             Box::new(stream),
             target.clone(),
             false,
@@ -7741,20 +7727,60 @@ async fn vless_xudp_client_relay_batching_ordering_errors_and_drop() {
             seen.insert(String::from_utf8(payload.clone()).unwrap());
         }
         assert_eq!(seen.len(), BURST);
+        assert_eq!(counts.flushes.load(Ordering::SeqCst), BURST);
+
+        drop(relay);
         assert!(
-            counts.flushes.load(Ordering::SeqCst) < BURST,
-            "concurrent 16-packet burst must trigger fewer than {BURST} flushes"
+            dropped.load(Ordering::SeqCst),
+            "dropping idle zero-spawn XudpStreamRelay must drop stream synchronously"
+        );
+    }
+
+    // 3. Cancel-safety mid-write: cancelling send_to while blocked on a small buffer preserves
+    //    the partial frame and drains it cleanly before the next frame with zero corruption.
+    {
+        let (a, mut peer) = tokio::io::duplex(64);
+        let relay = Arc::new(XudpStreamRelay::new(Box::new(a), target.clone(), false));
+        let big_payload = vec![0xABu8; 256];
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            relay.send_to(&big_payload, &target),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "256B frame must suspend on 64B duplex buffer so cancellation occurs mid-drain"
         );
 
-        // Idle drop cleanup
-        drop(relay);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !dropped.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+        let reader = tokio::spawn(async move {
+            let mut peer_rx = BytesMut::with_capacity(1024);
+            let mut decoded = Vec::with_capacity(2);
+            while decoded.len() < 2 {
+                while let Some(f) = parse_next_xudp(&mut peer_rx) {
+                    decoded.push(f);
+                }
+                if decoded.len() < 2 {
+                    let n = peer.read_buf(&mut peer_rx).await.unwrap();
+                    assert!(n > 0, "unexpected EOF while draining cancel-safe frames");
+                }
             }
-        })
-        .await
-        .expect("dropping idle XudpStreamRelay must cancel and stop writer task");
+            decoded
+        });
+
+        relay.send_to(b"after-cancel", &target).await.unwrap();
+        let decoded = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("peer drain timeout")
+            .unwrap();
+        assert_eq!(decoded[0].1, 1, "cancelled first frame must keep status=1");
+        assert!(
+            decoded[0].3.is_some(),
+            "cancelled first frame must keep gid"
+        );
+        assert_eq!(decoded[0].4, big_payload);
+        assert_eq!(decoded[1].1, 2, "follow-up frame must have status=2");
+        assert!(decoded[1].3.is_none(), "follow-up frame must not carry gid");
+        assert_eq!(decoded[1].4, b"after-cancel");
     }
 }
 
@@ -7906,7 +7932,7 @@ async fn vless_xudp_server_handle_batches_queued_replies() {
         tun,
         cancel.clone(),
     ));
-    let client = XudpStreamRelay::spawn(Box::new(cli_duplex), target.clone(), false);
+    let client = XudpStreamRelay::new(Box::new(cli_duplex), target.clone(), false);
 
     // Prime the UDP session
     let mut rbuf = [0u8; 2048];

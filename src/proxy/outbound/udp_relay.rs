@@ -86,7 +86,7 @@ async fn evict_writer_by_id(ws: &Writers, t: &TargetAddr, id: u64) {
     }
 }
 
-pub(crate) async fn write_or_drain<F>(cancel: &CancellationToken, fut: F) -> std::io::Result<()>
+async fn write_or_drain<F>(cancel: &CancellationToken, fut: F) -> std::io::Result<()>
 where
     F: Future<Output = std::io::Result<()>>,
 {
@@ -172,10 +172,10 @@ async fn run_framed_reader<R: AsyncRead + Unpin>(
     }
 }
 
-pub(crate) async fn recv_queued_or_wait<T>(
-    rx: &mut mpsc::Receiver<T>,
+async fn recv_queued_or_wait(
+    rx: &mut mpsc::Receiver<Bytes>,
     cancel: &CancellationToken,
-) -> Option<T> {
+) -> Option<Bytes> {
     if let Ok(p) = rx.try_recv() {
         return Some(p);
     }

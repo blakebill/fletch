@@ -101,41 +101,31 @@ impl MemberStats {
     }
     #[inline]
     fn decayed_penalty(&self, now: Instant, o: &SmartOptions) -> f64 {
-        if self.penalty <= 0.0 {
-            return 0.0;
-        }
-        let Some(el) = self
-            .last_penalty_decay
-            .or(self.last_failure)
-            .map(|t| now.saturating_duration_since(t))
-            .filter(|e| !e.is_zero())
-        else {
-            return self.penalty;
-        };
-        let p = self.penalty
-            * 0.5_f64.powf(el.as_secs_f64() / o.penalty_half_life.as_secs_f64().max(1.0));
-        if p < 0.05 {
-            0.0
-        } else {
-            p
-        }
+        decay_penalty_value(
+            self.penalty,
+            self.last_penalty_decay,
+            self.last_failure,
+            now,
+            o.penalty_half_life,
+        )
+        .0
     }
     fn decay(&mut self, now: Instant, o: &SmartOptions) {
-        let s = self;
-        if s.penalty <= 0.0 {
-            s.last_penalty_decay = None;
+        if self.penalty <= 0.0 {
+            self.last_penalty_decay = None;
             return;
         }
-        let Some(el) = s
-            .last_penalty_decay
-            .or(s.last_failure)
-            .map(|t| now.saturating_duration_since(t))
-            .filter(|e| !e.is_zero())
-        else {
-            return;
-        };
-        s.penalty *= 0.5_f64.powf(el.as_secs_f64() / o.penalty_half_life.as_secs_f64().max(1.0));
-        s.clamp(now);
+        let (p, decayed) = decay_penalty_value(
+            self.penalty,
+            self.last_penalty_decay,
+            self.last_failure,
+            now,
+            o.penalty_half_life,
+        );
+        if decayed {
+            self.penalty = p;
+            self.clamp(now);
+        }
     }
     fn record(&mut self, out: Outcome, rtt: f64, now: Instant, o: &SmartOptions) {
         let s = self;
@@ -1547,6 +1537,83 @@ impl EngineInner {
         }
         (sc.is_finite().then_some(sc), kbps)
     }
+    fn collect_base_rows(
+        &self,
+        key: Option<&str>,
+        net: SmartNetwork,
+        now: Instant,
+        rows: &mut Vec<ScoreRow>,
+    ) -> BaseRowStats {
+        let members = &self.stats[net as usize];
+        let opts = &self.opts;
+        let prior_epochs = &self.prior_epochs;
+        let sticky = key
+            .and_then(|k| self.hosts.peek(k))
+            .filter(|b| {
+                now.saturating_duration_since(b.ts) <= opts.host_sticky_ttl
+                    && prior_epochs
+                        .get(b.idx as usize)
+                        .is_some_and(|ep| b.offline_gen == ep.offline_gen)
+            })
+            .map(|b| b.idx as usize);
+        let tlist = key.and_then(|k| self.targets.peek(k)).map(|t| t.as_slice());
+        let (mut total, mut ti, mut min_b, mut has_healthy_sampled) =
+            (0i32, 0usize, f64::INFINITY, false);
+        let mut sticky_local_healthy = true;
+        for (idx, m) in members.iter().enumerate() {
+            let m_pen = m.decayed_penalty(now, opts);
+            let m_healthy = m.alive && m.consecutive_fails == 0 && m_pen < 0.5;
+            if m_healthy && m.samples > 0 {
+                has_healthy_sampled = true;
+            }
+            let mut sc = m.cost_with_overrides(now, opts, m.alive, m.consecutive_fails, m_pen);
+            let mut att = m.attempts + m.first_byte_attempts;
+            if let Some(ts) = tlist {
+                while ti < ts.len() && (ts[ti].0 as usize) < idx {
+                    ti += 1;
+                }
+                att = ts
+                    .get(ti)
+                    .filter(|x| x.0 as usize == idx)
+                    .map_or(0, |(_, l)| {
+                        let eff = effective_local(l, &prior_epochs[idx], now, opts);
+                        if sticky == Some(idx) {
+                            sticky_local_healthy = eff.consecutive_fails == 0 && eff.penalty < 0.5;
+                        }
+                        let n = l.attempts + l.first_byte_attempts;
+                        if n > 0 {
+                            let c = (n as f64 * 0.09375).min(0.75);
+                            sc = sc * (1.0 - c)
+                                + l.cost_with_overrides(
+                                    now,
+                                    opts,
+                                    eff.alive,
+                                    eff.consecutive_fails,
+                                    eff.penalty,
+                                ) * c;
+                        }
+                        n
+                    });
+            }
+            att = att.max(0);
+            total = total.saturating_add(att);
+            min_b = min_b.min(sc);
+            rows.push(ScoreRow {
+                idx,
+                score: sc,
+                base: sc,
+                att,
+                healthy: m_healthy,
+            });
+        }
+        BaseRowStats {
+            sticky,
+            sticky_local_healthy,
+            total,
+            min_b,
+            has_healthy_sampled,
+        }
+    }
     fn score_rows(
         &self,
         host: &str,
@@ -1555,80 +1622,18 @@ impl EngineInner {
         top_k: Option<usize>,
     ) {
         with_key(host, net, |key| {
-            let now = Instant::now();
-            let members = &self.stats[net as usize];
             rows.clear();
-            if members.is_empty() {
+            if self.stats[net as usize].is_empty() {
                 return;
             }
             let opts = &self.opts;
-            let prior_epochs = &self.prior_epochs;
-            let sticky = key
-                .and_then(|k| self.hosts.peek(k))
-                .filter(|b| {
-                    now.saturating_duration_since(b.ts) <= opts.host_sticky_ttl
-                        && prior_epochs
-                            .get(b.idx as usize)
-                            .is_some_and(|ep| b.offline_gen == ep.offline_gen)
-                })
-                .map(|b| b.idx as usize);
-            let tlist = key.and_then(|k| self.targets.peek(k)).map(|t| t.as_slice());
-            let (mut total, mut ti, mut min_b, mut has_healthy_sampled) =
-                (0i32, 0usize, f64::INFINITY, false);
-            let mut sticky_local_healthy = true;
-            for (idx, m) in members.iter().enumerate() {
-                let m_pen = m.decayed_penalty(now, opts);
-                let m_healthy = m.alive && m.consecutive_fails == 0 && m_pen < 0.5;
-                if m_healthy && m.samples > 0 {
-                    has_healthy_sampled = true;
-                }
-                let mut sc = m.cost_with_overrides(now, opts, m.alive, m.consecutive_fails, m_pen);
-                let mut att = m.attempts + m.first_byte_attempts;
-                if let Some(ts) = tlist {
-                    while ti < ts.len() && (ts[ti].0 as usize) < idx {
-                        ti += 1;
-                    }
-                    att = ts
-                        .get(ti)
-                        .filter(|x| x.0 as usize == idx)
-                        .map_or(0, |(_, l)| {
-                            let eff = effective_local(l, &prior_epochs[idx], now, opts);
-                            if sticky == Some(idx) {
-                                sticky_local_healthy =
-                                    eff.consecutive_fails == 0 && eff.penalty < 0.5;
-                            }
-                            let n = l.attempts + l.first_byte_attempts;
-                            if n > 0 {
-                                let c = (n as f64 * 0.09375).min(0.75);
-                                sc = sc * (1.0 - c)
-                                    + l.cost_with_overrides(
-                                        now,
-                                        opts,
-                                        eff.alive,
-                                        eff.consecutive_fails,
-                                        eff.penalty,
-                                    ) * c;
-                            }
-                            n
-                        });
-                }
-                att = att.max(0);
-                total = total.saturating_add(att);
-                min_b = min_b.min(sc);
-                rows.push(ScoreRow {
-                    idx,
-                    score: sc,
-                    base: sc,
-                    att,
-                    healthy: m_healthy,
-                });
-            }
-            let max_bonus = if has_healthy_sampled {
+            let st = self.collect_base_rows(key, net, Instant::now(), rows);
+            let max_bonus = if st.has_healthy_sampled {
                 opts.exploration_ms * 0.5
             } else {
                 opts.exploration_ms
             };
-            let lt = (total as f64 + 2.0).ln();
+            let lt = (st.total as f64 + 2.0).ln();
             let b0 = (opts.exploration_ms * 0.5 * lt.sqrt()).min(max_bonus);
             for r in rows.iter_mut() {
                 if !r.healthy {
@@ -1640,20 +1645,20 @@ impl EngineInner {
                     (opts.exploration_ms * 0.5 * (lt / (r.att as f64 + 1.0)).sqrt()).min(max_bonus)
                 };
             }
-            let lim = min_b * 2.0 + 50.0;
+            let lim = st.min_b * 2.0 + 50.0;
             let pref_promote = self
                 .preferred
                 .filter(|&want| want < rows.len() && rows[want].base <= lim);
-            let sticky_promote = sticky.filter(|&want| {
+            let sticky_promote = st.sticky.filter(|&want| {
                 if want >= rows.len() {
                     return false;
                 }
                 let r = &rows[want];
-                if !(r.healthy && sticky_local_healthy && r.base <= lim) {
+                if !(r.healthy && st.sticky_local_healthy && r.base <= lim) {
                     return false;
                 }
-                let challenger_wins = min_b <= r.base * (1.0 - opts.hysteresis_ratio)
-                    && (r.base - min_b) >= opts.hysteresis_abs_ms;
+                let challenger_wins = st.min_b <= r.base * (1.0 - opts.hysteresis_ratio)
+                    && (r.base - st.min_b) >= opts.hysteresis_abs_ms;
                 !challenger_wins
             });
             let mut prefix_len = 0usize;
@@ -1690,98 +1695,37 @@ impl EngineInner {
     }
     fn select_top_idx_inner(&self, host: &str, net: SmartNetwork) -> Option<usize> {
         with_key(host, net, |key| {
-            let now = Instant::now();
             let members = &self.stats[net as usize];
             if members.is_empty() {
                 return None;
             }
             let opts = &self.opts;
-            let prior_epochs = &self.prior_epochs;
-            let sticky = key
-                .and_then(|k| self.hosts.peek(k))
-                .filter(|b| {
-                    now.saturating_duration_since(b.ts) <= opts.host_sticky_ttl
-                        && prior_epochs
-                            .get(b.idx as usize)
-                            .is_some_and(|ep| b.offline_gen == ep.offline_gen)
-                })
-                .map(|b| b.idx as usize);
-            let tlist = key.and_then(|k| self.targets.peek(k)).map(|t| t.as_slice());
             let mut rows = Vec::with_capacity(members.len());
-            let (mut total, mut ti, mut min_b, mut has_healthy_sampled) =
-                (0i32, 0usize, f64::INFINITY, false);
-            let mut sticky_local_healthy = true;
-            for (idx, m) in members.iter().enumerate() {
-                let m_pen = m.decayed_penalty(now, opts);
-                let m_healthy = m.alive && m.consecutive_fails == 0 && m_pen < 0.5;
-                if m_healthy && m.samples > 0 {
-                    has_healthy_sampled = true;
-                }
-                let mut sc = m.cost_with_overrides(now, opts, m.alive, m.consecutive_fails, m_pen);
-                let mut att = m.attempts + m.first_byte_attempts;
-                if let Some(ts) = tlist {
-                    while ti < ts.len() && (ts[ti].0 as usize) < idx {
-                        ti += 1;
-                    }
-                    att = ts
-                        .get(ti)
-                        .filter(|x| x.0 as usize == idx)
-                        .map_or(0, |(_, l)| {
-                            let eff = effective_local(l, &prior_epochs[idx], now, opts);
-                            if sticky == Some(idx) {
-                                sticky_local_healthy =
-                                    eff.consecutive_fails == 0 && eff.penalty < 0.5;
-                            }
-                            let n = l.attempts + l.first_byte_attempts;
-                            if n > 0 {
-                                let c = (n as f64 * 0.09375).min(0.75);
-                                sc = sc * (1.0 - c)
-                                    + l.cost_with_overrides(
-                                        now,
-                                        opts,
-                                        eff.alive,
-                                        eff.consecutive_fails,
-                                        eff.penalty,
-                                    ) * c;
-                            }
-                            n
-                        });
-                }
-                att = att.max(0);
-                total = total.saturating_add(att);
-                min_b = min_b.min(sc);
-                rows.push(ScoreRow {
-                    idx,
-                    score: sc,
-                    base: sc,
-                    att,
-                    healthy: m_healthy,
-                });
-            }
-            let lim = min_b * 2.0 + 50.0;
+            let st = self.collect_base_rows(key, net, Instant::now(), &mut rows);
+            let lim = st.min_b * 2.0 + 50.0;
             if let Some(want) = self.preferred {
                 if want < rows.len() && rows[want].base <= lim {
                     return Some(want);
                 }
             }
-            if let Some(want) = sticky {
+            if let Some(want) = st.sticky {
                 if want < rows.len() {
                     let r = &rows[want];
-                    if r.healthy && sticky_local_healthy && r.base <= lim {
-                        let challenger_wins = min_b <= r.base * (1.0 - opts.hysteresis_ratio)
-                            && (r.base - min_b) >= opts.hysteresis_abs_ms;
+                    if r.healthy && st.sticky_local_healthy && r.base <= lim {
+                        let challenger_wins = st.min_b <= r.base * (1.0 - opts.hysteresis_ratio)
+                            && (r.base - st.min_b) >= opts.hysteresis_abs_ms;
                         if !challenger_wins {
                             return Some(want);
                         }
                     }
                 }
             }
-            let max_bonus = if has_healthy_sampled {
+            let max_bonus = if st.has_healthy_sampled {
                 opts.exploration_ms * 0.5
             } else {
                 opts.exploration_ms
             };
-            let lt = (total as f64 + 2.0).ln();
+            let lt = (st.total as f64 + 2.0).ln();
             let b0 = (opts.exploration_ms * 0.5 * lt.sqrt()).min(max_bonus);
             let mut best: Option<(usize, f64)> = None;
             for r in &rows {
@@ -1803,6 +1747,34 @@ impl EngineInner {
             best.map(|(idx, _)| idx)
         })
     }
+}
+struct BaseRowStats {
+    sticky: Option<usize>,
+    sticky_local_healthy: bool,
+    total: i32,
+    min_b: f64,
+    has_healthy_sampled: bool,
+}
+#[inline]
+fn decay_penalty_value(
+    penalty: f64,
+    last_decay: Option<Instant>,
+    last_fail: Option<Instant>,
+    now: Instant,
+    half_life: Duration,
+) -> (f64, bool) {
+    if penalty <= 0.0 {
+        return (0.0, false);
+    }
+    let Some(el) = last_decay
+        .or(last_fail)
+        .map(|t| now.saturating_duration_since(t))
+        .filter(|e| !e.is_zero())
+    else {
+        return (penalty, false);
+    };
+    let p = penalty * 0.5_f64.powf(el.as_secs_f64() / half_life.as_secs_f64().max(1.0));
+    (if p < 0.05 { 0.0 } else { p }, true)
 }
 #[inline]
 fn effective_local(
@@ -1919,23 +1891,14 @@ fn effective_local(
             (false, false) => {}
         }
     }
-    let eff_penalty = if penalty <= 0.0 {
-        0.0
-    } else if let Some(el) = last_penalty_decay
-        .or(last_failure)
-        .map(|t| now.saturating_duration_since(t))
-        .filter(|e| !e.is_zero())
-    {
-        let p = penalty
-            * 0.5_f64.powf(el.as_secs_f64() / opts.penalty_half_life.as_secs_f64().max(1.0));
-        if p < 0.05 {
-            0.0
-        } else {
-            p
-        }
-    } else {
-        penalty
-    };
+    let eff_penalty = decay_penalty_value(
+        penalty,
+        last_penalty_decay,
+        last_failure,
+        now,
+        opts.penalty_half_life,
+    )
+    .0;
     LocalEffective {
         alive,
         consecutive_fails,

@@ -535,9 +535,11 @@ impl GeoDatabase {
             self.asn_mmdb.swap_and_drain(ld, true);
         }
     }
-    fn prewarm_geosite_entries(
+    fn prewarm_dat_entries(
         &self,
+        path: &Path,
         targets: &BTreeSet<String>,
+        compile_entry: impl Fn(&str, &[u8]) -> Option<FgdFile>,
     ) -> HashMap<String, DatCacheEntry> {
         let mut out = HashMap::with_capacity(targets.len());
         if targets.is_empty() {
@@ -545,58 +547,37 @@ impl GeoDatabase {
         }
         let mut found: HashMap<String, Option<Arc<FgdFile>>> =
             HashMap::with_capacity(targets.len());
-        if self.geosite_path.exists() {
+        if path.exists() {
             self.dat_scan_count.fetch_add(1, Ordering::Relaxed);
-            let _ = scan_dat_batch(&self.geosite_path, targets, |code, raw| {
+            let _ = scan_dat_batch(path, targets, |code, raw| {
                 self.dat_compile_count.fetch_add(1, Ordering::Relaxed);
-                let compiled = decode_geosite(raw)
-                    .ok()
-                    .and_then(|d| {
-                        FgdFile::from_bytes(compile_fgd_v2_bytes(&[(code.to_string(), d)], &[]).0)
-                            .ok()
-                    })
-                    .map(Arc::new);
-                found.insert(code.to_string(), compiled);
+                found.insert(code.to_string(), compile_entry(code, raw).map(Arc::new));
                 Ok(())
             });
         }
         for key in targets {
-            let val = found.remove(key).flatten();
             let cell = OnceLock::new();
-            let _ = cell.set(val);
+            let _ = cell.set(found.remove(key).flatten());
             out.insert(key.clone(), Arc::new(cell));
         }
         out
     }
+    fn prewarm_geosite_entries(
+        &self,
+        targets: &BTreeSet<String>,
+    ) -> HashMap<String, DatCacheEntry> {
+        self.prewarm_dat_entries(&self.geosite_path, targets, |code, raw| {
+            decode_geosite(raw).ok().and_then(|d| {
+                FgdFile::from_bytes(compile_fgd_v2_bytes(&[(code.to_string(), d)], &[]).0).ok()
+            })
+        })
+    }
     fn prewarm_geoip_entries(&self, targets: &BTreeSet<String>) -> HashMap<String, DatCacheEntry> {
-        let mut out = HashMap::with_capacity(targets.len());
-        if targets.is_empty() {
-            return out;
-        }
-        let mut found: HashMap<String, Option<Arc<FgdFile>>> =
-            HashMap::with_capacity(targets.len());
-        if self.geoip_path.exists() {
-            self.dat_scan_count.fetch_add(1, Ordering::Relaxed);
-            let _ = scan_dat_batch(&self.geoip_path, targets, |code, raw| {
-                self.dat_compile_count.fetch_add(1, Ordering::Relaxed);
-                let compiled = decode_geoip(raw)
-                    .ok()
-                    .and_then(|d| {
-                        FgdFile::from_bytes(compile_fgd_v2_bytes(&[], &[(code.to_string(), d)]).0)
-                            .ok()
-                    })
-                    .map(Arc::new);
-                found.insert(code.to_string(), compiled);
-                Ok(())
-            });
-        }
-        for key in targets {
-            let val = found.remove(key).flatten();
-            let cell = OnceLock::new();
-            let _ = cell.set(val);
-            out.insert(key.clone(), Arc::new(cell));
-        }
-        out
+        self.prewarm_dat_entries(&self.geoip_path, targets, |code, raw| {
+            decode_geoip(raw).ok().and_then(|d| {
+                FgdFile::from_bytes(compile_fgd_v2_bytes(&[], &[(code.to_string(), d)]).0).ok()
+            })
+        })
     }
     fn rebuild_prewarmed_dat_caches(&self, fgd: Option<&FgdFile>) {
         let needed_gs: BTreeSet<String> = self
@@ -622,63 +603,53 @@ impl GeoDatabase {
         self.geoip_cache
             .store(Arc::new(DatCacheTable::from_prewarmed(gi_entries)));
     }
+    fn prewarm_missing_bound(
+        &self,
+        cache: &ArcSwap<DatCacheTable>,
+        bound_codes: &Mutex<BTreeSet<String>>,
+        in_fgd: impl Fn(&str) -> bool,
+        warm: impl FnOnce(&BTreeSet<String>) -> HashMap<String, DatCacheEntry>,
+    ) {
+        let table = cache.load_full();
+        let missing: BTreeSet<String> = {
+            let existing = table.entries.read();
+            bound_codes
+                .lock()
+                .iter()
+                .filter(|code| !in_fgd(code) && !existing.contains_key(code.as_str()))
+                .take(DAT_CACHE_CAPACITY)
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let warmed = warm(&missing);
+        let mut w = table.entries.write();
+        for (k, cell) in warmed {
+            if w.len() >= DAT_CACHE_CAPACITY && !w.contains_key(&k) {
+                if let Some(ev) = w.keys().next().cloned() {
+                    w.remove(&ev);
+                }
+            }
+            w.entry(k).or_insert(cell);
+        }
+    }
     pub fn prewarm_bound_dat(&self) {
         let fgd = self.fgd.load_full();
         let fgd_ref = fgd.as_deref();
-
-        let gs_table = self.geosite_cache.load_full();
-        let missing_gs: BTreeSet<String> = {
-            let existing = gs_table.entries.read();
-            self.bound_geosite_codes
-                .lock()
-                .iter()
-                .filter(|code| {
-                    fgd_ref.is_none_or(|f| f.resolve_geosite(code).is_none())
-                        && !existing.contains_key(code.as_str())
-                })
-                .take(DAT_CACHE_CAPACITY)
-                .cloned()
-                .collect()
-        };
-        if !missing_gs.is_empty() {
-            let warmed = self.prewarm_geosite_entries(&missing_gs);
-            let mut w = gs_table.entries.write();
-            for (k, cell) in warmed {
-                if w.len() >= DAT_CACHE_CAPACITY && !w.contains_key(&k) {
-                    if let Some(ev) = w.keys().next().cloned() {
-                        w.remove(&ev);
-                    }
-                }
-                w.entry(k).or_insert(cell);
-            }
-        }
-
-        let gi_table = self.geoip_cache.load_full();
-        let missing_gi: BTreeSet<String> = {
-            let existing = gi_table.entries.read();
-            self.bound_geoip_codes
-                .lock()
-                .iter()
-                .filter(|code| {
-                    fgd_ref.is_none_or(|f| f.resolve_geoip(code).is_none())
-                        && !existing.contains_key(code.as_str())
-                })
-                .take(DAT_CACHE_CAPACITY)
-                .cloned()
-                .collect()
-        };
-        if !missing_gi.is_empty() {
-            let warmed = self.prewarm_geoip_entries(&missing_gi);
-            let mut w = gi_table.entries.write();
-            for (k, cell) in warmed {
-                if w.len() >= DAT_CACHE_CAPACITY && !w.contains_key(&k) {
-                    if let Some(ev) = w.keys().next().cloned() {
-                        w.remove(&ev);
-                    }
-                }
-                w.entry(k).or_insert(cell);
-            }
-        }
+        self.prewarm_missing_bound(
+            &self.geosite_cache,
+            &self.bound_geosite_codes,
+            |code| fgd_ref.is_some_and(|f| f.resolve_geosite(code).is_some()),
+            |missing| self.prewarm_geosite_entries(missing),
+        );
+        self.prewarm_missing_bound(
+            &self.geoip_cache,
+            &self.bound_geoip_codes,
+            |code| fgd_ref.is_some_and(|f| f.resolve_geoip(code).is_some()),
+            |missing| self.prewarm_geoip_entries(missing),
+        );
     }
     pub fn compile_and_activate_fgd(&self, output: Option<&Path>) -> Result<FgdCompileStats> {
         let _g = self.reload_lock.lock();
@@ -879,7 +850,8 @@ impl GeoDatabase {
         build: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Option<Arc<FgdFile>> {
         let table = cache.load();
-        if let Some(cell) = table.entries.read().get(key).cloned() {
+        let cached = table.entries.read().get(key).cloned();
+        if let Some(cell) = cached {
             return self.init_dat_cell(&cell, path, key, build);
         }
         let cell = {
