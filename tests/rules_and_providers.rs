@@ -2600,13 +2600,9 @@ rules:
         );
 
         // 4. GET /fletch/info reports additive diagnostic fields without breaking existing keys
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let api_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let shutdown = CancellationToken::new();
-        start_controller(
-            &api_addr.to_string(),
+        let api_addr = start_controller(
+            "127.0.0.1:0",
             String::new(),
             None,
             tunnel.clone(),

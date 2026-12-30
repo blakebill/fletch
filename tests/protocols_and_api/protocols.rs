@@ -1251,10 +1251,7 @@ async fn vless_reality_vision_xudp_live_sing_box_interop() {
     let udp_echo_2 = start_udp_echo_server().await;
 
     // Reserve a free port for sing-box REALITY inbound
-    let sb_port = {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let sb_port = free_port();
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("sing-box-reality.json");
     let sb_uuid = "11111111-2222-3333-4444-555555555555";

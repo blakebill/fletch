@@ -3106,17 +3106,14 @@ log-level: silent
         let cfg = parse_and_validate_yaml(yaml).unwrap();
         let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
         let shutdown = CancellationToken::new();
-        let mixed_port = {
-            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            probe.local_addr().unwrap().port()
-        };
-        start_mixed_listener(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mixed_port),
+        let mixed_port = start_mixed_listener(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             tunnel.clone(),
             shutdown.clone(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .port();
 
         // A) SOCKS5 without No-Auth (only 0x02) -> server replies [0x05, 0xFF]
         {
@@ -3253,13 +3250,9 @@ rules:
 "#;
         let cfg_auth = parse_and_validate_yaml(yaml_auth).unwrap();
         let tun_auth = Tunnel::from_config(cfg_auth, tmp.path()).unwrap();
-        let hub_port_auth = {
-            let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            p.local_addr().unwrap().port()
-        };
         let shut_auth = CancellationToken::new();
-        fletch::hub::start_controller(
-            &format!("127.0.0.1:{hub_port_auth}"),
+        let hub_port_auth = fletch::hub::start_controller(
+            "127.0.0.1:0",
             "my sec+ret".to_string(),
             None,
             tun_auth.clone(),
@@ -3267,7 +3260,8 @@ rules:
             shut_auth.clone(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .port();
 
         // Percent-encoded query token works
         let (st_ok, _) = raw_http_req(
@@ -3331,13 +3325,9 @@ rules:
         let cfg_open =
             parse_and_validate_yaml("mixed-port: 0\nmode: rule\nlog-level: silent\n").unwrap();
         let tun_open = Tunnel::from_config(cfg_open, tmp.path()).unwrap();
-        let hub_port_open = {
-            let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            p.local_addr().unwrap().port()
-        };
         let shut_open = CancellationToken::new();
-        fletch::hub::start_controller(
-            &format!("127.0.0.1:{hub_port_open}"),
+        let hub_port_open = fletch::hub::start_controller(
+            "127.0.0.1:0",
             String::new(),
             None,
             tun_open,
@@ -3345,7 +3335,8 @@ rules:
             shut_open.clone(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .port();
         let (st_evil, _) = raw_http_req(
             hub_port_open,
             &format!("GET /version HTTP/1.1\r\nHost: 127.0.0.1:{hub_port_open}\r\nOrigin: https://evil.attacker.example\r\nConnection: close\r\n\r\n"),

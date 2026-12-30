@@ -16,7 +16,6 @@ async fn bench_v0171_halo_four_protocol_and_impairment_matrix() {
     use fletch::transport::reality::x25519_basepoint;
     use serde_json::{json, Value as JsonValue};
     use std::collections::HashMap;
-    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
     use std::path::Path;
     use std::sync::atomic::AtomicU64;
     use tokio::net::{TcpStream, UdpSocket};
@@ -26,9 +25,8 @@ async fn bench_v0171_halo_four_protocol_and_impairment_matrix() {
 
     fn free_dual_port(used: &mut Vec<u16>) -> u16 {
         for _ in 0..256 {
-            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
-            let port = tcp.local_addr().unwrap().port();
-            if !used.contains(&port) && StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            let port = common::free_port();
+            if !used.contains(&port) {
                 used.push(port);
                 return port;
             }
@@ -950,7 +948,6 @@ listeners:
 async fn bench_v0171_three_kernel_comparison() {
     use common::xorshift64;
     use serde_json::{json, Value as JsonValue};
-    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use tokio::net::TcpStream;
@@ -1020,22 +1017,11 @@ async fn bench_v0171_three_kernel_comparison() {
     }
 
     fn free_tcp_port() -> u16 {
-        StdTcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        common::free_port()
     }
 
     fn free_dual_port() -> u16 {
-        for _ in 0..256 {
-            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
-            let port = tcp.local_addr().unwrap().port();
-            if StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
-                return port;
-            }
-        }
-        panic!("failed to allocate dual TCP/UDP port");
+        common::free_port()
     }
 
     fn yaml_path(p: &Path) -> String {
@@ -1611,7 +1597,6 @@ async fn bench_h4_fast_lane_bulk_recovery_and_shared_h2_validation() {
     use fletch::transport::halo::HaloTelemetry;
     use serde_json::Value as JsonValue;
     use std::collections::HashMap;
-    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
     use std::sync::atomic::AtomicU64;
     use tokio::net::{TcpStream, UdpSocket};
     use tokio::sync::Mutex;
@@ -1622,9 +1607,8 @@ async fn bench_h4_fast_lane_bulk_recovery_and_shared_h2_validation() {
 
     fn free_dual_port(used: &mut Vec<u16>) -> u16 {
         for _ in 0..256 {
-            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
-            let port = tcp.local_addr().unwrap().port();
-            if !used.contains(&port) && StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            let port = common::free_port();
+            if !used.contains(&port) {
                 used.push(port);
                 return port;
             }
@@ -2739,7 +2723,7 @@ async fn bench_v0211_halo_mechanism_ab_quantification() {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
-    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+    use std::net::UdpSocket as StdUdpSocket;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use tokio::net::UdpSocket;
     use tokio::sync::oneshot;
@@ -2813,9 +2797,8 @@ async fn bench_v0211_halo_mechanism_ab_quantification() {
 
     fn free_dual_port(used: &mut Vec<u16>) -> u16 {
         for _ in 0..256 {
-            let tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
-            let port = tcp.local_addr().unwrap().port();
-            if !used.contains(&port) && StdUdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            let port = common::free_port();
+            if !used.contains(&port) {
                 used.push(port);
                 return port;
             }
@@ -4376,12 +4359,9 @@ async fn bench_halo_v2_auth_scale_and_h2_1024_users() {
     // 2. Direct HTTP/2 multi-stream latency: 1 user vs 1,024 users (v2 and legacy v1 cached)
     async fn bench_h2_streams(n_users: usize, use_v2: bool, n_streams: usize) -> f64 {
         use fletch::inbound::LiveInboundRebinder;
-        use std::net::TcpListener as StdTcpListener;
         use tokio::net::TcpStream;
 
-        let tcp_probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tcp_probe.local_addr().unwrap().port();
-        drop(tcp_probe);
+        let port = common::free_port();
 
         let mut yaml = format!(
             "listeners:\n  - name: halo-h2-bench-{n_users}-{}\n    type: halo\n    listen: 127.0.0.1\n    port: {port}\n    self-signed: true\n    udp: false\n    users:\n",
