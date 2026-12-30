@@ -8351,3 +8351,395 @@ async fn dns_optimistic_cache_prefetches_and_serves_stale_in_background() {
     }
     assert!(expired_miss >= upstream_delay);
 }
+
+#[tokio::test]
+async fn halo_stream_udp_write_batching_and_framing() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::TargetAddr;
+    use fletch::proxy::outbound::halo::HaloStreamUdpRelay;
+    use fletch::transport::halo::{
+        decode_halo_stream_udp, FLAG_UDP_COMPACT, FRAME_HDR_LEN, FRAME_OPEN_UDP, FRAME_UDP_DGRAM,
+        MAX_STREAM_UDP_PAYLOAD,
+    };
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
+
+    #[derive(Clone, Default)]
+    struct IoCounts {
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    struct CountingStream {
+        inner: DuplexStream,
+        counts: IoCounts,
+    }
+
+    impl CountingStream {
+        fn pair(max_buf: usize) -> (Self, DuplexStream, IoCounts) {
+            let (a, b) = tokio::io::duplex(max_buf);
+            let counts = IoCounts::default();
+            (
+                Self {
+                    inner: a,
+                    counts: counts.clone(),
+                },
+                b,
+                counts,
+            )
+        }
+    }
+
+    impl AsyncRead for CountingStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                if n > 0 {
+                    self.counts.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let poll = Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                self.counts.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    const BURST: usize = 16;
+    let target1 = TargetAddr::Ip("127.0.0.1:9991".parse().unwrap());
+    let target2 = TargetAddr::Ip("127.0.0.1:9992".parse().unwrap());
+    let pre_hdr = b"GET /halo HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+    let (counted, mut peer, counts) = CountingStream::pair(128 * 1024);
+    let relay = HaloStreamUdpRelay::into_relay_with_opts(
+        Box::new(counted),
+        BytesMut::from(&pre_hdr[..]),
+        false,
+        false,
+        15_000,
+        None,
+    );
+
+    // 1. 16-packet burst across 2 targets: verifies pre_hdr + FRAME_OPEN_UDP coalescing,
+    //    assoc_id compact encoding, and < 16 writes/flushes.
+    for i in 0..BURST {
+        let tgt = if i < 12 { &target1 } else { &target2 };
+        let msg = format!("halo-tx-{i:02}");
+        relay.send_to(msg.as_bytes(), tgt).await.unwrap();
+    }
+
+    let mut peer_rx = BytesMut::with_capacity(8192);
+    while peer_rx.len() < pre_hdr.len() {
+        let n = peer.read_buf(&mut peer_rx).await.unwrap();
+        assert!(n > 0, "unexpected EOF before pre_hdr");
+    }
+    assert_eq!(&peer_rx[..pre_hdr.len()], pre_hdr);
+    peer_rx.advance(pre_hdr.len());
+
+    let mut saw_open = false;
+    let mut aid1: Option<u16> = None;
+    let mut aid2: Option<u16> = None;
+    let mut got = 0usize;
+    while got < BURST {
+        while peer_rx.len() >= FRAME_HDR_LEN {
+            let flags = peer_rx[0];
+            let ftype = peer_rx[1];
+            let plen = u16::from_be_bytes([peer_rx[2], peer_rx[3]]) as usize;
+            let sid = u32::from_be_bytes([peer_rx[4], peer_rx[5], peer_rx[6], peer_rx[7]]);
+            let total = FRAME_HDR_LEN + plen;
+            if peer_rx.len() < total {
+                break;
+            }
+            if ftype == FRAME_OPEN_UDP {
+                assert!(!saw_open, "duplicate FRAME_OPEN_UDP");
+                assert_eq!(got, 0, "FRAME_OPEN_UDP must precede first datagram");
+                saw_open = true;
+            } else if ftype == FRAME_UDP_DGRAM {
+                assert!(saw_open, "datagram arrived before FRAME_OPEN_UDP");
+                let (opt_addr, payload) =
+                    decode_halo_stream_udp(flags, &peer_rx[FRAME_HDR_LEN..total])
+                        .expect("valid halo stream UDP frame");
+                assert_eq!(payload, format!("halo-tx-{got:02}").as_bytes());
+                let aid = sid as u16;
+                if got == 0 {
+                    assert_eq!(flags & FLAG_UDP_COMPACT, 0);
+                    assert_eq!(opt_addr.as_ref(), Some(&target1));
+                    aid1 = Some(aid);
+                } else if got < 12 {
+                    assert_ne!(flags & FLAG_UDP_COMPACT, 0);
+                    assert_eq!(opt_addr, None);
+                    assert_eq!(Some(aid), aid1);
+                } else if got == 12 {
+                    assert_eq!(flags & FLAG_UDP_COMPACT, 0);
+                    assert_eq!(opt_addr.as_ref(), Some(&target2));
+                    assert_ne!(Some(aid), aid1);
+                    aid2 = Some(aid);
+                } else {
+                    assert_ne!(flags & FLAG_UDP_COMPACT, 0);
+                    assert_eq!(opt_addr, None);
+                    assert_eq!(Some(aid), aid2);
+                }
+                got += 1;
+            } else {
+                panic!("unexpected frame type {ftype}");
+            }
+            peer_rx.advance(total);
+        }
+        if got < BURST {
+            let n = peer.read_buf(&mut peer_rx).await.unwrap();
+            assert!(n > 0, "unexpected EOF on peer");
+        }
+    }
+    let wr_cnt = counts.writes.load(Ordering::SeqCst);
+    let fl_cnt = counts.flushes.load(Ordering::SeqCst);
+    assert!(
+        wr_cnt < BURST && fl_cnt < BURST,
+        "HaloStreamUdpRelay expected < {BURST} writes/flushes, got writes={wr_cnt}, flushes={fl_cnt}"
+    );
+
+    // 2. Pre-enqueue validation rejects oversize payload and oversize domain without breaking stream
+    let oversize_payload = vec![0xABu8; MAX_STREAM_UDP_PAYLOAD + 1];
+    assert!(relay.send_to(&oversize_payload, &target1).await.is_err());
+    let oversize_domain = TargetAddr::Domain("a".repeat(256), 53);
+    assert!(relay.send_to(b"dns", &oversize_domain).await.is_err());
+
+    relay.send_to(b"after-invalid", &target1).await.unwrap();
+    loop {
+        if peer_rx.len() >= FRAME_HDR_LEN {
+            let flags = peer_rx[0];
+            let ftype = peer_rx[1];
+            let plen = u16::from_be_bytes([peer_rx[2], peer_rx[3]]) as usize;
+            let total = FRAME_HDR_LEN + plen;
+            if peer_rx.len() >= total {
+                assert_eq!(ftype, FRAME_UDP_DGRAM);
+                let (_, payload) =
+                    decode_halo_stream_udp(flags, &peer_rx[FRAME_HDR_LEN..total]).unwrap();
+                assert_eq!(payload, b"after-invalid");
+                peer_rx.advance(total);
+                break;
+            }
+        }
+        let n = peer.read_buf(&mut peer_rx).await.unwrap();
+        assert!(n > 0);
+    }
+
+    // 3. Error propagation after peer close
+    drop(peer);
+    let mut saw_err = false;
+    for _ in 0..16 {
+        if relay.send_to(b"after-close", &target1).await.is_err() {
+            saw_err = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        saw_err,
+        "HaloStreamUdpRelay writer error was not surfaced to send_to after peer close"
+    );
+}
+
+#[tokio::test]
+async fn halo_stream_udp_mid_send_cancel_and_drop_shutdown() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::udp_frame::UDP_STREAM_WRITER_QUEUE_CAP;
+    use fletch::common::TargetAddr;
+    use fletch::proxy::outbound::halo::HaloStreamUdpRelay;
+    use fletch::transport::halo::{
+        decode_halo_stream_udp, FRAME_HDR_LEN, FRAME_OPEN_UDP, FRAME_UDP_DGRAM,
+    };
+    use parking_lot::Mutex as SyncMutex;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
+
+    struct GatedStream {
+        inner: DuplexStream,
+        allow_write: Arc<AtomicBool>,
+        waker: Arc<SyncMutex<Option<Waker>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for GatedStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for GatedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for GatedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.allow_write.load(Ordering::Acquire) {
+                *self.waker.lock() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if !self.allow_write.load(Ordering::Acquire) {
+                *self.waker.lock() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let target = TargetAddr::Ip("127.0.0.1:9993".parse().unwrap());
+
+    // 1. Mid-send caller cancellation while writer channel is full leaves framing intact
+    {
+        let (a, mut peer) = tokio::io::duplex(256 * 1024);
+        let allow_write = Arc::new(AtomicBool::new(false));
+        let waker: Arc<SyncMutex<Option<Waker>>> = Arc::new(SyncMutex::new(None));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = GatedStream {
+            inner: a,
+            allow_write: allow_write.clone(),
+            waker: waker.clone(),
+            dropped,
+        };
+        let relay = HaloStreamUdpRelay::into_relay(Box::new(stream), 15_000);
+
+        let mut committed = 0usize;
+        let mut saw_cancel = false;
+        for i in 0..(UDP_STREAM_WRITER_QUEUE_CAP + 32) {
+            let msg = format!("pkt-{i:04}");
+            match tokio::time::timeout(
+                Duration::from_millis(20),
+                relay.send_to(msg.as_bytes(), &target),
+            )
+            .await
+            {
+                Ok(Ok(_)) => committed += 1,
+                Ok(Err(e)) => panic!("unexpected send_to error: {e}"),
+                Err(_) => {
+                    saw_cancel = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancel, "expected send_to to block when queue is full");
+
+        // Unblock writer and send a post-cancel sentinel packet
+        allow_write.store(true, Ordering::Release);
+        if let Some(w) = waker.lock().take() {
+            w.wake();
+        }
+        relay.send_to(b"post-cancel", &target).await.unwrap();
+
+        let expected = committed + 1;
+        let mut rx = BytesMut::with_capacity(64 * 1024);
+        let mut got = 0usize;
+        let mut saw_open = false;
+        let mut saw_sentinel = false;
+        while got < expected {
+            while rx.len() >= FRAME_HDR_LEN {
+                let flags = rx[0];
+                let ftype = rx[1];
+                let plen = u16::from_be_bytes([rx[2], rx[3]]) as usize;
+                let total = FRAME_HDR_LEN + plen;
+                if rx.len() < total {
+                    break;
+                }
+                if ftype == FRAME_OPEN_UDP {
+                    saw_open = true;
+                } else if ftype == FRAME_UDP_DGRAM {
+                    let (_, payload) =
+                        decode_halo_stream_udp(flags, &rx[FRAME_HDR_LEN..total]).unwrap();
+                    if got < committed {
+                        assert_eq!(payload, format!("pkt-{got:04}").as_bytes());
+                    } else {
+                        assert_eq!(payload, b"post-cancel");
+                        saw_sentinel = true;
+                    }
+                    got += 1;
+                }
+                rx.advance(total);
+            }
+            if got < expected {
+                let n = peer.read_buf(&mut rx).await.unwrap();
+                assert!(n > 0, "unexpected EOF while draining post-cancel frames");
+            }
+        }
+        assert!(saw_open);
+        assert!(saw_sentinel);
+    }
+
+    // 2. Clean writer shutdown on drop bounds stalled write teardown via 500 ms drain timeout
+    {
+        let (a, _peer) = tokio::io::duplex(4096);
+        let allow_write = Arc::new(AtomicBool::new(false));
+        let waker: Arc<SyncMutex<Option<Waker>>> = Arc::new(SyncMutex::new(None));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = GatedStream {
+            inner: a,
+            allow_write,
+            waker,
+            dropped: dropped.clone(),
+        };
+        let relay = HaloStreamUdpRelay::into_relay(Box::new(stream), 15_000);
+        relay.send_to(b"stall-me", &target).await.unwrap();
+        // Give writer task a moment to pull the packet and stall in poll_write
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let t0 = Instant::now();
+        drop(relay);
+        while !dropped.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "writer task did not exit and drop stalled stream within drain timeout"
+        );
+    }
+}

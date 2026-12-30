@@ -1,28 +1,148 @@
 use super::*;
+use crate::common::udp_frame::{
+    UDP_STREAM_WRITER_QUEUE_CAP, UDP_STREAM_WRITE_BATCH_BYTES, UDP_STREAM_WRITE_BATCH_PKTS,
+};
+use crate::transport::halo::MAX_STREAM_UDP_PAYLOAD;
 
-pub(super) async fn drain_udp_tx(
-    w: &mut tokio::io::WriteHalf<BoxS>,
-    buf: &mut BytesMut,
-) -> Result<()> {
-    while !buf.is_empty() {
-        let n = w.write(buf).await?;
-        if n == 0 {
-            bail!("HALO stream UDP write zero");
-        }
-        buf.advance(n);
+async fn write_or_drain<F>(cancel: &CancellationToken, fut: F) -> std::io::Result<()>
+where
+    F: Future<Output = std::io::Result<()>>,
+{
+    tokio::pin!(fut);
+    if cancel.is_cancelled() {
+        return tokio::time::timeout(Duration::from_millis(500), &mut fut)
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "HALO stream UDP writer drain timeout",
+                )
+            })?;
     }
-    buf.clear();
-    Ok(())
+    tokio::select! {
+        biased;
+        r = &mut fut => r,
+        _ = cancel.cancelled() => {
+            tokio::time::timeout(Duration::from_millis(500), &mut fut)
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HALO stream UDP writer drain timeout",
+                    )
+                })?
+        }
+    }
 }
 
-pub(super) struct StreamUdpTx {
-    pub(super) w: tokio::io::WriteHalf<BoxS>,
-    pub(super) buf: BytesMut,
-    pub(super) pre_hdr: BytesMut,
-    pub(super) opened: bool,
-    pub(super) addr_refresh_ms: u64,
-    pub(super) targets: HashMap<TargetAddr, (u16, u64, u64)>,
-    pub(super) next_assoc: u16,
+async fn recv_queued_or_wait(
+    rx: &mut mpsc::Receiver<(Bytes, TargetAddr)>,
+    cancel: &CancellationToken,
+) -> Option<(Bytes, TargetAddr)> {
+    if let Ok(p) = rx.try_recv() {
+        return Some(p);
+    }
+    tokio::select! {
+        biased;
+        p = rx.recv() => p,
+        _ = cancel.cancelled() => rx.try_recv().ok(),
+    }
+}
+
+struct StreamUdpWriter {
+    w: tokio::io::WriteHalf<BoxS>,
+    rx: mpsc::Receiver<(Bytes, TargetAddr)>,
+    pre_hdr: BytesMut,
+    opened: bool,
+    addr_refresh_ms: u64,
+    targets: HashMap<TargetAddr, (u16, u64, u64)>,
+    next_assoc: u16,
+    shared_assocs: Arc<SyncMutex<HashMap<u16, TargetAddr>>>,
+    cancel: CancellationToken,
+    write_err: Arc<SyncMutex<Option<String>>>,
+}
+
+impl StreamUdpWriter {
+    fn encode_dgram(
+        &mut self,
+        batch: &mut BytesMut,
+        data: &[u8],
+        target: TargetAddr,
+        now_ms: u64,
+        idle_resend_ms: u64,
+    ) {
+        let refresh_ms = self.addr_refresh_ms;
+        let (assoc_id, with_addr) = if target.port() == 0 {
+            (0u16, false)
+        } else if let Some((aid, last_sent_ms, last_addr_ms)) = self.targets.get_mut(&target) {
+            let idle_resumed = now_ms.saturating_sub(*last_sent_ms) >= idle_resend_ms;
+            *last_sent_ms = now_ms;
+            let addr_stale = now_ms.saturating_sub(*last_addr_ms) >= refresh_ms;
+            let wa = idle_resumed || addr_stale;
+            if wa {
+                *last_addr_ms = now_ms;
+            }
+            (*aid, wa)
+        } else if self.targets.len() < 255 {
+            let aid = self.next_assoc.max(UDP_FALLBACK_STREAM_AID + 1);
+            self.next_assoc = aid.wrapping_add(1).max(UDP_FALLBACK_STREAM_AID + 1);
+            self.targets.insert(target.clone(), (aid, now_ms, now_ms));
+            self.shared_assocs.lock().insert(aid, target.clone());
+            (aid, true)
+        } else {
+            self.shared_assocs
+                .lock()
+                .entry(UDP_FALLBACK_STREAM_AID)
+                .or_insert_with(|| target.clone());
+            (UDP_FALLBACK_STREAM_AID, true)
+        };
+        let prev_len = batch.len();
+        if encode_halo_stream_udp(batch, assoc_id, with_addr.then_some(&target), data).is_err() {
+            batch.truncate(prev_len);
+        }
+    }
+
+    async fn run(mut self) {
+        let mut batch = BytesMut::with_capacity(4096.max(2048 + self.pre_hdr.len()));
+        let idle_resend_ms = UDP_TARGET_IDLE_RESEND_MS.min(self.addr_refresh_ms.saturating_mul(2));
+        while let Some(first) = recv_queued_or_wait(&mut self.rx, &self.cancel).await {
+            batch.clear();
+            if !self.pre_hdr.is_empty() {
+                batch.extend_from_slice(&self.pre_hdr.split());
+            }
+            if !self.opened {
+                encode_plain_frame(&mut batch, 0, FRAME_OPEN_UDP, 0, &[]);
+                self.opened = true;
+            }
+            let now_ms = mono_ms();
+            let mut batch_cnt = 0usize;
+            let mut cur = Some(first);
+            while let Some((data, target)) = cur.take() {
+                self.encode_dgram(&mut batch, &data, target, now_ms, idle_resend_ms);
+                batch_cnt += 1;
+                if batch_cnt < UDP_STREAM_WRITE_BATCH_PKTS
+                    && batch.len() < UDP_STREAM_WRITE_BATCH_BYTES
+                {
+                    cur = self.rx.try_recv().ok();
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let res = write_or_drain(&self.cancel, async {
+                self.w.write_all(&batch).await?;
+                self.w.flush().await
+            })
+            .await;
+            if batch.capacity() > 64 * 1024 {
+                batch = BytesMut::with_capacity(4096);
+            }
+            if let Err(e) = res {
+                *self.write_err.lock() = Some(format!("HALO stream UDP write failed: {e}"));
+                break;
+            }
+        }
+    }
 }
 
 pub(super) struct StreamUdpRx {
@@ -34,9 +154,17 @@ pub(super) struct StreamUdpRx {
 }
 
 pub(super) struct StreamUdpPipe {
-    pub(super) tx: Mutex<StreamUdpTx>,
+    pub(super) tx: mpsc::Sender<(Bytes, TargetAddr)>,
     pub(super) rx: Mutex<StreamUdpRx>,
-    pub(super) shared_assocs: SyncMutex<HashMap<u16, TargetAddr>>,
+    pub(super) shared_assocs: Arc<SyncMutex<HashMap<u16, TargetAddr>>>,
+    pub(super) cancel: CancellationToken,
+    pub(super) write_err: Arc<SyncMutex<Option<String>>>,
+}
+
+impl Drop for StreamUdpPipe {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl StreamUdpPipe {
@@ -49,16 +177,25 @@ impl StreamUdpPipe {
         peer_cap: Option<Arc<AtomicU8>>,
     ) -> Self {
         let (r, w) = tokio::io::split(raw);
+        let (tx, wrx) = mpsc::channel(UDP_STREAM_WRITER_QUEUE_CAP);
+        let shared_assocs = Arc::new(SyncMutex::new(HashMap::new()));
+        let cancel = CancellationToken::new();
+        let write_err = Arc::new(SyncMutex::new(None));
+        let writer = StreamUdpWriter {
+            w,
+            rx: wrx,
+            pre_hdr,
+            opened,
+            addr_refresh_ms,
+            targets: HashMap::new(),
+            next_assoc: UDP_FALLBACK_STREAM_AID + 1,
+            shared_assocs: shared_assocs.clone(),
+            cancel: cancel.clone(),
+            write_err: write_err.clone(),
+        };
+        tokio::spawn(writer.run());
         Self {
-            tx: Mutex::new(StreamUdpTx {
-                w,
-                buf: BytesMut::with_capacity(2048 + pre_hdr.len()),
-                pre_hdr,
-                opened,
-                addr_refresh_ms,
-                targets: HashMap::new(),
-                next_assoc: UDP_FALLBACK_STREAM_AID + 1,
-            }),
+            tx,
             rx: Mutex::new(StreamUdpRx {
                 r,
                 buf: BytesMut::with_capacity(16 * 1024),
@@ -66,7 +203,9 @@ impl StreamUdpPipe {
                 peer_cap,
                 assocs: HashMap::new(),
             }),
-            shared_assocs: SyncMutex::new(HashMap::new()),
+            shared_assocs,
+            cancel,
+            write_err,
         }
     }
 
@@ -78,57 +217,29 @@ impl StreamUdpPipe {
     }
 
     pub(super) async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        let StreamUdpTx {
-            w,
-            buf,
-            pre_hdr,
-            opened,
-            addr_refresh_ms,
-            targets,
-            next_assoc,
-        } = &mut *self.tx.lock().await;
-        drain_udp_tx(w, buf).await?;
-        if !pre_hdr.is_empty() {
-            buf.extend_from_slice(&pre_hdr.split());
+        if data.len() > MAX_STREAM_UDP_PAYLOAD {
+            bail!("HALO stream UDP > {MAX_STREAM_UDP_PAYLOAD}B");
         }
-        if !*opened {
-            encode_plain_frame(buf, 0, FRAME_OPEN_UDP, 0, &[]);
-            *opened = true;
-        }
-        let now_ms = mono_ms();
-        let refresh_ms = *addr_refresh_ms;
-        let idle_resend_ms = UDP_TARGET_IDLE_RESEND_MS.min(refresh_ms.saturating_mul(2));
-        let (assoc_id, with_addr) = if target.port() == 0 {
-            (0u16, false)
-        } else if let Some((aid, last_sent_ms, last_addr_ms)) = targets.get_mut(target) {
-            let idle_resumed = now_ms.saturating_sub(*last_sent_ms) >= idle_resend_ms;
-            *last_sent_ms = now_ms;
-            let addr_stale = now_ms.saturating_sub(*last_addr_ms) >= refresh_ms;
-            let wa = idle_resumed || addr_stale;
-            if wa {
-                *last_addr_ms = now_ms;
+        if target.port() != 0 {
+            if let TargetAddr::Domain(h, _) = target {
+                if h.len() > 255 {
+                    bail!("domain > 255B");
+                }
             }
-            (*aid, wa)
-        } else if targets.len() < 255 {
-            let aid = (*next_assoc).max(UDP_FALLBACK_STREAM_AID + 1);
-            *next_assoc = aid.wrapping_add(1).max(UDP_FALLBACK_STREAM_AID + 1);
-            targets.insert(target.clone(), (aid, now_ms, now_ms));
-            self.shared_assocs.lock().insert(aid, target.clone());
-            (aid, true)
-        } else {
-            self.shared_assocs
-                .lock()
-                .entry(UDP_FALLBACK_STREAM_AID)
-                .or_insert_with(|| target.clone());
-            (UDP_FALLBACK_STREAM_AID, true)
-        };
-        let prev_len = buf.len();
-        if let Err(e) = encode_halo_stream_udp(buf, assoc_id, with_addr.then_some(target), data) {
-            buf.truncate(prev_len);
-            return Err(e);
         }
-        drain_udp_tx(w, buf).await?;
-        w.flush().await?;
+        if self
+            .tx
+            .send((Bytes::copy_from_slice(data), target.clone()))
+            .await
+            .is_err()
+        {
+            let msg = self
+                .write_err
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "HALO stream UDP writer closed".to_string());
+            bail!("{msg}");
+        }
         Ok(data.len())
     }
 
@@ -213,24 +324,28 @@ impl StreamUdpPipe {
     }
 }
 
-pub(super) struct HaloStreamUdpRelay {
+#[doc(hidden)]
+pub struct HaloStreamUdpRelay {
     pub(super) pipe: StreamUdpPipe,
     pub(super) _sess: UdpSessionActiveGuard,
 }
 
 impl HaloStreamUdpRelay {
-    pub(super) fn into_relay(raw: BoxS, addr_refresh_ms: u64) -> Arc<dyn PacketRelay> {
+    #[doc(hidden)]
+    pub fn into_relay(raw: BoxS, addr_refresh_ms: u64) -> Arc<dyn PacketRelay> {
         Self::into_relay_with_opts(raw, BytesMut::new(), false, false, addr_refresh_ms, None)
     }
 
-    pub(super) fn into_fast_relay(raw: BoxS, addr_refresh_ms: u64) -> Arc<dyn PacketRelay> {
+    #[doc(hidden)]
+    pub fn into_fast_relay(raw: BoxS, addr_refresh_ms: u64) -> Arc<dyn PacketRelay> {
         Arc::new(Self {
             pipe: StreamUdpPipe::fast(raw, addr_refresh_ms),
             _sess: UdpSessionActiveGuard::open(),
         })
     }
 
-    pub(super) fn into_relay_with_opts(
+    #[doc(hidden)]
+    pub fn into_relay_with_opts(
         raw: BoxS,
         pre_hdr: BytesMut,
         opened: bool,

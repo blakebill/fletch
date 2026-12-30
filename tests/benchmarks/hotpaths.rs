@@ -5240,3 +5240,297 @@ async fn dns_real_ip_cache_hit_latency_benchmark() {
         1e3 / wire_ns
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_halo_stream_udp_write_batching() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::stream::BoxedStream;
+    use fletch::common::TargetAddr;
+    use fletch::proxy::outbound::halo::HaloStreamUdpRelay;
+    use fletch::proxy::PacketRelay;
+    use fletch::transport::halo::{
+        decode_halo_stream_udp, encode_halo_stream_udp, FRAME_HDR_LEN, FRAME_OPEN_UDP,
+        FRAME_UDP_DGRAM,
+    };
+    use fletch::transport::tls::{
+        build_rustls_server_config, RustlsRecordStream, ServerTlsOptions, TlsOptions,
+    };
+    use std::collections::HashMap;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::net::TcpStream;
+
+    #[derive(Clone, Default)]
+    struct IoCounts {
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl IoCounts {
+        fn reset(&self) {
+            self.writes.store(0, Ordering::SeqCst);
+            self.flushes.store(0, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingTcp {
+        inner: TcpStream,
+        counts: IoCounts,
+    }
+
+    impl AsyncRead for CountingTcp {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingTcp {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                if n > 0 {
+                    self.counts.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let poll = Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                self.counts.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    async fn counting_loopback_pair() -> (BoxedStream, IoCounts, BoxedStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = s.set_nodelay(true);
+            s
+        });
+        let cli = TcpStream::connect(addr).await.unwrap();
+        let _ = cli.set_nodelay(true);
+        let srv = accept.await.unwrap();
+        let cli_counts = IoCounts::default();
+        (
+            Box::new(CountingTcp {
+                inner: cli,
+                counts: cli_counts.clone(),
+            }),
+            cli_counts,
+            Box::new(srv),
+        )
+    }
+
+    async fn run_halo_udp_echo_server(mut srv: BoxedStream, cancel: CancellationToken) {
+        let mut rx_buf = BytesMut::with_capacity(64 * 1024);
+        let mut tx_buf = BytesMut::with_capacity(64 * 1024);
+        let mut assocs: HashMap<u16, TargetAddr> = HashMap::new();
+        loop {
+            tx_buf.clear();
+            while rx_buf.len() >= FRAME_HDR_LEN {
+                let flags = rx_buf[0];
+                let ftype = rx_buf[1];
+                let plen = u16::from_be_bytes([rx_buf[2], rx_buf[3]]) as usize;
+                let sid = u32::from_be_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
+                let total = FRAME_HDR_LEN + plen;
+                if rx_buf.len() < total {
+                    break;
+                }
+                if ftype == FRAME_UDP_DGRAM {
+                    let body = &rx_buf[FRAME_HDR_LEN..total];
+                    if let Some((opt_addr, payload)) = decode_halo_stream_udp(flags, body) {
+                        let aid = sid as u16;
+                        if let Some(a) = opt_addr {
+                            assocs.insert(aid, a);
+                        }
+                        if assocs.contains_key(&aid) || aid == 0 {
+                            encode_halo_stream_udp(&mut tx_buf, aid, None, payload).unwrap();
+                        }
+                    }
+                } else if ftype != FRAME_OPEN_UDP {
+                    // ignore other control frames
+                }
+                rx_buf.advance(total);
+            }
+            if !tx_buf.is_empty() {
+                if srv.write_all(&tx_buf).await.is_err() || srv.flush().await.is_err() {
+                    break;
+                }
+            }
+            if rx_buf.is_empty() {
+                rx_buf.clear();
+            }
+            rx_buf.reserve(16 * 1024);
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = srv.read_buf(&mut rx_buf) => match r {
+                    Ok(n) => n,
+                    Err(_) => break,
+                }
+            };
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    const WARMUP_BURSTS: usize = 20;
+    const MEASURED_BURSTS: usize = 250;
+    const BURST_SIZE: usize = 16;
+    const TOTAL_PKTS: usize = MEASURED_BURSTS * BURST_SIZE;
+    let payload = [0x5Au8; 256];
+    let target = TargetAddr::Ip("127.0.0.1:9999".parse().unwrap());
+
+    async fn bench_case(
+        name: &str,
+        relay: Arc<dyn PacketRelay>,
+        cli_counts: &IoCounts,
+        target: &TargetAddr,
+        payload: &[u8],
+        srv_task: tokio::task::JoinHandle<()>,
+        cancel: CancellationToken,
+    ) {
+        let mut rbuf = [0u8; 2048];
+
+        // Prime session and assoc_id mapping
+        relay.send_to(payload, target).await.unwrap();
+        let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(n, payload.len());
+
+        // Warmup
+        for _ in 0..WARMUP_BURSTS {
+            for _ in 0..BURST_SIZE {
+                relay.send_to(payload, target).await.unwrap();
+            }
+            for _ in 0..BURST_SIZE {
+                let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+                debug_assert_eq!(n, payload.len());
+            }
+        }
+
+        cli_counts.reset();
+        let mut burst_latencies_us = Vec::with_capacity(MEASURED_BURSTS);
+        let t0 = Instant::now();
+        for _ in 0..MEASURED_BURSTS {
+            let bt0 = Instant::now();
+            for _ in 0..BURST_SIZE {
+                relay.send_to(payload, target).await.unwrap();
+            }
+            for _ in 0..BURST_SIZE {
+                let (n, _) = relay.recv_from(&mut rbuf).await.unwrap();
+                debug_assert_eq!(n, payload.len());
+            }
+            burst_latencies_us.push(bt0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        let elapsed = t0.elapsed();
+        burst_latencies_us.sort_by(|a, b| a.total_cmp(b));
+        let p95_idx = ((burst_latencies_us.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(burst_latencies_us.len() - 1);
+        let p95_us = burst_latencies_us[p95_idx];
+        let writes = cli_counts.writes.load(Ordering::SeqCst);
+        let flushes = cli_counts.flushes.load(Ordering::SeqCst);
+        let pps = TOTAL_PKTS as f64 / elapsed.as_secs_f64();
+        println!(
+            "{name:<24} : {pps:9.0} pkt/s | p95_burst={p95_us:7.1} us | writes={writes:5} ({:.2}/burst) | flushes={flushes:5} ({:.2}/burst)",
+            writes as f64 / MEASURED_BURSTS as f64,
+            flushes as f64 / MEASURED_BURSTS as f64,
+        );
+
+        drop(relay);
+        cancel.cancel();
+        let _ = srv_task.await;
+    }
+
+    println!(
+        "\n========== HALO STREAM UDP WRITE BATCHING BENCHMARK ({TOTAL_PKTS} pkts, burst={BURST_SIZE}, payload={}B) ==========",
+        payload.len()
+    );
+
+    // 1. HaloStreamUdpRelay over loopback TCP
+    {
+        let (cli, cli_counts, srv) = counting_loopback_pair().await;
+        let cancel = CancellationToken::new();
+        let srv_task = tokio::spawn(run_halo_udp_echo_server(srv, cancel.clone()));
+        let relay = HaloStreamUdpRelay::into_relay(cli, 15_000);
+        bench_case(
+            "HaloStreamUdpRelay TCP",
+            relay,
+            &cli_counts,
+            &target,
+            &payload,
+            srv_task,
+            cancel,
+        )
+        .await;
+    }
+
+    // 2. HaloStreamUdpRelay over TCP-splice TLS (set_batch_records(true))
+    {
+        let (cli, cli_counts, srv) = counting_loopback_pair().await;
+        let srv_cfg = build_rustls_server_config(&ServerTlsOptions {
+            cert: None,
+            key: None,
+            self_signed: true,
+            sni_hint: Some("localhost".to_string()),
+            alpn: Vec::new(),
+            workdir: std::env::temp_dir(),
+            reload_interval_secs: 0,
+        })
+        .unwrap();
+        let srv_hs = tokio::spawn(async move {
+            let mut tls = RustlsRecordStream::accept(srv, srv_cfg, Duration::from_secs(5))
+                .await
+                .unwrap();
+            tls.set_batch_records(true);
+            Box::new(tls) as BoxedStream
+        });
+        let cli_opts = TlsOptions {
+            sni: "localhost".to_string(),
+            alpn: Vec::new(),
+            skip_cert_verify: true,
+        };
+        let mut cli_tls = RustlsRecordStream::connect(cli, &cli_opts, Duration::from_secs(5))
+            .await
+            .unwrap();
+        cli_tls.set_batch_records(true);
+        let srv_tls = srv_hs.await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let srv_task = tokio::spawn(run_halo_udp_echo_server(srv_tls, cancel.clone()));
+        let relay = HaloStreamUdpRelay::into_relay(Box::new(cli_tls), 15_000);
+        bench_case(
+            "HaloStreamUdpRelay TLS",
+            relay,
+            &cli_counts,
+            &target,
+            &payload,
+            srv_task,
+            cancel,
+        )
+        .await;
+    }
+
+    println!("==========================================================================================\n");
+}
