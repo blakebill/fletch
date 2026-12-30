@@ -271,52 +271,26 @@ impl Drop for HaloOutbound {
     }
 }
 
+struct ValidatedHaloConfig<'a> {
+    password: &'a str,
+    flow: HaloFlow,
+    carrier: HaloCarrier,
+    sni: String,
+    skip_cert_verify: bool,
+    sal_pw: Option<Vec<u8>>,
+    cc_name: String,
+    quic_client_cfg: quinn::ClientConfig,
+}
+
 impl HaloOutbound {
-    pub(crate) fn validate_config(cfg: &ProxyConfig) -> Result<()> {
+    fn parse_validated_config<'a>(cfg: &'a ProxyConfig) -> Result<ValidatedHaloConfig<'a>> {
         crate::init_crypto_provider();
-        let _pw = cfg
+        let password = cfg
             .password
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("HALO '{}' requires password", cfg.name))?;
-        match norm_opt(cfg.flow.as_deref()).as_deref() {
-            None | Some("") | Some("auto" | "halo-splice" | "splice" | "halo-cdn" | "cdn") => {}
-            Some(o) => bail!("HALO '{}' unsupported flow '{o}'", cfg.name),
-        }
-        match norm_opt(cfg.network.as_deref()).as_deref() {
-            None | Some("") | Some("auto" | "quic" | "h3" | "h2" | "tcp") => {}
-            Some(o) => bail!("HALO '{}' unsupported network '{o}'", cfg.name),
-        }
-        let sni = cfg.effective_sni();
-        let skip_cert_verify = cfg.skip_cert_verify.unwrap_or(false);
-        let sal_pw = parse_salamander_pw(cfg);
-        let quic_alpn = cfg
-            .alpn
-            .clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec!["h3".to_string()]);
-        let cc_name = norm_opt(cfg.congestion_controller.as_deref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "bbr".to_string());
-        let mut quic_tr = halo_quic_transport(32, sal_pw.is_some());
-        apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
-        let _ = build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
-        Ok(())
-    }
-    pub fn from_config_with_concurrency(
-        cfg: &ProxyConfig,
-        dns: Arc<DnsResolver>,
-        conc: bool,
-    ) -> Result<Arc<Self>> {
-        let pw = cfg
-            .password
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("HALO '{}' requires password", cfg.name))?;
-        let master_key = derive_master_key(pw);
-        let profile = HaloProfile::from_master_key(&master_key);
         let flow = match norm_opt(cfg.flow.as_deref()).as_deref() {
             None | Some("") | Some("auto") => HaloFlow::Auto,
             Some("halo-splice" | "splice") => HaloFlow::Splice,
@@ -336,6 +310,54 @@ impl HaloOutbound {
             Some("tcp") => HaloCarrier::TcpSplice,
             Some(o) => bail!("HALO '{}' unsupported network '{o}'", cfg.name),
         };
+        let sni = cfg.effective_sni();
+        let skip_cert_verify = cfg.skip_cert_verify.unwrap_or(false);
+        let sal_pw = parse_salamander_pw(cfg);
+        let quic_alpn = cfg
+            .alpn
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["h3".to_string()]);
+        let cc_name = norm_opt(cfg.congestion_controller.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bbr".to_string());
+        let mut quic_tr = halo_quic_transport(32, sal_pw.is_some());
+        apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
+        let quic_client_cfg =
+            build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
+        Ok(ValidatedHaloConfig {
+            password,
+            flow,
+            carrier,
+            sni,
+            skip_cert_verify,
+            sal_pw,
+            cc_name,
+            quic_client_cfg,
+        })
+    }
+
+    pub(crate) fn validate_config(cfg: &ProxyConfig) -> Result<()> {
+        Self::parse_validated_config(cfg).map(|_| ())
+    }
+
+    pub fn from_config_with_concurrency(
+        cfg: &ProxyConfig,
+        dns: Arc<DnsResolver>,
+        conc: bool,
+    ) -> Result<Arc<Self>> {
+        let ValidatedHaloConfig {
+            password,
+            flow,
+            carrier,
+            sni,
+            skip_cert_verify,
+            sal_pw,
+            cc_name,
+            quic_client_cfg,
+        } = Self::parse_validated_config(cfg)?;
+        let master_key = derive_master_key(password);
+        let profile = HaloProfile::from_master_key(&master_key);
         let custom_path = cfg
             .h2_opts
             .as_ref()
@@ -381,25 +403,10 @@ impl HaloOutbound {
         let udp_reprobe_ms = extra_u64("udp-reprobe-ms")
             .filter(|&v| v > 0)
             .unwrap_or(UDP_FALLBACK_REPROBE_MS);
-        let sni = cfg.effective_sni();
         let sni_bind = derive_0rtt_bind_key(&sni);
         let h2_uri = format!("https://{}{}", format_uri_host(&sni), clean_path(&path))
             .parse::<Uri>()
             .ok();
-        let skip_cert_verify = cfg.skip_cert_verify.unwrap_or(false);
-        let sal_pw = parse_salamander_pw(cfg);
-        let quic_alpn = cfg
-            .alpn
-            .clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec!["h3".to_string()]);
-        let cc_name = norm_opt(cfg.congestion_controller.as_deref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "bbr".to_string());
-        let mut quic_tr = halo_quic_transport(32, sal_pw.is_some());
-        apply_quic_congestion(&mut quic_tr, Some(cc_name.as_str()));
-        let quic_client_cfg =
-            build_quic_client_config(&sni, &quic_alpn, skip_cert_verify, quic_tr)?;
         let pool_idle_timeout_ms = extra_u64("pool-idle-timeout-ms")
             .filter(|&v| v > 0)
             .unwrap_or(POOL_IDLE_TIMEOUT_MS);
