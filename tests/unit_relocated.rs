@@ -6973,3 +6973,538 @@ mod udp_nat_table_tests {
 async fn halo_quic_pool_fast_lane_clean_dead_and_poisoned() {
     fletch::proxy::outbound::halo::verify_quic_pool_fast_lane_for_test().await;
 }
+
+#[test]
+fn vless_xudp_frame_encoder_batch_and_truncation() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::udp_frame::encode_vless_xudp_frame;
+    use fletch::common::TargetAddr;
+
+    let addr1 = TargetAddr::Ip("127.0.0.1:5353".parse().unwrap());
+    let addr2 = TargetAddr::Domain("example.com".to_string(), 8080);
+    let gid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+    let mut batch = BytesMut::new();
+    encode_vless_xudp_frame(&mut batch, 1, 1, &addr1, Some(&gid), b"first-pkt").unwrap();
+    let after_first = batch.len();
+    encode_vless_xudp_frame(&mut batch, 7, 2, &addr2, None, b"second-pkt").unwrap();
+    let after_second = batch.len();
+
+    // Invalid addresses and oversized payloads must fail and truncate back to previous offset
+    let bad_empty = TargetAddr::Domain("   ".to_string(), 53);
+    assert!(encode_vless_xudp_frame(&mut batch, 1, 2, &bad_empty, None, b"bad").is_err());
+    assert_eq!(batch.len(), after_second);
+
+    let bad_long = TargetAddr::Domain("a".repeat(256), 53);
+    assert!(encode_vless_xudp_frame(&mut batch, 1, 2, &bad_long, None, b"bad").is_err());
+    assert_eq!(batch.len(), after_second);
+
+    let oversize = vec![0xAAu8; u16::MAX as usize + 1];
+    assert!(encode_vless_xudp_frame(&mut batch, 1, 2, &addr1, None, &oversize).is_err());
+    assert_eq!(batch.len(), after_second);
+
+    // Independently parse both frames from the batch buffer
+    // Frame 1
+    let ml1 = u16::from_be_bytes([batch[0], batch[1]]) as usize;
+    assert_eq!(u16::from_be_bytes([batch[2], batch[3]]), 1); // sid
+    assert_eq!(batch[4], 1); // status = New
+    assert_eq!(batch[5], 1); // opt = Data
+    assert_eq!(batch[6], 2); // net = UDP
+    let (parsed_a1, consumed1) = TargetAddr::parse_vless_slice(&batch[7..2 + ml1]).unwrap();
+    assert_eq!(parsed_a1, addr1);
+    assert_eq!(&batch[7 + consumed1..2 + ml1], &gid);
+    let pl1 = u16::from_be_bytes([batch[2 + ml1], batch[3 + ml1]]) as usize;
+    assert_eq!(&batch[4 + ml1..4 + ml1 + pl1], b"first-pkt");
+    assert_eq!(4 + ml1 + pl1, after_first);
+    batch.advance(after_first);
+
+    // Frame 2
+    let ml2 = u16::from_be_bytes([batch[0], batch[1]]) as usize;
+    assert_eq!(u16::from_be_bytes([batch[2], batch[3]]), 7); // sid
+    assert_eq!(batch[4], 2); // status = Keep
+    assert_eq!(batch[5], 1); // opt = Data
+    assert_eq!(batch[6], 2); // net = UDP
+    let (parsed_a2, consumed2) = TargetAddr::parse_vless_slice(&batch[7..2 + ml2]).unwrap();
+    assert_eq!(parsed_a2, addr2);
+    assert_eq!(7 + consumed2, 2 + ml2, "Keep frame must not include gid");
+    let pl2 = u16::from_be_bytes([batch[2 + ml2], batch[3 + ml2]]) as usize;
+    assert_eq!(&batch[4 + ml2..4 + ml2 + pl2], b"second-pkt");
+    assert_eq!(4 + ml2 + pl2, batch.len());
+}
+
+#[tokio::test]
+async fn vless_xudp_client_relay_batching_ordering_errors_and_drop() {
+    use bytes::{Buf, BytesMut};
+    use fletch::common::TargetAddr;
+    use fletch::proxy::outbound::XudpStreamRelay;
+    use fletch::proxy::PacketRelay;
+    use std::collections::HashSet;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
+
+    #[derive(Clone, Default)]
+    struct Counts {
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    struct TrackedStream {
+        inner: DuplexStream,
+        counts: Counts,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for TrackedStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for TrackedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TrackedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                if n > 0 {
+                    self.counts.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let poll = Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                self.counts.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    fn tracked_pair() -> (TrackedStream, DuplexStream, Counts, Arc<AtomicBool>) {
+        let (a, b) = tokio::io::duplex(128 * 1024);
+        let counts = Counts::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        (
+            TrackedStream {
+                inner: a,
+                counts: counts.clone(),
+                dropped: dropped.clone(),
+            },
+            b,
+            counts,
+            dropped,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_next_xudp(
+        buf: &mut BytesMut,
+    ) -> Option<(u16, u8, TargetAddr, Option<[u8; 8]>, Vec<u8>)> {
+        if buf.len() < 2 {
+            return None;
+        }
+        let ml = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        if buf.len() < 4 + ml {
+            return None;
+        }
+        let pl = u16::from_be_bytes([buf[2 + ml], buf[3 + ml]]) as usize;
+        if buf.len() < 4 + ml + pl {
+            return None;
+        }
+        let sid = u16::from_be_bytes([buf[2], buf[3]]);
+        let status = buf[4];
+        assert_eq!(buf[5], 1, "expected Opt Data");
+        assert_eq!(buf[6], 2, "expected UDP network");
+        let (addr, consumed) = TargetAddr::parse_vless_slice(&buf[7..2 + ml]).unwrap();
+        let tail = &buf[7 + consumed..2 + ml];
+        let gid = match tail.len() {
+            0 => None,
+            8 => Some(<[u8; 8]>::try_from(tail).unwrap()),
+            n => panic!("unexpected XUDP metadata tail length {n}"),
+        };
+        let payload = buf[4 + ml..4 + ml + pl].to_vec();
+        buf.advance(4 + ml + pl);
+        Some((sid, status, addr, gid, payload))
+    }
+
+    const BURST: usize = 16;
+    let target = TargetAddr::Ip("127.0.0.1:9999".parse().unwrap());
+
+    // 1. Burst of 16 queued packets coalesces into exactly 1 write_all and 1 flush,
+    //    with status 1 + 8-byte gid on frame 0 and status 2 without gid on frames 1..16.
+    {
+        let (stream, mut peer, counts, dropped) = tracked_pair();
+        let relay = XudpStreamRelay::spawn(Box::new(stream), target.clone(), true);
+
+        // Upfront validation: block_443, oversized payload, invalid domain
+        assert!(relay
+            .send_to(b"blocked", &TargetAddr::Ip("1.1.1.1:443".parse().unwrap()))
+            .await
+            .is_err());
+        assert!(relay
+            .send_to(&vec![0u8; u16::MAX as usize + 1], &target)
+            .await
+            .is_err());
+        assert!(relay
+            .send_to(b"bad-dom", &TargetAddr::Domain("".to_string(), 53))
+            .await
+            .is_err());
+        assert_eq!(counts.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.flushes.load(Ordering::SeqCst), 0);
+
+        for i in 0..BURST {
+            let msg = format!("burst-{i:02}");
+            relay.send_to(msg.as_bytes(), &target).await.unwrap();
+        }
+
+        let mut peer_rx = BytesMut::with_capacity(8192);
+        let mut decoded = Vec::with_capacity(BURST);
+        while decoded.len() < BURST {
+            while let Some(f) = parse_next_xudp(&mut peer_rx) {
+                decoded.push(f);
+            }
+            if decoded.len() < BURST {
+                let n = peer.read_buf(&mut peer_rx).await.unwrap();
+                assert!(n > 0, "unexpected EOF on peer");
+            }
+        }
+
+        for (i, (sid, status, addr, gid, payload)) in decoded.iter().enumerate() {
+            assert_eq!(*sid, 1);
+            assert_eq!(addr, &target);
+            assert_eq!(payload, format!("burst-{i:02}").as_bytes());
+            if i == 0 {
+                assert_eq!(*status, 1, "first frame must have status 1 (New)");
+                assert!(gid.is_some(), "first frame must carry 8-byte gid");
+            } else {
+                assert_eq!(*status, 2, "subsequent frame {i} must have status 2 (Keep)");
+                assert!(gid.is_none(), "subsequent frame {i} must not carry gid");
+            }
+        }
+        assert_eq!(
+            counts.writes.load(Ordering::SeqCst),
+            1,
+            "16 queued XUDP packets must coalesce into 1 write_all"
+        );
+        assert_eq!(
+            counts.flushes.load(Ordering::SeqCst),
+            1,
+            "16 queued XUDP packets must coalesce into 1 flush"
+        );
+
+        // Write failure propagation through the error slot
+        drop(peer);
+        let mut saw_err = None;
+        for _ in 0..16 {
+            match relay.send_to(b"after-close", &target).await {
+                Err(e) => {
+                    saw_err = Some(e.to_string());
+                    break;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        let err_msg = saw_err.expect("write failure must propagate through error slot");
+        assert!(
+            err_msg.contains("VLESS XUDP write failed") || err_msg.contains("writer closed"),
+            "unexpected error message: {err_msg}"
+        );
+
+        // Dropping relay stops the writer task and drops the stream cleanly
+        drop(relay);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping XudpStreamRelay must stop writer task and drop stream");
+    }
+
+    // 2. Concurrent send_to callers preserve strict first-frame New+gid ordering
+    //    and drop cleanly even while idle.
+    {
+        let (stream, mut peer, counts, dropped) = tracked_pair();
+        let relay = Arc::new(XudpStreamRelay::spawn(
+            Box::new(stream),
+            target.clone(),
+            false,
+        ));
+
+        let mut tasks = Vec::with_capacity(BURST);
+        for i in 0..BURST {
+            let r = relay.clone();
+            let dst = TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 10000 + i as u16)));
+            tasks.push(tokio::spawn(async move {
+                r.send_to(format!("conc-{i:02}").as_bytes(), &dst)
+                    .await
+                    .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let mut peer_rx = BytesMut::with_capacity(8192);
+        let mut decoded = Vec::with_capacity(BURST);
+        while decoded.len() < BURST {
+            while let Some(f) = parse_next_xudp(&mut peer_rx) {
+                decoded.push(f);
+            }
+            if decoded.len() < BURST {
+                let n = peer.read_buf(&mut peer_rx).await.unwrap();
+                assert!(n > 0);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for (i, (sid, status, _addr, gid, payload)) in decoded.iter().enumerate() {
+            assert_eq!(*sid, 1);
+            if i == 0 {
+                assert_eq!(*status, 1, "first concurrent wire frame must be New");
+                assert!(gid.is_some(), "first concurrent wire frame must carry gid");
+            } else {
+                assert_eq!(*status, 2, "frame {i} must be Keep");
+                assert!(gid.is_none(), "frame {i} must not carry gid");
+            }
+            seen.insert(String::from_utf8(payload.clone()).unwrap());
+        }
+        assert_eq!(seen.len(), BURST);
+        assert!(
+            counts.flushes.load(Ordering::SeqCst) < BURST,
+            "concurrent 16-packet burst must trigger fewer than {BURST} flushes"
+        );
+
+        // Idle drop cleanup
+        drop(relay);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping idle XudpStreamRelay must cancel and stop writer task");
+    }
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn vless_xudp_server_handle_batches_queued_replies() {
+    use fletch::common::TargetAddr;
+    use fletch::config::{parse_and_validate_yaml, ListenerConfig};
+    use fletch::inbound::server::vless::handle_vless_xudp;
+    use fletch::proxy::outbound::XudpStreamRelay;
+    use fletch::proxy::PacketRelay;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct GatedCounts {
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<Notify>,
+    }
+
+    impl GatedCounts {
+        fn new() -> Self {
+            Self {
+                writes: Arc::new(AtomicUsize::new(0)),
+                flushes: Arc::new(AtomicUsize::new(0)),
+                gate_open: Arc::new(AtomicBool::new(true)),
+                gate_notify: Arc::new(Notify::new()),
+            }
+        }
+        fn reset(&self) {
+            self.writes.store(0, Ordering::SeqCst);
+            self.flushes.store(0, Ordering::SeqCst);
+        }
+        fn close_gate(&self) {
+            self.gate_open.store(false, Ordering::SeqCst);
+        }
+        fn open_gate(&self) {
+            self.gate_open.store(true, Ordering::SeqCst);
+            self.gate_notify.notify_waiters();
+        }
+    }
+
+    struct GatedCountingStream {
+        inner: DuplexStream,
+        state: GatedCounts,
+        waker: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    }
+
+    impl AsyncRead for GatedCountingStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for GatedCountingStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.state.gate_open.load(Ordering::SeqCst) {
+                if self.waker.is_none() {
+                    let n = self.state.gate_notify.clone();
+                    self.waker = Some(Box::pin(n.notified_owned()));
+                }
+                if let Some(w) = self.waker.as_mut() {
+                    let _ = w.as_mut().poll(cx);
+                }
+                if !self.state.gate_open.load(Ordering::SeqCst) {
+                    return Poll::Pending;
+                }
+            }
+            self.waker = None;
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                if n > 0 {
+                    self.state.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let poll = Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(poll, Poll::Ready(Ok(()))) {
+                self.state.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_cancel = CancellationToken::new();
+    let echo_cancel_c = echo_cancel.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                biased;
+                _ = echo_cancel_c.cancelled() => break,
+                r = echo_sock.recv_from(&mut buf) => {
+                    let Ok((n, peer)) = r else { break };
+                    let _ = echo_sock.send_to(&buf[..n], peer).await;
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml("mode: rule\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n")
+        .unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let lcfg: ListenerConfig = serde_yaml::from_str(
+        "name: test-xudp\ntype: vless\nport: 0\nudp: true\nblock-private-egress: false\n",
+    )
+    .unwrap();
+    let target = TargetAddr::Ip(echo_addr);
+
+    let (srv_duplex, cli_duplex) = tokio::io::duplex(128 * 1024);
+    let srv_state = GatedCounts::new();
+    let srv_stream = GatedCountingStream {
+        inner: srv_duplex,
+        state: srv_state.clone(),
+        waker: None,
+    };
+
+    let cancel = CancellationToken::new();
+    let srv_task = tokio::spawn(handle_vless_xudp(
+        Box::new(srv_stream),
+        "127.0.0.1:41000".parse().unwrap(),
+        "test-user".to_string(),
+        false,
+        lcfg,
+        tun,
+        cancel.clone(),
+    ));
+    let client = XudpStreamRelay::spawn(Box::new(cli_duplex), target.clone(), false);
+
+    // Prime the UDP session
+    let mut rbuf = [0u8; 2048];
+    client.send_to(b"prime", &target).await.unwrap();
+    let (n, src) = client.recv_from(&mut rbuf).await.unwrap();
+    assert_eq!(src, target);
+    assert_eq!(&rbuf[..n], b"prime");
+
+    // Queue 1 trigger packet while the server write gate is closed, then send a 16-packet
+    // burst so all 16 replies accumulate in resp_rx before opening the gate.
+    const BURST: usize = 16;
+    srv_state.reset();
+    srv_state.close_gate();
+    client.send_to(b"gate-trigger", &target).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    for i in 0..BURST {
+        client
+            .send_to(format!("srv-xudp-{i:02}").as_bytes(), &target)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    srv_state.open_gate();
+
+    let (n, src) = client.recv_from(&mut rbuf).await.unwrap();
+    assert_eq!(src, target);
+    assert_eq!(&rbuf[..n], b"gate-trigger");
+
+    for i in 0..BURST {
+        let (n, src) = client.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(src, target);
+        assert_eq!(&rbuf[..n], format!("srv-xudp-{i:02}").as_bytes());
+    }
+
+    // 1 write/flush for gate-trigger + 1 batched write/flush for all 16 queued replies = 2 total
+    let srv_writes = srv_state.writes.load(Ordering::SeqCst);
+    let srv_flushes = srv_state.flushes.load(Ordering::SeqCst);
+    assert_eq!(
+        srv_writes, 2,
+        "expected 1 trigger write + 1 batched write for 16 queued replies, got {srv_writes}"
+    );
+    assert_eq!(
+        srv_flushes, 2,
+        "expected 1 trigger flush + 1 batched flush for 16 queued replies, got {srv_flushes}"
+    );
+
+    drop(client);
+    cancel.cancel();
+    echo_cancel.cancel();
+    let _ = srv_task.await;
+}
