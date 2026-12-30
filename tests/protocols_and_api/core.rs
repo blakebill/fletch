@@ -405,12 +405,108 @@ rules:
     let delay_json: serde_json::Value = serde_json::from_str(delay_body).unwrap();
     assert!(delay_json["delay"].as_u64().unwrap() >= 1);
 
-    let patch_resp = api_request(api_addr, "PATCH", "/configs", Some(r#"{"mode":"global"}"#)).await;
+    let prev_log_level = fletch::log_store::LogHub::global().level();
+    fletch::log_store::LogHub::global().set_level(fletch::log_store::LogLevel::Silent);
+
+    fn assert_configs_key_parity(v: &serde_json::Value) {
+        let obj = v.as_object().expect("GET /configs must return JSON object");
+        let mut root_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        root_keys.sort_unstable();
+        let mut expected_root = vec![
+            "port",
+            "socks-port",
+            "mixed-port",
+            "redir-port",
+            "tproxy-port",
+            "routing-mark",
+            "interface-name",
+            "allow-lan",
+            "bind-address",
+            "mode",
+            "log-level",
+            "ipv6",
+            "tun",
+        ];
+        expected_root.sort_unstable();
+        assert_eq!(root_keys, expected_root, "root /configs keys mismatch");
+
+        let tun = obj["tun"]
+            .as_object()
+            .expect("GET /configs tun must be JSON object");
+        let mut tun_keys: Vec<&str> = tun.keys().map(String::as_str).collect();
+        tun_keys.sort_unstable();
+        let mut expected_tun = vec![
+            "enable",
+            "device",
+            "stack",
+            "mtu",
+            "auto-route",
+            "strict-route",
+            "auto-detect-interface",
+        ];
+        expected_tun.sort_unstable();
+        assert_eq!(tun_keys, expected_tun, "tun /configs keys mismatch");
+    }
+
+    // Verify all 19 fields before PATCH /configs
+    let initial_cfg_resp = api_request(api_addr, "GET", "/configs", None).await;
+    assert!(initial_cfg_resp.starts_with("HTTP/1.1 200"));
+    let initial_cfg_body = initial_cfg_resp.split("\r\n\r\n").nth(1).unwrap();
+    let initial_cfg_json: serde_json::Value = serde_json::from_str(initial_cfg_body).unwrap();
+    assert_configs_key_parity(&initial_cfg_json);
+    assert_eq!(initial_cfg_json["port"], 0);
+    assert_eq!(initial_cfg_json["socks-port"], 0);
+    assert_eq!(initial_cfg_json["mixed-port"], 0);
+    assert_eq!(initial_cfg_json["redir-port"], 0);
+    assert_eq!(initial_cfg_json["tproxy-port"], 0);
+    assert_eq!(initial_cfg_json["routing-mark"], 0);
+    assert_eq!(initial_cfg_json["interface-name"], "");
+    assert_eq!(initial_cfg_json["allow-lan"], false);
+    assert_eq!(initial_cfg_json["bind-address"], "*");
+    assert_eq!(initial_cfg_json["mode"], "rule");
+    assert_eq!(initial_cfg_json["log-level"], "silent");
+    assert_eq!(initial_cfg_json["ipv6"], false);
+    assert_eq!(initial_cfg_json["tun"]["enable"], false);
+    assert_eq!(initial_cfg_json["tun"]["device"], "Dart TUN");
+    assert_eq!(initial_cfg_json["tun"]["stack"], "gvisor");
+    assert_eq!(
+        initial_cfg_json["tun"]["mtu"],
+        fletch::config::DEFAULT_TUN_MTU
+    );
+    assert_eq!(initial_cfg_json["tun"]["auto-route"], true);
+    assert_eq!(initial_cfg_json["tun"]["strict-route"], true);
+    assert_eq!(initial_cfg_json["tun"]["auto-detect-interface"], true);
+
+    let patch_resp = api_request(
+        api_addr,
+        "PATCH",
+        "/configs",
+        Some(r#"{"mode":"global","log-level":"warning","allow-lan":true,"bind-address":"127.0.0.1"}"#),
+    )
+    .await;
     assert!(patch_resp.contains("204"));
     let cfg_resp = api_request(api_addr, "GET", "/configs", None).await;
+    assert!(cfg_resp.starts_with("HTTP/1.1 200"));
     let cfg_body = cfg_resp.split("\r\n\r\n").nth(1).unwrap();
     let cfg_json: serde_json::Value = serde_json::from_str(cfg_body).unwrap();
+    assert_configs_key_parity(&cfg_json);
+    assert_eq!(cfg_json["port"], 0);
+    assert_eq!(cfg_json["socks-port"], 0);
+    assert_eq!(cfg_json["mixed-port"], 0);
+    assert_eq!(cfg_json["redir-port"], 0);
+    assert_eq!(cfg_json["tproxy-port"], 0);
+    assert_eq!(cfg_json["routing-mark"], 0);
+    assert_eq!(cfg_json["interface-name"], "");
+    assert_eq!(cfg_json["allow-lan"], true);
+    assert_eq!(cfg_json["bind-address"], "127.0.0.1");
     assert_eq!(cfg_json["mode"], "global");
+    assert_eq!(cfg_json["log-level"], "warning");
+    assert_eq!(cfg_json["ipv6"], false);
+    assert_eq!(cfg_json["tun"]["enable"], false);
+    assert_eq!(cfg_json["tun"]["device"], "Dart TUN");
+    assert_eq!(cfg_json["tun"]["stack"], "gvisor");
+    assert_eq!(cfg_json["tun"]["mtu"], fletch::config::DEFAULT_TUN_MTU);
+    assert_eq!(cfg_json["tun"]["auto-route"], true);
     assert_eq!(cfg_json["tun"]["strict-route"], true);
     assert_eq!(cfg_json["tun"]["auto-detect-interface"], true);
 
@@ -418,16 +514,77 @@ rules:
         api_addr,
         "PATCH",
         "/configs",
-        Some(r#"{"tun":{"strict-route":false,"auto-detect-interface":false}}"#),
+        Some(r#"{"tun":{"device":"FletchTun","stack":"mixed","mtu":1420,"auto-route":false,"strict-route":false,"auto-detect-interface":false}}"#),
     )
     .await;
     assert!(patch_tun_resp.contains("204"));
     let cfg_resp2 = api_request(api_addr, "GET", "/configs", None).await;
+    assert!(cfg_resp2.starts_with("HTTP/1.1 200"));
     let cfg_body2 = cfg_resp2.split("\r\n\r\n").nth(1).unwrap();
     let cfg_json2: serde_json::Value = serde_json::from_str(cfg_body2).unwrap();
+    assert_configs_key_parity(&cfg_json2);
+    assert_eq!(cfg_json2["tun"]["enable"], false);
+    assert_eq!(cfg_json2["tun"]["device"], "FletchTun");
+    assert_eq!(cfg_json2["tun"]["stack"], "mixed");
+    assert_eq!(cfg_json2["tun"]["mtu"], 1420);
+    assert_eq!(cfg_json2["tun"]["auto-route"], false);
     assert_eq!(cfg_json2["tun"]["strict-route"], false);
     assert_eq!(cfg_json2["tun"]["auto-detect-interface"], false);
 
+    // Verify all 19 fields after PUT /configs reload
+    let put_yaml = r#"
+port: 7890
+socks-port: 7891
+mixed-port: 7892
+redir-port: 7893
+tproxy-port: 7894
+routing-mark: 6666
+interface-name: eth0
+allow-lan: false
+bind-address: "0.0.0.0"
+mode: direct
+log-level: debug
+ipv6: true
+tun:
+  enable: false
+  device: "ReloadedTun"
+  stack: system
+  mtu: 1400
+  auto-route: true
+  strict-route: false
+  auto-detect-interface: true
+rules:
+  - MATCH,DIRECT
+"#;
+    let put_body = serde_json::json!({ "payload": put_yaml }).to_string();
+    let put_resp = api_request(api_addr, "PUT", "/configs", Some(&put_body)).await;
+    assert!(put_resp.contains("204"), "PUT /configs failed: {put_resp}");
+    let cfg_resp3 = api_request(api_addr, "GET", "/configs", None).await;
+    assert!(cfg_resp3.starts_with("HTTP/1.1 200"));
+    let cfg_body3 = cfg_resp3.split("\r\n\r\n").nth(1).unwrap();
+    let cfg_json3: serde_json::Value = serde_json::from_str(cfg_body3).unwrap();
+    assert_configs_key_parity(&cfg_json3);
+    assert_eq!(cfg_json3["port"], 7890);
+    assert_eq!(cfg_json3["socks-port"], 7891);
+    assert_eq!(cfg_json3["mixed-port"], 7892);
+    assert_eq!(cfg_json3["redir-port"], 7893);
+    assert_eq!(cfg_json3["tproxy-port"], 7894);
+    assert_eq!(cfg_json3["routing-mark"], 6666);
+    assert_eq!(cfg_json3["interface-name"], "eth0");
+    assert_eq!(cfg_json3["allow-lan"], false);
+    assert_eq!(cfg_json3["bind-address"], "0.0.0.0");
+    assert_eq!(cfg_json3["mode"], "direct");
+    assert_eq!(cfg_json3["log-level"], "debug");
+    assert_eq!(cfg_json3["ipv6"], true);
+    assert_eq!(cfg_json3["tun"]["enable"], false);
+    assert_eq!(cfg_json3["tun"]["device"], "ReloadedTun");
+    assert_eq!(cfg_json3["tun"]["stack"], "system");
+    assert_eq!(cfg_json3["tun"]["mtu"], 1400);
+    assert_eq!(cfg_json3["tun"]["auto-route"], true);
+    assert_eq!(cfg_json3["tun"]["strict-route"], false);
+    assert_eq!(cfg_json3["tun"]["auto-detect-interface"], true);
+
+    fletch::log_store::LogHub::global().set_level(prev_log_level);
     shutdown.cancel();
     let _ = DialFeedbackStore::global().snapshot_since(0, true);
 }
@@ -7152,4 +7309,192 @@ async fn ws_stream_burst_64_chunks_coalesces_and_defers_flush() {
             "buffered bytes must flush in order before oversized direct write"
         );
     }
+}
+
+async fn send_keepalive_http(stream: &mut TcpStream, req: &str) -> (u16, Vec<u8>) {
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP response");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdrs = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+            let status: u16 = hdrs
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap();
+            let content_len: usize = hdrs
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let total = hdr_end + 4 + content_len;
+            while buf.len() < total {
+                let m = stream.read(&mut tmp).await.unwrap();
+                assert!(m > 0, "unexpected EOF reading HTTP response body");
+                buf.extend_from_slice(&tmp[..m]);
+            }
+            return (status, buf[hdr_end + 4..total].to_vec());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_configs_concurrent_patch_no_deadlock() {
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = r#"
+mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: silent
+rules:
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    // No rebinder attached so effective_tun_enabled() acquires self.config.read().
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let api_addr = start_controller(
+        "127.0.0.1:0",
+        "stress-secret".to_string(),
+        None,
+        tunnel,
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+
+    let work = async {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(api_addr).await.unwrap();
+                stream.set_nodelay(true).unwrap();
+                let req = format!(
+                    "GET /configs HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer stress-secret\r\nConnection: keep-alive\r\n\r\n"
+                );
+                for _ in 0..60 {
+                    let (status, body) = send_keepalive_http(&mut stream, &req).await;
+                    assert_eq!(status, 200);
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert!(v.get("tun").and_then(|t| t.get("enable")).is_some());
+                }
+            }));
+        }
+        for w in 0..2 {
+            handles.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(api_addr).await.unwrap();
+                stream.set_nodelay(true).unwrap();
+                let payloads = [
+                    r#"{"mode":"rule","allow-lan":false,"tun":{"strict-route":true,"mtu":1500}}"#,
+                    r#"{"mode":"global","allow-lan":true,"tun":{"strict-route":false,"mtu":1420}}"#,
+                ];
+                for i in 0..40 {
+                    let body = payloads[(i + w) % payloads.len()];
+                    let req = format!(
+                        "PATCH /configs HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer stress-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let (status, _) = send_keepalive_http(&mut stream, &req).await;
+                    assert_eq!(status, 204);
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), work)
+        .await
+        .expect("concurrent GET/PATCH /configs timed out (possible RwLock deadlock)");
+
+    shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_configs_flat_latency_across_profile_sizes() {
+    init_crypto_provider();
+
+    fn build_profile(num_proxies: usize, num_rules: usize) -> String {
+        let mut s = String::with_capacity(num_proxies * 90 + num_rules * 40 + 512);
+        s.push_str("mixed-port: 0\nallow-lan: false\nmode: rule\nlog-level: silent\nproxies:\n");
+        for i in 0..num_proxies {
+            s.push_str(&format!(
+                "  - name: node-{i}\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n",
+                20000 + (i % 40000)
+            ));
+        }
+        s.push_str(
+            "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - DIRECT\n",
+        );
+        for i in 0..num_proxies.min(50) {
+            s.push_str(&format!("      - node-{i}\n"));
+        }
+        s.push_str("rules:\n");
+        for i in 0..num_rules {
+            s.push_str(&format!("  - DOMAIN,host-{i}.example.com,DIRECT\n"));
+        }
+        s.push_str("  - MATCH,DIRECT\n");
+        s
+    }
+
+    async fn measure_avg(num_proxies: usize, num_rules: usize, iters: usize) -> Duration {
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = build_profile(num_proxies, num_rules);
+        let cfg = parse_and_validate_yaml(&yaml).unwrap();
+        let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let shutdown = CancellationToken::new();
+        let api_addr = start_controller(
+            "127.0.0.1:0",
+            "perf-secret".to_string(),
+            None,
+            tunnel,
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut stream = TcpStream::connect(api_addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let req = format!(
+            "GET /configs HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer perf-secret\r\nConnection: keep-alive\r\n\r\n"
+        );
+        for _ in 0..10 {
+            let (status, _) = send_keepalive_http(&mut stream, &req).await;
+            assert_eq!(status, 200);
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (status, _) = send_keepalive_http(&mut stream, &req).await;
+            assert_eq!(status, 200);
+        }
+        let elapsed = t0.elapsed();
+        shutdown.cancel();
+        elapsed / iters as u32
+    }
+
+    let minimal_avg = measure_avg(1, 1, 100).await;
+    let large_avg = measure_avg(1000, 10000, 100).await;
+    eprintln!("get_configs latency: minimal={minimal_avg:?}/req large={large_avg:?}/req");
+
+    // Latency must stay O(1) across profile sizes rather than scaling linearly with RawConfig size.
+    let budget = minimal_avg.saturating_mul(3) + Duration::from_millis(1);
+    assert!(
+        large_avg <= budget,
+        "GET /configs latency regressed on large profile: minimal={minimal_avg:?}, large={large_avg:?}, budget={budget:?}"
+    );
 }
