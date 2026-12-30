@@ -3447,3 +3447,82 @@ listeners:
     }
     h.shutdown().await;
 }
+
+/// Diagnostic (ignored): fresh-connection latency distribution through fletch client+server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn diag_fresh_tls_dial_latency_distribution() {
+    let echo = start_tcp_echo_server().await;
+    let _timer_res = fletch::common::HighResTimerGuard::acquire();
+    let uid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let (p_tr, p_vl) = (free_port(), free_port());
+    let h = ServerTestHarness::start(&format!(
+        "listeners:\n  - name: d-trojan\n    type: trojan\n    listen: 127.0.0.1\n    port: {p_tr}\n    self-signed: true\n    password: d-pw\n  - name: d-vless\n    type: vless\n    listen: 127.0.0.1\n    port: {p_vl}\n    self-signed: true\n    uuid: \"{uid}\"\n    flow: xtls-rprx-vision\n"
+    ))
+    .await;
+    let n: usize = std::env::var("DIAG_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150);
+    {
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = std::time::Instant::now();
+            let mut s = TcpStream::connect(echo).await.unwrap();
+            s.set_nodelay(true).unwrap();
+            s.write_all(b"pre-connect").await.unwrap();
+            let mut got = [0u8; 11];
+            s.read_exact(&mut got).await.unwrap();
+            v.push(t.elapsed().as_secs_f64() * 1e3);
+            drop(s);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        v.sort_by(f64::total_cmp);
+        let slow = v.iter().filter(|&&x| x > 5.0).count();
+        eprintln!(
+            "[diag] plain-tcp     direct          p50 {:.2} p90 {:.2} p99 {:.2} max {:.2} ms | >5ms: {slow}",
+            v[n / 2],
+            v[n * 9 / 10],
+            v[n * 99 / 100],
+            v[n - 1]
+        );
+    }
+    for (label, port, body) in [
+        ("trojan", p_tr, "type: trojan\npassword: d-pw\n".to_string()),
+        (
+            "vless-vision",
+            p_vl,
+            format!("type: vless\nuuid: \"{uid}\"\nflow: xtls-rprx-vision\ntls: true\n"),
+        ),
+    ] {
+        for pc in ["pre-connect: 0\n", ""] {
+            let ob = h.outbound(&format!(
+                "name: d-{label}-{}\nserver: 127.0.0.1\nport: {port}\nskip-cert-verify: true\n{body}{pc}",
+                pc.len()
+            ));
+            for _ in 0..10 {
+                echo_dial_ms(&ob, echo, "Test").await;
+            }
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(echo_dial_ms(&ob, echo, "Test").await);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            v.sort_by(f64::total_cmp);
+            let slow: Vec<String> = v
+                .iter()
+                .filter(|&&x| x > 5.0)
+                .map(|x| format!("{x:.1}"))
+                .collect();
+            eprintln!(
+                "[diag] {label:<13} {:<15} p50 {:.2} p90 {:.2} p99 {:.2} max {:.2} ms | >5ms: {slow:?}",
+                if pc.is_empty() { "pre-connect:4" } else { "pre-connect:0" },
+                v[n / 2],
+                v[n * 9 / 10],
+                v[n * 99 / 100],
+                v[n - 1]
+            );
+        }
+    }
+    h.shutdown().await;
+}
