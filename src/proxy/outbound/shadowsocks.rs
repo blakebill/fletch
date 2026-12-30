@@ -483,17 +483,18 @@ struct SsUdpRelay {
     crypto: SsUdpCrypto,
     pkt_id: AtomicU64,
     recv_buf: Mutex<Vec<u8>>,
+    send_buf: Mutex<BytesMut>,
     replay: parking_lot::Mutex<(u64, u64, u64)>,
 }
-impl SsUdpRelay {
-    fn new(sock: UdpSocket, server: SocketAddr, key: Arc<SsAeadKey>) -> Result<Self> {
-        let crypto = match key.kind {
-            k if !k.is_2022() => SsUdpCrypto::Classic,
-            SsCipherKind::Ss2022ChaCha20Poly1305 => SsUdpCrypto::XChaCha {
+impl SsUdpCrypto {
+    fn new(key: &SsAeadKey) -> Result<Self> {
+        match key.kind {
+            k if !k.is_2022() => Ok(SsUdpCrypto::Classic),
+            SsCipherKind::Ss2022ChaCha20Poly1305 => Ok(SsUdpCrypto::XChaCha {
                 sid: rand::random(),
                 cipher: XChaCha20Poly1305::new_from_slice(&key.master)
                     .map_err(|_| anyhow!("bad XChaCha key"))?,
-            },
+            }),
             k => {
                 let sid: u64 = rand::random();
                 let eih = key
@@ -505,16 +506,21 @@ impl SsUdpRelay {
                         Ok((AesEcb::new(k, ipsk)?, arr(blake3::hash(next).as_bytes())))
                     })
                     .collect::<Result<_>>()?;
-                SsUdpCrypto::Aes2022 {
+                Ok(SsUdpCrypto::Aes2022 {
                     sid,
                     tx_body: key.aead(&sid.to_be_bytes())?,
                     tx_hdr: AesEcb::new(k, key.ipsks.first().unwrap_or(&key.master))?,
                     rx_hdr: AesEcb::new(k, &key.master)?,
                     eih,
                     rx_cache: parking_lot::Mutex::new(None),
-                }
+                })
             }
-        };
+        }
+    }
+}
+impl SsUdpRelay {
+    fn new(sock: UdpSocket, server: SocketAddr, key: Arc<SsAeadKey>) -> Result<Self> {
+        let crypto = SsUdpCrypto::new(&key)?;
         Ok(Self {
             sock,
             server,
@@ -522,6 +528,7 @@ impl SsUdpRelay {
             crypto,
             pkt_id: AtomicU64::new(0),
             recv_buf: Mutex::new(Vec::new()),
+            send_buf: Mutex::new(BytesMut::new()),
             replay: parking_lot::Mutex::new((0, 0, 0)),
         })
     }
@@ -530,16 +537,18 @@ pub(crate) fn encrypt_classic_ss_udp(
     key: &SsAeadKey,
     target: &TargetAddr,
     payload: &[u8],
-) -> Result<BytesMut> {
+    out: &mut BytesMut,
+) -> Result<()> {
+    out.clear();
     let sl = key.kind.key_len();
-    let mut pkt = BytesMut::with_capacity(sl + 64 + payload.len() + AEAD_TAG_LEN);
-    pkt.resize(sl, 0);
-    rand_bytes(&mut pkt[..sl]);
-    let c = key.aead(&pkt[..sl])?;
-    target.write_socks5(&mut pkt)?;
-    pkt.extend_from_slice(payload);
-    c.seal_in_place_append([0; 12], &[], &mut pkt, sl)?;
-    Ok(pkt)
+    out.reserve(sl + 64 + payload.len() + AEAD_TAG_LEN);
+    out.resize(sl, 0);
+    rand_bytes(&mut out[..sl]);
+    let c = key.aead(&out[..sl])?;
+    target.write_socks5(out)?;
+    out.extend_from_slice(payload);
+    c.seal_in_place_append([0; 12], &[], out, sl)?;
+    Ok(())
 }
 #[inline]
 pub(crate) fn check_udp_replay_window(state: &mut (u64, u64), pid: u64) -> bool {
@@ -561,52 +570,61 @@ pub(crate) fn check_udp_replay_window(state: &mut (u64, u64), pid: u64) -> bool 
         true
     }
 }
-impl SsUdpRelay {
-    fn encrypt(&self, target: &TargetAddr, payload: &[u8]) -> Result<BytesMut> {
-        match &self.crypto {
-            SsUdpCrypto::Classic => encrypt_classic_ss_udp(&self.key, target, payload),
-            SsUdpCrypto::XChaCha { sid, cipher } => {
-                let mut pkt = BytesMut::with_capacity(104 + payload.len() + AEAD_TAG_LEN);
-                pkt.resize(24, 0);
-                rand_bytes(&mut pkt[..24]);
-                let nonce = *XNonce::from_slice(&pkt[..24]);
-                pkt.put_u64(*sid);
-                pkt.put_u64(self.pkt_id.fetch_add(1, Ordering::Relaxed));
-                write_ss2022_udp_body(&mut pkt, target, payload)?;
-                let tag = cipher
-                    .encrypt_in_place_detached(&nonce, b"", &mut pkt[24..])
-                    .map_err(|_| anyhow!("XChaCha enc"))?;
-                pkt.extend_from_slice(&tag);
-                Ok(pkt)
-            }
-            SsUdpCrypto::Aes2022 {
-                sid,
-                tx_body,
-                tx_hdr,
-                eih,
-                ..
-            } => {
-                let mut hdr = [0u8; 16];
-                hdr[..8].copy_from_slice(&sid.to_be_bytes());
-                hdr[8..16]
-                    .copy_from_slice(&self.pkt_id.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-                let mut pkt =
-                    BytesMut::with_capacity(80 + eih.len() * 16 + payload.len() + AEAD_TAG_LEN);
-                let mut hblk = aes::Block::from(hdr);
-                tx_hdr.enc(&mut hblk);
-                pkt.extend_from_slice(&hblk);
-                for (ecb, nh) in eih {
-                    let mut blk =
-                        aes::Block::from(std::array::from_fn::<u8, 16, _>(|j| nh[j] ^ hdr[j]));
-                    ecb.enc(&mut blk);
-                    pkt.extend_from_slice(&blk);
-                }
-                let bo = pkt.len();
-                write_ss2022_udp_body(&mut pkt, target, payload)?;
-                tx_body.seal_in_place_append(arr(&hdr[4..]), &[], &mut pkt, bo)?;
-                Ok(pkt)
-            }
+fn encrypt_ss_udp_req(
+    key: &SsAeadKey,
+    crypto: &SsUdpCrypto,
+    pkt_id: &AtomicU64,
+    target: &TargetAddr,
+    payload: &[u8],
+    out: &mut BytesMut,
+) -> Result<()> {
+    out.clear();
+    match crypto {
+        SsUdpCrypto::Classic => encrypt_classic_ss_udp(key, target, payload, out),
+        SsUdpCrypto::XChaCha { sid, cipher } => {
+            out.reserve(104 + payload.len() + AEAD_TAG_LEN);
+            out.resize(24, 0);
+            rand_bytes(&mut out[..24]);
+            let nonce = *XNonce::from_slice(&out[..24]);
+            out.put_u64(*sid);
+            out.put_u64(pkt_id.fetch_add(1, Ordering::Relaxed));
+            write_ss2022_udp_body(out, target, payload)?;
+            let tag = cipher
+                .encrypt_in_place_detached(&nonce, b"", &mut out[24..])
+                .map_err(|_| anyhow!("XChaCha enc"))?;
+            out.extend_from_slice(&tag);
+            Ok(())
         }
+        SsUdpCrypto::Aes2022 {
+            sid,
+            tx_body,
+            tx_hdr,
+            eih,
+            ..
+        } => {
+            let mut hdr = [0u8; 16];
+            hdr[..8].copy_from_slice(&sid.to_be_bytes());
+            hdr[8..16].copy_from_slice(&pkt_id.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+            out.reserve(80 + eih.len() * 16 + payload.len() + AEAD_TAG_LEN);
+            let mut hblk = aes::Block::from(hdr);
+            tx_hdr.enc(&mut hblk);
+            out.extend_from_slice(&hblk);
+            for (ecb, nh) in eih {
+                let mut blk =
+                    aes::Block::from(std::array::from_fn::<u8, 16, _>(|j| nh[j] ^ hdr[j]));
+                ecb.enc(&mut blk);
+                out.extend_from_slice(&blk);
+            }
+            let bo = out.len();
+            write_ss2022_udp_body(out, target, payload)?;
+            tx_body.seal_in_place_append(arr(&hdr[4..]), &[], out, bo)?;
+            Ok(())
+        }
+    }
+}
+impl SsUdpRelay {
+    fn encrypt(&self, target: &TargetAddr, payload: &[u8], out: &mut BytesMut) -> Result<()> {
+        encrypt_ss_udp_req(&self.key, &self.crypto, &self.pkt_id, target, payload, out)
     }
     fn decrypt_into(&self, pkt: &mut [u8], out: &mut [u8]) -> Result<(usize, TargetAddr)> {
         let (my_sid, srv_sid, pid, body): (u64, u64, u64, &[u8]) = match &self.crypto {
@@ -693,9 +711,9 @@ impl SsUdpRelay {
 #[async_trait]
 impl PacketRelay for SsUdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        self.sock
-            .send_to(&self.encrypt(target, data)?, self.server)
-            .await?;
+        let mut pkt = self.send_buf.lock().await;
+        self.encrypt(target, data, &mut pkt)?;
+        self.sock.send_to(&pkt, self.server).await?;
         Ok(data.len())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, TargetAddr)> {
@@ -784,5 +802,60 @@ impl OutboundHandler for ShadowsocksOutbound {
             Arc::new(SsUdpRelay::new(sock, sa, self.key.clone())?),
             &self.core.name,
         ))
+    }
+}
+
+#[doc(hidden)]
+pub struct SsUdpOutboundBenchHarness {
+    key: SsAeadKey,
+    crypto: SsUdpCrypto,
+    pkt_id: AtomicU64,
+    send_buf: BytesMut,
+}
+
+#[doc(hidden)]
+impl SsUdpOutboundBenchHarness {
+    pub fn new(cipher: &str, password: &str) -> Result<Self> {
+        let kind = SsCipherKind::parse(cipher)?;
+        let key = SsAeadKey::from_password(kind, password)?;
+        let crypto = SsUdpCrypto::new(&key)?;
+        Ok(Self {
+            key,
+            crypto,
+            pkt_id: AtomicU64::new(0),
+            send_buf: BytesMut::new(),
+        })
+    }
+
+    pub fn client_sid(&self) -> u64 {
+        match &self.crypto {
+            SsUdpCrypto::Classic => 0,
+            SsUdpCrypto::XChaCha { sid, .. } | SsUdpCrypto::Aes2022 { sid, .. } => *sid,
+        }
+    }
+
+    pub fn encrypt_fresh(&self, target: &TargetAddr, payload: &[u8]) -> Result<BytesMut> {
+        let mut out = BytesMut::new();
+        encrypt_ss_udp_req(
+            &self.key,
+            &self.crypto,
+            &self.pkt_id,
+            target,
+            payload,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    pub fn encrypt_reused(&mut self, target: &TargetAddr, payload: &[u8]) -> Result<&[u8]> {
+        encrypt_ss_udp_req(
+            &self.key,
+            &self.crypto,
+            &self.pkt_id,
+            target,
+            payload,
+            &mut self.send_buf,
+        )?;
+        Ok(&self.send_buf)
     }
 }
