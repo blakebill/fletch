@@ -6,7 +6,7 @@ pub mod tls;
 pub mod vision;
 pub mod ws;
 pub mod tcp {
-    pub use super::{dial_direct_tcp, dial_ips_tcp, dial_proxy_tcp};
+    pub use super::{dial_direct_tcp, dial_ips_tcp};
 }
 use crate::{
     common::stream::BoxedStream as BoxS,
@@ -56,15 +56,6 @@ pub async fn dial_proxy_tcp_with_ip_version(
         bail!("no {} IP address for proxy server {h}", ip_ver.label());
     }
     dial_ips_tcp(&filtered, p, c, to).await
-}
-pub async fn dial_proxy_tcp(
-    d: &DnsResolver,
-    h: &str,
-    p: u16,
-    c: bool,
-    to: Duration,
-) -> Result<TcpStream> {
-    dial_proxy_tcp_with_ip_version(d, h, p, c, to, ProxyIpVersion::Dual).await
 }
 pub async fn dial_direct_tcp(
     d: &DnsResolver,
@@ -767,13 +758,4 @@ pub async fn dial_stream_transport_with_ip_version(
     o.validate_network()?;
     let tcp = dial_proxy_tcp_with_ip_version(dns, srv, p, o.tcp_concurrent, to, ip_ver).await?;
     wrap_stream_transport(Box::new(tcp), srv, p, o, to).await
-}
-pub async fn dial_stream_transport(
-    dns: &DnsResolver,
-    srv: &str,
-    p: u16,
-    o: &StreamTransportOptions,
-    to: Duration,
-) -> Result<BoxS> {
-    dial_stream_transport_with_ip_version(dns, srv, p, o, to, ProxyIpVersion::Dual).await
 }
