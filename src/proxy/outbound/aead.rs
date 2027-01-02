@@ -170,11 +170,7 @@ impl<C: AeadCodec> AsyncRead for AeadStream<C> {
                 }
             }
             let r = st.process_incoming(c, buf, init);
-            let deliv = if udp {
-                st.pop_udp(buf)
-            } else {
-                buf.filled().len() > init
-            };
+            let deliv = buf.filled().len() > init || (udp && st.pop_udp(buf));
             match r {
                 Ok(()) if deliv || st.is_eof() => return Ready(Ok(())),
                 Ok(()) => {}
