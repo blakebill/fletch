@@ -1,0 +1,75 @@
+# cargo-deny policy for Fletch (https://embarkstudios.github.io/cargo-deny/)
+# Enforces RustSec advisories, ring-only cryptography (no aws-lc-rs/aws-lc-sys),
+# GPL-3.0-only compatible dependency licenses, and crates.io-only sources.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Deny all RustSec vulnerabilities, unsoundness, yanked crates, and unmaintained crates.
+# Pre-existing advisories in the locked dependency graph are explicitly documented below
+# so new vulnerabilities or regressions fail CI immediately.
+ignore = [
+    # lru 0.12.5: Fletch does not use IterMut and stores Copy/String/Arc keys whose Drop
+    # does not panic. Tracked for a dedicated lru upgrade PR.
+    { id = "RUSTSEC-2026-0002", reason = "Pre-existing in lru 0.12.5; Fletch does not call LruCache::iter_mut" },
+    { id = "RUSTSEC-2026-0253", reason = "Pre-existing in lru 0.12.5; stored key types do not panic on Drop" },
+
+    # hickory-proto 0.24.4: Fletch compiles with `default-features = false` (no DNSSEC)
+    # and only encodes/decodes binary DNS wire messages (no zone-file text parsing).
+    # Wire-format DoS fixes require a breaking upgrade to hickory-proto 0.26.2+.
+    { id = "RUSTSEC-2026-0119", reason = "Pre-existing in hickory-proto 0.24.4; requires breaking upgrade to 0.26.2+" },
+    { id = "RUSTSEC-2026-0487", reason = "Pre-existing in hickory-proto 0.24.4; zone-file text parser not used by Fletch" },
+    { id = "RUSTSEC-2026-0489", reason = "Pre-existing in hickory-proto 0.24.4; zone-file text parser not used by Fletch" },
+    { id = "RUSTSEC-2026-0490", reason = "Pre-existing in hickory-proto 0.24.4; zone-file lexer not used by Fletch" },
+    { id = "RUSTSEC-2026-0491", reason = "Pre-existing in hickory-proto 0.24.4; requires breaking upgrade to 0.26.2+" },
+    { id = "RUSTSEC-2026-0505", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+    { id = "RUSTSEC-2026-0511", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+    { id = "RUSTSEC-2026-0512", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+    { id = "RUSTSEC-2026-0530", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+    { id = "RUSTSEC-2026-0531", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+    { id = "RUSTSEC-2026-0550", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+    { id = "RUSTSEC-2026-0551", reason = "Pre-existing in hickory-proto 0.24.4; DNSSEC validation is disabled (default-features = false)" },
+
+    # chrono 0.4.46: Informational unmaintained advisory; migration to jiff/time is tracked separately.
+    { id = "RUSTSEC-2026-0543", reason = "Pre-existing in chrono 0.4.46; unmaintained notice tracked for future migration" },
+]
+
+[licenses]
+version = 2
+# Allow only SPDX licenses compatible with Fletch's GPL-3.0-only license (Cargo.toml:L5).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-only",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+# Enforce the ring-only cryptography backend policy declared in Cargo.toml:L33.
+deny = [
+    { crate = "aws-lc-rs", reason = "Fletch strictly uses the ring TLS/crypto backend, never aws-lc-rs (Cargo.toml:L33)" },
+    { crate = "aws-lc-sys", reason = "Fletch strictly uses the ring TLS/crypto backend, never aws-lc-sys (Cargo.toml:L33)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

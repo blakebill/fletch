@@ -26,6 +26,21 @@ jobs:
       - name: Validate shell scripts
         run: bash scripts/lint-shell.sh
 
+      - name: Run cargo-deny policy and advisory checks
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+
+      - name: Run pre-commit hygiene and workflow lints
+        uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
+        env:
+          SKIP: lint-shell,license-and-asset-guard,cargo-fmt,cargo-clippy
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -40,7 +55,7 @@ jobs:
       - name: Format and Clippy static checks
         run: |
           test -f LICENSE
-          head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
+          grep -q "GNU GENERAL PUBLIC LICENSE" < <(head -n 1 LICENSE)
           test ! -e assets/wintun_amd64.dll
           test ! -e assets/wintun_arm64.dll
           cargo fmt --check -- --config newline_style=Unix
@@ -50,7 +65,7 @@ jobs:
         run: |
           cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features client
           cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features server
-          cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench
+          cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench --all-targets -- -D warnings
 
   lint-windows:
     runs-on: windows-2025
@@ -77,6 +92,18 @@ jobs:
         run: |
           cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Check client, server, and bench feature gates (Windows amd64)
+        shell: pwsh
+        run: |
+          cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features client
+          if ($LASTEXITCODE -ne 0) { throw "cargo check (client) failed with exit code $LASTEXITCODE" }
+          cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features server
+          if ($LASTEXITCODE -ne 0) { throw "cargo check (server) failed with exit code $LASTEXITCODE" }
+          cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --features bench --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy (bench) failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
           exit 0
 
@@ -276,3 +303,79 @@ jobs:
           name: nextest-junit-linux-${{ matrix.deb_arch }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: error
+
+  build-linux-musl:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+            musl_target: x86_64-unknown-linux-musl
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.musl_target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-musl-${{ matrix.deb_arch }}
+
+      - name: Build and smoke-test static Linux binary (${{ matrix.musl_target }})
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          MUSL_TARGET: ${{ matrix.musl_target }}
+        run: |
+          cargo build --profile ci-test --locked --target "$MUSL_TARGET"
+          BIN="target/${MUSL_TARGET}/ci-test/fletch"
+          ls -lh "$BIN"
+          FILE_INFO="$(file "$BIN")"
+          echo "$FILE_INFO"
+          printf '%s\n' "$FILE_INFO" | grep -Eq 'statically linked|static-pie linked'
+          "$BIN" --version
+          "$BIN" geodata --help
+          "$BIN" keygen reality
+          "$BIN" keygen halo
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - lint-linux
+      - lint-windows
+      - test-windows
+      - test-linux
+      - build-linux-musl
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify all upstream CI jobs succeeded
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"')"
+          if [ -n "$bad" ]; then
+            echo "::error::Upstream CI job(s) failed: ${bad//$'\n'/ }"
+            exit 1
+          fi
