@@ -32,7 +32,7 @@ pre-commit run --hook-stage pre-push --all-files
 ```
 
 - **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash scripts/lint-shell.sh` (`bash -n` + `shellcheck`), `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
-- **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
+- **Push stage (`pre-push`)**: `client` / `server` feature-gate `cargo check` commands, `bench` all-target `cargo clippy -- -D warnings`, and `cargo test --profile ci-test --locked -- --test-threads=1`.
 
 ## Static Checks & Lints
 
@@ -69,13 +69,26 @@ cargo clippy --profile ci-test --locked --all-targets -- -D warnings
 
 ## Feature-Gate Checks
 
-Mirrors `lint-linux` (`Check client, server, and bench feature gates`) in `.github/workflows/ci.yml`:
+Mirrors `lint-linux` (`Check client, server, and bench feature gates`) and `lint-windows` (`Check client, server, and bench feature gates (Windows amd64)`) in `.github/workflows/ci.yml`:
+
+Linux (`x86_64-unknown-linux-gnu`):
 
 ```bash
 # With explicit CI target (replace x86_64-unknown-linux-gnu with your target triple or omit --target for host)
 cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features client
 cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features server
-cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench
+cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench --all-targets -- -D warnings
+```
+
+Windows (`x86_64-pc-windows-msvc`, `pwsh`):
+
+```powershell
+cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features client
+if ($LASTEXITCODE -ne 0) { throw "cargo check (client) failed with exit code $LASTEXITCODE" }
+cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features server
+if ($LASTEXITCODE -ne 0) { throw "cargo check (server) failed with exit code $LASTEXITCODE" }
+cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --features bench --all-targets -- -D warnings
+if ($LASTEXITCODE -ne 0) { throw "cargo clippy (bench) failed with exit code $LASTEXITCODE" }
 ```
 
 Host-target equivalents (used in the `pre-push` hook on Linux and Windows):
@@ -83,7 +96,7 @@ Host-target equivalents (used in the `pre-push` hook on Linux and Windows):
 ```bash
 cargo check --profile ci-test --locked --no-default-features --features client
 cargo check --profile ci-test --locked --no-default-features --features server
-cargo check --profile ci-test --locked --features bench
+cargo clippy --profile ci-test --locked --features bench --all-targets -- -D warnings
 ```
 
 ## Full Test Suite

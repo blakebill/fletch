@@ -50,7 +50,7 @@ jobs:
         run: |
           cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features client
           cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features server
-          cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench
+          cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench --all-targets -- -D warnings
 
   lint-windows:
     runs-on: windows-2025
@@ -77,6 +77,18 @@ jobs:
         run: |
           cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Check client, server, and bench feature gates (Windows amd64)
+        shell: pwsh
+        run: |
+          cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features client
+          if ($LASTEXITCODE -ne 0) { throw "cargo check (client) failed with exit code $LASTEXITCODE" }
+          cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features server
+          if ($LASTEXITCODE -ne 0) { throw "cargo check (server) failed with exit code $LASTEXITCODE" }
+          cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --features bench --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy (bench) failed with exit code $LASTEXITCODE" }
           $global:LASTEXITCODE = 0
           exit 0
 
