@@ -31,27 +31,31 @@ pre-commit run --all-files
 pre-commit run --hook-stage pre-push --all-files
 ```
 
-- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash scripts/lint-shell.sh` (`bash -n` + `shellcheck`), `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `actionlint` (GitHub Actions workflow static checks), `bash scripts/lint-shell.sh` (`bash -n` + `shellcheck`), `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
 - **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
+- **CI parity**: The `lint-linux` job in `.github/workflows/ci.yml` runs `pre-commit/action` with `SKIP=lint-shell,license-and-asset-guard,cargo-fmt,cargo-clippy` so the four file-hygiene hooks and `actionlint` are enforced in CI alongside the native shell, policy, and Rust steps.
 
 ## Static Checks & Lints
 
-Mirrors `lint-linux` (`Validate shell scripts` and `Format and Clippy static checks`) and `lint-windows` (`Clippy static checks (Windows amd64)`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
+Mirrors `lint-linux` (`Validate shell scripts`, `Run pre-commit hygiene and workflow lints`, and `Format and Clippy static checks`) and `lint-windows` (`Clippy static checks (Windows amd64)`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
 
 ```bash
 # 1. Validate shell script syntax and ShellCheck rules
 bash scripts/lint-shell.sh
 
-# 2. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
+# 2. Run pre-commit file-hygiene hooks and actionlint workflow checks
+SKIP=lint-shell,license-and-asset-guard,cargo-fmt,cargo-clippy pre-commit run --all-files
+
+# 3. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
 test -f LICENSE
-head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
+grep -q "GNU GENERAL PUBLIC LICENSE" < <(head -n 1 LICENSE)
 test ! -e assets/wintun_amd64.dll
 test ! -e assets/wintun_arm64.dll
 
-# 3. Check Rust formatting (enforces Unix LF line endings)
+# 4. Check Rust formatting (enforces Unix LF line endings)
 cargo fmt --check -- --config newline_style=Unix
 
-# 4. Run strict Clippy static checks on Linux (omit --target to check host target)
+# 5. Run strict Clippy static checks on Linux (omit --target to check host target)
 cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 ```
 
