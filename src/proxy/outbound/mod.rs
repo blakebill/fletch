@@ -22,8 +22,9 @@ pub(crate) use aead::{
 };
 pub(crate) use quic::{
     apply_quic_congestion, base_quic_transport, build_quic_client_config, dial_quic_connection,
-    dial_quic_connection_0rtt, halo_quic_transport, new_quic_client_udp, open_h3_ctrl_uni,
-    parse_salamander_pw, FragAssembler, OwnedQuicBiStream, QuicConn, QuicEndpointPool,
+    dial_quic_connection_0rtt, halo_quic_transport, new_quic_client_udp_with_egress,
+    open_h3_ctrl_uni, parse_salamander_pw, FragAssembler, OwnedQuicBiStream, QuicConn,
+    QuicEndpointPool,
 };
 #[cfg(feature = "server")]
 pub(crate) use quic::{halo_quic_server_transport, parse_salamander_pw_opt};

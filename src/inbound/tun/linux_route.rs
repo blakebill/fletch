@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::process::Command;
+use std::{collections::HashMap, process::Command};
 
 pub const LINUX_AUTO_ROUTE_TABLE_BASE: u32 = 2022;
 pub const LINUX_AUTO_ROUTE_TABLE_SCAN: u32 = 16;
@@ -61,6 +61,93 @@ pub enum RouteTableOwnership {
     Foreign,
 }
 
+#[inline]
+fn parse_u32_auto(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Parses an `ip rule` fwmark specification (`6666`, `0x1a0a`, `0x1a0a/0xffffffff`, `0x1a0a/0xff`)
+/// into normalized `(value & mask, mask)`.
+pub fn parse_fwmark_spec(tok: &str) -> Option<(u32, u32)> {
+    let (val_s, mask) = match tok.split_once('/') {
+        Some((v, m)) => (v, parse_u32_auto(m)?),
+        None => (tok, u32::MAX),
+    };
+    let val = parse_u32_auto(val_s)?;
+    Some((val & mask, mask))
+}
+
+fn merge_rt_table_aliases(text: &str, out: &mut HashMap<u32, Vec<String>>) {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(id_tok), Some(name)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let Some(id) = parse_u32_auto(id_tok) else {
+            continue;
+        };
+        let names = out.entry(id).or_default();
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    }
+}
+
+/// Parses `/etc/iproute2/rt_tables` (and `rt_tables.d/*.conf`) text into `table_id -> [alias...]`.
+pub fn parse_rt_table_aliases(text: &str) -> HashMap<u32, Vec<String>> {
+    let mut out = HashMap::new();
+    merge_rt_table_aliases(text, &mut out);
+    out
+}
+
+/// Best-effort loader for Linux `/etc/iproute2/rt_tables` and `/etc/iproute2/rt_tables.d/*.conf`.
+pub fn load_system_rt_table_aliases() -> HashMap<u32, Vec<String>> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut out = HashMap::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/etc/iproute2/rt_tables") {
+            merge_rt_table_aliases(&text, &mut out);
+        }
+        if let Ok(rd) = std::fs::read_dir("/etc/iproute2/rt_tables.d") {
+            let mut paths: Vec<std::path::PathBuf> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "conf"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Ok(text) = std::fs::read_to_string(p) {
+                    merge_rt_table_aliases(&text, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn table_matches_token(tok: &str, table_id: u32, aliases: &HashMap<u32, Vec<String>>) -> bool {
+    parse_u32_auto(tok) == Some(table_id)
+        || aliases
+            .get(&table_id)
+            .is_some_and(|names| names.iter().any(|n| n == tok))
+}
+
+/// Classifies an `ip route show table <id>` listing.
+///
+/// Only tables whose non-empty lines are exclusively `default` route(s) targeting `dev`
+/// (with every `dev <name>` token on the line matching `dev`, rejecting multi-nexthop
+/// routes that mix devices and any non-default subnet/blackhole route) are `OwnedByDev`.
 pub fn classify_route_table(route_show_stdout: Option<&str>, dev: &str) -> RouteTableOwnership {
     let Some(stdout) = route_show_stdout else {
         return RouteTableOwnership::Empty;
@@ -73,14 +160,19 @@ pub fn classify_route_table(route_show_stdout: Option<&str>, dev: &str) -> Route
         }
         saw_route = true;
         let mut it = line.split_whitespace();
-        let mut line_dev = None;
+        if it.next() != Some("default") {
+            return RouteTableOwnership::Foreign;
+        }
+        let mut dev_count = 0usize;
         while let Some(tok) = it.next() {
             if tok == "dev" {
-                line_dev = it.next();
-                break;
+                match it.next() {
+                    Some(d) if d == dev => dev_count += 1,
+                    _ => return RouteTableOwnership::Foreign,
+                }
             }
         }
-        if line_dev != Some(dev) {
+        if dev_count == 0 {
             return RouteTableOwnership::Foreign;
         }
     }
@@ -91,15 +183,41 @@ pub fn classify_route_table(route_show_stdout: Option<&str>, dev: &str) -> Route
     }
 }
 
-pub fn table_referenced_by_rules(rule_show_stdout: &str, table: &str) -> bool {
-    rule_show_stdout.lines().any(|raw| {
-        let toks: Vec<&str> = raw.split_whitespace().collect();
-        toks.windows(2)
-            .any(|w| (w[0] == "lookup" || w[0] == "table") && w[1] == table)
+fn line_references_table(raw: &str, table_id: u32, aliases: &HashMap<u32, Vec<String>>) -> bool {
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    toks.windows(2).any(|w| {
+        (w[0] == "lookup" || w[0] == "table") && table_matches_token(w[1], table_id, aliases)
     })
 }
 
-pub fn stale_not_fwmarks_for_table(rule_show_stdout: &str, pref: &str, table: &str) -> Vec<String> {
+pub fn table_referenced_by_rules_with_aliases(
+    rule_show_stdout: &str,
+    table_id: u32,
+    aliases: &HashMap<u32, Vec<String>>,
+) -> bool {
+    rule_show_stdout
+        .lines()
+        .any(|raw| line_references_table(raw, table_id, aliases))
+}
+
+pub fn table_referenced_by_rules(rule_show_stdout: &str, table: &str) -> bool {
+    let empty = HashMap::new();
+    match parse_u32_auto(table) {
+        Some(id) => table_referenced_by_rules_with_aliases(rule_show_stdout, id, &empty),
+        None => rule_show_stdout.lines().any(|raw| {
+            let toks: Vec<&str> = raw.split_whitespace().collect();
+            toks.windows(2)
+                .any(|w| (w[0] == "lookup" || w[0] == "table") && w[1] == table)
+        }),
+    }
+}
+
+pub fn stale_not_fwmarks_for_table_with_aliases(
+    rule_show_stdout: &str,
+    pref: &str,
+    table_id: u32,
+    aliases: &HashMap<u32, Vec<String>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for raw in rule_show_stdout.lines() {
         let trimmed = raw.trim_start();
@@ -108,9 +226,9 @@ pub fn stale_not_fwmarks_for_table(rule_show_stdout: &str, pref: &str, table: &s
         };
         let toks: Vec<&str> = rest.split_whitespace().collect();
         let has_not = toks.contains(&"not");
-        let matches_table = toks
-            .windows(2)
-            .any(|w| (w[0] == "lookup" || w[0] == "table") && w[1] == table);
+        let matches_table = toks.windows(2).any(|w| {
+            (w[0] == "lookup" || w[0] == "table") && table_matches_token(w[1], table_id, aliases)
+        });
         if !has_not || !matches_table {
             continue;
         }
@@ -126,33 +244,89 @@ pub fn stale_not_fwmarks_for_table(rule_show_stdout: &str, pref: &str, table: &s
     out
 }
 
+pub fn stale_not_fwmarks_for_table(rule_show_stdout: &str, pref: &str, table: &str) -> Vec<String> {
+    let empty = HashMap::new();
+    match parse_u32_auto(table) {
+        Some(id) => stale_not_fwmarks_for_table_with_aliases(rule_show_stdout, pref, id, &empty),
+        None => Vec::new(),
+    }
+}
+
+/// Checks whether `raw` is strictly an unconditional Fletch-shaped fwmark rule:
+/// `<pref>: not from (all|0.0.0.0/0|::/0) fwmark <want_mark> (lookup|table) <table_id_or_alias>`.
+fn is_unconditional_owned_fwmark_rule(
+    raw: &str,
+    pref: &str,
+    table_id: u32,
+    aliases: &HashMap<u32, Vec<String>>,
+    want_mark: (u32, u32),
+) -> bool {
+    let trimmed = raw.trim_start();
+    let Some(rest) = trimmed.strip_prefix(pref).and_then(|s| s.strip_prefix(':')) else {
+        return false;
+    };
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let (mut saw_not, mut saw_from_all, mut saw_mark, mut saw_table) = (false, false, false, false);
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i] == "not" {
+            if saw_not {
+                return false;
+            }
+            saw_not = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 >= toks.len() {
+            return false;
+        }
+        match (toks[i], toks[i + 1]) {
+            ("from", "all" | "0.0.0.0/0" | "::/0") => saw_from_all = true,
+            ("fwmark", m) if parse_fwmark_spec(m) == Some(want_mark) => saw_mark = true,
+            ("lookup" | "table", t) if table_matches_token(t, table_id, aliases) => {
+                saw_table = true;
+            }
+            ("proto" | "protocol", p) if !p.is_empty() => {}
+            _ => return false,
+        }
+        i += 2;
+    }
+    saw_not && saw_from_all && saw_mark && saw_table
+}
+
+/// Strict positive whitelist check for an unconditional
+/// `<pref>: from (all|0.0.0.0/0|::/0) (lookup|table) (main|254) suppress_prefixlength 0` rule.
+/// Rejects any rule carrying extra selectors (`iif`, `oif`, `fwmark`, `l3mdev`, `to`, `uidrange`, etc.).
 pub fn has_main_suppress_rule(rule_show_stdout: &str, pref: &str) -> bool {
-    const DISQUALIFIERS: &[&str] = &[
-        "not", "fwmark", "iif", "oif", "uidrange", "sport", "dport", "ipproto", "tos",
-    ];
     rule_show_stdout.lines().any(|raw| {
         let trimmed = raw.trim_start();
         let Some(rest) = trimmed.strip_prefix(pref).and_then(|s| s.strip_prefix(':')) else {
             return false;
         };
         let toks: Vec<&str> = rest.split_whitespace().collect();
-        if toks.iter().any(|t| DISQUALIFIERS.contains(t)) {
-            return false;
+        let (mut saw_from_all, mut saw_main, mut saw_suppress_zero) = (false, false, false);
+        let mut i = 0;
+        while i < toks.len() {
+            if i + 1 >= toks.len() {
+                return false;
+            }
+            match (toks[i], toks[i + 1]) {
+                ("from", "all" | "0.0.0.0/0" | "::/0") => saw_from_all = true,
+                ("lookup" | "table", "main" | "254") => saw_main = true,
+                ("suppress_prefixlength", "0") => saw_suppress_zero = true,
+                ("proto" | "protocol", p) if !p.is_empty() => {}
+                _ => return false,
+            }
+            i += 2;
         }
-        let from_all = toks.windows(2).any(|w| w[0] == "from" && w[1] == "all");
-        let main_tbl = toks
-            .windows(2)
-            .any(|w| (w[0] == "lookup" || w[0] == "table") && w[1] == "main");
-        let suppress_zero = toks
-            .windows(2)
-            .any(|w| w[0] == "suppress_prefixlength" && w[1] == "0");
-        from_all && main_tbl && suppress_zero
+        saw_from_all && saw_main && saw_suppress_zero
     })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedFamilyAutoRoute {
     pub family: &'static str,
+    pub table_id: u32,
     pub table: String,
     pub mark_s: String,
     pub added_default_route: bool,
@@ -162,14 +336,20 @@ pub struct OwnedFamilyAutoRoute {
 
 pub struct LinuxAutoRouteGuard {
     dev: String,
+    table_aliases: HashMap<u32, Vec<String>>,
     families: Vec<OwnedFamilyAutoRoute>,
     down_on_drop: bool,
 }
 
 impl LinuxAutoRouteGuard {
     pub fn new(dev: String) -> Self {
+        Self::with_table_aliases(dev, load_system_rt_table_aliases())
+    }
+
+    pub fn with_table_aliases(dev: String, table_aliases: HashMap<u32, Vec<String>>) -> Self {
         Self {
             dev,
+            table_aliases,
             families: Vec::new(),
             down_on_drop: true,
         }
@@ -187,6 +367,7 @@ impl LinuxAutoRouteGuard {
     ) -> Result<()> {
         let rules_out = runner.query(&[fam, "rule", "show"])?.unwrap_or_default();
         let mut chosen = None;
+        let mut referenced_empty: Vec<(u32, String)> = Vec::new();
         for id in
             LINUX_AUTO_ROUTE_TABLE_BASE..LINUX_AUTO_ROUTE_TABLE_BASE + LINUX_AUTO_ROUTE_TABLE_SCAN
         {
@@ -194,17 +375,51 @@ impl LinuxAutoRouteGuard {
             let routes = runner.query(&[fam, "route", "show", "table", &cand])?;
             match classify_route_table(routes.as_deref(), &self.dev) {
                 RouteTableOwnership::OwnedByDev => {
-                    chosen = Some((cand, true));
+                    chosen = Some((id, cand, true));
                     break;
                 }
-                RouteTableOwnership::Empty if !table_referenced_by_rules(&rules_out, &cand) => {
-                    chosen = Some((cand, false));
-                    break;
+                RouteTableOwnership::Empty => {
+                    if !table_referenced_by_rules_with_aliases(&rules_out, id, &self.table_aliases)
+                    {
+                        chosen = Some((id, cand, false));
+                        break;
+                    }
+                    referenced_empty.push((id, cand));
                 }
-                _ => {}
+                RouteTableOwnership::Foreign => {}
             }
         }
-        let Some((tbl_s, was_owned_by_dev)) = chosen else {
+        // Fallback ONLY if all 16 tables are occupied (e.g. repeated SIGKILL crashes left
+        // orphan `9000: not from all fwmark <our_mark> lookup <tbl>` rules on empty tables):
+        // reclaim a table whose ONLY referencing rule(s) strictly match our own fwmark rule.
+        if chosen.is_none() {
+            if let Some(want_mark) = parse_fwmark_spec(mark_s) {
+                for (id, cand) in referenced_empty {
+                    let mut ref_count = 0usize;
+                    let mut all_ours = true;
+                    for raw in rules_out.lines() {
+                        if line_references_table(raw, id, &self.table_aliases) {
+                            ref_count += 1;
+                            if !is_unconditional_owned_fwmark_rule(
+                                raw,
+                                LINUX_AUTO_ROUTE_PREF,
+                                id,
+                                &self.table_aliases,
+                                want_mark,
+                            ) {
+                                all_ours = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ref_count > 0 && all_ours {
+                        chosen = Some((id, cand, true));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((table_id, tbl_s, clean_stale_rules)) = chosen else {
             bail!(
                 "no available Linux routing table in {}..{} for {}",
                 LINUX_AUTO_ROUTE_TABLE_BASE,
@@ -213,8 +428,13 @@ impl LinuxAutoRouteGuard {
             );
         };
 
-        if was_owned_by_dev {
-            let stale = stale_not_fwmarks_for_table(&rules_out, LINUX_AUTO_ROUTE_PREF, &tbl_s);
+        if clean_stale_rules {
+            let stale = stale_not_fwmarks_for_table_with_aliases(
+                &rules_out,
+                LINUX_AUTO_ROUTE_PREF,
+                table_id,
+                &self.table_aliases,
+            );
             for old_mark in &stale {
                 while runner.run_ok(&[
                     fam,
@@ -247,6 +467,7 @@ impl LinuxAutoRouteGuard {
 
         self.families.push(OwnedFamilyAutoRoute {
             family: fam,
+            table_id,
             table: tbl_s.clone(),
             mark_s: mark_s.to_string(),
             added_default_route: false,
@@ -306,6 +527,32 @@ impl LinuxAutoRouteGuard {
                     "pref",
                     LINUX_AUTO_ROUTE_PREF,
                 ]) {}
+                if let (Ok(Some(rules_now)), Some(want_mark)) = (
+                    runner.query(&[f.family, "rule", "show"]),
+                    parse_fwmark_spec(&f.mark_s),
+                ) {
+                    for raw_mark in stale_not_fwmarks_for_table_with_aliases(
+                        &rules_now,
+                        LINUX_AUTO_ROUTE_PREF,
+                        f.table_id,
+                        &self.table_aliases,
+                    ) {
+                        if raw_mark != f.mark_s && parse_fwmark_spec(&raw_mark) == Some(want_mark) {
+                            while runner.run_ok(&[
+                                f.family,
+                                "rule",
+                                "del",
+                                "not",
+                                "fwmark",
+                                &raw_mark,
+                                "table",
+                                &f.table,
+                                "pref",
+                                LINUX_AUTO_ROUTE_PREF,
+                            ]) {}
+                        }
+                    }
+                }
             }
             if f.added_main_suppress_rule {
                 let _ = runner.run_ok(&[

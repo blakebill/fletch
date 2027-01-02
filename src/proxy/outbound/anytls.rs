@@ -373,6 +373,7 @@ struct SessionShared {
     rx_ms: AtomicU64,
     rx_seq: AtomicU64,
     pong_ms: AtomicU64,
+    egress: Arc<crate::egress::EgressContext>,
     egress_gen: u64,
     closed: AtomicBool,
     cancel: CancellationToken,
@@ -382,7 +383,7 @@ impl SessionShared {
     fn is_closed(&self) -> bool {
         self.closed.load(Acquire)
             || self.cancel.is_cancelled()
-            || self.egress_gen != crate::dns::current_egress_generation()
+            || self.egress_gen != self.egress.generation()
     }
     #[inline]
     fn mark_dead(&self) {
@@ -453,8 +454,9 @@ impl AnyTlsSession {
         tls_opts: &TlsOptions,
         conc: bool,
     ) -> Result<Arc<Self>> {
+        let egress = dns.egress().clone();
         let (egress_gen, tcp) = (
-            crate::dns::current_egress_generation(),
+            egress.generation(),
             core.dial_tcp(dns, conc, secs(10)).await?,
         );
         let mut tls = connect_tls(tcp, tls_opts, secs(10)).await?;
@@ -484,6 +486,7 @@ impl AnyTlsSession {
             rx_ms: AtomicU64::new(now),
             rx_seq: AtomicU64::new(0),
             pong_ms: AtomicU64::new(0),
+            egress,
             egress_gen,
             closed: AtomicBool::new(false),
             cancel: CancellationToken::new(),

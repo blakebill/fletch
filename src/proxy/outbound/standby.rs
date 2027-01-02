@@ -49,6 +49,7 @@ struct Entry<T> {
 
 pub(crate) struct StandbyPool<T> {
     limits: StandbyLimits,
+    egress: Arc<crate::egress::EgressContext>,
     entries: Mutex<VecDeque<Entry<T>>>,
     replenishing: AtomicBool,
     reaping: AtomicBool,
@@ -64,9 +65,13 @@ impl Drop for FlagReset<'_> {
 }
 
 impl<T: Send + 'static> StandbyPool<T> {
-    pub(crate) fn new(limits: StandbyLimits) -> Arc<Self> {
+    pub(crate) fn new_with_egress(
+        limits: StandbyLimits,
+        egress: Arc<crate::egress::EgressContext>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             limits,
+            egress,
             entries: Mutex::new(VecDeque::with_capacity(limits.max)),
             replenishing: AtomicBool::new(false),
             reaping: AtomicBool::new(false),
@@ -81,7 +86,7 @@ impl<T: Send + 'static> StandbyPool<T> {
 
     /// Pops the oldest still-valid standby connection (expired ones are dropped).
     pub(crate) fn take(&self) -> Option<T> {
-        let (now_ms, eg) = (mono_ms(), crate::dns::current_egress_generation());
+        let (now_ms, eg) = (mono_ms(), self.egress.generation());
         let mut expired = Vec::new();
         let hit = {
             let mut g = self.entries.lock();
@@ -103,7 +108,7 @@ impl<T: Send + 'static> StandbyPool<T> {
         if self.shutdown.is_cancelled() {
             return;
         }
-        let (now_ms, eg) = (mono_ms(), crate::dns::current_egress_generation());
+        let (now_ms, eg) = (mono_ms(), self.egress.generation());
         let mut evicted = Vec::new();
         {
             let mut g = self.entries.lock();
@@ -128,7 +133,7 @@ impl<T: Send + 'static> StandbyPool<T> {
     }
 
     pub(crate) fn len_live(&self) -> usize {
-        let (now_ms, eg) = (mono_ms(), crate::dns::current_egress_generation());
+        let (now_ms, eg) = (mono_ms(), self.egress.generation());
         self.entries
             .lock()
             .iter()
@@ -140,13 +145,9 @@ impl<T: Send + 'static> StandbyPool<T> {
         !self.entries.lock().is_empty()
     }
 
-    pub(crate) fn is_replenishing(&self) -> bool {
-        self.replenishing.load(Acquire)
-    }
-
     /// Drops expired entries and returns how many remain.
     pub(crate) fn prune_idle(&self) -> usize {
-        let (now_ms, eg) = (mono_ms(), crate::dns::current_egress_generation());
+        let (now_ms, eg) = (mono_ms(), self.egress.generation());
         let mut expired = Vec::new();
         let rem = {
             let mut g = self.entries.lock();
@@ -226,9 +227,10 @@ impl<T: Send + 'static> StandbyPool<T> {
                 }
                 let mut handles = Vec::with_capacity(need);
                 for _ in 0..need {
-                    let (w, sdc, d) = (weak.clone(), sd.clone(), dial.clone());
+                    let (w, sdc, d, egress) =
+                        (weak.clone(), sd.clone(), dial.clone(), pool.egress.clone());
                     handles.push(tokio::spawn(async move {
-                        let eg = crate::dns::current_egress_generation();
+                        let eg = egress.generation();
                         let res = tokio::select! {
                             biased;
                             _ = sdc.cancelled() => return,
@@ -360,7 +362,7 @@ impl StreamStandby {
     ) -> Option<Self> {
         let limits = pre_connect_limits(cfg, tr, false)?;
         Some(Self {
-            pool: StandbyPool::new(limits),
+            pool: StandbyPool::new_with_egress(limits, dns.egress().clone()),
             recipe: Arc::new(StreamRecipe {
                 dns: dns.clone(),
                 server: core.server.clone(),

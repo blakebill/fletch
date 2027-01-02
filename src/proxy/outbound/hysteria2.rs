@@ -310,6 +310,7 @@ impl Hysteria2Outbound {
     }
     pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
         let (sni, client_cfg, down_bps) = Self::validate_config(cfg)?;
+        let egress = dns.egress().clone();
         Ok(Arc::new(Self {
             core: OutboundCore::from_config(cfg, true),
             pw: cfg.password.clone().unwrap_or_default(),
@@ -318,7 +319,7 @@ impl Hysteria2Outbound {
             sal_pw: parse_salamander_pw(cfg),
             down_bps,
             dns,
-            pool: QuicEndpointPool::new(),
+            pool: QuicEndpointPool::new_with_egress(egress),
             next_sid: AtomicU32::new(1),
         }))
     }

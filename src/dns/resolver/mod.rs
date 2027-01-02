@@ -1,8 +1,17 @@
 mod config_view;
+mod history_and_pools;
+mod mux_clients;
 mod transport;
 mod wire;
 
 use crate::common::{stream::BoxedStream, wc_bytes, Metadata, Network, TargetAddr};
+pub use crate::transport::egress::{
+    bind_egress_socket_options, bump_egress_generation, create_std_udp_socket_for_ip,
+    create_udp_socket_for_ip, current_egress_generation, current_egress_iface, dial_physical_tcp,
+    set_linux_egress_options, EgressContext, EGRESS_GENERATION, EGRESS_IPV4_IF_INDEX,
+    EGRESS_IPV6_IF_INDEX, LINUX_TUN_ACTIVE, ROUTING_MARK, TUN_AUTO_DETECT_INTERFACE,
+    TUN_IPV4_ACTIVE, TUN_IPV6_ACTIVE,
+};
 use crate::{
     config::{DnsConfig, StringOrVec},
     geodata::GeoDatabase,
@@ -22,11 +31,14 @@ use hickory_proto::op::{
     ResponseCode::{self as RC, *},
 };
 use hickory_proto::rr::{Record, RecordType as RT};
+use history_and_pools::*;
+pub use history_and_pools::{DnsQueryRecord, DnsRecordsSnapshot};
 use http_body_util::Full;
 use hyper::client::conn::http2;
+use mux_clients::*;
 use parking_lot::{Mutex, RwLock};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*},
     Arc, Weak,
 };
 use std::time::{Duration, Instant};
@@ -38,10 +50,6 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::{runtime::Handle, sync::watch};
 use transport::*;
-pub use transport::{
-    bind_egress_socket_options, create_std_udp_socket_for_ip, create_udp_socket_for_ip,
-    dial_physical_tcp,
-};
 use wire::*;
 use {
     anyhow::{anyhow, bail, Result},
@@ -79,43 +87,6 @@ pub trait DnsDetourDialer: Send + Sync {
         port: u16,
     ) -> Result<Arc<dyn PacketRelay>>;
 }
-pub static EGRESS_IPV4_IF_INDEX: AtomicU32 = AtomicU32::new(0);
-pub static EGRESS_IPV6_IF_INDEX: AtomicU32 = AtomicU32::new(0);
-pub static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
-static EGRESS_IFACE_NAME: RwLock<String> = RwLock::new(String::new());
-pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
-pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
-pub static TUN_AUTO_DETECT_INTERFACE: AtomicBool = AtomicBool::new(true);
-pub static LINUX_TUN_ACTIVE: AtomicBool = AtomicBool::new(false);
-pub static EGRESS_GENERATION: AtomicU64 = AtomicU64::new(1);
-#[inline]
-pub fn current_egress_generation() -> u64 {
-    EGRESS_GENERATION.load(Acquire)
-}
-#[inline]
-pub fn bump_egress_generation() {
-    EGRESS_GENERATION.fetch_add(1, AcqRel);
-}
-pub fn set_linux_egress_options(mark: u32, iface: &str) {
-    let trimmed = iface.trim();
-    let prev_mark = ROUTING_MARK.swap(mark, AcqRel);
-    let iface_changed = {
-        let cur = EGRESS_IFACE_NAME.read();
-        cur.as_str() != trimmed
-    };
-    if iface_changed {
-        let mut w = EGRESS_IFACE_NAME.write();
-        w.clear();
-        w.push_str(trimmed);
-    }
-    if prev_mark != mark || iface_changed {
-        bump_egress_generation();
-    }
-}
-pub fn current_egress_iface() -> Option<String> {
-    let cur = EGRESS_IFACE_NAME.read();
-    (!cur.is_empty()).then(|| cur.clone())
-}
 const MAX_REC: usize = 500;
 const DOH_MAX: usize = 32;
 const RACE_MAX: usize = 3;
@@ -127,329 +98,6 @@ const UDP_DIRECT_AGE: Duration = Duration::from_secs(60);
 const H3_COOLDOWN_BASE: Duration = Duration::from_secs(30);
 const H3_COOLDOWN_MAX: Duration = Duration::from_secs(300);
 const H3_FALLBACK_STAGGER: Duration = Duration::from_millis(180);
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DnsQueryRecord {
-    pub id: u64,
-    pub time: String,
-    pub domain: String,
-    pub qtype: String,
-    pub source: String,
-    pub answers: Vec<String>,
-    pub upstream: String,
-    pub latency_ms: u64,
-    pub cached: bool,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DnsRecordsSnapshot {
-    pub fake_ip_enabled: bool,
-    pub cache_count: usize,
-    pub fake_ip_count: usize,
-    pub total_queries: u64,
-    pub cache_hits: u64,
-    pub fake_ip_hits: u64,
-    pub error_count: u64,
-    pub records: Vec<DnsQueryRecord>,
-}
-#[derive(Clone)]
-enum Ans {
-    Empty,
-    One(IpAddr),
-    Ips(Vec<IpAddr>),
-    Strs(Vec<String>),
-}
-impl Ans {
-    fn from_ips(ips: &[IpAddr], qt: u16) -> Self {
-        let mut it = ips
-            .iter()
-            .copied()
-            .filter(|ip| qt == 0 || matches!((qt, ip), (1, V4(_)) | (28, V6(_))));
-        match (it.next(), it.next()) {
-            (None, _) => Self::Empty,
-            (Some(a), None) => Self::One(a),
-            (Some(a), Some(b)) => Self::Ips([a, b].into_iter().chain(it).collect()),
-        }
-    }
-}
-#[derive(Clone)]
-struct Rec {
-    id: u64,
-    unix_ms: i64,
-    dom_buf: [u8; 64],
-    dom_len: u8,
-    dom_heap: Option<Box<str>>,
-    qtype: u16,
-    source: &'static str,
-    answers: Ans,
-    up: Cow<'static, str>,
-    lat_ms: u32,
-    cached: bool,
-}
-impl Rec {
-    fn domain_str(&self) -> &str {
-        match self.dom_heap.as_deref() {
-            Some(s) => s,
-            None => std::str::from_utf8(&self.dom_buf[..self.dom_len as usize]).unwrap_or(""),
-        }
-    }
-    fn qtype_cow(&self) -> Cow<'static, str> {
-        match self.qtype {
-            0 => Cow::Borrowed("HOST"),
-            1 => Cow::Borrowed("A"),
-            28 => Cow::Borrowed("AAAA"),
-            64 => Cow::Borrowed("SVCB"),
-            65 => Cow::Borrowed("HTTPS"),
-            o => Cow::Owned(RT::from(o).to_string()),
-        }
-    }
-}
-#[derive(Default)]
-struct History {
-    ring: Vec<Rec>,
-    head: usize,
-    len: usize,
-}
-#[derive(Clone)]
-struct CacheEnt {
-    ips: Arc<[IpAddr]>,
-    rc: RC,
-    exp: Instant,
-    stale: Instant,
-    refresh_at: Instant,
-    cfg_gen: u64,
-}
-/// Expired positive answers (TTL >= 30 s) stay servable for this long while a background
-/// refresh runs (RFC 8767 serve-stale / optimistic caching).
-const CACHE_STALE_SERVE: Duration = Duration::from_secs(300);
-/// TTL handed to clients for a stale answer so they re-ask once the refresh has landed.
-const CACHE_STALE_REPLY_TTL: u32 = 1;
-/// Backoff between background refresh attempts for the same entry.
-const CACHE_REFRESH_RETRY: Duration = Duration::from_secs(5);
-struct CacheHit {
-    ips: Arc<[IpAddr]>,
-    rc: RC,
-    ttl: u32,
-    stale: bool,
-    /// This caller won the (backoff-guarded) right to start a background refresh.
-    refresh: bool,
-}
-#[derive(Clone, Default)]
-struct UpHealth {
-    fails: u32,
-    cd: Option<Instant>,
-    ewma: Option<u32>,
-}
-type DohH2 = http2::SendRequest<Full<Bytes>>;
-type DohGen = (u64, u64, u64);
-pub(super) type DialKey = (DohGen, String);
-#[derive(Clone)]
-pub(super) enum DohDialOut {
-    H2(DohH2),
-    Http1,
-}
-pub(super) type DohDialRes = std::result::Result<DohDialOut, String>;
-pub(super) type QuicDialRes = std::result::Result<Arc<DnsQuicSession>, String>;
-pub(super) type MuxDialRes<C> = std::result::Result<C, String>;
-pub(super) struct PoolState<E, R> {
-    pub(super) entries: HashMap<String, E>,
-    pub(super) inflight: HashMap<DialKey, watch::Receiver<Option<R>>>,
-    pub(super) next_id: u64,
-}
-impl<E, R> Default for PoolState<E, R> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            inflight: HashMap::new(),
-            next_id: 0,
-        }
-    }
-}
-pub(super) enum PoolSlot<'a, P, E, R> {
-    Pooled(P),
-    Wait(watch::Receiver<Option<R>>),
-    Lead(Option<DialGuard<'a, E, R>>),
-}
-impl<E, R> PoolState<E, R> {
-    pub(super) fn alloc_id(&mut self) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1);
-        self.next_id
-    }
-    pub(super) fn drain_all(&mut self) -> HashMap<String, E> {
-        self.inflight.clear();
-        std::mem::take(&mut self.entries)
-    }
-    pub(super) fn acquire_slot<'a, P>(
-        pool_lock: &'a Mutex<Self>,
-        use_pool: bool,
-        gen: DohGen,
-        key: &str,
-        now: Instant,
-        try_reuse: impl FnOnce(&mut E, Instant) -> Option<P>,
-    ) -> PoolSlot<'a, P, E, R> {
-        if !use_pool {
-            return PoolSlot::Lead(None);
-        }
-        let mut pool = pool_lock.lock();
-        if let Some(p) = pool.entries.get_mut(key).and_then(|e| try_reuse(e, now)) {
-            return PoolSlot::Pooled(p);
-        }
-        let dial_key = (gen, key.to_string());
-        if let Some(rx) = pool.inflight.get(&dial_key) {
-            PoolSlot::Wait(rx.clone())
-        } else {
-            let (tx, rx) = watch::channel(None);
-            pool.inflight.insert(dial_key.clone(), rx);
-            PoolSlot::Lead(Some(DialGuard::new(pool_lock, dial_key, tx)))
-        }
-    }
-    pub(super) fn prune_for_insert(
-        &mut self,
-        key: &str,
-        now: Instant,
-        is_fresh: impl Fn(&E, Instant) -> bool,
-        idle_of: impl Fn(&E) -> Instant,
-        to_drop: &mut Vec<E>,
-    ) {
-        let stale_keys: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| !is_fresh(e, now))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in stale_keys {
-            if let Some(old) = self.entries.remove(&k) {
-                to_drop.push(old);
-            }
-        }
-        if self.entries.len() >= DOH_MAX && !self.entries.contains_key(key) {
-            if let Some(ev) = self
-                .entries
-                .iter()
-                .min_by_key(|x| idle_of(x.1))
-                .map(|x| x.0.clone())
-            {
-                if let Some(old) = self.entries.remove(&ev) {
-                    to_drop.push(old);
-                }
-            }
-        }
-    }
-}
-pub(super) struct DialGuard<'a, E, R> {
-    pool: &'a Mutex<PoolState<E, R>>,
-    key: DialKey,
-    tx: Option<watch::Sender<Option<R>>>,
-}
-impl<'a, E, R> DialGuard<'a, E, R> {
-    pub(super) fn new(
-        pool: &'a Mutex<PoolState<E, R>>,
-        key: DialKey,
-        tx: watch::Sender<Option<R>>,
-    ) -> Self {
-        Self {
-            pool,
-            key,
-            tx: Some(tx),
-        }
-    }
-    pub(super) fn take_for_locked_publish(
-        &mut self,
-        state: &mut PoolState<E, R>,
-    ) -> Option<watch::Sender<Option<R>>> {
-        let tx = self.tx.take()?;
-        state.inflight.remove(&self.key);
-        Some(tx)
-    }
-    pub(super) fn done(&mut self, res: R) {
-        if let Some(tx) = self.tx.take() {
-            self.pool.lock().inflight.remove(&self.key);
-            let _ = tx.send(Some(res));
-        }
-    }
-}
-impl<E, R> Drop for DialGuard<'_, E, R> {
-    fn drop(&mut self) {
-        if self.tx.is_some() {
-            self.pool.lock().inflight.remove(&self.key);
-        }
-    }
-}
-pub(super) struct PooledDoh {
-    pub(super) id: u64,
-    pub(super) s: DohH2,
-    pub(super) exp: Instant,
-    pub(super) idle: Instant,
-    pub(super) g: DohGen,
-}
-pub(super) struct DnsQuicSession {
-    pub(super) ep: quinn::Endpoint,
-    pub(super) conn: quinn::Connection,
-    pub(super) _h3_ctrl: Option<quinn::SendStream>,
-    pub(super) relay_cancel: Option<tokio_util::sync::CancellationToken>,
-}
-impl Drop for DnsQuicSession {
-    fn drop(&mut self) {
-        if let Some(c) = self.relay_cancel.take() {
-            c.cancel();
-        }
-        self.ep.close(0u32.into(), b"evict");
-    }
-}
-pub(super) struct PooledDnsQuic {
-    pub(super) sess: Arc<DnsQuicSession>,
-    pub(super) exp: Instant,
-    pub(super) idle: Instant,
-    pub(super) g: DohGen,
-}
-pub(super) struct PooledDnsMux<C> {
-    pub(super) id: u64,
-    pub(super) conn: C,
-    pub(super) exp: Instant,
-    pub(super) idle: Instant,
-    pub(super) g: DohGen,
-}
-pub(super) struct H3Cooldown {
-    pub(super) fails: u32,
-    pub(super) until: Instant,
-    pub(super) g: DohGen,
-    pub(super) probing: bool,
-}
-#[derive(Clone, Copy)]
-pub(super) enum DnsTlsKind {
-    Dot,
-    Doh,
-    Doq,
-    Doh3,
-}
-#[derive(Clone)]
-struct FOut {
-    ips: Arc<[IpAddr]>,
-    src: &'static str,
-    up: String,
-    rc: RC,
-    ttl: u32,
-}
-type FRes = std::result::Result<FOut, String>;
-type FMap = Mutex<HashMap<String, watch::Receiver<Option<FRes>>>>;
-struct Fg<'a>(&'a FMap, String, Option<watch::Sender<Option<FRes>>>);
-impl Fg<'_> {
-    fn done(&mut self, r: FRes) {
-        if let Some(tx) = self.2.take() {
-            self.0.lock().remove(&self.1);
-            let _ = tx.send(Some(r));
-        }
-    }
-}
-impl Drop for Fg<'_> {
-    fn drop(&mut self) {
-        if self.2.is_some() {
-            self.0.lock().remove(&self.1);
-        }
-    }
-}
-
-type DnsRecordsCacheKey = (u64, u64, bool, usize, usize, u64, u64, u64, u64);
 
 pub struct DnsResolver {
     pub fakeip: Arc<FakeIpPool>,
@@ -465,6 +113,7 @@ pub struct DnsResolver {
     hist_errors: AtomicU64,
     cfg: ArcSwap<Cfg>,
     geo: Arc<GeoDatabase>,
+    egress: Arc<EgressContext>,
     rule_sets: RwLock<Option<Arc<dyn RuleSetLookup>>>,
     detour: RwLock<Option<Weak<dyn DnsDetourDialer>>>,
     self_weak: RwLock<Weak<Self>>,
@@ -487,7 +136,14 @@ impl DnsResolver {
         geo: Arc<GeoDatabase>,
         store: bool,
     ) -> Arc<Self> {
-        Self::new_with_doh_tls(cfg, hosts, geo, store, None)
+        Self::new_with_egress(
+            cfg,
+            hosts,
+            geo,
+            store,
+            None,
+            EgressContext::global().clone(),
+        )
     }
     pub fn new_with_doh_tls(
         cfg: &DnsConfig,
@@ -495,6 +151,23 @@ impl DnsResolver {
         geo: Arc<GeoDatabase>,
         store: bool,
         doh_tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> Arc<Self> {
+        Self::new_with_egress(
+            cfg,
+            hosts,
+            geo,
+            store,
+            doh_tls,
+            EgressContext::global().clone(),
+        )
+    }
+    pub fn new_with_egress(
+        cfg: &DnsConfig,
+        hosts: &HashMap<String, StringOrVec>,
+        geo: Arc<GeoDatabase>,
+        store: bool,
+        doh_tls: Option<Arc<rustls::ClientConfig>>,
+        egress: Arc<EgressContext>,
     ) -> Arc<Self> {
         fn d<T: Default>() -> T {
             T::default()
@@ -537,6 +210,7 @@ impl DnsResolver {
             hist_errors: AtomicU64::new(0),
             cfg: ArcSwap::from_pointee(Cfg::default()),
             geo,
+            egress,
             rule_sets: d(),
             detour: d(),
             self_weak: d(),
@@ -556,11 +230,7 @@ impl DnsResolver {
         r.reload_from_config(cfg, hosts, store);
         r
     }
-    pub(super) fn client_tls(
-        &self,
-        kind: DnsTlsKind,
-        skip_cert_verify: bool,
-    ) -> Arc<rustls::ClientConfig> {
+    fn client_tls(&self, kind: DnsTlsKind, skip_cert_verify: bool) -> Arc<rustls::ClientConfig> {
         use crate::transport::tls::{
             build_quic_rustls_client_config as mk_qtls, build_rustls_client_config as mk_tls,
             TlsOptions,
@@ -654,9 +324,13 @@ impl DnsResolver {
         self.commit_config_view(cfg, view, st);
     }
     #[inline]
+    pub fn egress(&self) -> &Arc<EgressContext> {
+        &self.egress
+    }
+    #[inline]
     fn current_doh_gen(&self) -> DohGen {
         (
-            current_egress_generation(),
+            self.egress.generation(),
             self.cfg.load().gen,
             self.cache_epoch.load(Acquire),
         )
@@ -1007,358 +681,6 @@ impl DnsResolver {
             };
             e.ewma = Some(e.ewma.unwrap_or(fl).max(fl));
         }
-    }
-    pub fn clear_records(&self) {
-        let mut h = self.history.lock();
-        h.head = 0;
-        h.len = 0;
-        self.hist_clear_gen.fetch_add(1, AcqRel);
-    }
-    pub fn records_snapshot(&self) -> DnsRecordsSnapshot {
-        let cache_count = self.cache.lock().len();
-        let fake_ip_count = self.fakeip.len();
-        let snapshot_recs: Vec<Rec> = {
-            let h = self.history.lock();
-            let mut v = Vec::with_capacity(h.len);
-            for k in (0..h.len).rev() {
-                v.push(h.ring[(h.head + k) % MAX_REC].clone());
-            }
-            v
-        };
-        let total_queries = self.hist_total.load(Relaxed);
-        let cache_hits = self.hist_cache_hits.load(Relaxed);
-        let fake_ip_hits = self.hist_fake_hits.load(Relaxed);
-        let error_count = self.hist_errors.load(Relaxed);
-        let records = snapshot_recs
-            .into_iter()
-            .map(|r| {
-                let domain = r.domain_str().to_owned();
-                let qtype = r.qtype_cow().into_owned();
-                let answers = match r.answers {
-                    Ans::Empty => vec![],
-                    Ans::One(i) => vec![i.to_string()],
-                    Ans::Strs(s) => s,
-                    Ans::Ips(v) => v.iter().map(ToString::to_string).collect(),
-                };
-                DnsQueryRecord {
-                    id: r.id,
-                    domain,
-                    source: r.source.into(),
-                    answers,
-                    qtype,
-                    time: chrono::DateTime::from_timestamp_millis(r.unix_ms)
-                        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
-                        .to_rfc3339(),
-                    upstream: r.up.into_owned(),
-                    latency_ms: r.lat_ms as u64,
-                    cached: r.cached,
-                }
-            })
-            .collect();
-        DnsRecordsSnapshot {
-            fake_ip_enabled: self.fakeip.is_enabled(),
-            cache_count,
-            fake_ip_count,
-            total_queries,
-            cache_hits,
-            fake_ip_hits,
-            error_count,
-            records,
-        }
-    }
-    fn records_cache_key(&self) -> DnsRecordsCacheKey {
-        (
-            self.hist_next_id.load(Acquire),
-            self.hist_clear_gen.load(Acquire),
-            self.fakeip.is_enabled(),
-            self.cache.lock().len(),
-            self.fakeip.len(),
-            self.hist_total.load(Relaxed),
-            self.hist_cache_hits.load(Relaxed),
-            self.hist_fake_hits.load(Relaxed),
-            self.hist_errors.load(Relaxed),
-        )
-    }
-    pub fn records_json_bytes(&self) -> Bytes {
-        struct DisplayStr<'a, T>(&'a T);
-        impl<T: std::fmt::Display> Serialize for DisplayStr<'_, T> {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                serializer.collect_str(self.0)
-            }
-        }
-        struct TimestampRef(i64);
-        impl Serialize for TimestampRef {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                use chrono::{Datelike, Timelike};
-                let dt = chrono::DateTime::from_timestamp_millis(self.0)
-                    .unwrap_or(chrono::DateTime::UNIX_EPOCH);
-                let year = dt.year();
-                if !(0..=9999).contains(&year) {
-                    return serializer.serialize_str(&dt.to_rfc3339());
-                }
-                let sub_ms = dt.timestamp_subsec_millis();
-                if sub_ms == 0 {
-                    serializer.collect_str(&format_args!(
-                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
-                        year,
-                        dt.month(),
-                        dt.day(),
-                        dt.hour(),
-                        dt.minute(),
-                        dt.second()
-                    ))
-                } else {
-                    serializer.collect_str(&format_args!(
-                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}+00:00",
-                        year,
-                        dt.month(),
-                        dt.day(),
-                        dt.hour(),
-                        dt.minute(),
-                        dt.second(),
-                        sub_ms
-                    ))
-                }
-            }
-        }
-        struct AnsRef<'a>(&'a Ans);
-        impl Serialize for AnsRef<'_> {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                use serde::ser::SerializeSeq;
-                match self.0 {
-                    Ans::Empty => serializer.serialize_seq(Some(0))?.end(),
-                    Ans::One(ip) => {
-                        let mut seq = serializer.serialize_seq(Some(1))?;
-                        seq.serialize_element(&DisplayStr(ip))?;
-                        seq.end()
-                    }
-                    Ans::Strs(s) => {
-                        let mut seq = serializer.serialize_seq(Some(s.len()))?;
-                        for item in s {
-                            seq.serialize_element(item.as_str())?;
-                        }
-                        seq.end()
-                    }
-                    Ans::Ips(v) => {
-                        let mut seq = serializer.serialize_seq(Some(v.len()))?;
-                        for ip in v {
-                            seq.serialize_element(&DisplayStr(ip))?;
-                        }
-                        seq.end()
-                    }
-                }
-            }
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct DnsQueryRecordRef<'a> {
-            id: u64,
-            time: TimestampRef,
-            domain: &'a str,
-            qtype: Cow<'static, str>,
-            source: &'a str,
-            answers: AnsRef<'a>,
-            upstream: &'a str,
-            latency_ms: u64,
-            cached: bool,
-        }
-        struct HistoryRef<'a>(&'a History);
-        impl Serialize for HistoryRef<'_> {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                use serde::ser::SerializeSeq;
-                let h = self.0;
-                let mut seq = serializer.serialize_seq(Some(h.len))?;
-                for k in (0..h.len).rev() {
-                    let r = &h.ring[(h.head + k) % MAX_REC];
-                    seq.serialize_element(&DnsQueryRecordRef {
-                        id: r.id,
-                        time: TimestampRef(r.unix_ms),
-                        domain: r.domain_str(),
-                        qtype: r.qtype_cow(),
-                        source: r.source,
-                        answers: AnsRef(&r.answers),
-                        upstream: r.up.as_ref(),
-                        latency_ms: r.lat_ms as u64,
-                        cached: r.cached,
-                    })?;
-                }
-                seq.end()
-            }
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct DnsRecordsSnapshotRef<'a> {
-            fake_ip_enabled: bool,
-            cache_count: usize,
-            fake_ip_count: usize,
-            total_queries: u64,
-            cache_hits: u64,
-            fake_ip_hits: u64,
-            error_count: u64,
-            records: HistoryRef<'a>,
-        }
-
-        let key_before = self.records_cache_key();
-        if let Some((cached_key, cached_bytes)) = self.records_json_cache.read().as_ref() {
-            if *cached_key == key_before {
-                return cached_bytes.clone();
-            }
-        }
-
-        let (
-            _,
-            _,
-            fake_ip_enabled,
-            cache_count,
-            fake_ip_count,
-            total_queries,
-            cache_hits,
-            fake_ip_hits,
-            error_count,
-        ) = key_before;
-        let bytes = {
-            let h = self.history.lock();
-            let mut buf = Vec::with_capacity(160 + h.len * 192);
-            let _ = serde_json::to_writer(
-                &mut buf,
-                &DnsRecordsSnapshotRef {
-                    fake_ip_enabled,
-                    cache_count,
-                    fake_ip_count,
-                    total_queries,
-                    cache_hits,
-                    fake_ip_hits,
-                    error_count,
-                    records: HistoryRef(&h),
-                },
-            );
-            if buf.is_empty() {
-                Bytes::from_static(
-                    b"{\"fakeIpEnabled\":false,\"cacheCount\":0,\"fakeIpCount\":0,\"totalQueries\":0,\"cacheHits\":0,\"fakeIpHits\":0,\"errorCount\":0,\"records\":[]}",
-                )
-            } else {
-                Bytes::from(buf)
-            }
-        };
-
-        let key_after = self.records_cache_key();
-        if key_after == key_before && self.hist_commit_id.load(Acquire) == key_before.0 {
-            let mut slot = self.records_json_cache.write();
-            if slot
-                .as_ref()
-                .is_none_or(|(k, _)| (k.0, k.1) <= (key_before.0, key_before.1))
-            {
-                *slot = Some((key_before, bytes.clone()));
-            }
-        }
-        bytes
-    }
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn rec_q(
-        &self,
-        dom: &str,
-        qt: u16,
-        src: &'static str,
-        ans: Ans,
-        up: impl Into<Cow<'static, str>>,
-        lat: u64,
-        cached: bool,
-    ) {
-        let id = self.hist_next_id.fetch_add(1, Relaxed).wrapping_add(1);
-        self.hist_total.fetch_add(1, Relaxed);
-        if cached {
-            self.hist_cache_hits.fetch_add(1, Relaxed);
-        }
-        if src == "fake-ip" {
-            self.hist_fake_hits.fetch_add(1, Relaxed);
-        }
-        if src == "error" {
-            self.hist_errors.fetch_add(1, Relaxed);
-        }
-        let unix_ms = if (id & 63) == 1 {
-            let m = crate::common::unix_ms();
-            self.cached_unix_ms.store(m, Relaxed);
-            m
-        } else {
-            self.cached_unix_ms.load(Relaxed)
-        };
-        let up_cow = up.into();
-        let lat_ms = lat.min(u32::MAX as u64) as u32;
-        let db = dom.as_bytes();
-        let dom_heap = if db.len() > 64 {
-            Some(Box::<str>::from(dom))
-        } else {
-            None
-        };
-        let evicted = {
-            let mut h = self.history.lock();
-            let idx = if h.len < MAX_REC {
-                let i = (h.head + h.len) % MAX_REC;
-                h.len += 1;
-                i
-            } else {
-                let i = h.head;
-                h.head = if i + 1 == MAX_REC { 0 } else { i + 1 };
-                i
-            };
-            let s = &mut h.ring[idx];
-            s.id = id;
-            s.unix_ms = unix_ms;
-            s.qtype = qt;
-            s.source = src;
-            s.cached = cached;
-            s.lat_ms = lat_ms;
-            let old_ans = std::mem::replace(&mut s.answers, ans);
-            let old_up = std::mem::replace(&mut s.up, up_cow);
-            let old_dom = if db.len() <= 64 {
-                s.dom_buf[..db.len()].copy_from_slice(db);
-                s.dom_len = db.len() as u8;
-                s.dom_heap.take()
-            } else {
-                s.dom_len = 0;
-                std::mem::replace(&mut s.dom_heap, dom_heap)
-            };
-            self.hist_commit_id.fetch_add(1, Release);
-            (old_ans, old_up, old_dom)
-        };
-        drop(evicted);
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn rec_ips(
-        &self,
-        d: &str,
-        q: u16,
-        s: &'static str,
-        i: &[IpAddr],
-        u: impl Into<Cow<'static, str>>,
-        l: u64,
-        c: bool,
-    ) {
-        self.rec_q(d, q, s, Ans::from_ips(i, q), u, l, c);
-    }
-    fn rec_err(&self, d: &str, qt: u16, srvs: &[Spec], t: Instant) {
-        self.rec_q(
-            d,
-            qt,
-            "error",
-            Ans::Empty,
-            srv_lbl(srvs),
-            ms_since(t),
-            false,
-        );
     }
     pub fn lookup_hosts(&self, d: &str) -> Option<Vec<IpAddr>> {
         let hl = HostLower::from_raw(d);
@@ -1996,7 +1318,7 @@ async fn compute_scope(
         return match query_group(r, c, qh, &srvs, sc, rs_override).await {
             Ok((v, _, t, via)) if !v.is_empty() => done(v, NoError, t, via, src, &srvs),
             _ => done(
-                system_lookup(qh, c.ipv6).await?,
+                system_lookup(&r.egress, qh, c.ipv6).await?,
                 NoError,
                 Some(120),
                 None,
@@ -2089,7 +1411,7 @@ async fn compute_scope(
         return done(ips, rc, t, via, "nameserver", &c.ns);
     }
     done(
-        system_lookup(qh, c.ipv6).await?,
+        system_lookup(&r.egress, qh, c.ipv6).await?,
         NoError,
         Some(60),
         None,
@@ -2217,7 +1539,7 @@ async fn query_group(
     rs_override: Option<&dyn RuleSetLookup>,
 ) -> Result<QOut> {
     if srvs.is_empty() {
-        return system_lookup(h, c.ipv6)
+        return system_lookup(&r.egress, h, c.ipv6)
             .await
             .map(|v| (v, NoError, Some(60), None));
     }
@@ -2263,7 +1585,7 @@ async fn query_cname(
         let (msg, act) = if via.is_none() && grp.len() == 1 {
             let s = &grp[0];
             if let UK::System = s.kind {
-                let v = system_lookup(&cur, c.ipv6).await?;
+                let v = system_lookup(&r.egress, &cur, c.ipv6).await?;
                 return Ok((v.into_iter().filter(keep).collect(), NoError, Some(60), via));
             }
             let (_, m) = wire_one(r, c, s, &req, sc).await?;
@@ -2277,7 +1599,9 @@ async fn query_cname(
                     &grp,
                     |s| async move {
                         if let UK::System = s.kind {
-                            return system_lookup(cur_ref, c.ipv6).await.map(CnameHop::Sys);
+                            return system_lookup(&r.egress, cur_ref, c.ipv6)
+                                .await
+                                .map(CnameHop::Sys);
                         }
                         wire_one(r, c, &s, req_ref, sc)
                             .await

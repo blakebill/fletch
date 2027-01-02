@@ -44,13 +44,25 @@ impl H2ConnEntry {
 
 pub(super) struct HaloH2Pool {
     pool: DualTierPool<Arc<H2ConnEntry>>,
+    egress: Arc<crate::egress::EgressContext>,
     pub(super) prewarming: Arc<AtomicBool>,
 }
 
 impl HaloH2Pool {
     pub(super) fn new(idle_timeout_ms: u64) -> Self {
+        Self::new_with_egress(
+            idle_timeout_ms,
+            crate::egress::EgressContext::global().clone(),
+        )
+    }
+
+    pub(super) fn new_with_egress(
+        idle_timeout_ms: u64,
+        egress: Arc<crate::egress::EgressContext>,
+    ) -> Self {
         Self {
             pool: DualTierPool::new(H2_POOL_WIDTH, idle_timeout_ms),
+            egress,
             prewarming: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -75,11 +87,7 @@ impl HaloH2Pool {
     }
 
     pub(super) fn prune_idle(&self, profile: &HaloProfile) -> usize {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         self.pool.prune_idle(
             |e| e.is_eligible_at(profile, now_ms, now, eg, idle_timeout_ms),
@@ -88,11 +96,7 @@ impl HaloH2Pool {
     }
 
     pub(super) fn has_live(&self, profile: &HaloProfile) -> bool {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         let is_live =
             |e: &Arc<H2ConnEntry>| e.is_eligible_at(profile, now_ms, now, eg, idle_timeout_ms);
@@ -108,11 +112,7 @@ impl HaloH2Pool {
         profile: &HaloProfile,
         on_clean: impl FnOnce(&Arc<H2ConnEntry>, u64) -> T,
     ) -> Option<T> {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         let is_live =
             |e: &Arc<H2ConnEntry>| e.is_eligible_at(profile, now_ms, now, eg, idle_timeout_ms);
@@ -146,11 +146,7 @@ impl HaloH2Pool {
         &self,
         profile: &HaloProfile,
     ) -> Option<(Arc<H2ConnEntry>, ActiveSlotGuard, usize, usize, usize)> {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         self.pool.with_general_live_locked(
             |e| e.is_eligible_at(profile, now_ms, now, eg, idle_timeout_ms),
@@ -179,11 +175,7 @@ impl HaloH2Pool {
     }
 
     pub(super) fn general_len(&self, profile: &HaloProfile) -> usize {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         self.pool.with_general_live_locked(
             |e| e.is_eligible_at(profile, now_ms, now, eg, idle_timeout_ms),
@@ -192,11 +184,7 @@ impl HaloH2Pool {
     }
 
     pub(super) fn stats(&self, profile: &HaloProfile) -> (usize, bool, usize, usize) {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         let s = self.pool.fold_live_stats(
             |e| e.is_eligible_at(profile, now_ms, now, eg, idle_timeout_ms),
@@ -217,11 +205,7 @@ impl HaloH2Pool {
     }
 
     pub(super) fn push_entry(&self, entry: Arc<H2ConnEntry>, profile: &HaloProfile) {
-        let (now_ms, now, eg) = (
-            mono_ms(),
-            Instant::now(),
-            crate::dns::current_egress_generation(),
-        );
+        let (now_ms, now, eg) = (mono_ms(), Instant::now(), self.egress.generation());
         let idle_timeout_ms = self.pool.idle_timeout_ms();
         let (dead, evicted) = self.pool.push_general(
             entry,

@@ -433,6 +433,7 @@ impl TuicOutbound {
     }
     pub fn from_config(cfg: &ProxyConfig, dns: Arc<DnsResolver>) -> Result<Arc<Self>> {
         let (uuid, sni, client_cfg, native_udp) = Self::validate_config(cfg)?;
+        let egress = dns.egress().clone();
         Ok(Arc::new(Self {
             core: OutboundCore::from_config(cfg, true),
             uuid,
@@ -442,7 +443,7 @@ impl TuicOutbound {
             sal_pw: parse_salamander_pw(cfg),
             native_udp,
             dns,
-            pool: QuicEndpointPool::new(),
+            pool: QuicEndpointPool::new_with_egress(egress),
             next_assoc: AtomicU16::new(1),
         }))
     }

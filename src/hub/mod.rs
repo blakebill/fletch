@@ -259,7 +259,7 @@ pub async fn start_controller_with_options(
         .route("/halo/performance", get(|| async { json_no_store(HaloTelemetry::global().performance_json()) }))
         .route("/halo/health", get(h!(s => json_no_store(HaloTelemetry::global().health_json(
             s.tunnel.config_generation(),
-            crate::dns::current_egress_generation(),
+            s.tunnel.egress.generation(),
             s.tunnel.tun_active.load(Ordering::Relaxed),
         )))));
     for (p, r) in [("proxies", false), ("rules", true)] {

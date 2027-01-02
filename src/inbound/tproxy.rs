@@ -27,7 +27,7 @@ mod imp {
                 stream::{tune_tcp_stream, tune_udp_socket},
                 Metadata, Network, TargetAddr,
             },
-            dns::ROUTING_MARK,
+            egress::EgressContext,
             inbound::{
                 canon_ip, inbound_mono_ms, mixed::try_resolve_inbound_bind_ips, UdpNatBackend,
                 UdpNatTable,
@@ -45,7 +45,7 @@ mod imp {
             net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
             num::NonZeroUsize,
             os::fd::AsRawFd,
-            sync::{atomic::Ordering::Relaxed, Arc},
+            sync::Arc,
             time::Duration,
         },
         tokio::{
@@ -548,7 +548,28 @@ mod imp {
     where
         F: FnMut(SocketAddr, u32) -> io::Result<std::net::UdpSocket>,
     {
-        let mark = ROUTING_MARK.load(Relaxed);
+        send_tproxy_udp_reply_for_mark(
+            reply_pool,
+            EgressContext::global().routing_mark(),
+            from_sa,
+            to_peer,
+            payload,
+            open_fn,
+        )
+        .await
+    }
+
+    async fn send_tproxy_udp_reply_for_mark<F>(
+        reply_pool: &TproxyReplySocketPool,
+        mark: u32,
+        from_sa: SocketAddr,
+        to_peer: SocketAddr,
+        payload: &[u8],
+        open_fn: F,
+    ) -> bool
+    where
+        F: FnMut(SocketAddr, u32) -> io::Result<std::net::UdpSocket>,
+    {
         let Ok(sock) = reply_pool.get_or_open_with(from_sa, mark, inbound_mono_ms(), open_fn)
         else {
             return true;
@@ -563,12 +584,14 @@ mod imp {
 
     async fn send_tproxy_udp_reply(
         reply_pool: &TproxyReplySocketPool,
+        mark: u32,
         from_sa: SocketAddr,
         to_peer: SocketAddr,
         payload: &[u8],
     ) -> bool {
-        send_tproxy_udp_reply_with(
+        send_tproxy_udp_reply_for_mark(
             reply_pool,
+            mark,
             from_sa,
             to_peer,
             payload,
@@ -601,12 +624,19 @@ mod imp {
 
         async fn send_reply(
             &self,
-            _tun: &Tunnel,
+            tun: &Tunnel,
             from_sa: SocketAddr,
             peer: SocketAddr,
             payload: &[u8],
         ) -> bool {
-            send_tproxy_udp_reply(&self.reply_pool, from_sa, peer, payload).await
+            send_tproxy_udp_reply(
+                &self.reply_pool,
+                tun.egress.routing_mark(),
+                from_sa,
+                peer,
+                payload,
+            )
+            .await
         }
     }
 
@@ -660,7 +690,7 @@ mod imp {
                     }
                     _ = gc.tick() => {
                         nat.gc(60_000);
-                        reply_pool.sweep(inbound_mono_ms(), ROUTING_MARK.load(Relaxed));
+                        reply_pool.sweep(inbound_mono_ms(), tun.egress.routing_mark());
                     }
                     guard_res = afd.readable() => {
                         let Ok(mut guard) = guard_res else { break; };

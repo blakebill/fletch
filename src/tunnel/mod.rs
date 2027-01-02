@@ -1,12 +1,13 @@
+mod connections;
+mod reload;
 use crate::common::{
     process_win::{
         find_process_for_socket, find_process_for_socket_async, try_find_process_for_socket,
         ProcessLookup,
     },
     stream::{
-        relay_bidirectional_managed, set_tcp_keepalive_config, AbortOnDropTcpStream, BoxedStream,
-        ConnCounters, PrefixedStream, TrackedStream, TrafficCounters,
-        DEFAULT_HALF_CLOSE_IDLE_TIMEOUT,
+        relay_bidirectional_managed, AbortOnDropTcpStream, BoxedStream, ConnCounters,
+        PrefixedStream, TrackedStream, TrafficCounters, DEFAULT_HALF_CLOSE_IDLE_TIMEOUT,
     },
     Metadata, Network,
 };
@@ -26,6 +27,12 @@ use crate::{
         tls::{connect_tls, TlsOptions},
     },
 };
+pub use connections::{
+    ActiveConnection, ConnectionItemJson, ConnectionManager, ConnectionMetadataJson,
+    ConnectionsSnapshotJson, ConnectionsSummaryJson, ProxyRegistryReadGuard, ProxyRegistrySlot,
+    ProxyRegistryWriteGuard,
+};
+pub use reload::{InboundRebinder, ReloadReport};
 use std::{
     collections::{HashMap, HashSet},
     io::ErrorKind,
@@ -68,12 +75,6 @@ impl std::fmt::Display for DelayProbeError {
 }
 impl std::error::Error for DelayProbeError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReloadReport {
-    pub generation: u64,
-    pub skipped_proxies: usize,
-}
-
 type ProbeOutcome = std::result::Result<u16, DelayProbeError>;
 type ProbeWatchRx = tokio::sync::watch::Receiver<Option<ProbeOutcome>>;
 const BG_PROBE_CONCURRENCY: usize = 12;
@@ -104,33 +105,6 @@ impl Drop for InflightProbeGuard {
             ))));
         }
     }
-}
-#[async_trait]
-pub trait InboundRebinder: Send + Sync {
-    async fn rebind(
-        &self,
-        allow_lan: bool,
-        bind_address: String,
-        ipv6: bool,
-        ports: Vec<u16>,
-    ) -> Result<()>;
-    async fn rebind_transparent(
-        &self,
-        _allow_lan: bool,
-        _bind_address: String,
-        _ipv6: bool,
-        _redir_port: u16,
-        _tproxy_port: u16,
-    ) -> Result<()> {
-        Ok(())
-    }
-    async fn sync_runtime_services(&self, _cfg: &RawConfig) -> Result<()> {
-        Ok(())
-    }
-    fn manages_tun(&self) -> bool {
-        false
-    }
-    fn sync_tun_mtu(&self, _mtu: u32) {}
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyHandshake {
@@ -196,497 +170,12 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         (a, b) => a.or(b),
     }
 }
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionMetadataJson {
-    pub host: String,
-    #[serde(rename = "destinationIP")]
-    pub destination_ip: String,
-    pub destination_port: String,
-    pub network: String,
-    #[serde(rename = "type")]
-    pub inbound_type: String,
-    #[serde(rename = "sourceIP")]
-    pub source_ip: String,
-    pub source_port: String,
-    pub process: String,
-    pub process_path: String,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionItemJson {
-    pub id: String,
-    pub start: String,
-    pub upload: u64,
-    pub download: u64,
-    pub rule: String,
-    pub rule_payload: String,
-    pub chains: Vec<String>,
-    pub config_generation: u64,
-    pub metadata: ConnectionMetadataJson,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionsSnapshotJson {
-    pub upload_total: u64,
-    pub download_total: u64,
-    pub active_connections: usize,
-    pub connections: Vec<ConnectionItemJson>,
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionsSummaryJson {
-    pub upload_total: u64,
-    pub download_total: u64,
-    pub active_connections: usize,
-}
-static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
-type ConnSnapshotCacheKey = (u64, u64, u64, u64, u64);
-type ConnJsonFragments = (Box<[u8]>, Box<[u8]>);
-
-#[inline]
-fn write_u64_decimal(buf: &mut Vec<u8>, mut val: u64) {
-    let mut tmp = [0u8; 20];
-    let mut i = tmp.len();
-    loop {
-        i -= 1;
-        tmp[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-        if val == 0 {
-            break;
-        }
-    }
-    buf.extend_from_slice(&tmp[i..]);
-}
-
-pub struct ActiveConnection {
-    pub id: u64,
-    pub config_gen: u64,
-    pub stats: Arc<ConnCounters>,
-    pub rule: String,
-    pub rule_payload: String,
-    pub chains: Vec<String>,
-    id_str: String,
-    start_rfc3339: String,
-    metadata: ConnectionMetadataJson,
-    json_fragments: OnceLock<ConnJsonFragments>,
-}
-impl ActiveConnection {
-    pub fn to_json(&self) -> ConnectionItemJson {
-        ConnectionItemJson {
-            id: self.id_str.clone(),
-            start: self.start_rfc3339.clone(),
-            upload: self.stats.upload.load(Relaxed),
-            download: self.stats.download.load(Relaxed),
-            rule: self.rule.clone(),
-            rule_payload: self.rule_payload.clone(),
-            chains: self.chains.clone(),
-            config_generation: self.config_gen,
-            metadata: self.metadata.clone(),
-        }
-    }
-    fn json_fragments(&self) -> &ConnJsonFragments {
-        self.json_fragments.get_or_init(|| {
-            #[derive(Serialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Suffix<'a> {
-                rule: &'a str,
-                rule_payload: &'a str,
-                chains: &'a [String],
-                config_generation: u64,
-                metadata: &'a ConnectionMetadataJson,
-            }
-            let mut prefix = Vec::with_capacity(64);
-            prefix.extend_from_slice(b"{\"id\":");
-            let _ = serde_json::to_writer(&mut prefix, &self.id_str);
-            prefix.extend_from_slice(b",\"start\":");
-            let _ = serde_json::to_writer(&mut prefix, &self.start_rfc3339);
-            prefix.extend_from_slice(b",\"upload\":");
-
-            let mut suffix = Vec::with_capacity(224);
-            let _ = serde_json::to_writer(
-                &mut suffix,
-                &Suffix {
-                    rule: &self.rule,
-                    rule_payload: &self.rule_payload,
-                    chains: &self.chains,
-                    config_generation: self.config_gen,
-                    metadata: &self.metadata,
-                },
-            );
-            if let Some(first) = suffix.first_mut() {
-                *first = b',';
-            }
-            (prefix.into_boxed_slice(), suffix.into_boxed_slice())
-        })
-    }
-    fn write_json_into(&self, buf: &mut Vec<u8>, upload: u64, download: u64) {
-        let (prefix, suffix) = self.json_fragments();
-        buf.extend_from_slice(prefix);
-        write_u64_decimal(buf, upload);
-        buf.extend_from_slice(b",\"download\":");
-        write_u64_decimal(buf, download);
-        buf.extend_from_slice(suffix);
-    }
-}
-pub struct ConnectionManager {
-    pub traffic: Arc<TrafficCounters>,
-    conns: DashMap<u64, Arc<ActiveConnection>>,
-    conn_gen: AtomicU64,
-    snapshot_json_cache: RwLock<Option<(ConnSnapshotCacheKey, Bytes)>>,
-}
-impl Default for ConnectionManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl ConnectionManager {
-    pub fn new() -> Self {
-        Self {
-            traffic: Arc::new(TrafficCounters::default()),
-            conns: DashMap::new(),
-            conn_gen: AtomicU64::new(0),
-            snapshot_json_cache: RwLock::new(None),
-        }
-    }
-    pub fn register(
-        &self,
-        m: &Metadata,
-        rule: String,
-        rp: String,
-        chains: Vec<String>,
-    ) -> Arc<ActiveConnection> {
-        self.register_with_gen(m, rule, rp, chains, 0)
-    }
-    pub fn register_with_gen(
-        &self,
-        m: &Metadata,
-        rule: String,
-        rp: String,
-        chains: Vec<String>,
-        config_gen: u64,
-    ) -> Arc<ActiveConnection> {
-        let id = NEXT_CONN_ID.fetch_add(1, Relaxed);
-        let (source_ip, source_port) = m
-            .src_addr
-            .map(|s| (s.ip().to_string(), s.port().to_string()))
-            .unwrap_or_default();
-        let conn = Arc::new(ActiveConnection {
-            id,
-            config_gen,
-            stats: Arc::new(ConnCounters::new()),
-            rule,
-            rule_payload: rp,
-            chains,
-            id_str: id.to_string(),
-            start_rfc3339: chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339(),
-            metadata: ConnectionMetadataJson {
-                host: m.effective_host().into(),
-                destination_ip: m.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                destination_port: m.dst_port.to_string(),
-                network: m.network.as_str().into(),
-                inbound_type: m.inbound_type.clone(),
-                source_ip,
-                source_port,
-                process: m.process_name.clone().unwrap_or_default(),
-                process_path: m.process_path.clone().unwrap_or_default(),
-            },
-            json_fragments: OnceLock::new(),
-        });
-        self.conns.insert(id, conn.clone());
-        self.conn_gen.fetch_add(1, AcqRel);
-        conn
-    }
-    pub fn unregister(&self, id: u64) {
-        if self.conns.remove(&id).is_some() {
-            self.conn_gen.fetch_add(1, AcqRel);
-        }
-    }
-    pub fn close_one(&self, id: &str) -> bool {
-        let removed = id
-            .parse::<u64>()
-            .ok()
-            .and_then(|n| self.conns.remove(&n))
-            .map(|(_, c)| c.stats.cancel.cancel())
-            .is_some();
-        if removed {
-            self.conn_gen.fetch_add(1, AcqRel);
-        }
-        removed
-    }
-    pub fn close_all(&self) {
-        let mut removed = false;
-        self.conns.retain(|_, c| {
-            removed = true;
-            c.stats.cancel.cancel();
-            false
-        });
-        if removed {
-            self.conn_gen.fetch_add(1, AcqRel);
-        }
-    }
-    pub fn snapshot(&self) -> ConnectionsSnapshotJson {
-        let sum = self.summary();
-        ConnectionsSnapshotJson {
-            upload_total: sum.upload_total,
-            download_total: sum.download_total,
-            active_connections: sum.active_connections,
-            connections: self.conns.iter().map(|e| e.value().to_json()).collect(),
-        }
-    }
-    pub fn summary(&self) -> ConnectionsSummaryJson {
-        let (upload_total, download_total) = self.traffic.totals();
-        ConnectionsSummaryJson {
-            upload_total,
-            download_total,
-            active_connections: self.conns.len(),
-        }
-    }
-    fn write_snapshot_header(
-        buf: &mut Vec<u8>,
-        upload_total: u64,
-        download_total: u64,
-        active_connections: usize,
-    ) {
-        buf.extend_from_slice(b"{\"uploadTotal\":");
-        write_u64_decimal(buf, upload_total);
-        buf.extend_from_slice(b",\"downloadTotal\":");
-        write_u64_decimal(buf, download_total);
-        buf.extend_from_slice(b",\"activeConnections\":");
-        write_u64_decimal(buf, active_connections as u64);
-        buf.extend_from_slice(b",\"connections\":[");
-    }
-    pub fn snapshot_json_bytes(
-        &self,
-        summary_only: bool,
-        offset: usize,
-        limit: Option<usize>,
-    ) -> Bytes {
-        if summary_only || limit == Some(0) {
-            let sum = self.summary();
-            let mut buf = Vec::with_capacity(96);
-            Self::write_snapshot_header(
-                &mut buf,
-                sum.upload_total,
-                sum.download_total,
-                sum.active_connections,
-            );
-            buf.extend_from_slice(b"]}");
-            return Bytes::from(buf);
-        }
-
-        if offset == 0 && limit.is_none() {
-            let conn_gen_before = self.conn_gen.load(Acquire);
-            let (upload_total, download_total) = self.traffic.totals();
-
-            let mut prev_len_hint = 0usize;
-            let cached_candidate = {
-                let guard = self.snapshot_json_cache.read();
-                if let Some((cached_key, cached_bytes)) = guard.as_ref() {
-                    prev_len_hint = cached_bytes.len();
-                    if cached_key.0 == conn_gen_before
-                        && cached_key.1 == upload_total
-                        && cached_key.2 == download_total
-                    {
-                        Some((*cached_key, cached_bytes.clone()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-
-            let mut active_hint = 0usize;
-            if let Some((cached_key, cached_bytes)) = cached_candidate {
-                let mut conn_upload_sum = 0u64;
-                let mut conn_download_sum = 0u64;
-                for entry in self.conns.iter() {
-                    let c = entry.value();
-                    conn_upload_sum = conn_upload_sum.wrapping_add(c.stats.upload.load(Relaxed));
-                    conn_download_sum =
-                        conn_download_sum.wrapping_add(c.stats.download.load(Relaxed));
-                    active_hint += 1;
-                }
-                if cached_key.3 == conn_upload_sum && cached_key.4 == conn_download_sum {
-                    return cached_bytes;
-                }
-            }
-
-            // Max header length is 69 static bytes + 3 * 20 decimal digits = 129 bytes <= 144.
-            const HEADER_RESERVE: usize = 144;
-            let body_cap = if prev_len_hint > 0 {
-                prev_len_hint.saturating_add(HEADER_RESERVE)
-            } else if active_hint > 0 {
-                active_hint
-                    .saturating_mul(256)
-                    .saturating_add(HEADER_RESERVE)
-            } else {
-                256 + HEADER_RESERVE
-            };
-            let mut buf = Vec::with_capacity(HEADER_RESERVE + body_cap);
-            buf.resize(HEADER_RESERVE, 0);
-
-            let mut streamed_upload_sum = 0u64;
-            let mut streamed_download_sum = 0u64;
-            let mut streamed_count = 0usize;
-            for entry in self.conns.iter() {
-                if streamed_count > 0 {
-                    buf.push(b',');
-                }
-                let c = entry.value();
-                let up = c.stats.upload.load(Relaxed);
-                let down = c.stats.download.load(Relaxed);
-                streamed_upload_sum = streamed_upload_sum.wrapping_add(up);
-                streamed_download_sum = streamed_download_sum.wrapping_add(down);
-                c.write_json_into(&mut buf, up, down);
-                streamed_count += 1;
-            }
-            buf.extend_from_slice(b"]}");
-
-            let body_end = buf.len();
-            Self::write_snapshot_header(&mut buf, upload_total, download_total, streamed_count);
-            let header_len = buf.len() - body_end;
-            let prefix_start = HEADER_RESERVE - header_len;
-            buf.copy_within(body_end.., prefix_start);
-            buf.truncate(body_end);
-            let bytes = Bytes::from(buf).slice(prefix_start..);
-
-            let key_built: ConnSnapshotCacheKey = (
-                conn_gen_before,
-                upload_total,
-                download_total,
-                streamed_upload_sum,
-                streamed_download_sum,
-            );
-            let conn_gen_after = self.conn_gen.load(Acquire);
-            let (up_after, down_after) = self.traffic.totals();
-            if conn_gen_after == conn_gen_before
-                && up_after == upload_total
-                && down_after == download_total
-            {
-                let mut slot = self.snapshot_json_cache.write();
-                if slot.as_ref().is_none_or(|(k, _)| *k < key_built) {
-                    *slot = Some((key_built, bytes.clone()));
-                }
-            }
-            return bytes;
-        }
-
-        let sum = self.summary();
-        let est = limit
-            .map(|l| l.min(sum.active_connections.saturating_sub(offset)))
-            .unwrap_or_else(|| sum.active_connections.saturating_sub(offset));
-        let mut buf = Vec::with_capacity(96 + est * 256);
-        Self::write_snapshot_header(
-            &mut buf,
-            sum.upload_total,
-            sum.download_total,
-            sum.active_connections,
-        );
-        for (i, entry) in self
-            .conns
-            .iter()
-            .skip(offset)
-            .take(limit.unwrap_or(usize::MAX))
-            .enumerate()
-        {
-            if i > 0 {
-                buf.push(b',');
-            }
-            let c = entry.value();
-            c.write_json_into(
-                &mut buf,
-                c.stats.upload.load(Relaxed),
-                c.stats.download.load(Relaxed),
-            );
-        }
-        buf.extend_from_slice(b"]}");
-        Bytes::from(buf)
-    }
-}
-pub struct ProxyRegistrySlot {
-    op_lock: Mutex<()>,
-    current: RwLock<Weak<RwLock<ProxyRegistry>>>,
-}
-impl ProxyRegistrySlot {
-    fn new(reg: &Arc<RwLock<ProxyRegistry>>) -> Self {
-        Self {
-            op_lock: Mutex::new(()),
-            current: RwLock::new(Arc::downgrade(reg)),
-        }
-    }
-    fn set(&self, reg: &Arc<RwLock<ProxyRegistry>>) {
-        *self.current.write() = Arc::downgrade(reg);
-    }
-    pub fn read(&self) -> ProxyRegistryReadGuard {
-        let snapshot = self
-            .current
-            .read()
-            .upgrade()
-            .map(|r| r.read().clone())
-            .unwrap_or_default();
-        ProxyRegistryReadGuard { snapshot }
-    }
-    pub fn write(&self) -> ProxyRegistryWriteGuard<'_> {
-        let _op = self.op_lock.lock();
-        let target = self.current.read().upgrade();
-        let staged = target
-            .as_ref()
-            .map(|r| r.read().clone())
-            .unwrap_or_default();
-        ProxyRegistryWriteGuard {
-            _op,
-            target,
-            staged,
-        }
-    }
-}
-pub struct ProxyRegistryReadGuard {
-    snapshot: ProxyRegistry,
-}
-impl std::ops::Deref for ProxyRegistryReadGuard {
-    type Target = ProxyRegistry;
-    fn deref(&self) -> &Self::Target {
-        &self.snapshot
-    }
-}
-pub struct ProxyRegistryWriteGuard<'a> {
-    _op: MutexGuard<'a, ()>,
-    target: Option<Arc<RwLock<ProxyRegistry>>>,
-    staged: ProxyRegistry,
-}
-impl std::ops::Deref for ProxyRegistryWriteGuard<'_> {
-    type Target = ProxyRegistry;
-    fn deref(&self) -> &Self::Target {
-        &self.staged
-    }
-}
-impl std::ops::DerefMut for ProxyRegistryWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.staged
-    }
-}
-impl Drop for ProxyRegistryWriteGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(ref t) = self.target {
-            let handlers: Vec<Handler> = {
-                let mut w = t.write();
-                *w = std::mem::take(&mut self.staged);
-                w.values().cloned().collect()
-            };
-            for h in handlers {
-                h.sync_dynamic_members();
-            }
-            crate::proxy::bump_proxy_state_version();
-        }
-    }
-}
 type ProxyCacheKey = (u64, u64, u64);
 pub struct Tunnel {
     pub config: RwLock<RawConfig>,
     pub geo: Arc<GeoDatabase>,
     pub dns: Arc<DnsResolver>,
+    pub egress: Arc<crate::egress::EgressContext>,
     routing: ArcSwap<RoutingSnapshot>,
     proxies_json_cache: RwLock<Option<(ProxyCacheKey, Bytes)>>,
     pub proxies: ProxyRegistrySlot,
@@ -817,16 +306,33 @@ fn needs_more_sniff_bytes(buf: &[u8]) -> bool {
         && !buf.windows(2).any(|w| w == b"\n\n")
 }
 impl Tunnel {
-    pub fn from_config(mut cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
+    pub fn from_config(cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
+        Self::from_config_with_egress(cfg, workdir, crate::egress::EgressContext::global().clone())
+    }
+    pub fn from_config_isolated(cfg: RawConfig, workdir: &Path) -> Result<Arc<Self>> {
+        Self::from_config_with_egress(cfg, workdir, crate::egress::EgressContext::new_isolated())
+    }
+    pub fn from_config_with_egress(
+        mut cfg: RawConfig,
+        workdir: &Path,
+        egress: Arc<crate::egress::EgressContext>,
+    ) -> Result<Arc<Self>> {
         crate::init_crypto_provider();
-        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
+        egress.set_linux_options(cfg.routing_mark, &cfg.interface_name);
         let (mtu, geo) = (
             normalize_tun_mtu(cfg.tun.mtu),
             Arc::new(GeoDatabase::open(workdir)),
         );
         cfg.tun.mtu = mtu;
         let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
-        let dns = DnsResolver::new(&cfg.dns, &cfg.hosts, geo.clone(), store_fake);
+        let dns = DnsResolver::new_with_egress(
+            &cfg.dns,
+            &cfg.hosts,
+            geo.clone(),
+            store_fake,
+            None,
+            egress.clone(),
+        );
         let local_ports = Arc::new(RwLock::new(collect_local_ports(&cfg)));
         let initial_snap = RoutingSnapshot::from_config(
             1,
@@ -843,13 +349,14 @@ impl Tunnel {
         }
         let proxies = ProxyRegistrySlot::new(&initial_snap.proxies);
         cfg.rules.clear();
-        set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
+        egress.set_tcp_keepalive(cfg.keep_alive_idle, cfg.keep_alive_interval);
         let stack = normalize_stack_name(&cfg.tun.stack);
         let groups = cfg.proxy_groups.clone();
         let tun = Arc::new(Self {
             config: RwLock::new(cfg),
             geo,
             dns,
+            egress,
             routing: ArcSwap::from_pointee(initial_snap),
             proxies_json_cache: RwLock::new(None),
             proxies,
@@ -940,17 +447,6 @@ impl Tunnel {
             active || self.config.read().tun.enable
         }
     }
-    pub async fn apply_runtime_services_sync(&self) -> Result<()> {
-        let rb = self.rebinder.read().clone();
-        let cfg = self.config.read().clone();
-        if let Some(rb) = rb {
-            rb.sync_runtime_services(&cfg).await?;
-        }
-        if !self.tun_active.load(Acquire) {
-            *self.tun_stack.write() = normalize_stack_name(&cfg.tun.stack);
-        }
-        Ok(())
-    }
     pub fn register_tun_interface(&self, luid: u64, v6: bool) {
         *self.tun_iface.write() = Some((luid, v6));
     }
@@ -1006,232 +502,6 @@ impl Tunnel {
     pub fn set_half_close_timeout(&self, t: Duration) {
         self.hc_ms
             .store(t.as_millis().clamp(1, u64::MAX as u128) as u64, Relaxed);
-    }
-    pub async fn set_tun_mtu(&self, raw: u32) -> u32 {
-        let mtu = normalize_tun_mtu(raw);
-        let prev = {
-            self.config.write().tun.mtu = mtu;
-            self.tun_mtu.swap(mtu, AcqRel)
-        };
-        let rb = self.rebinder.read().clone();
-        if let Some(rb) = rb {
-            rb.sync_tun_mtu(mtu);
-        }
-        #[cfg(feature = "client")]
-        if let Some((luid, v6)) = *self.tun_iface.read() {
-            crate::inbound::tun::win_route::update_interface_mtu(luid, mtu, v6);
-        }
-        #[cfg(all(feature = "client", target_os = "linux"))]
-        if prev != mtu {
-            let dev = self.linux_tun_dev.read().clone();
-            if let Some(dev) = dev {
-                let _ = tokio::process::Command::new("ip")
-                    .args(["link", "set", "dev", &dev, "mtu", &mtu.to_string()])
-                    .status()
-                    .await;
-            }
-        }
-        if prev != mtu {
-            for w in self.wakers.read().iter() {
-                let _ = w.send(());
-            }
-            crate::klog_info!("[TUN] Updated TUN MTU: {prev} -> {mtu}");
-        }
-        mtu
-    }
-    pub async fn apply_inbound_rebind(&self) -> Result<()> {
-        let Some(rb) = self.rebinder.read().clone() else {
-            return Ok(());
-        };
-        let (lan, addr, v6, ps, redir, tproxy) = {
-            let c = self.config.read();
-            (
-                c.allow_lan,
-                c.bind_address.clone(),
-                c.ipv6,
-                Self::listen_ports_from_config(&c),
-                c.redir_port,
-                c.tproxy_port,
-            )
-        };
-        rb.rebind(lan, addr.clone(), v6, ps).await?;
-        rb.rebind_transparent(lan, addr, v6, redir, tproxy).await
-    }
-    pub async fn reload_config(&self, cfg: RawConfig) -> Result<()> {
-        self.reload_config_with_providers(cfg, None).await
-    }
-    pub async fn reload_config_with_providers(
-        &self,
-        cfg: RawConfig,
-        staged_providers: Option<(Arc<dyn DynamicProviderLookup>, Arc<dyn RuleSetLookup>)>,
-    ) -> Result<()> {
-        self.reload_config_with_providers_report(cfg, staged_providers)
-            .await
-            .map(|_| ())
-    }
-    pub async fn reload_config_with_providers_report(
-        &self,
-        mut cfg: RawConfig,
-        staged_providers: Option<(Arc<dyn DynamicProviderLookup>, Arc<dyn RuleSetLookup>)>,
-    ) -> Result<ReloadReport> {
-        let _commit = self.commit_lock.lock().await;
-        if !cfg.tun.mtu_explicit.0 && cfg.tun.mtu == crate::config::DEFAULT_TUN_MTU {
-            cfg.tun.mtu = self.get_tun_mtu();
-        } else {
-            cfg.tun.mtu = normalize_tun_mtu(cfg.tun.mtu);
-        }
-        let prev_snap = self.routing_snapshot();
-        let next_gen = prev_snap.generation + 1;
-        let view_gen = self.dns.allocate_view_gen();
-        let (has_staged_providers, staged_dp, staged_rp) = match staged_providers {
-            Some((pp, rp)) => (true, Some(pp), Some(rp)),
-            None => (
-                false,
-                prev_snap.dynamic_providers.clone(),
-                prev_snap.rule_providers.clone(),
-            ),
-        };
-        let dns = self.dns.clone();
-        let geo = self.geo.clone();
-        let local_ports = self.local_ports.clone();
-        let staged_rp_build = staged_rp.clone();
-        let (mut cfg, dns_view, next_snap) = crate::provider::run_provider_blocking(move || {
-            let dns_view = dns.build_config_view(&cfg.dns, &cfg.hosts, view_gen);
-            let next_snap = Arc::new(RoutingSnapshot::from_config_with_dns_view(
-                next_gen,
-                &cfg,
-                geo.clone(),
-                dns,
-                dns_view.clone(),
-                local_ports,
-                staged_dp,
-                staged_rp_build,
-            ));
-            geo.prewarm_bound_dat();
-            (cfg, dns_view, next_snap)
-        })
-        .await?;
-        cfg.rules.clear();
-        let (log, np, pp) = (
-            LogLevel::parse(&cfg.log_level),
-            collect_local_ports(&cfg),
-            self.local_ports.read().clone(),
-        );
-        let prev_egress = (
-            crate::dns::ROUTING_MARK.load(Acquire),
-            crate::dns::current_egress_iface().unwrap_or_default(),
-        );
-        let rb = self.rebinder.read().clone();
-        if let Some(rb) = rb {
-            self.local_ports.write().extend(np.iter().copied());
-            if let Err(err) = rb.sync_runtime_services(&cfg).await {
-                *self.local_ports.write() = pp;
-                crate::dns::set_linux_egress_options(prev_egress.0, &prev_egress.1);
-                return Err(err);
-            }
-        }
-        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
-        *self.local_ports.write() = np;
-        let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
-        if has_staged_providers {
-            self.dns.set_rule_sets(staged_rp);
-        }
-        let dns_commit = self.dns.clone();
-        let dns_cfg = cfg.dns.clone();
-        crate::provider::run_provider_blocking(move || {
-            dns_commit.commit_config_view(&dns_cfg, dns_view, store_fake);
-        })
-        .await?;
-        LogHub::global().set_level(log);
-        let (mtu, stack, groups) = (
-            cfg.tun.mtu,
-            normalize_stack_name(&cfg.tun.stack),
-            cfg.proxy_groups.clone(),
-        );
-        set_tcp_keepalive_config(cfg.keep_alive_idle, cfg.keep_alive_interval);
-        if self.tun_active.load(Acquire) {
-            cfg.tun.stack = self.tun_stack.read().clone();
-        } else {
-            *self.tun_stack.write() = stack;
-        }
-        *self.config.write() = cfg;
-        let state_pairs: Vec<(Handler, Handler)> = {
-            let latest_prev = self.routing_snapshot();
-            let prev_map = latest_prev.proxies.read();
-            let next_map = next_snap.proxies.read();
-            next_map
-                .iter()
-                .filter_map(|(name, new_h)| {
-                    prev_map
-                        .get(name)
-                        .map(|old_h| (new_h.clone(), old_h.clone()))
-                })
-                .collect()
-        };
-        for (new_h, old_h) in state_pairs {
-            new_h.inherit_runtime_state(old_h.as_ref());
-        }
-        let prev_dp_ptr = prev_snap
-            .dynamic_providers
-            .as_ref()
-            .map(|p| Arc::as_ptr(p) as *const () as usize);
-        let prev_rp_ptr = prev_snap
-            .rule_providers
-            .as_ref()
-            .map(|p| Arc::as_ptr(p) as *const () as usize);
-        let skipped_proxies = next_snap.skipped_proxies;
-        self.routing.rcu(|cur| {
-            if has_staged_providers {
-                return next_snap.clone();
-            }
-            let cur_dp_ptr = cur
-                .dynamic_providers
-                .as_ref()
-                .map(|p| Arc::as_ptr(p) as *const () as usize);
-            let cur_rp_ptr = cur
-                .rule_providers
-                .as_ref()
-                .map(|p| Arc::as_ptr(p) as *const () as usize);
-            if cur_dp_ptr == prev_dp_ptr && cur_rp_ptr == prev_rp_ptr {
-                return next_snap.clone();
-            }
-            let merged_dp = if cur_dp_ptr != prev_dp_ptr {
-                cur.dynamic_providers.clone()
-            } else {
-                next_snap.dynamic_providers.clone()
-            };
-            let merged_rp = if cur_rp_ptr != prev_rp_ptr {
-                cur.rule_providers.clone()
-            } else {
-                next_snap.rule_providers.clone()
-            };
-            Arc::new(next_snap.fork_with_providers(merged_dp, merged_rp))
-        });
-        self.proxies.set(&self.routing_snapshot().proxies);
-        self.bump_proxy_state_version();
-        self.set_tun_mtu(mtu).await;
-        self.probe_recent_ms.lock().clear();
-        self.restart_health_checks(&groups);
-        if let Some(warn) = next_snap.geo_deps.audit(&self.geo).format_warning() {
-            crate::flog_event!(LogLevel::Warning, "geodata", "missing_dependency", "{warn}");
-        }
-        crate::klog_info!("[config] applied snapshot gen={next_gen}");
-        Ok(ReloadReport {
-            generation: next_gen,
-            skipped_proxies,
-        })
-    }
-    pub fn set_providers(&self, pp: Arc<dyn DynamicProviderLookup>, rp: Arc<dyn RuleSetLookup>) {
-        self.routing
-            .rcu(|cur| cur.with_providers(pp.clone(), rp.clone()));
-        self.proxies.set(&self.routing_snapshot().proxies);
-        self.dns.set_rule_sets(Some(rp));
-        self.sync_all_groups();
-        self.bump_proxy_state_version();
-    }
-    pub fn sync_all_groups(&self) {
-        self.routing_snapshot().sync_all_groups();
-        self.bump_proxy_state_version();
     }
     pub fn get_proxy(&self, name: &str) -> Option<Handler> {
         self.routing_snapshot().get_proxy(name)

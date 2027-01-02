@@ -1,9 +1,8 @@
 use super::prelude::*;
 use crate::{
-    dns::create_udp_socket_for_ip as mk_udp,
     geodata::fgd::normalize_ip,
     proxy::TrySendUdp,
-    transport::{dial_ips_tcp, parse_ip_literal},
+    transport::{dial_ips_tcp_with_egress, parse_ip_literal},
     tunnel::Tunnel,
 };
 use tokio::{net::UdpSocket, sync::Notify};
@@ -76,7 +75,7 @@ struct DirectUdpRelay {
 }
 impl DirectUdpRelay {
     fn get_or_open(&self, v6: bool, lp: bool) -> Result<Arc<UdpSocket>> {
-        let cur = crate::dns::current_egress_generation();
+        let cur = self.dns.egress().generation();
         if !lp
             && self.egress_gen.load(Ordering::Acquire) != cur
             && self.egress_gen.swap(cur, Ordering::AcqRel) != cur
@@ -91,7 +90,7 @@ impl DirectUdpRelay {
         if let Some(s) = g.as_ref() {
             return Ok(s.clone());
         }
-        let s = Arc::new(mk_udp(v6, lp)?);
+        let s = Arc::new(self.dns.egress().create_udp_socket_for_ip(v6, lp)?);
         *g = Some(s.clone());
         drop(g);
         self.sock_added.notify_waiters();
@@ -136,7 +135,7 @@ impl PacketRelay for DirectUdpRelay {
             .await?)
     }
     fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> TrySendUdp {
-        let cur = crate::dns::current_egress_generation();
+        let cur = self.dns.egress().generation();
         let (sa, sock) = match target {
             TargetAddr::Ip(sa) => {
                 let sa = SocketAddr::new(normalize_ip(sa.ip()), sa.port());
@@ -269,7 +268,16 @@ impl OutboundHandler for DirectOutbound {
             bail!("direct TCP: no routable IPs");
         }
         Ok(DialedTcp::simple(
-            Box::new(dial_ips_tcp(&safe, meta.dst_port, self.tcp_conc, secs(8)).await?),
+            Box::new(
+                dial_ips_tcp_with_egress(
+                    self.dns.egress(),
+                    &safe,
+                    meta.dst_port,
+                    self.tcp_conc,
+                    secs(8),
+                )
+                .await?,
+            ),
             &self.core.name,
         ))
     }
@@ -287,15 +295,21 @@ impl OutboundHandler for DirectOutbound {
         };
         let mut socks: [Option<Arc<UdpSocket>>; 4] = Default::default();
         if v4 {
-            socks[lp as usize] = Some(Arc::new(mk_udp(false, lp)?));
+            socks[lp as usize] = Some(Arc::new(
+                self.dns.egress().create_udp_socket_for_ip(false, lp)?,
+            ));
         }
         if v6 {
-            let s = mk_udp(true, lp).map(Arc::new);
+            let s = self
+                .dns
+                .egress()
+                .create_udp_socket_for_ip(true, lp)
+                .map(Arc::new);
             socks[2 + lp as usize] = if !v4 { Some(s?) } else { s.ok() };
         }
         let r = DirectUdpRelay {
             socks: socks.map(RwLock::new),
-            egress_gen: AtomicU64::new(crate::dns::current_egress_generation()),
+            egress_gen: AtomicU64::new(self.dns.egress().generation()),
             sock_added: Notify::new(),
             dns: self.dns.clone(),
             dns_view: self.dns_view.clone(),

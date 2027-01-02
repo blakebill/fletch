@@ -7,7 +7,6 @@ use {
     },
     crate::{
         config::{normalize_tun_mtu, TunConfig},
-        dns::LINUX_TUN_ACTIVE,
         klog_error, klog_warn,
         log_store::LogLevel::Info,
         tunnel::Tunnel,
@@ -326,7 +325,7 @@ pub(super) async fn start_linux_tun(
     }
 
     tun.register_linux_tun_device(&dev);
-    LINUX_TUN_ACTIVE.store(true, Relaxed);
+    tun.egress.set_linux_tun_active(true);
     tun.set_tun_stack("smoltcp");
     tun.tun_active.store(true, Relaxed);
     crate::flog_event!(

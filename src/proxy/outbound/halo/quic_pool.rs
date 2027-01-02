@@ -344,6 +344,7 @@ type QuicPick = (
 
 pub(super) struct HaloQuicPool {
     pool: DualTierPool<(Arc<QuicConn<HaloQuicExtra>>, u64)>,
+    pub(super) egress: Arc<crate::egress::EgressContext>,
     pub(super) fast_prewarming: Arc<AtomicBool>,
     pub(super) bg_harvesting: Arc<AtomicBool>,
     pub(super) ecmp_rerolls: AtomicU8,
@@ -354,12 +355,24 @@ pub(super) struct HaloQuicPool {
 
 impl HaloQuicPool {
     pub(super) fn new(idle_timeout_ms: u64) -> Self {
+        Self::new_with_egress(
+            idle_timeout_ms,
+            crate::egress::EgressContext::global().clone(),
+        )
+    }
+
+    pub(super) fn new_with_egress(
+        idle_timeout_ms: u64,
+        egress: Arc<crate::egress::EgressContext>,
+    ) -> Self {
+        let gen = egress.generation();
         Self {
             pool: DualTierPool::new(QUIC_POOL_WIDTH, idle_timeout_ms),
+            egress,
             fast_prewarming: Arc::new(AtomicBool::new(false)),
             bg_harvesting: Arc::new(AtomicBool::new(false)),
             ecmp_rerolls: AtomicU8::new(0),
-            ecmp_rerolls_gen: AtomicU64::new(crate::dns::current_egress_generation()),
+            ecmp_rerolls_gen: AtomicU64::new(gen),
             ecmp_rerolling: Arc::new(AtomicBool::new(false)),
             ecmp_swaps: AtomicU64::new(0),
         }
@@ -402,7 +415,7 @@ impl HaloQuicPool {
     }
 
     pub(super) fn prune_idle(&self) -> usize {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         self.pool.prune_idle(
             |e| self.is_live_with(e, gen, now_ms),
             |(c, _)| retire_quic_conn(c, b"idle"),
@@ -410,13 +423,13 @@ impl HaloQuicPool {
     }
 
     pub(super) fn has_live_general(&self) -> bool {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         self.pool
             .with_general_live_locked(|e| self.is_live_with(e, gen, now_ms), |g| !g.is_empty())
     }
 
     pub(super) fn all_general_bulk(&self) -> bool {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         self.pool.with_general_live_locked(
             |e| self.is_live_with(e, gen, now_ms),
             |g| {
@@ -428,7 +441,7 @@ impl HaloQuicPool {
     }
 
     pub(super) fn snapshot_live_conns(&self) -> Vec<Arc<QuicConn<HaloQuicExtra>>> {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         let mut out = Vec::with_capacity(QUIC_POOL_WIDTH + 1);
         self.pool.with_general_live_locked(
             |e| self.is_live_with(e, gen, now_ms),
@@ -454,7 +467,7 @@ impl HaloQuicPool {
     }
 
     pub(super) fn maybe_promote_fastest_to_fast_lane(&self) {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         let promoted = self.pool.with_both_live_locked(
             |e| self.is_live_with(e, gen, now_ms),
             |g, f| {
@@ -497,7 +510,7 @@ impl HaloQuicPool {
     }
 
     pub(super) fn find_slow_ecmp_candidate(&self) -> Option<(u64, u64, bool)> {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         self.pool.with_both_live_locked(
             |e| self.is_live_with(e, gen, now_ms),
             |g, f| {
@@ -586,7 +599,7 @@ impl HaloQuicPool {
     }
 
     pub(super) fn pick_general(&self) -> Option<QuicPick> {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         self.pool.with_both_live_locked(
             |e| self.is_live_with(e, gen, now_ms),
             |g, f| {
@@ -659,7 +672,7 @@ impl HaloQuicPool {
         on_clean: impl FnOnce(&Arc<QuicConn<HaloQuicExtra>>, u64) -> T,
     ) -> Option<T> {
         self.maybe_promote_fastest_to_fast_lane();
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         self.pool.with_clean_fast_lane(
             |e| self.is_live_with(e, gen, now_ms),
             |e| e.0.extra.bulk_streams.load(Acquire) == 0,
@@ -681,7 +694,7 @@ impl HaloQuicPool {
     }
 
     pub(super) fn stats(&self) -> (usize, bool, usize, usize, u64, u64) {
-        let (gen, now_ms) = (crate::dns::current_egress_generation(), mono_ms());
+        let (gen, now_ms) = (self.egress.generation(), mono_ms());
         let s = self.pool.fold_live_stats(
             |e| self.is_live_with(e, gen, now_ms),
             |(c, _)| {
@@ -787,8 +800,9 @@ impl QuicHealthMonitor {
         cooldown_override_ms: Option<u64>,
         fixed_policy: bool,
     ) -> Self {
+        let eg = pool.egress.generation();
         Self {
-            egress_gen: AtomicU64::new(crate::dns::current_egress_generation()),
+            egress_gen: AtomicU64::new(eg),
             state: AtomicU8::new(0),
             demote_until_ms: AtomicU64::new(0),
             demote_level: AtomicU32::new(0),
@@ -812,7 +826,7 @@ impl QuicHealthMonitor {
 
     #[inline]
     pub(super) fn sync_egress(&self) {
-        let eg = crate::dns::current_egress_generation();
+        let eg = self.pool.egress.generation();
         if self.egress_gen.load(Acquire) != eg && self.egress_gen.swap(eg, AcqRel) != eg {
             self.state.store(0, Release);
             self.demote_until_ms.store(0, Release);

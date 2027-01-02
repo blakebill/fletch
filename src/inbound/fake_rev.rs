@@ -1,3 +1,33 @@
+//! Fake-IP UDP reverse-mapping and slot-affinity planner (`FakeRev`).
+//!
+//! # Cross-Index Invariants (per-outbound `OutboundFakeRev`)
+//!
+//! Each outbound maintains 5 coordinated bounded maps (`MAX_FAKE_REV = 512`) so UDP return
+//! packets restore the client's original Fake-IP source without breaking flow affinity when
+//! DNS caches populate mid-session or multiple domains share a CDN IP:
+//!
+//! 1. **Pre-DNS vs. post-DNS slot stability (`shared_ports` + `needs_post_dns_seed`)**:
+//!    A Fake-IP UDP flow allocated before the outbound's DNS cache holds its real IP claims
+//!    `shared_ports[dst_port] -> fip` with `ips_seeded = false`, keeping `UdpSlotKey::Shared(ob)`
+//!    across packets so FIFO ordering is preserved. Once real IP(s) are learned, `seed_cached_ips`
+//!    populates `shared_ip_ports` and `shared_ips` without forcing an active flow to switch slots.
+//! 2. **CDN shared-IP disambiguation (`shared_ip_ports[(ip, port)]`)**:
+//!    Two Fake-IP domains resolving to the same CDN IP on *different* ports (`a:443` vs `b:8443`)
+//!    coexist on `UdpSlotKey::Shared(ob)` because conflict checks key on `(canon_ip(rip), dst_port)`.
+//!    Only same-`(ip, port)` collisions across distinct Fake-IPs isolate the newcomer onto
+//!    `UdpSlotKey::PinnedFake(ob, fip)` with dedicated `UdpReturnMode::PinnedFake(fip)`.
+//! 3. **Monotonic real-IP ambiguity latching (`real_endpoints` + `shared_ips`)**:
+//!    Any direct real-IP UDP flow records `real_endpoints[(ip, port)]` and latches
+//!    `shared_ips[ip] = AmbiguousOrReal` so subsequent Fake-IP flows targeting that IP never
+//!    hijack real-IP replies (`UdpReturnMode::PassThrough`) and instead use `PinnedFake`.
+//! 4. **Active-flow eviction protection (`collect_active_fips`)**:
+//!    Capacity trimming (`evict_oldest_quarter_by`) never clears maps wholesale; it evicts only
+//!    the oldest 25% of entries and tiers entries belonging to active `shared_ports` Fake-IPs
+//!    last so live UDP sessions do not lose reverse mappings under churn.
+//! 5. **Canonical IP normalization (`canon_ip`)**:
+//!    Every `IpAddr` key is normalized via `canon_ip` (`::ffff:a.b.c.d` -> `a.b.c.d`) before
+//!    indexing or lookup so dual-stack sockets produce identical keys.
+
 use {
     crate::{
         common::{Metadata, TargetAddr},

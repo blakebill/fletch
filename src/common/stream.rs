@@ -28,14 +28,12 @@ pub fn tcp_keepalive_config() -> (u64, u64) {
     (KA_IDLE.load(Relaxed), KA_IV.load(Relaxed))
 }
 #[inline]
-pub fn tune_tcp_socket(sock: &socket2::Socket) {
+pub fn tune_tcp_socket_with_ka(sock: &socket2::Socket, idle: u64, iv: u64) {
     let _ = sock.set_tcp_nodelay(true);
-    let idle = KA_IDLE.load(Relaxed);
     if idle > 0 {
         let _ = sock.set_keepalive(true);
         let mut ka =
             socket2::TcpKeepalive::new().with_time(Duration::from_secs(idle.clamp(1, 7200)));
-        let iv = KA_IV.load(Relaxed);
         if iv > 0 {
             ka = ka.with_interval(Duration::from_secs(iv.clamp(1, 600)));
         }
@@ -43,6 +41,10 @@ pub fn tune_tcp_socket(sock: &socket2::Socket) {
     } else {
         let _ = sock.set_keepalive(false);
     }
+}
+#[inline]
+pub fn tune_tcp_socket(sock: &socket2::Socket) {
+    tune_tcp_socket_with_ka(sock, KA_IDLE.load(Relaxed), KA_IV.load(Relaxed));
 }
 #[inline]
 pub fn tune_tcp_stream(s: &TcpStream) {

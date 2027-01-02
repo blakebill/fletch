@@ -1,8 +1,5 @@
 use super::{copy_out, prelude::ext::*, quic_bbr::QuicBbrFactory, OutboundCore};
-use crate::{
-    dns::create_std_udp_socket_for_ip,
-    transport::tls::{normalize_tls_sni, TlsOptions},
-};
+use crate::transport::tls::{normalize_tls_sni, TlsOptions};
 use arc_swap::ArcSwapOption;
 use blake2::{Blake2b, Digest};
 use quinn::{
@@ -430,12 +427,14 @@ impl<S> Drop for QuicConn<S> {
 pub(crate) struct QuicEndpointPool<S> {
     conn: ArcSwapOption<(Arc<QuicConn<S>>, u64)>,
     lock: Mutex<()>,
+    egress: Arc<crate::egress::EgressContext>,
 }
 impl<S> QuicEndpointPool<S> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new_with_egress(egress: Arc<crate::egress::EgressContext>) -> Self {
         Self {
             conn: ArcSwapOption::empty(),
             lock: Mutex::new(()),
+            egress,
         }
     }
     pub(crate) async fn get_live<F, Fut>(&self, dial: F) -> Result<Arc<QuicConn<S>>>
@@ -446,10 +445,7 @@ impl<S> QuicEndpointPool<S> {
         let live = || {
             self.conn
                 .load_full()
-                .filter(|t| {
-                    t.1 == crate::dns::current_egress_generation()
-                        && t.0.conn.close_reason().is_none()
-                })
+                .filter(|t| t.1 == self.egress.generation() && t.0.conn.close_reason().is_none())
                 .map(|t| t.0.clone())
         };
         if let Some(st) = live() {
@@ -459,10 +455,7 @@ impl<S> QuicEndpointPool<S> {
         if let Some(st) = live() {
             return Ok(st);
         }
-        let (gen, st) = (
-            crate::dns::current_egress_generation(),
-            Arc::new(dial().await?),
-        );
+        let (gen, st) = (self.egress.generation(), Arc::new(dial().await?));
         if let Some(prev) = self.conn.swap(Some(Arc::new((st.clone(), gen)))) {
             if prev.1 != gen {
                 prev.0.conn.close(0u32.into(), b"egress");
@@ -617,8 +610,11 @@ pub(crate) fn build_quic_client_config(
     Ok(cfg)
 }
 
-pub(crate) fn new_quic_client_udp(remote: SocketAddr) -> Result<std::net::UdpSocket> {
-    let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+pub(crate) fn new_quic_client_udp_with_egress(
+    egress: &crate::egress::EgressContext,
+    remote: SocketAddr,
+) -> Result<std::net::UdpSocket> {
+    let udp = egress.create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
     crate::common::stream::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
     Ok(udp)
 }
@@ -637,7 +633,7 @@ async fn dial_quic_connecting(
     lbl: &str,
 ) -> Result<(Endpoint, quinn::Connecting)> {
     let remote = core.resolve_first(dns, lbl).await?;
-    let udp = new_quic_client_udp(remote)?;
+    let udp = new_quic_client_udp_with_egress(dns.egress(), remote)?;
     let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let ep = if let Some(pw) = sal_pw {
         let obf = Arc::new(SalamanderUdpSocket::new(

@@ -347,7 +347,11 @@ impl LiveInboundRebinder {
     {
         let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
             if let Some((nm, ni)) = next_egress {
-                crate::dns::set_linux_egress_options(nm, ni);
+                if let Some(t) = self.tunnel.upgrade() {
+                    t.egress.set_linux_options(nm, ni);
+                } else {
+                    crate::egress::set_linux_egress_options(nm, ni);
+                }
             }
             return Ok(());
         };
@@ -366,8 +370,8 @@ impl LiveInboundRebinder {
             }
         }
         let prev_egress = (
-            crate::dns::ROUTING_MARK.load(Acquire),
-            crate::dns::current_egress_iface().unwrap_or_default(),
+            t.egress.routing_mark(),
+            t.egress.current_iface().unwrap_or_default(),
         );
         let target_mark = next_egress.map_or(prev_egress.0, |(m, _)| m);
         let auto_mark = if c.auto_route { target_mark } else { 0 };
@@ -375,13 +379,13 @@ impl LiveInboundRebinder {
             if c.enable && s.2 == auto_mark && tun_same_cfg(&s.0, s.1, c, v6) {
                 s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
                 if let Some((nm, ni)) = next_egress {
-                    crate::dns::set_linux_egress_options(nm, ni);
+                    t.egress.set_linux_options(nm, ni);
                 }
                 return Ok(());
             }
         } else if !c.enable {
             if let Some((nm, ni)) = next_egress {
-                crate::dns::set_linux_egress_options(nm, ni);
+                t.egress.set_linux_options(nm, ni);
             }
             return Ok(());
         }
@@ -396,12 +400,12 @@ impl LiveInboundRebinder {
         };
         if !c.enable {
             if let Some((nm, ni)) = next_egress {
-                crate::dns::set_linux_egress_options(nm, ni);
+                t.egress.set_linux_options(nm, ni);
             }
             return Ok(());
         }
         if let Some((nm, ni)) = next_egress {
-            crate::dns::set_linux_egress_options(nm, ni);
+            t.egress.set_linux_options(nm, ni);
         }
         match opener(t.clone(), c.clone(), v6, target_mark).await {
             Ok(s) => {
@@ -410,7 +414,7 @@ impl LiveInboundRebinder {
             }
             Err(e) => {
                 if next_egress.is_some() {
-                    crate::dns::set_linux_egress_options(prev_egress.0, &prev_egress.1);
+                    t.egress.set_linux_options(prev_egress.0, &prev_egress.1);
                 }
                 let restored = if let Some((o, o6, o_mark)) = prev {
                     let restore_mark = if o.auto_route { o_mark } else { prev_egress.0 };
@@ -438,7 +442,11 @@ impl LiveInboundRebinder {
             let _ = v6;
             if !c.enable || !self.manage_tun {
                 if let Some((nm, ni)) = next_egress {
-                    crate::dns::set_linux_egress_options(nm, ni);
+                    if let Some(t) = self.tunnel.upgrade() {
+                        t.egress.set_linux_options(nm, ni);
+                    } else {
+                        crate::egress::set_linux_egress_options(nm, ni);
+                    }
                 }
                 return Ok(());
             }

@@ -2,10 +2,7 @@ use super::{
     inc_nonce_le, prelude::*, AeadChunkCore, AeadCodec, AeadStream, RingAead, AEAD_TAG_LEN,
     WRITE_BATCH_SIZE,
 };
-use {
-    crate::dns::create_udp_socket_for_ip,
-    chacha20poly1305::{aead::AeadInPlace, Tag as XTag, XChaCha20Poly1305, XNonce},
-};
+use chacha20poly1305::{aead::AeadInPlace, Tag as XTag, XChaCha20Poly1305, XNonce};
 use {
     aes::{
         cipher::{BlockDecrypt, BlockEncrypt, KeyInit},
@@ -797,7 +794,10 @@ impl OutboundHandler for ShadowsocksOutbound {
     async fn dial_udp(&self, _: &Metadata) -> Result<DialedUdp> {
         self.core.require_udp("Shadowsocks")?;
         let sa = self.core.resolve_first(&self.dns, "SS").await?;
-        let sock = create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
+        let sock = self
+            .dns
+            .egress()
+            .create_udp_socket_for_ip(sa.is_ipv6(), sa.ip().is_loopback())?;
         Ok(DialedUdp::simple(
             Arc::new(SsUdpRelay::new(sock, sa, self.key.clone())?),
             &self.core.name,

@@ -59,6 +59,50 @@ pub(super) enum ProbeBudget {
     StateChanged,
 }
 
+pub(super) struct EvictedProbeLease {
+    owner: Option<Arc<UdpRelayCore>>,
+    _weak: Weak<UdpRelayCore>,
+    _alive: Arc<AtomicBool>,
+    _canary_guard: Option<OwnedFlagGuard>,
+    expired: bool,
+}
+
+impl EvictedProbeLease {
+    /// Expires a displaced/stale probe lease while `udp_phase_lock` is held.
+    pub(super) fn from_taken_locked(
+        old: UdpProbeLease,
+        now_ms: u64,
+        skip_owner_id: Option<u64>,
+    ) -> Self {
+        let mut owner = None;
+        let mut expired = false;
+        if skip_owner_id != Some(old.owner_id) {
+            if let Some(o) = old.owner.upgrade() {
+                expired =
+                    o.expire_probing_phase_only(old.token, now_ms, false, "probe-lease-expired");
+                owner = Some(o);
+            }
+        }
+        Self {
+            owner,
+            _weak: old.owner,
+            _alive: old.alive,
+            _canary_guard: old.canary_guard,
+            expired,
+        }
+    }
+
+    /// Notifies waiters and drops owned Arcs/guards AFTER releasing `udp_phase_lock`.
+    pub(super) fn finish_outside_locks(self) {
+        if self.expired {
+            if let Some(ref o) = self.owner {
+                o.switch_notify.notify_waiters();
+            }
+        }
+        drop(self);
+    }
+}
+
 pub(super) struct UdpRelayCore {
     pub(super) relay_id: u64,
     pub(super) alive: Arc<AtomicBool>,
@@ -285,11 +329,7 @@ impl UdpRelayCore {
         {
             return false;
         }
-        let mut evicted_owner: Option<Arc<UdpRelayCore>> = None;
-        let mut evicted_weak: Option<Weak<UdpRelayCore>> = None;
-        let mut evicted_alive: Option<Arc<AtomicBool>> = None;
-        let mut dropped_canary: Option<OwnedFlagGuard> = None;
-        let mut evicted_expired = false;
+        let mut evicted_lease: Option<EvictedProbeLease> = None;
         let (claimed_tok, entered) = {
             let _hand = self.dial.udp_phase_lock.write();
             let (claimed_tok, rseq, start_epoch, evicted) = {
@@ -302,22 +342,19 @@ impl UdpRelayCore {
                 if active_other {
                     (0, 0, 0, None)
                 } else {
-                    let (evicted, mut stolen_canary) = match lease.take() {
-                        Some(old) => {
-                            evicted_alive = Some(old.alive);
-                            (Some((old.owner_id, old.token, old.owner)), old.canary_guard)
-                        }
-                        None => (None, None),
+                    let mut taken = lease.take();
+                    let stolen_canary = if needs_canary {
+                        taken.as_mut().and_then(|old| old.canary_guard.take())
+                    } else {
+                        None
                     };
                     let canary_res = if needs_canary {
                         stolen_canary
-                            .take()
                             .or_else(|| self.dial.quic_health.try_claim_canary())
                             .map(Some)
                     } else {
                         Some(None)
                     };
-                    dropped_canary = stolen_canary;
                     if let Some(canary_guard) = canary_res {
                         let new_tok = primary
                             .conn
@@ -341,25 +378,18 @@ impl UdpRelayCore {
                             alive: self.alive.clone(),
                             canary_guard,
                         });
-                        (new_tok, rseq, start_epoch, evicted)
+                        (new_tok, rseq, start_epoch, taken)
                     } else {
-                        (0, 0, 0, evicted)
+                        (0, 0, 0, taken)
                     }
                 }
             };
-            if let Some((old_id, old_tok, old_weak)) = evicted {
-                if old_id != self.relay_id {
-                    if let Some(old_arc) = old_weak.upgrade() {
-                        evicted_expired = old_arc.expire_probing_phase_only(
-                            old_tok,
-                            now_ms,
-                            false,
-                            "probe-lease-expired",
-                        );
-                        evicted_owner = Some(old_arc);
-                    }
-                }
-                evicted_weak = Some(old_weak);
+            if let Some(old) = evicted {
+                evicted_lease = Some(EvictedProbeLease::from_taken_locked(
+                    old,
+                    now_ms,
+                    Some(self.relay_id),
+                ));
             }
             if claimed_tok == 0 {
                 (0, false)
@@ -390,18 +420,12 @@ impl UdpRelayCore {
                 .extra
                 .release_probe_lease(self.relay_id, claimed_tok);
         }
-        if evicted_expired {
-            if let Some(ref old_arc) = evicted_owner {
-                old_arc.switch_notify.notify_waiters();
-            }
+        if let Some(ev) = evicted_lease {
+            ev.finish_outside_locks();
         }
         if entered {
             self.switch_notify.notify_waiters();
         }
-        drop(evicted_owner);
-        drop(evicted_weak);
-        drop(evicted_alive);
-        drop(dropped_canary);
         entered
     }
 

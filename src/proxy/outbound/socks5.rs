@@ -1,9 +1,9 @@
 use super::prelude::*;
+use crate::common::stream::PrefixedStream;
 use crate::transport::{
     read_http_headers,
     tls::{connect_tls, TlsOptions},
 };
-use crate::{common::stream::PrefixedStream, dns::create_udp_socket_for_ip};
 use {
     base64::Engine,
     tokio::{net::UdpSocket, sync::Mutex},
@@ -233,7 +233,11 @@ impl OutboundHandler for Socks5Outbound {
                 SocketAddr::new(*ips.first().ok_or_else(|| anyhow!("no UDP relay IP"))?, p)
             }
         };
-        let udp = create_udp_socket_for_ip(relay.is_ipv6(), relay.ip().is_loopback())?;
+        let udp = self
+            .ep
+            .dns
+            .egress()
+            .create_udp_socket_for_ip(relay.is_ipv6(), relay.ip().is_loopback())?;
         let r = Socks5UdpRelay {
             ctrl: Mutex::new(s),
             udp,

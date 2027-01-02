@@ -1,3 +1,4 @@
+pub mod egress;
 pub mod h2;
 pub mod h3;
 pub mod halo;
@@ -11,7 +12,8 @@ pub mod tcp {
 use crate::{
     common::stream::BoxedStream as BoxS,
     config::{ProxyConfig, ProxyIpVersion},
-    dns::{dial_physical_tcp, DnsResolver},
+    dns::DnsResolver,
+    transport::egress::EgressContext,
 };
 use std::{
     future::Future,
@@ -55,7 +57,7 @@ pub async fn dial_proxy_tcp_with_ip_version(
     if filtered.is_empty() {
         bail!("no {} IP address for proxy server {h}", ip_ver.label());
     }
-    dial_ips_tcp(&filtered, p, c, to).await
+    dial_ips_tcp_with_egress(d.egress(), &filtered, p, c, to).await
 }
 pub async fn dial_direct_tcp(
     d: &DnsResolver,
@@ -69,9 +71,10 @@ pub async fn dial_direct_tcp(
         Some(i) => vec![i],
         None => d.resolve_direct(h).await?,
     };
-    dial_ips_tcp(&ips, p, c, to).await
+    dial_ips_tcp_with_egress(d.egress(), &ips, p, c, to).await
 }
-pub async fn dial_ips_tcp(
+pub async fn dial_ips_tcp_with_egress(
+    egress: &EgressContext,
     ips: &[IpAddr],
     port: u16,
     conc: bool,
@@ -80,11 +83,11 @@ pub async fn dial_ips_tcp(
     let mut err = anyhow!("no destination IP addresses to dial");
     for ch in ips.chunks(if conc { 4 } else { 1 }) {
         let r = if ch.len() == 1 {
-            dial_physical_tcp((ch[0], port).into(), to).await
+            egress.dial_physical_tcp((ch[0], port).into(), to).await
         } else {
             select_ok(
                 ch.iter()
-                    .map(|&ip| Box::pin(dial_physical_tcp((ip, port).into(), to))),
+                    .map(|&ip| Box::pin(egress.dial_physical_tcp((ip, port).into(), to))),
             )
             .await
             .map(|(s, _)| s)
@@ -95,6 +98,14 @@ pub async fn dial_ips_tcp(
         }
     }
     Err(err)
+}
+pub async fn dial_ips_tcp(
+    ips: &[IpAddr],
+    port: u16,
+    conc: bool,
+    to: Duration,
+) -> Result<TcpStream> {
+    dial_ips_tcp_with_egress(EgressContext::global(), ips, port, conc, to).await
 }
 pub(crate) async fn relay_tcp_fallback<S: AsyncRead + AsyncWrite + Unpin>(
     mut client: S,

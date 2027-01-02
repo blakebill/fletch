@@ -1,9 +1,9 @@
 pub(crate) mod priority_stream;
 use super::{
     apply_quic_congestion, build_quic_client_config, dial_quic_connection_0rtt,
-    halo_quic_transport, is_delay_probe, mono_ms, new_quic_client_udp, open_h3_ctrl_uni,
-    parse_salamander_pw, prelude::*, FragAssembler, QuicConn, SalamanderUdpSocket, StandbyLimits,
-    StandbyPool,
+    halo_quic_transport, is_delay_probe, mono_ms, new_quic_client_udp_with_egress,
+    open_h3_ctrl_uni, parse_salamander_pw, prelude::*, FragAssembler, QuicConn,
+    SalamanderUdpSocket, StandbyLimits, StandbyPool,
 };
 use crate::transport::{
     clean_path, format_uri_host,
@@ -73,28 +73,6 @@ const TCP_STANDBY_LIMITS: StandbyLimits = StandbyLimits {
 
 static NEXT_HALO_QUIC_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HALO_UDP_RELAY_ID: AtomicU64 = AtomicU64::new(1);
-
-macro_rules! str_enum {
-    ($name:ident { $($v:ident => $s:expr),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum $name {
-            $($v),+
-        }
-        impl $name {
-            fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$v => $s),+
-                }
-            }
-        }
-    };
-}
-
-str_enum!(HaloCarrier { Auto => "auto", Quic => "quic", H2 => "h2", TcpSplice => "tcp" });
-str_enum!(HaloFlow { Auto => "auto", Splice => "halo-splice", Cdn => "halo-cdn" });
-str_enum!(UdpRelayMode { Auto => "auto", Quic => "quic", Stream => "stream" });
-str_enum!(TrafficClass { Auto => "auto", Interactive => "interactive", Standard => "standard", Bulk => "bulk" });
-str_enum!(AutoPolicy { Dynamic => "dynamic", Fixed => "fixed" });
 
 #[inline]
 fn norm_opt(v: Option<&str>) -> Option<String> {
@@ -239,8 +217,11 @@ fn try_claim_slot(
 }
 
 mod dial;
+mod dial_h2_tcp;
+mod dial_quic;
 mod dual_tier_pool;
 mod h2_pool;
+mod plan;
 mod quic_pool;
 mod udp_adaptive;
 mod udp_quic;
@@ -249,6 +230,7 @@ mod udp_stream;
 use dial::*;
 use dual_tier_pool::*;
 use h2_pool::*;
+use plan::*;
 use quic_pool::*;
 use udp_adaptive::*;
 use udp_quic::*;
@@ -269,8 +251,12 @@ impl Drop for HaloOutbound {
     fn drop(&mut self) {
         self.p.shutdown.cancel();
         self.p.quic_pool.drain_all();
-        self.p.h2_pool.drain_all();
-        self.p.tcp_standby.close();
+        if let Some(ref h2) = self.p.h2_pool {
+            h2.drain_all();
+        }
+        if let Some(ref standby) = self.p.tcp_standby {
+            standby.close();
+        }
     }
 }
 
@@ -417,20 +403,29 @@ impl HaloOutbound {
             .filter(|&v| v > 0)
             .map(|v| v.clamp(25, 60_000))
             .unwrap_or(POOL_REAP_TICK_MS);
-        let quic_pool = Arc::new(HaloQuicPool::new(pool_idle_timeout_ms));
+        let plan = EffectiveHaloPlan::resolve(carrier, flow, udp_mode);
+        let egress = dns.egress().clone();
+        let quic_pool = Arc::new(HaloQuicPool::new_with_egress(
+            pool_idle_timeout_ms,
+            egress.clone(),
+        ));
         let quic_health = Arc::new(QuicHealthMonitor::new(
             quic_pool.clone(),
             cooldown_override_ms,
             auto_policy == AutoPolicy::Fixed,
         ));
+        let h2_pool = plan
+            .uses_h2
+            .then(|| HaloH2Pool::new_with_egress(pool_idle_timeout_ms, egress.clone()));
+        let tcp_standby = plan
+            .uses_tcp_standby
+            .then(|| StandbyPool::new_with_egress(TCP_STANDBY_LIMITS, egress));
         let p = Arc::new(HaloDial {
             core: OutboundCore::from_config(cfg, true),
             master_key,
             sni_bind,
             profile,
-            carrier,
-            flow,
-            udp_mode,
+            plan,
             traffic_class,
             auto_policy,
             cc_name,
@@ -449,8 +444,8 @@ impl HaloOutbound {
             dns,
             quic_pool,
             quic_health,
-            h2_pool: HaloH2Pool::new(pool_idle_timeout_ms),
-            tcp_standby: StandbyPool::new(TCP_STANDBY_LIMITS),
+            h2_pool,
+            tcp_standby,
             pool_reap_tick_ms,
             idle_reaper_running: Arc::new(AtomicBool::new(false)),
             shutdown: CancellationToken::new(),
@@ -468,6 +463,16 @@ impl HaloOutbound {
         HaloTelemetry::global().register_pool(Arc::downgrade(&p) as Weak<dyn HaloPoolInspect>);
         Ok(Arc::new(Self { p }))
     }
+
+    #[doc(hidden)]
+    pub fn debug_pool_presence(&self) -> (bool, bool, bool, bool) {
+        (
+            self.p.plan.uses_quic,
+            self.p.h2_pool.is_some(),
+            self.p.tcp_standby.is_some(),
+            self.p.idle_reaper_running.load(Acquire),
+        )
+    }
 }
 
 #[async_trait]
@@ -478,11 +483,11 @@ impl OutboundHandler for HaloOutbound {
         if !is_delay_probe(meta) {
             self.p.opened_reqs.fetch_add(1, Relaxed);
         }
-        let stream = match self.p.carrier {
-            HaloCarrier::Quic => self.p.dial_quic_tcp(meta).await?,
-            HaloCarrier::H2 => self.p.dial_h2_tcp(meta).await?,
-            HaloCarrier::TcpSplice => self.p.dial_tcp_splice(meta).await?,
-            HaloCarrier::Auto => {
+        let stream = match self.p.plan.tcp {
+            TcpDispatchPlan::QuicOnly => self.p.dial_quic_tcp(meta).await?,
+            TcpDispatchPlan::H2Only => self.p.dial_h2_tcp(meta).await?,
+            TcpDispatchPlan::TcpSpliceOnly => self.p.dial_tcp_splice(meta).await?,
+            TcpDispatchPlan::AutoQuicOrFallback { .. } => {
                 if self.p.should_bypass_quic_for_interactive_probe(meta) {
                     *self.p.last_reason.lock() = "quic-bulk-warm-h2-bypass";
                     self.p.dial_tcp_fallback(meta).await?
@@ -498,7 +503,7 @@ impl OutboundHandler for HaloOutbound {
     }
 
     async fn dial_tcp_over(&self, stream: BoxS, meta: &Metadata) -> Result<DialedTcp> {
-        let wrapped = if self.p.carrier == HaloCarrier::H2 || self.p.is_cdn() {
+        let wrapped = if self.p.plan.carrier == HaloCarrier::H2 || self.p.is_cdn() {
             self.p.wrap_h2_over(stream, meta).await?
         } else {
             self.p.wrap_tcp_splice(stream, meta).await?
@@ -509,82 +514,69 @@ impl OutboundHandler for HaloOutbound {
     async fn dial_udp(&self, _meta: &Metadata) -> Result<DialedUdp> {
         self.p.opened_reqs.fetch_add(1, Relaxed);
         self.p.core.require_udp("HALO")?;
-        let relay: Arc<dyn PacketRelay> = match self.p.udp_mode {
-            UdpRelayMode::Quic => self.p.dial_quic_udp().await? as Arc<dyn PacketRelay>,
-            UdpRelayMode::Stream => {
-                if self.p.carrier == HaloCarrier::TcpSplice || self.p.flow == HaloFlow::Splice {
-                    self.p.dial_tcp_splice_udp().await?
-                } else if self.p.carrier == HaloCarrier::Auto {
-                    self.p.sample_quic_pool_health();
-                    let live_quic = if self.p.quic_health.allows_new_quic() {
-                        self.p.quic_pool.pick_fast_lane().or_else(|| {
-                            self.p
-                                .quic_pool
-                                .pick_general()
-                                .map(|(c, slot, ..)| (c, slot))
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some((qconn, qslot)) = live_quic {
-                        self.p.spawn_prewarm_quic_fast_lane();
-                        let res = self.p.dial_quic_stream_udp(qconn.clone()).await;
-                        drop(qslot);
-                        match res {
-                            Ok(qr) => {
-                                Arc::new(HybridStreamUdpRelay::new(self.p.clone(), qconn, qr))
-                            }
-                            Err(e)
-                                if self.p.shutdown.is_cancelled() || self.p.is_auth_rejected() =>
-                            {
-                                return Err(e);
-                            }
-                            Err(_) => {
-                                let r = self.p.dial_h2_udp().await?;
-                                self.p.spawn_prewarm_h2_pool();
-                                r
-                            }
+        let relay: Arc<dyn PacketRelay> = match self.p.plan.udp {
+            UdpDispatchPlan::QuicDatagramOnly => {
+                self.p.dial_quic_udp().await? as Arc<dyn PacketRelay>
+            }
+            UdpDispatchPlan::TcpSpliceStream => self.p.dial_tcp_splice_udp().await?,
+            UdpDispatchPlan::H2StreamOnly => self.p.dial_h2_udp().await?,
+            UdpDispatchPlan::HybridStreamQuicOrH2 => {
+                self.p.sample_quic_pool_health();
+                let live_quic = if self.p.quic_health.allows_new_quic() {
+                    self.p.quic_pool.pick_fast_lane().or_else(|| {
+                        self.p
+                            .quic_pool
+                            .pick_general()
+                            .map(|(c, slot, ..)| (c, slot))
+                    })
+                } else {
+                    None
+                };
+                if let Some((qconn, qslot)) = live_quic {
+                    self.p.spawn_prewarm_quic_fast_lane();
+                    let res = self.p.dial_quic_stream_udp(qconn.clone()).await;
+                    drop(qslot);
+                    match res {
+                        Ok(qr) => Arc::new(HybridStreamUdpRelay::new(self.p.clone(), qconn, qr)),
+                        Err(e) if self.p.shutdown.is_cancelled() || self.p.is_auth_rejected() => {
+                            return Err(e);
                         }
-                    } else {
-                        let r = self.p.dial_h2_udp().await?;
-                        self.p.spawn_prewarm_h2_pool();
-                        r
+                        Err(_) => {
+                            let r = self.p.dial_h2_udp().await?;
+                            self.p.spawn_prewarm_h2_pool();
+                            r
+                        }
                     }
                 } else {
-                    self.p.dial_h2_udp().await?
+                    let r = self.p.dial_h2_udp().await?;
+                    self.p.spawn_prewarm_h2_pool();
+                    r
                 }
             }
-            UdpRelayMode::Auto => match self.p.carrier {
-                HaloCarrier::Quic => {
-                    let primary = self.p.dial_quic_udp().await?;
-                    let adaptive = AdaptiveHaloUdpRelay::new(
-                        self.p.clone(),
-                        primary,
-                        UdpFallbackKind::QuicStream,
-                    );
-                    self.p.register_udp_relay(&adaptive);
-                    adaptive
-                }
-                HaloCarrier::H2 => self.p.dial_h2_udp().await?,
-                HaloCarrier::TcpSplice => self.p.dial_tcp_splice_udp().await?,
-                HaloCarrier::Auto => {
-                    self.p
-                        .try_quic_or(
-                            async {
-                                let primary = self.p.dial_quic_udp().await?;
-                                let adaptive = AdaptiveHaloUdpRelay::new(
-                                    self.p.clone(),
-                                    primary,
-                                    UdpFallbackKind::H2Stream,
-                                );
-                                self.p.register_udp_relay(&adaptive);
-                                Ok(adaptive as Arc<dyn PacketRelay>)
-                            },
-                            self.p.dial_h2_udp(),
-                        )
-                        .await?
-                }
-            },
+            UdpDispatchPlan::AdaptiveQuicWithQuicStream => {
+                let primary = self.p.dial_quic_udp().await?;
+                let adaptive =
+                    AdaptiveHaloUdpRelay::new(self.p.clone(), primary, UdpFallbackKind::QuicStream);
+                self.p.register_udp_relay(&adaptive);
+                adaptive
+            }
+            UdpDispatchPlan::AdaptiveAutoQuicOrH2 => {
+                self.p
+                    .try_quic_or(
+                        async {
+                            let primary = self.p.dial_quic_udp().await?;
+                            let adaptive = AdaptiveHaloUdpRelay::new(
+                                self.p.clone(),
+                                primary,
+                                UdpFallbackKind::H2Stream,
+                            );
+                            self.p.register_udp_relay(&adaptive);
+                            Ok(adaptive as Arc<dyn PacketRelay>)
+                        },
+                        self.p.dial_h2_udp(),
+                    )
+                    .await?
+            }
         };
         self.p.ensure_idle_reaper();
         Ok(DialedUdp::simple(relay, &self.p.core.name))

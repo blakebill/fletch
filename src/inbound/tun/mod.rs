@@ -50,7 +50,7 @@ use {
     tokio::{spawn, sync::mpsc},
 };
 fn clear_tun(t: &Tunnel) {
-    crate::dns::LINUX_TUN_ACTIVE.store(false, Relaxed);
+    t.egress.set_linux_tun_active(false);
     t.tun_active.store(false, Relaxed);
     t.unregister_tun_interface();
     t.clear_tun_stack_wakers();
@@ -406,15 +406,8 @@ pub async fn start_tun(
     tun: Arc<Tunnel>,
     sd: CancellationToken,
 ) -> Result<TunHandle> {
-    start_tun_with_mark(
-        cfg,
-        enable_v6,
-        crate::dns::ROUTING_MARK.load(Acquire),
-        workdir,
-        tun,
-        sd,
-    )
-    .await
+    let routing_mark = tun.egress.routing_mark();
+    start_tun_with_mark(cfg, enable_v6, routing_mark, workdir, tun, sd).await
 }
 
 #[cfg(windows)]
@@ -599,15 +592,8 @@ pub async fn start_tun(
     tun: Arc<Tunnel>,
     sd: CancellationToken,
 ) -> Result<TunHandle> {
-    start_tun_with_mark(
-        cfg,
-        enable_v6,
-        crate::dns::ROUTING_MARK.load(Acquire),
-        workdir,
-        tun,
-        sd,
-    )
-    .await
+    let routing_mark = tun.egress.routing_mark();
+    start_tun_with_mark(cfg, enable_v6, routing_mark, workdir, tun, sd).await
 }
 #[cfg(target_os = "linux")]
 pub async fn start_tun_with_mark(

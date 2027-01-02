@@ -15,6 +15,7 @@ pub mod routing;
 pub mod rules;
 pub mod sniffer;
 pub mod transport;
+pub use transport::egress;
 pub mod tunnel;
 #[allow(deprecated)] // Intentionally pinned to ring backend (never aws-lc-rs).
 fn build_ring_provider(include_p384_kx: bool) -> std::sync::Arc<rustls::crypto::CryptoProvider> {

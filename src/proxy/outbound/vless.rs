@@ -384,7 +384,8 @@ impl VlessOutbound {
         conc: bool,
     ) -> Result<Arc<Self>> {
         let (uuid, tr, reality, flow, use_xudp) = Self::validate_config(cfg, conc)?;
-        let standby = pre_connect_limits(cfg, &tr, reality.is_some()).map(StandbyPool::new);
+        let standby = pre_connect_limits(cfg, &tr, reality.is_some())
+            .map(|lim| StandbyPool::new_with_egress(lim, dns.egress().clone()));
         Ok(Arc::new(Self {
             p: Arc::new(VlessDial {
                 core: OutboundCore::from_config(cfg, true),
