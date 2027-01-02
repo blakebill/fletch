@@ -7,7 +7,10 @@ pub mod tuic;
 pub mod vless;
 pub mod vmess;
 
-use super::{inbound_mono_ms, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle};
+use super::{
+    inbound_mono_ms, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
+    UdpRxHandler,
+};
 use crate::{
     common::{
         stream::{tune_quic_udp_socket, tune_tcp_stream, tune_udp_socket, BoxedStream},
@@ -723,6 +726,28 @@ impl ServerUdpDispatcher<()> {
     }
 }
 
+struct ServerUdpRxHandler<T> {
+    tag: T,
+    rtx: mpsc::Sender<(T, Vec<u8>, TargetAddr)>,
+    active_ts: Arc<AtomicU64>,
+}
+
+impl<T: Copy + Send + 'static> UdpRxHandler for ServerUdpRxHandler<T> {
+    fn on_rx(&self, src: TargetAddr, payload: &[u8]) -> impl Future<Output = bool> + Send {
+        let tag = self.tag;
+        let rtx = self.rtx.clone();
+        let active_ts = self.active_ts.clone();
+        let pkt = payload.to_vec();
+        async move {
+            let ok = rtx.send((tag, pkt, src)).await.is_ok();
+            if ok {
+                active_ts.store(inbound_mono_ms(), Relaxed);
+            }
+            ok
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn server_dial_and_send_udp<T: Copy + Send + 'static>(
     ph: UdpRelayPoolHandle,
@@ -753,6 +778,11 @@ async fn server_dial_and_send_udp<T: Copy + Send + 'static>(
     else {
         return;
     };
+    let on_rx = ServerUdpRxHandler {
+        tag,
+        rtx,
+        active_ts,
+    };
     let Ok(Some((name, relay, act))) = ph
         .get_or_dial(
             pre.slot_key.clone(),
@@ -762,17 +792,7 @@ async fn server_dial_and_send_udp<T: Copy + Send + 'static>(
             pre.route_gen,
             &pre.meta,
             Some(sweep),
-            move |src, pkt| {
-                let rtx = rtx.clone();
-                let active_ts = active_ts.clone();
-                async move {
-                    let ok = rtx.send((tag, pkt, src)).await.is_ok();
-                    if ok {
-                        active_ts.store(inbound_mono_ms(), Relaxed);
-                    }
-                    ok
-                }
-            },
+            on_rx,
         )
         .await
     else {

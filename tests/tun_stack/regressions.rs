@@ -3809,7 +3809,7 @@ rules:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn regression_udp_pool_cold_lookup_dead_reclaim_and_lru_eviction() {
-    use fletch::inbound::{UdpRelayPool, UdpSlotKey, MAX_UDP_RELAYS};
+    use fletch::inbound::{NoopUdpRxHandler, UdpRelayPool, UdpSlotKey, MAX_UDP_RELAYS};
     use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::{Barrier, Notify};
@@ -3967,7 +3967,7 @@ rules:
                     route_gen,
                     &meta,
                     None,
-                    |_, _| async { true },
+                    NoopUdpRxHandler,
                 )
                 .await
                 .unwrap()
@@ -3991,7 +3991,7 @@ rules:
                 route_gen,
                 &meta,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
             .unwrap()
@@ -4020,7 +4020,7 @@ rules:
                 route_gen,
                 &meta,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
             .unwrap()
@@ -4070,7 +4070,7 @@ rules:
                     route_gen,
                     &meta,
                     None,
-                    |_, _| async { true },
+                    NoopUdpRxHandler,
                 )
                 .await
                 .unwrap()
@@ -4101,7 +4101,7 @@ rules:
                 route_gen,
                 &meta,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
             .unwrap()
@@ -4145,7 +4145,7 @@ rules:
                 route_gen,
                 &meta,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
             .unwrap()
@@ -4195,7 +4195,7 @@ rules:
                     route_gen,
                     &meta,
                     None,
-                    |_, _| async { true },
+                    NoopUdpRxHandler,
                 )
                 .await
                 .unwrap()
@@ -4232,7 +4232,7 @@ rules:
                 route_gen,
                 &m1,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
         });
@@ -4250,7 +4250,7 @@ rules:
                 route_gen,
                 &m2,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
         });
@@ -4318,7 +4318,7 @@ rules:
                 route_gen,
                 &meta,
                 Some(on_dead.clone()),
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
             .unwrap()
@@ -4349,4 +4349,168 @@ rules:
         cancel.cancel();
         pool.teardown();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_udp_pool_rx_handler_borrowed_slice_and_lifecycle() {
+    use fletch::inbound::{SyncUdpRxHandler, UdpRelayPool, UdpSlotKey};
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+
+    enum RxStep {
+        Packet(TargetAddr, Vec<u8>),
+        TransientErr,
+    }
+
+    struct ScriptedRelay {
+        steps: parking_lot::Mutex<VecDeque<RxStep>>,
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl PacketRelay for ScriptedRelay {
+        async fn send_to(&self, data: &[u8], _target: &TargetAddr) -> anyhow::Result<usize> {
+            Ok(data.len())
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> anyhow::Result<(usize, TargetAddr)> {
+            loop {
+                if let Some(step) = self.steps.lock().pop_front() {
+                    match step {
+                        RxStep::Packet(src, data) => {
+                            buf[..data.len()].copy_from_slice(&data);
+                            return Ok((data.len(), src));
+                        }
+                        RxStep::TransientErr => {
+                            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                        }
+                    }
+                }
+                self.gate.notified().await;
+            }
+        }
+    }
+
+    struct ScriptedOutbound {
+        relay: Arc<ScriptedRelay>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for ScriptedOutbound {
+        fn name(&self) -> &str {
+            "ScriptedOb"
+        }
+        fn proto_type(&self) -> &str {
+            "Scripted"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<DialedTcp> {
+            anyhow::bail!("tcp unused")
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+            Ok(DialedUdp::simple(self.relay.clone(), self.name()))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+proxies:
+  - { name: ScriptedOb, type: direct }
+rules:
+  - MATCH,ScriptedOb
+"#,
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let route_gen = tun.config_generation();
+    let cancel = CancellationToken::new();
+    let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+    let handle = pool.handle();
+
+    let src1 = TargetAddr::Ip("1.1.1.1:53".parse().unwrap());
+    let src2 = TargetAddr::Ip("8.8.8.8:443".parse().unwrap());
+    let src3 = TargetAddr::Ip("9.9.9.9:53".parse().unwrap());
+    let relay = Arc::new(ScriptedRelay {
+        steps: parking_lot::Mutex::new(VecDeque::from([
+            RxStep::Packet(src1.clone(), b"hello-udp".to_vec()),
+            RxStep::TransientErr,
+            RxStep::Packet(src2.clone(), b"second-frame!".to_vec()),
+            RxStep::Packet(src3.clone(), b"stop-now".to_vec()),
+        ])),
+        gate: Arc::new(Notify::new()),
+    });
+    let ob: Arc<dyn OutboundHandler> = Arc::new(ScriptedOutbound {
+        relay: relay.clone(),
+    });
+    let key = UdpSlotKey::Shared(Arc::from("ScriptedOb"));
+    let meta = Metadata::from_target(
+        Network::Udp,
+        "Test",
+        None,
+        TargetAddr::Ip("1.1.1.1:53".parse().unwrap()),
+    );
+
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::<(TargetAddr, Vec<u8>)>::new()));
+    let seen_c = seen.clone();
+    let on_dead = Arc::new(Notify::new());
+    let dl_before = tun.connections.traffic.totals().1;
+
+    let notified = on_dead.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let (_, _, act) = handle
+        .get_or_dial(
+            key.clone(),
+            ob.clone(),
+            "MATCH".into(),
+            String::new(),
+            route_gen,
+            &meta,
+            Some(on_dead.clone()),
+            SyncUdpRxHandler(move |src, payload: &[u8]| {
+                seen_c.lock().push((src, payload.to_vec()));
+                payload != b"stop-now"
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("on_dead must fire when UdpRxHandler::on_rx returns false");
+
+    let recorded = seen.lock().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (src1, b"hello-udp".to_vec()),
+            (src2, b"second-frame!".to_vec()),
+            (src3, b"stop-now".to_vec()),
+        ],
+        "transient error must be skipped and all borrowed slices delivered in order"
+    );
+
+    // Download accounting counts only packets where on_rx returned true.
+    let expected_bytes = (b"hello-udp".len() + b"second-frame!".len()) as u64;
+    assert_eq!(act.stats.download.load(Ordering::Relaxed), expected_bytes);
+    let dl_after = tun.connections.traffic.totals().1;
+    assert_eq!(dl_after.saturating_sub(dl_before), expected_bytes);
+
+    // Dead entry must be marked dead and swept cleanly.
+    assert!(pool.try_get_warm(&key, route_gen, &ob).is_none());
+    pool.sweep_dead();
+    assert_eq!(tun.udp_pool_stats().active_relays, 0);
+
+    cancel.cancel();
+    relay.gate.notify_waiters();
+    pool.teardown();
 }

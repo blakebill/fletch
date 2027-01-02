@@ -41,6 +41,36 @@ const SLOW_UDP_QUEUE_CAP: usize = 256;
 /// Maximum shared queued payload bytes per pool.
 const SLOW_UDP_MAX_BYTES: usize = 256 * 1024;
 
+/// Zero-allocation async handler for inbound UDP reply packets received by `UdpRelayPool`.
+#[doc(hidden)]
+pub trait UdpRxHandler: Send + 'static {
+    fn on_rx(&self, src: TargetAddr, payload: &[u8]) -> impl Future<Output = bool> + Send;
+}
+
+/// No-op `UdpRxHandler` that accepts every packet without inspecting it (for tests/benchmarks).
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopUdpRxHandler;
+
+impl UdpRxHandler for NoopUdpRxHandler {
+    fn on_rx(&self, _src: TargetAddr, _payload: &[u8]) -> impl Future<Output = bool> + Send {
+        std::future::ready(true)
+    }
+}
+
+/// Synchronous closure adapter implementing `UdpRxHandler` without boxing or allocations.
+#[doc(hidden)]
+pub struct SyncUdpRxHandler<F>(pub F);
+
+impl<F> UdpRxHandler for SyncUdpRxHandler<F>
+where
+    F: Fn(TargetAddr, &[u8]) -> bool + Send + 'static,
+{
+    fn on_rx(&self, src: TargetAddr, payload: &[u8]) -> impl Future<Output = bool> + Send {
+        std::future::ready((self.0)(src, payload))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdpPoolStatsSnapshot {
     pub active_relays: u64,
@@ -453,7 +483,7 @@ impl UdpRelayPoolInner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn get_or_dial<F, Fut>(
+    async fn get_or_dial<H>(
         &self,
         slot_key: UdpSlotKey,
         ob: Arc<dyn OutboundHandler>,
@@ -462,11 +492,10 @@ impl UdpRelayPoolInner {
         route_gen: u64,
         meta: &Metadata,
         on_dead: Option<Arc<Notify>>,
-        on_rx: F,
+        on_rx: H,
     ) -> Result<Option<(UdpSlotKey, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
     where
-        F: Fn(TargetAddr, Vec<u8>) -> Fut + Send + 'static,
-        Fut: Future<Output = bool> + Send + 'static,
+        H: UdpRxHandler,
     {
         let pinned_fake = slot_key.is_pinned_fake();
         if self.cancel.is_cancelled() {
@@ -595,7 +624,7 @@ impl UdpRelayPoolInner {
                     }
                     Err(_) => break,
                 };
-                if !on_rx(src, buf[..n].to_vec()).await {
+                if !on_rx.on_rx(src, &buf[..n]).await {
                     break;
                 }
                 ar.stats.download.fetch_add(n as u64, Relaxed);
@@ -883,7 +912,7 @@ impl UdpRelayPoolHandle {
 
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub async fn get_or_dial<F, Fut>(
+    pub async fn get_or_dial<H>(
         &self,
         slot_key: UdpSlotKey,
         ob: Arc<dyn OutboundHandler>,
@@ -892,11 +921,10 @@ impl UdpRelayPoolHandle {
         route_gen: u64,
         meta: &Metadata,
         on_dead: Option<Arc<Notify>>,
-        on_rx: F,
+        on_rx: H,
     ) -> Result<Option<(UdpSlotKey, Arc<dyn PacketRelay>, Arc<ActiveConnection>)>>
     where
-        F: Fn(TargetAddr, Vec<u8>) -> Fut + Send + 'static,
-        Fut: Future<Output = bool> + Send + 'static,
+        H: UdpRxHandler,
     {
         self.0
             .get_or_dial(slot_key, ob, rt, rp, route_gen, meta, on_dead, on_rx)
