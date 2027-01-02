@@ -295,54 +295,98 @@ async fn compute_bootstrap(
 }
 const MAX_STREAM_INFLIGHT: usize = 64;
 
+trait MuxPendingState {
+    type Waiters;
+    fn closed_err(&self) -> Option<&str>;
+    fn fail_locked(&mut self, err: &str) -> Self::Waiters;
+    fn notify_failed(waiters: Self::Waiters, err: &str);
+}
+
+struct MuxShared<P> {
+    closed: AtomicBool,
+    cancel: CancellationToken,
+    pending: Mutex<P>,
+}
+
+impl<P> MuxShared<P> {
+    fn new(pending: P) -> Arc<Self> {
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+            pending: Mutex::new(pending),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Acquire) || self.cancel.is_cancelled()
+    }
+}
+
+impl<P: MuxPendingState> MuxShared<P> {
+    fn closed_error(&self, lbl: &str) -> anyhow::Error {
+        let msg = self
+            .pending
+            .lock()
+            .closed_err()
+            .unwrap_or("connection closed")
+            .to_owned();
+        anyhow!("{lbl} {msg}")
+    }
+
+    fn fail_all(&self, err: String) {
+        self.closed.store(true, Release);
+        let waiters = self.pending.lock().fail_locked(&err);
+        P::notify_failed(waiters, &err);
+        self.cancel.cancel();
+    }
+}
+
+struct MuxClientInner<T, P> {
+    io: T,
+    sem: Arc<tokio::sync::Semaphore>,
+    shared: Arc<MuxShared<P>>,
+}
+
+impl<T, P> Drop for MuxClientInner<T, P> {
+    fn drop(&mut self) {
+        self.shared.cancel.cancel();
+    }
+}
+
 struct MuxPending {
     closed_err: Option<String>,
     next_id: u16,
     waiters: HashMap<u16, tokio::sync::oneshot::Sender<std::result::Result<Vec<u8>, String>>>,
 }
 
-struct MuxShared {
-    closed: AtomicBool,
-    cancel: CancellationToken,
-    pending: Mutex<MuxPending>,
-}
+impl MuxPendingState for MuxPending {
+    type Waiters = HashMap<u16, tokio::sync::oneshot::Sender<std::result::Result<Vec<u8>, String>>>;
 
-impl MuxShared {
-    fn fail_all(&self, err: String) {
-        self.closed.store(true, Release);
-        let waiters = {
-            let mut p = self.pending.lock();
-            if p.closed_err.is_none() {
-                p.closed_err = Some(err.clone());
-            }
-            std::mem::take(&mut p.waiters)
-        };
-        for (_, tx) in waiters {
-            let _ = tx.send(Err(err.clone()));
-        }
-        self.cancel.cancel();
+    fn closed_err(&self) -> Option<&str> {
+        self.closed_err.as_deref()
     }
-}
 
-struct DnsMuxInner {
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    sem: Arc<tokio::sync::Semaphore>,
-    shared: Arc<MuxShared>,
-}
+    fn fail_locked(&mut self, err: &str) -> Self::Waiters {
+        if self.closed_err.is_none() {
+            self.closed_err = Some(err.to_owned());
+        }
+        std::mem::take(&mut self.waiters)
+    }
 
-impl Drop for DnsMuxInner {
-    fn drop(&mut self) {
-        self.shared.cancel.cancel();
+    fn notify_failed(waiters: Self::Waiters, err: &str) {
+        for (_, tx) in waiters {
+            let _ = tx.send(Err(err.to_owned()));
+        }
     }
 }
 
 #[derive(Clone)]
 pub(super) struct DnsMuxClient {
-    inner: Arc<DnsMuxInner>,
+    inner: Arc<MuxClientInner<tokio::sync::mpsc::Sender<Vec<u8>>, MuxPending>>,
 }
 
 struct PendingGuard<'a> {
-    shared: &'a MuxShared,
+    shared: &'a MuxShared<MuxPending>,
     wire_id: u16,
     armed: bool,
 }
@@ -359,14 +403,10 @@ impl DnsMuxClient {
     pub(super) fn spawn<S: DnsStream>(stream: S) -> Self {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_STREAM_INFLIGHT);
-        let shared = Arc::new(MuxShared {
-            closed: AtomicBool::new(false),
-            cancel: CancellationToken::new(),
-            pending: Mutex::new(MuxPending {
-                closed_err: None,
-                next_id: rand::random::<u16>(),
-                waiters: HashMap::new(),
-            }),
+        let shared = MuxShared::new(MuxPending {
+            closed_err: None,
+            next_id: rand::random::<u16>(),
+            waiters: HashMap::new(),
         });
 
         let wr_shared = shared.clone();
@@ -437,8 +477,8 @@ impl DnsMuxClient {
         });
 
         Self {
-            inner: Arc::new(DnsMuxInner {
-                tx,
+            inner: Arc::new(MuxClientInner {
+                io: tx,
                 sem: Arc::new(tokio::sync::Semaphore::new(MAX_STREAM_INFLIGHT)),
                 shared,
             }),
@@ -446,7 +486,7 @@ impl DnsMuxClient {
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        self.inner.shared.closed.load(Acquire) || self.inner.shared.cancel.is_cancelled()
+        self.inner.shared.is_closed()
     }
 
     pub(super) async fn exchange(&self, req: &[u8], lbl: &str) -> Result<(Vec<u8>, Message)> {
@@ -456,30 +496,14 @@ impl DnsMuxClient {
         let n = u16::try_from(req.len()).map_err(|_| anyhow!("{lbl} >64KiB"))?;
         let orig_id = [req[0], req[1]];
         if self.is_closed() {
-            let msg = self
-                .inner
-                .shared
-                .pending
-                .lock()
-                .closed_err
-                .clone()
-                .unwrap_or_else(|| "connection closed".into());
-            bail!("{lbl} {msg}");
+            return Err(self.inner.shared.closed_error(lbl));
         }
 
         let mut buf = timed(3000, lbl, async {
             let _permit = tokio::select! {
                 biased;
                 _ = self.inner.shared.cancel.cancelled() => {
-                    let msg = self
-                        .inner
-                        .shared
-                        .pending
-                        .lock()
-                        .closed_err
-                        .clone()
-                        .unwrap_or_else(|| "connection closed".into());
-                    bail!("{lbl} {msg}");
+                    return Err(self.inner.shared.closed_error(lbl));
                 }
                 p = self.inner.sem.acquire() => p.map_err(|_| anyhow!("{lbl} semaphore closed"))?,
             };
@@ -518,17 +542,9 @@ impl DnsMuxClient {
             let send_res = tokio::select! {
                 biased;
                 _ = self.inner.shared.cancel.cancelled() => {
-                    let msg = self
-                        .inner
-                        .shared
-                        .pending
-                        .lock()
-                        .closed_err
-                        .clone()
-                        .unwrap_or_else(|| "connection closed".into());
-                    Err(anyhow!("{lbl} {msg}"))
+                    Err(self.inner.shared.closed_error(lbl))
                 }
-                r = self.inner.tx.send(frame) => r.map_err(|_| anyhow!("{lbl} writer closed")),
+                r = self.inner.io.send(frame) => r.map_err(|_| anyhow!("{lbl} writer closed")),
             };
             send_res?;
 
@@ -591,6 +607,154 @@ impl MuxPoolConn for DnsUdpMuxClient {
     }
 }
 
+fn format_https_authority(host: &str, port: u16) -> String {
+    let bare = strip_b(host);
+    match (bare.contains(':'), port == 443) {
+        (true, true) => format!("[{bare}]"),
+        (true, false) => format!("[{bare}]:{port}"),
+        (false, true) => bare.into(),
+        (false, false) => format!("{bare}:{port}"),
+    }
+}
+
+enum SingleflightSlot<'a, P, E, R> {
+    Pooled(P),
+    Waited(R),
+    Lead(SingleflightLead<'a, E, R>),
+}
+
+struct SingleflightLead<'a, E, R> {
+    r: &'a DnsResolver,
+    pool_lock: &'a Mutex<PoolState<E, R>>,
+    view_gen: u64,
+    gen: DohGen,
+    key: &'a str,
+    guard: Option<DialGuard<'a, E, R>>,
+}
+
+impl<'a, E, R> SingleflightLead<'a, E, R> {
+    fn notify(&mut self, res: R) {
+        if let Some(mut g) = self.guard.take() {
+            g.done(res);
+        }
+    }
+
+    fn publish<T>(
+        &mut self,
+        should_cache: bool,
+        broadcast: R,
+        is_fresh: impl Fn(&E, DohGen, Instant) -> bool,
+        idle_of: impl Fn(&E) -> Instant,
+        insert: impl FnOnce(&mut PoolState<E, R>, &str, DohGen, Instant, &mut Vec<E>) -> T,
+    ) -> Option<T> {
+        let mut g = self.guard.take()?;
+        let mut to_drop = Vec::new();
+        let mut out = None;
+        let tx = {
+            let (n, mut pool) = (Instant::now(), self.pool_lock.lock());
+            let cur_gen = self.r.current_doh_gen();
+            if should_cache && self.gen == cur_gen && self.view_gen == cur_gen.1 {
+                let gen = self.gen;
+                pool.prune_for_insert(
+                    self.key,
+                    n,
+                    |e, now| is_fresh(e, gen, now),
+                    idle_of,
+                    &mut to_drop,
+                );
+                out = Some(insert(&mut pool, self.key, gen, n, &mut to_drop));
+            }
+            g.take_for_locked_publish(&mut pool)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(Some(broadcast));
+        }
+        drop(to_drop);
+        out
+    }
+
+    fn publish_replace(
+        &mut self,
+        should_cache: bool,
+        broadcast: R,
+        is_fresh: impl Fn(&E, DohGen, Instant) -> bool,
+        idle_of: impl Fn(&E) -> Instant,
+        make_entry: impl FnOnce(u64, DohGen, Instant) -> E,
+    ) -> Option<u64> {
+        self.publish(
+            should_cache,
+            broadcast,
+            is_fresh,
+            idle_of,
+            |pool, key, g, n, to_drop| {
+                let id = pool.alloc_id();
+                if let Some(old) = pool.entries.insert(key.to_string(), make_entry(id, g, n)) {
+                    to_drop.push(old);
+                }
+                id
+            },
+        )
+    }
+}
+
+async fn acquire_singleflight_slot<'a, P, E, R>(
+    r: &'a DnsResolver,
+    pool_lock: &'a Mutex<PoolState<E, R>>,
+    view_gen: u64,
+    allow_pool: bool,
+    key: &'a str,
+    try_reuse: impl Fn(&mut E, DohGen, Instant) -> Option<P>,
+) -> SingleflightSlot<'a, P, E, R>
+where
+    R: Clone,
+{
+    loop {
+        let (gen, now) = (r.current_doh_gen(), Instant::now());
+        let use_pool = allow_pool && view_gen == gen.1;
+        match PoolState::acquire_slot(pool_lock, use_pool, gen, key, now, |e, n| {
+            try_reuse(e, gen, n)
+        }) {
+            PoolSlot::Pooled(p) => return SingleflightSlot::Pooled(p),
+            PoolSlot::Wait(mut rx) => {
+                if let Some(res) = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| (*v).clone())
+                {
+                    return SingleflightSlot::Waited(res);
+                }
+            }
+            PoolSlot::Lead(guard) => {
+                return SingleflightSlot::Lead(SingleflightLead {
+                    r,
+                    pool_lock,
+                    view_gen,
+                    gen,
+                    key,
+                    guard,
+                });
+            }
+        }
+    }
+}
+
+fn evict_pool_entry_if<E, R>(
+    pool_lock: &Mutex<PoolState<E, R>>,
+    key: &str,
+    should_evict: impl FnOnce(&E) -> bool,
+) {
+    let evicted = {
+        let mut pool = pool_lock.lock();
+        if pool.entries.get(key).is_some_and(should_evict) {
+            pool.entries.remove(key)
+        } else {
+            None
+        }
+    };
+    drop(evicted);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn mux_dns_pooled<C, F, Fut>(
     r: &DnsResolver,
@@ -610,38 +774,27 @@ where
 {
     let mut dial = Some(dial);
     let mut failed_pooled_id: Option<u64> = None;
+    let is_fresh = |e: &PooledDnsMux<C>, g: DohGen, n: Instant| {
+        !e.conn.is_closed() && e.g == g && n <= e.exp && n <= e.idle
+    };
 
     loop {
-        let (gen, now) = (r.current_doh_gen(), Instant::now());
-        let use_pool = view_gen == gen.1;
-        let fresh =
-            |e: &PooledDnsMux<C>, n| !e.conn.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
-
-        let slot = PoolState::acquire_slot(pool_lock, use_pool, gen, &key, now, |e, n| {
-            (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
+        let failed_id = failed_pooled_id;
+        match acquire_singleflight_slot(r, pool_lock, view_gen, true, &key, |e, g, n| {
+            (is_fresh(e, g, n) && failed_id != Some(e.id)).then(|| {
                 e.idle = n + DOH_IDLE;
                 (e.conn.clone(), e.id)
             })
-        });
-
-        match slot {
-            PoolSlot::Pooled((conn, pooled_id)) => {
+        })
+        .await
+        {
+            SingleflightSlot::Pooled((conn, pooled_id)) => {
                 match conn.exchange_pooled(req, waits, lbl).await {
                     Ok(v) => return Ok(v),
                     Err(e) => {
-                        let evicted = {
-                            let mut pool = pool_lock.lock();
-                            if pool
-                                .entries
-                                .get(&key)
-                                .is_some_and(|ent| ent.id == pooled_id || ent.conn.is_closed())
-                            {
-                                pool.entries.remove(&key)
-                            } else {
-                                None
-                            }
-                        };
-                        drop(evicted);
+                        evict_pool_entry_if(pool_lock, &key, |ent| {
+                            ent.id == pooled_id || ent.conn.is_closed()
+                        });
                         if failed_pooled_id.is_some() {
                             return Err(UdpPoolErr::Exchange(e));
                         }
@@ -650,92 +803,46 @@ where
                     }
                 }
             }
-            PoolSlot::Wait(mut rx) => {
-                if let Some(res) = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| (*v).clone())
-                {
-                    match res {
-                        Ok(conn) => {
-                            return conn
-                                .exchange_pooled(req, waits, lbl)
-                                .await
-                                .map_err(UdpPoolErr::Exchange)
-                        }
-                        Err(e) => return Err(UdpPoolErr::Dial(anyhow!(e))),
-                    }
-                }
-                continue;
-            }
-            PoolSlot::Lead(mut guard) => {
-                let dial_fn = dial
-                    .take()
-                    .ok_or_else(|| UdpPoolErr::Dial(anyhow!("{lbl} dial consumed")))?;
-                if guard.is_none() {
-                    let conn = dial_fn().await.map_err(UdpPoolErr::Dial)?;
+            SingleflightSlot::Waited(res) => match res {
+                Ok(conn) => {
                     return conn
                         .exchange_pooled(req, waits, lbl)
                         .await
                         .map_err(UdpPoolErr::Exchange);
                 }
+                Err(e) => return Err(UdpPoolErr::Dial(anyhow!(e))),
+            },
+            SingleflightSlot::Lead(mut lead) => {
+                let dial_fn = dial
+                    .take()
+                    .ok_or_else(|| UdpPoolErr::Dial(anyhow!("{lbl} dial consumed")))?;
                 let conn = match dial_fn().await {
                     Ok(c) => c,
                     Err(e) => {
-                        if let Some(mut g) = guard.take() {
-                            g.done(Err(format!("{e:#}")));
-                        }
+                        lead.notify(Err(format!("{e:#}")));
                         return Err(UdpPoolErr::Dial(e));
                     }
                 };
-                let mut inserted_id: Option<u64> = None;
-                if let Some(mut g) = guard.take() {
-                    let mut to_drop = Vec::new();
-                    let tx = {
-                        let (n, mut pool) = (Instant::now(), pool_lock.lock());
-                        let cur_gen = r.current_doh_gen();
-                        if !conn.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
-                            pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
-                            let id = pool.alloc_id();
-                            if let Some(old) = pool.entries.insert(
-                                key.clone(),
-                                PooledDnsMux {
-                                    id,
-                                    conn: conn.clone(),
-                                    exp: n + max_age,
-                                    idle: n + DOH_IDLE,
-                                    g: gen,
-                                },
-                            ) {
-                                to_drop.push(old);
-                            }
-                            inserted_id = Some(id);
-                        }
-                        g.take_for_locked_publish(&mut pool)
-                    };
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Some(Ok(conn.clone())));
-                    }
-                    drop(to_drop);
-                }
+                let inserted_id = lead.publish_replace(
+                    !conn.is_closed(),
+                    Ok(conn.clone()),
+                    is_fresh,
+                    |e| e.idle,
+                    |id, g, n| PooledDnsMux {
+                        id,
+                        conn: conn.clone(),
+                        exp: n + max_age,
+                        idle: n + DOH_IDLE,
+                        g,
+                    },
+                );
                 match conn.exchange_pooled(req, waits, lbl).await {
                     Ok(resp) => return Ok(resp),
                     Err(e) => {
                         if let Some(id) = inserted_id {
-                            let evicted = {
-                                let mut pool = pool_lock.lock();
-                                if pool
-                                    .entries
-                                    .get(&key)
-                                    .is_some_and(|ent| ent.id == id || ent.conn.is_closed())
-                                {
-                                    pool.entries.remove(&key)
-                                } else {
-                                    None
-                                }
-                            };
-                            drop(evicted);
+                            evict_pool_entry_if(pool_lock, &key, |ent| {
+                                ent.id == id || ent.conn.is_closed()
+                            });
                         }
                         return Err(UdpPoolErr::Exchange(e));
                     }
@@ -831,48 +938,34 @@ struct UdpMuxPending {
     waiters: HashMap<u16, UdpWaiter>,
 }
 
-struct UdpMuxShared {
-    closed: AtomicBool,
-    cancel: CancellationToken,
-    pending: Mutex<UdpMuxPending>,
-}
+impl MuxPendingState for UdpMuxPending {
+    type Waiters = HashMap<u16, UdpWaiter>;
 
-impl UdpMuxShared {
-    fn fail_all(&self, err: String) {
-        self.closed.store(true, Release);
-        let waiters = {
-            let mut p = self.pending.lock();
-            if p.closed_err.is_none() {
-                p.closed_err = Some(err.clone());
-            }
-            std::mem::take(&mut p.waiters)
-        };
-        for (_, w) in waiters {
-            let _ = w.tx.send(Err(err.clone()));
-        }
-        self.cancel.cancel();
+    fn closed_err(&self) -> Option<&str> {
+        self.closed_err.as_deref()
     }
-}
 
-struct DnsUdpMuxInner {
-    transport: Arc<UdpTransport>,
-    sem: Arc<tokio::sync::Semaphore>,
-    shared: Arc<UdpMuxShared>,
-}
+    fn fail_locked(&mut self, err: &str) -> Self::Waiters {
+        if self.closed_err.is_none() {
+            self.closed_err = Some(err.to_owned());
+        }
+        std::mem::take(&mut self.waiters)
+    }
 
-impl Drop for DnsUdpMuxInner {
-    fn drop(&mut self) {
-        self.shared.cancel.cancel();
+    fn notify_failed(waiters: Self::Waiters, err: &str) {
+        for (_, w) in waiters {
+            let _ = w.tx.send(Err(err.to_owned()));
+        }
     }
 }
 
 #[derive(Clone)]
 pub(super) struct DnsUdpMuxClient {
-    inner: Arc<DnsUdpMuxInner>,
+    inner: Arc<MuxClientInner<Arc<UdpTransport>, UdpMuxPending>>,
 }
 
 struct UdpPendingGuard<'a> {
-    shared: &'a UdpMuxShared,
+    shared: &'a MuxShared<UdpMuxPending>,
     wire_id: u16,
     wire_req: Arc<Vec<u8>>,
     armed: bool,
@@ -895,13 +988,9 @@ impl Drop for UdpPendingGuard<'_> {
 impl DnsUdpMuxClient {
     fn spawn(transport: UdpTransport) -> Self {
         let transport = Arc::new(transport);
-        let shared = Arc::new(UdpMuxShared {
-            closed: AtomicBool::new(false),
-            cancel: CancellationToken::new(),
-            pending: Mutex::new(UdpMuxPending {
-                closed_err: None,
-                waiters: HashMap::new(),
-            }),
+        let shared = MuxShared::new(UdpMuxPending {
+            closed_err: None,
+            waiters: HashMap::new(),
         });
 
         let rd_transport = transport.clone();
@@ -958,8 +1047,8 @@ impl DnsUdpMuxClient {
         });
 
         Self {
-            inner: Arc::new(DnsUdpMuxInner {
-                transport,
+            inner: Arc::new(MuxClientInner {
+                io: transport,
                 sem: Arc::new(tokio::sync::Semaphore::new(MAX_UDP_INFLIGHT)),
                 shared,
             }),
@@ -967,19 +1056,7 @@ impl DnsUdpMuxClient {
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        self.inner.shared.closed.load(Acquire) || self.inner.shared.cancel.is_cancelled()
-    }
-
-    fn closed_error(&self, lbl: &str) -> anyhow::Error {
-        let msg = self
-            .inner
-            .shared
-            .pending
-            .lock()
-            .closed_err
-            .clone()
-            .unwrap_or_else(|| "connection closed".into());
-        anyhow!("{lbl} {msg}")
+        self.inner.shared.is_closed()
     }
 
     pub(super) async fn exchange(
@@ -993,14 +1070,14 @@ impl DnsUdpMuxClient {
         }
         let orig_id = [req[0], req[1]];
         if self.is_closed() {
-            return Err(self.closed_error(lbl));
+            return Err(self.inner.shared.closed_error(lbl));
         }
 
         let total_ms = waits.iter().copied().sum::<u64>().max(1500);
         let _permit = timed(total_ms, lbl, async {
             tokio::select! {
                 biased;
-                _ = self.inner.shared.cancel.cancelled() => Err(self.closed_error(lbl)),
+                _ = self.inner.shared.cancel.cancelled() => Err(self.inner.shared.closed_error(lbl)),
                 p = self.inner.sem.acquire() => p.map_err(|_| anyhow!("{lbl} semaphore closed")),
             }
         })
@@ -1045,8 +1122,8 @@ impl DnsUdpMuxClient {
         for &ms in waits {
             let send_res = tokio::select! {
                 biased;
-                _ = self.inner.shared.cancel.cancelled() => Err(self.closed_error(lbl)),
-                r = self.inner.transport.send(&wire_req) => r,
+                _ = self.inner.shared.cancel.cancelled() => Err(self.inner.shared.closed_error(lbl)),
+                r = self.inner.io.send(&wire_req) => r,
             };
             if let Err(e) = send_res {
                 self.inner.shared.fail_all(format!("send error: {e}"));
@@ -1063,7 +1140,7 @@ impl DnsUdpMuxClient {
                 }
                 Ok(Err(_)) => {
                     guard.armed = false;
-                    return Err(self.closed_error(lbl));
+                    return Err(self.inner.shared.closed_error(lbl));
                 }
                 Err(_) => continue,
             }
@@ -1131,73 +1208,50 @@ pub(super) async fn doh_pooled<
     dial: F,
 ) -> Result<(Vec<u8>, Message)> {
     let bare = strip_b(h);
-    let hh = match (bare.contains(':'), p == 443) {
-        (true, true) => format!("[{bare}]"),
-        (true, false) => format!("[{bare}]:{p}"),
-        (false, true) => bare.into(),
-        (false, false) => format!("{bare}:{p}"),
-    };
+    let hh = format_https_authority(bare, p);
     let mut dial = Some(dial);
     let mut failed_pooled_id: Option<u64> = None;
     let mut force_direct = false;
+    let is_fresh = |e: &PooledDoh, g: DohGen, n: Instant| {
+        !e.s.is_closed() && e.g == g && n <= e.exp && n <= e.idle
+    };
 
     loop {
-        let (gen, now) = (r.current_doh_gen(), Instant::now());
-        let use_pool = !force_direct && view_gen == gen.1;
-        let fresh = |e: &PooledDoh, n| !e.s.is_closed() && e.g == gen && n <= e.exp && n <= e.idle;
-
-        let slot = PoolState::acquire_slot(&r.doh_pool, use_pool, gen, &key, now, |e, n| {
-            (fresh(e, n) && failed_pooled_id != Some(e.id)).then(|| {
+        let failed_id = failed_pooled_id;
+        match acquire_singleflight_slot(r, &r.doh_pool, view_gen, !force_direct, &key, |e, g, n| {
+            (is_fresh(e, g, n) && failed_id != Some(e.id)).then(|| {
                 e.idle = n + DOH_IDLE;
                 (e.s.clone(), e.id)
             })
-        });
-
-        match slot {
-            PoolSlot::Pooled((mut s, pooled_id)) => match doh_h2(&mut s, &hh, path, req).await {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    let evicted = {
-                        let mut pool = r.doh_pool.lock();
-                        if pool
-                            .entries
-                            .get(&key)
-                            .is_some_and(|ent| ent.id == pooled_id || ent.s.is_closed())
-                        {
-                            pool.entries.remove(&key)
-                        } else {
-                            None
+        })
+        .await
+        {
+            SingleflightSlot::Pooled((mut s, pooled_id)) => {
+                match doh_h2(&mut s, &hh, path, req).await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        evict_pool_entry_if(&r.doh_pool, &key, |ent| {
+                            ent.id == pooled_id || ent.s.is_closed()
+                        });
+                        if failed_pooled_id.is_some() {
+                            return Err(e);
                         }
-                    };
-                    drop(evicted);
-                    if failed_pooled_id.is_some() {
-                        return Err(e);
+                        failed_pooled_id = Some(pooled_id);
+                        continue;
                     }
-                    failed_pooled_id = Some(pooled_id);
+                }
+            }
+            SingleflightSlot::Waited(res) => match res {
+                Ok(DohDialOut::H2(mut s)) => {
+                    return doh_h2(&mut s, &hh, path, req).await;
+                }
+                Ok(DohDialOut::Http1) => {
+                    force_direct = true;
                     continue;
                 }
+                Err(e) => return Err(anyhow!(e)),
             },
-            PoolSlot::Wait(mut rx) => {
-                if let Some(res) = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| (*v).clone())
-                {
-                    match res {
-                        Ok(DohDialOut::H2(mut s)) => {
-                            return doh_h2(&mut s, &hh, path, req).await;
-                        }
-                        Ok(DohDialOut::Http1) => {
-                            force_direct = true;
-                            continue;
-                        }
-                        Err(e) => return Err(anyhow!(e)),
-                    }
-                }
-                continue;
-            }
-            PoolSlot::Lead(mut guard) => {
+            SingleflightSlot::Lead(mut lead) => {
                 let dial_fn = dial.take().ok_or_else(|| anyhow!("DoH dial consumed"))?;
                 let tls_cfg = r.client_tls(DnsTlsKind::Doh, skip_cert_verify);
                 let tls_res = async {
@@ -1208,9 +1262,7 @@ pub(super) async fn doh_pooled<
                 let tls = match tls_res {
                     Ok(t) => t,
                     Err(e) => {
-                        if let Some(mut g) = guard.take() {
-                            g.done(Err(format!("{e:#}")));
-                        }
+                        lead.notify(Err(format!("{e:#}")));
                         return Err(e);
                     }
                 };
@@ -1219,9 +1271,7 @@ pub(super) async fn doh_pooled<
                     TokioIo::new(tls),
                 );
                 if !h2 {
-                    if let Some(mut g) = guard.take() {
-                        g.done(Ok(DohDialOut::Http1));
-                    }
+                    lead.notify(Ok(DohDialOut::Http1));
                     let (mut s, c) = timed(3000, "DoH H1", http1::handshake(io)).await?;
                     tokio::spawn(async move {
                         let _ = c.await;
@@ -1234,57 +1284,33 @@ pub(super) async fn doh_pooled<
                 let (mut s, c) = match h2_res {
                     Ok(v) => v,
                     Err(e) => {
-                        if let Some(mut g) = guard.take() {
-                            g.done(Err(format!("{e:#}")));
-                        }
+                        lead.notify(Err(format!("{e:#}")));
                         return Err(e);
                     }
                 };
                 tokio::spawn(async move {
                     let _ = c.await;
                 });
-                let mut inserted_id: Option<u64> = None;
-                if let Some(mut g) = guard.take() {
-                    let mut to_drop = Vec::new();
-                    let tx = {
-                        let (n, mut pool) = (Instant::now(), r.doh_pool.lock());
-                        let cur_gen = r.current_doh_gen();
-                        if !s.is_closed() && gen == cur_gen && view_gen == cur_gen.1 {
-                            pool.prune_for_insert(&key, n, fresh, |e| e.idle, &mut to_drop);
-                            let id = pool.alloc_id();
-                            if let Some(old) = pool.entries.insert(
-                                key.clone(),
-                                PooledDoh {
-                                    id,
-                                    s: s.clone(),
-                                    exp: n + DOH_AGE,
-                                    idle: n + DOH_IDLE,
-                                    g: gen,
-                                },
-                            ) {
-                                to_drop.push(old);
-                            }
-                            inserted_id = Some(id);
-                        }
-                        g.take_for_locked_publish(&mut pool)
-                    };
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Some(Ok(DohDialOut::H2(s.clone()))));
-                    }
-                    drop(to_drop);
-                }
+                let inserted_id = lead.publish_replace(
+                    !s.is_closed(),
+                    Ok(DohDialOut::H2(s.clone())),
+                    is_fresh,
+                    |e| e.idle,
+                    |id, g, n| PooledDoh {
+                        id,
+                        s: s.clone(),
+                        exp: n + DOH_AGE,
+                        idle: n + DOH_IDLE,
+                        g,
+                    },
+                );
                 match doh_h2(&mut s, &hh, path, req).await {
                     Ok(resp) => return Ok(resp),
                     Err(e) => {
                         if let Some(id) = inserted_id {
-                            let mut pool = r.doh_pool.lock();
-                            if pool
-                                .entries
-                                .get(&key)
-                                .is_some_and(|ent| ent.id == id || ent.s.is_closed())
-                            {
-                                pool.entries.remove(&key);
-                            }
+                            evict_pool_entry_if(&r.doh_pool, &key, |ent| {
+                                ent.id == id || ent.s.is_closed()
+                            });
                         }
                         return Err(e);
                     }
@@ -1381,154 +1407,130 @@ async fn dial_dns_quic_conn(
     is_h3: bool,
     timeout_ms: u64,
 ) -> Result<(Arc<DnsQuicSession>, bool)> {
-    loop {
-        let (gen, now) = (r.current_doh_gen(), Instant::now());
-        let use_pool = view_gen == gen.1;
-        let fresh = |e: &PooledDnsQuic, n| {
-            e.sess.conn.close_reason().is_none() && e.g == gen && n <= e.exp && n <= e.idle
-        };
-
-        let slot = PoolState::acquire_slot(&r.quic_pool, use_pool, gen, key, now, |e, n| {
-            fresh(e, n).then(|| {
+    let is_fresh = |e: &PooledDnsQuic, g: DohGen, n: Instant| {
+        e.sess.conn.close_reason().is_none() && e.g == g && n <= e.exp && n <= e.idle
+    };
+    let mut lead =
+        match acquire_singleflight_slot(r, &r.quic_pool, view_gen, true, key, |e, g, n| {
+            is_fresh(e, g, n).then(|| {
                 e.idle = n + DOH_IDLE;
                 e.sess.clone()
             })
-        });
-
-        match slot {
-            PoolSlot::Pooled(sess) => return Ok((sess, true)),
-            PoolSlot::Wait(mut rx) => {
-                if let Some(res) = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|v| (*v).clone())
-                {
-                    return res.map(|sess| (sess, false)).map_err(|e| anyhow!(e));
-                }
-                continue;
+        })
+        .await
+        {
+            SingleflightSlot::Pooled(sess) => return Ok((sess, true)),
+            SingleflightSlot::Waited(res) => {
+                return res.map(|sess| (sess, false)).map_err(|e| anyhow!(e));
             }
-            PoolSlot::Lead(mut guard) => {
-                let dial_res: Result<Arc<DnsQuicSession>> = async {
-                    let tls_cfg = r.client_tls(
-                        if is_h3 {
-                            DnsTlsKind::Doh3
-                        } else {
-                            DnsTlsKind::Doq
-                        },
-                        skip_cert_verify,
-                    );
-                    let mut tr = TransportConfig::default();
-                    tr.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
-                    tr.keep_alive_interval(Some(Duration::from_secs(10)));
-                    let mut qcfg = quinn::ClientConfig::new(Arc::new(
-                        QuicClientConfig::try_from(tls_cfg)
-                            .map_err(|e| anyhow!("DNS QUIC TLS: {e}"))?,
-                    ));
-                    qcfg.transport_config(Arc::new(tr));
+            SingleflightSlot::Lead(lead) => lead,
+        };
 
-                    let (remote, relay_cancel) = match target {
-                        QuicTargetSpec::Direct(sa) => (*sa, None),
-                        QuicTargetSpec::Detour {
-                            dl,
-                            proxy,
-                            host,
-                            port,
-                            dial_timeout_ms,
-                        } => {
-                            let rel = timed(
-                                *dial_timeout_ms,
-                                if is_h3 {
-                                    "detour DoH3 UDP"
-                                } else {
-                                    "detour DoQ UDP"
-                                },
-                                dl.dial_dns_udp(proxy, host, *port),
-                            )
-                            .await?;
-                            let tgt = dns_target_addr(host, *port);
-                            let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
-                            (addr, Some(cancel))
-                        }
-                    };
-                    let mut cancel_guard = CancelOnDrop(relay_cancel);
-                    let udp =
-                        create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
-                    cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
-                    let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
-                    let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
-                    ep.set_default_client_config(qcfg);
-                    let mut ep_guard = CloseEndpointOnDrop(Some(ep));
-                    let clean_sni = strip_b(sni);
-                    let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
-                        "localhost"
+    let dial_res: Result<Arc<DnsQuicSession>> = async {
+        let tls_cfg = r.client_tls(
+            if is_h3 {
+                DnsTlsKind::Doh3
+            } else {
+                DnsTlsKind::Doq
+            },
+            skip_cert_verify,
+        );
+        let mut tr = TransportConfig::default();
+        tr.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
+        tr.keep_alive_interval(Some(Duration::from_secs(10)));
+        let mut qcfg = quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(tls_cfg).map_err(|e| anyhow!("DNS QUIC TLS: {e}"))?,
+        ));
+        qcfg.transport_config(Arc::new(tr));
+
+        let (remote, relay_cancel) = match target {
+            QuicTargetSpec::Direct(sa) => (*sa, None),
+            QuicTargetSpec::Detour {
+                dl,
+                proxy,
+                host,
+                port,
+                dial_timeout_ms,
+            } => {
+                let rel = timed(
+                    *dial_timeout_ms,
+                    if is_h3 {
+                        "detour DoH3 UDP"
                     } else {
-                        clean_sni
-                    };
-                    let connecting = ep_guard
-                        .0
-                        .as_ref()
-                        .unwrap()
-                        .connect(remote, tls_name)
-                        .map_err(|e| anyhow!("DNS QUIC connect: {e}"))?;
-                    let conn =
-                        timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting).await?;
-                    let h3_ctrl = if is_h3 {
-                        crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
-                    } else {
-                        None
-                    };
-                    Ok(Arc::new(DnsQuicSession {
-                        ep: ep_guard.0.take().unwrap(),
-                        conn,
-                        _h3_ctrl: h3_ctrl,
-                        relay_cancel: cancel_guard.0.take(),
-                    }))
-                }
-                .await;
-
-                let sess = match dial_res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if let Some(mut g) = guard.take() {
-                            g.done(Err(format!("{e:#}")));
-                        }
-                        return Err(e);
-                    }
-                };
-
-                if let Some(mut g) = guard.take() {
-                    let mut to_drop = Vec::new();
-                    let tx = {
-                        let (n, mut p) = (Instant::now(), r.quic_pool.lock());
-                        let cur_gen = r.current_doh_gen();
-                        if gen == cur_gen && view_gen == cur_gen.1 {
-                            p.prune_for_insert(key, n, fresh, |e| e.idle, &mut to_drop);
-                            if let Some(existing) = p.entries.get_mut(key) {
-                                existing.idle = n + DOH_IDLE;
-                            } else {
-                                p.entries.insert(
-                                    key.to_string(),
-                                    PooledDnsQuic {
-                                        sess: sess.clone(),
-                                        exp: n + DOH_AGE,
-                                        idle: n + DOH_IDLE,
-                                        g: gen,
-                                    },
-                                );
-                            }
-                        }
-                        g.take_for_locked_publish(&mut p)
-                    };
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Some(Ok(sess.clone())));
-                    }
-                    drop(to_drop);
-                }
-                return Ok((sess, false));
+                        "detour DoQ UDP"
+                    },
+                    dl.dial_dns_udp(proxy, host, *port),
+                )
+                .await?;
+                let tgt = dns_target_addr(host, *port);
+                let (addr, cancel) = spawn_relay_udp_bridge(rel, tgt)?;
+                (addr, Some(cancel))
             }
-        }
+        };
+        let mut cancel_guard = CancelOnDrop(relay_cancel);
+        let udp = create_std_udp_socket_for_ip(remote.is_ipv6(), remote.ip().is_loopback())?;
+        cs::tune_quic_udp_socket(&socket2::SockRef::from(&udp));
+        let rt = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+        let mut ep = Endpoint::new(EndpointConfig::default(), None, udp, rt)?;
+        ep.set_default_client_config(qcfg);
+        let mut ep_guard = CloseEndpointOnDrop(Some(ep));
+        let clean_sni = strip_b(sni);
+        let tls_name = if skip_cert_verify && clean_sni.parse::<IpAddr>().is_ok() {
+            "localhost"
+        } else {
+            clean_sni
+        };
+        let connecting = ep_guard
+            .0
+            .as_ref()
+            .unwrap()
+            .connect(remote, tls_name)
+            .map_err(|e| anyhow!("DNS QUIC connect: {e}"))?;
+        let conn = timed(timeout_ms, if is_h3 { "DoH3" } else { "DoQ" }, connecting).await?;
+        let h3_ctrl = if is_h3 {
+            crate::proxy::outbound::open_h3_ctrl_uni(&conn).await
+        } else {
+            None
+        };
+        Ok(Arc::new(DnsQuicSession {
+            ep: ep_guard.0.take().unwrap(),
+            conn,
+            _h3_ctrl: h3_ctrl,
+            relay_cancel: cancel_guard.0.take(),
+        }))
     }
+    .await;
+
+    let sess = match dial_res {
+        Ok(s) => s,
+        Err(e) => {
+            lead.notify(Err(format!("{e:#}")));
+            return Err(e);
+        }
+    };
+
+    lead.publish(
+        true,
+        Ok(sess.clone()),
+        is_fresh,
+        |e| e.idle,
+        |pool, key, g, n, _| {
+            if let Some(existing) = pool.entries.get_mut(key) {
+                existing.idle = n + DOH_IDLE;
+            } else {
+                pool.entries.insert(
+                    key.to_string(),
+                    PooledDnsQuic {
+                        sess: sess.clone(),
+                        exp: n + DOH_AGE,
+                        idle: n + DOH_IDLE,
+                        g,
+                    },
+                );
+            }
+        },
+    );
+    Ok((sess, false))
 }
 
 async fn doq_exchange(conn: &quinn::Connection, req: &[u8]) -> Result<(Vec<u8>, Message)> {
@@ -1637,13 +1639,7 @@ async fn quic_dns_pooled(
     timeout_ms: u64,
 ) -> Result<(Vec<u8>, Message)> {
     let is_h3 = path.is_some();
-    let bare = strip_b(sni);
-    let auth = match (bare.contains(':'), port == 443) {
-        (true, true) => format!("[{bare}]"),
-        (true, false) => format!("[{bare}]:{port}"),
-        (false, true) => bare.into(),
-        (false, false) => format!("{bare}:{port}"),
-    };
+    let auth = format_https_authority(sni, port);
     for attempt in 0..2 {
         let (sess, from_cache) = dial_dns_quic_conn(
             r,
@@ -1663,18 +1659,7 @@ async fn quic_dns_pooled(
         match res {
             Ok(v) => return Ok(v),
             Err(e) => {
-                let evicted = {
-                    let mut p = r.quic_pool.lock();
-                    if p.entries
-                        .get(&key)
-                        .is_some_and(|ent| Arc::ptr_eq(&ent.sess, &sess))
-                    {
-                        p.entries.remove(&key)
-                    } else {
-                        None
-                    }
-                };
-                drop(evicted);
+                evict_pool_entry_if(&r.quic_pool, &key, |ent| Arc::ptr_eq(&ent.sess, &sess));
                 if attempt == 0 && from_cache {
                     continue;
                 }
