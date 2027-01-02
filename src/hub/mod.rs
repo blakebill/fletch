@@ -246,7 +246,7 @@ pub async fn start_controller_with_options(
         .route("/traffic", get(get_traffic)).route("/logs", get(get_logs)).route("/fletch/info", get(fletch_info))
         .route("/rules", get(h!(s => json_bytes_response(s.tunnel.rules_json_bytes()))))
         .route("/cache/dns/flush", post(h!(s => { s.tunnel.dns.flush_cache(); NC })))
-        .route("/cache/fakeip/flush", post(h!(s => { s.tunnel.dns.fakeip.flush(); NC })))
+        .route("/cache/fakeip/flush", post(h!(s => flush_fakeip(s).await)))
         .route("/fletch/dns/records", get(h!(s => json_bytes_no_store(s.tunnel.dns.records_json_bytes())))
             .delete(h!(s => { s.tunnel.dns.clear_records(); NC })))
         .route("/fletch/geodata/compile", post(h!(s => geo_op(s, true).await)))
@@ -446,6 +446,16 @@ async fn geo_op(s: HubState, compile: bool) -> Response {
         Err(e) => json_err(
             SC::INTERNAL_SERVER_ERROR,
             format!("geodata task failed: {e}"),
+        ),
+    }
+}
+async fn flush_fakeip(s: HubState) -> Response {
+    let fakeip = s.tunnel.dns.fakeip.clone();
+    match tokio::task::spawn_blocking(move || fakeip.flush()).await {
+        Ok(()) => NC.into_response(),
+        Err(e) => json_err(
+            SC::INTERNAL_SERVER_ERROR,
+            format!("fakeip flush task failed: {e}"),
         ),
     }
 }
