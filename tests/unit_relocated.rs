@@ -9640,3 +9640,235 @@ async fn halo_stream_udp_mid_send_cancel_and_drop_shutdown() {
         );
     }
 }
+
+#[tokio::test]
+async fn socks5_udp_framing_buffer_reuse_regression() {
+    use bytes::{BufMut, BytesMut};
+    use fletch::config::parse_and_validate_yaml;
+    use fletch::inbound::mixed::start_mixed_listener;
+    use fletch::proxy::outbound::socks5::Socks5Outbound;
+    use std::net::Ipv6Addr;
+
+    // 1. Outbound Socks5UdpRelay::send_to buffer reuse, truncation across shrinking packets,
+    //    and clean recovery after a failed TargetAddr::write_socks5 validation.
+    {
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let relay_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_udp.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ctrl_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [5, 1, 0]);
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[5, 3, 0, 1]);
+            let mut resp = BytesMut::new();
+            resp.put_slice(&[5, 0, 0]);
+            TargetAddr::Ip(relay_addr).write_socks5(&mut resp).unwrap();
+            s.write_all(&resp).await.unwrap();
+            s.flush().await.unwrap();
+            // Keep control TCP connection alive until test drops relay
+            let mut drain = [0u8; 16];
+            let _ = s.read(&mut drain).await;
+        });
+
+        let cfg = ProxyConfig {
+            name: "s5-reuse".to_string(),
+            proto: "socks5".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: ctrl_addr.port(),
+            udp: Some(true),
+            ..Default::default()
+        };
+
+        let dns = make_test_resolver(&DnsConfig::default(), None);
+        let ob = Socks5Outbound::from_config_with_concurrency(&cfg, dns, false);
+        let meta = Metadata::from_target(
+            Network::Udp,
+            "Test",
+            None,
+            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)),
+        );
+        let dialed = ob.dial_udp(&meta).await.unwrap();
+
+        let cases: Vec<(TargetAddr, Vec<u8>)> = vec![
+            (
+                TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    5353,
+                )),
+                vec![0xAA; 1024],
+            ),
+            (
+                TargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443)),
+                b"small-v6".to_vec(),
+            ),
+            (
+                TargetAddr::Domain("reuse.example.com".to_string(), 443),
+                vec![0x55; 128],
+            ),
+        ];
+
+        let mut raw = vec![0u8; 2048];
+        let mut client_udp_peer = None;
+        for (target, payload) in &cases {
+            let sent = dialed.conn.send_to(payload, target).await.unwrap();
+            assert_eq!(sent, payload.len());
+            let (n, peer) =
+                tokio::time::timeout(Duration::from_secs(2), relay_udp.recv_from(&mut raw))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            client_udp_peer = Some(peer);
+            assert_eq!(&raw[..3], &[0, 0, 0]);
+            let (parsed_target, consumed) = TargetAddr::parse_socks5_slice(&raw[3..n]).unwrap();
+            assert_eq!(&parsed_target, target);
+            assert_eq!(&raw[3 + consumed..n], payload.as_slice());
+        }
+
+        // Trigger write_socks5 errors (empty domain and >255-byte domain), then confirm next valid
+        // send does not leak stale prefix bytes from the failed writes.
+        let bad_empty = TargetAddr::Domain(String::new(), 53);
+        assert!(dialed.conn.send_to(b"ignored", &bad_empty).await.is_err());
+        let bad_long = TargetAddr::Domain("a".repeat(256), 53);
+        assert!(dialed.conn.send_to(b"ignored", &bad_long).await.is_err());
+
+        let post_err_target = TargetAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            53,
+        ));
+        let post_err_payload = b"clean-after-error";
+        dialed
+            .conn
+            .send_to(post_err_payload, &post_err_target)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), relay_udp.recv_from(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&raw[..3], &[0, 0, 0]);
+        let (parsed_target, consumed) = TargetAddr::parse_socks5_slice(&raw[3..n]).unwrap();
+        assert_eq!(parsed_target, post_err_target);
+        assert_eq!(&raw[3 + consumed..n], post_err_payload);
+
+        // Verify recv_from still frames inbound replies cleanly on the same relay.
+        let mut reply = BytesMut::new();
+        reply.put_slice(&[0, 0, 0]);
+        post_err_target.write_socks5(&mut reply).unwrap();
+        reply.put_slice(b"relay-reply");
+        relay_udp
+            .send_to(&reply, client_udp_peer.unwrap())
+            .await
+            .unwrap();
+        let mut out = [0u8; 64];
+        let (rn, rsrc) =
+            tokio::time::timeout(Duration::from_secs(2), dialed.conn.recv_from(&mut out))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(rsrc, post_err_target);
+        assert_eq!(&out[..rn], b"relay-reply");
+
+        drop(dialed);
+        let _ = srv.await;
+    }
+
+    // 2. Inbound mixed SOCKS5 UDP ASSOCIATE reply path (socks5_dial_and_send_udp) buffer reuse
+    //    across multiple datagrams of varying sizes.
+    {
+        let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let echo_cancel = CancellationToken::new();
+        let echo_cancel_c = echo_cancel.clone();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = echo_cancel_c.cancelled() => break,
+                    r = echo_sock.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = r else { break };
+                        let _ = echo_sock.send_to(&buf[..n], peer).await;
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = parse_and_validate_yaml("mode: direct\n").unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let sd = CancellationToken::new();
+        let mixed_addr = start_mixed_listener(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tun,
+            sd.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut ctrl = TcpStream::connect(mixed_addr).await.unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        ctrl.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut head = [0u8; 3];
+        ctrl.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[1], 0x00);
+        let relay = match TargetAddr::read_socks5(&mut ctrl).await.unwrap() {
+            TargetAddr::Ip(sa) => sa,
+            other => panic!("expected IP relay addr, got {other:?}"),
+        };
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![0x11; 1200],
+            b"tiny".to_vec(),
+            vec![0x22; 512],
+            vec![0x33; 19],
+            vec![0x44; 1400],
+            b"done".to_vec(),
+        ];
+
+        let mut pkt = BytesMut::new();
+        let mut rbuf = [0u8; 2048];
+        for (idx, payload) in payloads.iter().enumerate() {
+            pkt.clear();
+            pkt.put_slice(&[0, 0, 0]);
+            TargetAddr::Ip(echo_addr).write_socks5(&mut pkt).unwrap();
+            pkt.put_slice(payload);
+            let mut got = None;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                cli_udp.send_to(&pkt, relay).await.unwrap();
+                if let Ok(Ok((n, _))) =
+                    tokio::time::timeout(Duration::from_millis(250), cli_udp.recv_from(&mut rbuf))
+                        .await
+                {
+                    got = Some(n);
+                    break;
+                }
+            }
+            let rn = got.unwrap_or_else(|| panic!("timed out waiting for reply #{idx}"));
+            assert_eq!(&rbuf[..3], &[0, 0, 0]);
+            let (src, consumed) = TargetAddr::parse_socks5_slice(&rbuf[3..rn]).unwrap();
+            assert_eq!(src, TargetAddr::Ip(echo_addr));
+            assert_eq!(
+                &rbuf[3 + consumed..rn],
+                payload.as_slice(),
+                "reply #{idx} payload mismatch"
+            );
+        }
+
+        drop(ctrl);
+        sd.cancel();
+        echo_cancel.cancel();
+        let _ = echo_task.await;
+    }
+}

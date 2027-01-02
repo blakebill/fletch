@@ -151,11 +151,14 @@ struct Socks5UdpRelay {
     udp: UdpSocket,
     relay: SocketAddr,
     rbuf: Mutex<Vec<u8>>,
+    sbuf: Mutex<BytesMut>,
 }
 #[async_trait]
 impl PacketRelay for Socks5UdpRelay {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> Result<usize> {
-        let mut pkt = BytesMut::with_capacity(32 + data.len());
+        let mut pkt = self.sbuf.lock().await;
+        pkt.clear();
+        pkt.reserve(32 + data.len());
         pkt.put_slice(&[0, 0, 0]);
         target.write_socks5(&mut pkt)?;
         pkt.put_slice(data);
@@ -236,6 +239,7 @@ impl OutboundHandler for Socks5Outbound {
             udp,
             relay,
             rbuf: Mutex::new(Vec::new()),
+            sbuf: Mutex::new(BytesMut::new()),
         };
         Ok(DialedUdp::simple(Arc::new(r), &self.ep.core.name))
     }

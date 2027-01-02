@@ -32,7 +32,7 @@ use {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream, UdpSocket},
         spawn,
-        sync::{Notify, Semaphore},
+        sync::{Mutex, Notify, Semaphore},
         time::{sleep, timeout},
     },
     tokio_util::sync::CancellationToken,
@@ -501,7 +501,12 @@ async fn socks5_dial_and_send_udp(
     else {
         return;
     };
-    let (us, fk_rx, ret_mode) = (udp.clone(), fk.clone(), pre.ret_mode.clone());
+    let (us, fk_rx, ret_mode, rx_buf) = (
+        udp.clone(),
+        fk.clone(),
+        pre.ret_mode.clone(),
+        Arc::new(Mutex::new(BytesMut::new())),
+    );
     let Ok(Some((ob_name, relay, act))) = ph
         .get_or_dial(
             pre.slot_key.clone(),
@@ -512,9 +517,12 @@ async fn socks5_dial_and_send_udp(
             &pre.meta,
             Some(sweep),
             move |st, pkt| {
-                let (us, fk_rx, ret_mode) = (us.clone(), fk_rx.clone(), ret_mode.clone());
+                let (us, fk_rx, ret_mode, rx_buf) =
+                    (us.clone(), fk_rx.clone(), ret_mode.clone(), rx_buf.clone());
                 async move {
-                    let mut p = BytesMut::with_capacity(32 + pkt.len());
+                    let mut p = rx_buf.lock().await;
+                    p.clear();
+                    p.reserve(32 + pkt.len());
                     p.put_slice(&[0, 0, 0]);
                     if FakeRev::rewrite_reply_with_lock(&fk_rx, st, &ret_mode)
                         .write_socks5(&mut p)
