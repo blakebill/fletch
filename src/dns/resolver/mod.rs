@@ -8,9 +8,9 @@ use crate::common::{stream::BoxedStream, wc_bytes, Metadata, Network, TargetAddr
 pub use crate::transport::egress::{
     bind_egress_socket_options, bump_egress_generation, create_std_udp_socket_for_ip,
     create_udp_socket_for_ip, current_egress_generation, current_egress_iface, dial_physical_tcp,
-    set_linux_egress_options, EgressContext, EGRESS_GENERATION, EGRESS_IPV4_IF_INDEX,
-    EGRESS_IPV6_IF_INDEX, LINUX_TUN_ACTIVE, ROUTING_MARK, TUN_AUTO_DETECT_INTERFACE,
-    TUN_IPV4_ACTIVE, TUN_IPV6_ACTIVE,
+    set_linux_egress_options, EgressContext, EgressOptionsSnapshot, EGRESS_GENERATION,
+    EGRESS_IPV4_IF_INDEX, EGRESS_IPV6_IF_INDEX, LINUX_TUN_ACTIVE, ROUTING_MARK,
+    TUN_AUTO_DETECT_INTERFACE, TUN_IPV4_ACTIVE, TUN_IPV6_ACTIVE,
 };
 use crate::{
     config::{DnsConfig, StringOrVec},

@@ -5830,7 +5830,7 @@ fn log_hub_flush_drains_and_respects_timeout_when_stalled() {
 
 #[cfg(target_os = "linux")]
 mod tproxy_reply_pool_tests {
-    use fletch::dns::ROUTING_MARK;
+    use fletch::egress::{set_linux_egress_options, EgressContext};
     use fletch::inbound::tproxy::{
         send_tproxy_udp_reply_with, TproxyReplySocketPool, MAX_TPROXY_REPLY_SOCKS,
         TPROXY_REPLY_SOCK_IDLE_TTL_MS,
@@ -5844,16 +5844,18 @@ mod tproxy_reply_pool_tests {
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
 
-    struct RoutingMarkGuard(u32);
+    struct RoutingMarkGuard(u32, String);
     impl RoutingMarkGuard {
         fn set(mark: u32) -> Self {
-            let prev = ROUTING_MARK.swap(mark, Ordering::SeqCst);
-            Self(prev)
+            let snap = EgressContext::global().snapshot();
+            let prev_iface = snap.iface_str().to_owned();
+            set_linux_egress_options(mark, &prev_iface);
+            Self(snap.routing_mark, prev_iface)
         }
     }
     impl Drop for RoutingMarkGuard {
         fn drop(&mut self) {
-            ROUTING_MARK.store(self.0, Ordering::SeqCst);
+            set_linux_egress_options(self.0, &self.1);
         }
     }
 
@@ -5976,8 +5978,8 @@ mod tproxy_reply_pool_tests {
         }
         assert_eq!(*seen_marks.lock(), vec![0x11]);
 
-        // Change ROUTING_MARK at runtime: must open a fresh socket with the new mark.
-        ROUTING_MARK.store(0x22, Ordering::SeqCst);
+        // Change routing mark at runtime: must open a fresh socket with the new mark.
+        set_linux_egress_options(0x22, "");
         for msg in [b"m2-a".as_slice(), b"m2-b".as_slice()] {
             let marks = seen_marks.clone();
             assert!(
@@ -11222,4 +11224,401 @@ async fn halo_effective_plan_scopes_pools_and_skips_unused_reapers() {
 #[test]
 fn smart_engine_relocated_prior_epoch_and_score_equivalence() {
     fletch::proxy::group::smart_engine::verify_smart_engine_unit_invariants_for_test();
+}
+
+#[test]
+fn egress_options_snapshot_atomic_under_concurrent_hot_reload() {
+    use fletch::egress::{
+        bump_egress_generation, set_linux_egress_options, EgressContext, EGRESS_GENERATION,
+        ROUTING_MARK,
+    };
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    const PAIRS: [(u32, &str); 3] = [(0x1111, "wan-alpha"), (0x2222, "wan-beta"), (0x3333, "")];
+    const UPDATES: usize = 5_000;
+
+    let ctx = EgressContext::new_isolated();
+    ctx.set_linux_options(PAIRS[0].0, PAIRS[0].1);
+    let base_snap = ctx.snapshot();
+    assert_eq!((base_snap.routing_mark, base_snap.iface_str()), PAIRS[0]);
+
+    // Idempotent updates (including surrounding whitespace) must not advance generation.
+    ctx.set_linux_options(PAIRS[0].0, "  wan-alpha  ");
+    assert_eq!(ctx.snapshot(), base_snap);
+
+    let base_gen = base_snap.generation;
+    let done = AtomicBool::new(false);
+    let barrier = Barrier::new(5);
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            barrier.wait();
+            for step in 1..=UPDATES {
+                let (mark, iface) = PAIRS[step % PAIRS.len()];
+                ctx.set_linux_options(mark, iface);
+                if step % 64 == 0 {
+                    // Duplicate update must remain a no-op so step parity stays exact.
+                    ctx.set_linux_options(mark, iface);
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        for _ in 0..4 {
+            s.spawn(|| {
+                barrier.wait();
+                let mut last_gen = base_gen;
+                let mut reads = 0usize;
+                loop {
+                    let snap = ctx.snapshot();
+                    assert!(
+                        snap.generation >= last_gen,
+                        "snapshot generation regressed: {} < {}",
+                        snap.generation,
+                        last_gen
+                    );
+                    last_gen = snap.generation;
+                    let step = (snap.generation - base_gen) as usize;
+                    let expected = PAIRS[step % PAIRS.len()];
+                    assert_eq!(
+                        (snap.routing_mark, snap.iface_str()),
+                        expected,
+                        "torn egress snapshot observed at gen={} (step={step})",
+                        snap.generation
+                    );
+                    reads += 1;
+                    if done.load(Ordering::Acquire) && snap.generation == base_gen + UPDATES as u64
+                    {
+                        break;
+                    }
+                }
+                assert!(reads > 0);
+            });
+        }
+    });
+
+    let final_snap = ctx.snapshot();
+    assert_eq!(final_snap.generation, base_gen + UPDATES as u64);
+    assert_eq!(
+        (final_snap.routing_mark, final_snap.iface_str()),
+        PAIRS[UPDATES % PAIRS.len()]
+    );
+
+    // Verify clean socket option binding from a neutral snapshot.
+    ctx.set_linux_options(0, "");
+    let clean_snap = ctx.snapshot();
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    ctx.bind_socket_options_from_snapshot(&sock, false, &clean_snap)
+        .unwrap();
+
+    // Verify ProcessGlobal atomic mirroring and isolation vs global network-switch bumps.
+    struct GlobalEgressGuard(u32, String);
+    impl Drop for GlobalEgressGuard {
+        fn drop(&mut self) {
+            set_linux_egress_options(self.0, &self.1);
+        }
+    }
+    let prev_global = EgressContext::global().snapshot();
+    let _guard = GlobalEgressGuard(prev_global.routing_mark, prev_global.iface_str().to_owned());
+
+    let iso_before_global_opt = ctx.generation();
+    let next_global_mark = prev_global.routing_mark.wrapping_add(1).max(1);
+    set_linux_egress_options(next_global_mark, "eth-global-snap");
+    let after_global = EgressContext::global().snapshot();
+    assert_eq!(after_global.routing_mark, next_global_mark);
+    assert_eq!(after_global.iface_str(), "eth-global-snap");
+    assert_eq!(ROUTING_MARK.load(Ordering::Acquire), next_global_mark);
+    assert_eq!(
+        EGRESS_GENERATION.load(Ordering::Acquire),
+        after_global.generation
+    );
+    assert_eq!(
+        ctx.generation(),
+        iso_before_global_opt,
+        "global set_linux_options must not disturb isolated context generation"
+    );
+
+    let g_before_bump = EgressContext::global().generation();
+    bump_egress_generation();
+    assert!(EgressContext::global().generation() > g_before_bump);
+    assert!(
+        ctx.generation() > iso_before_global_opt,
+        "process-wide bump_egress_generation must still advance isolated context generation"
+    );
+}
+
+#[test]
+fn linux_route_prefers_free_table_over_manual_same_dev_route() {
+    use fletch::inbound::tun::linux_route::{
+        classify_route_table, IpCmdRunner, LinuxAutoRouteGuard, RouteTableOwnership,
+        LINUX_AUTO_ROUTE_PREF, LINUX_AUTO_ROUTE_TABLE_BASE, LINUX_AUTO_ROUTE_TABLE_SCAN,
+    };
+
+    assert_eq!(
+        classify_route_table(Some("default via 10.0.0.1 dev fletch0"), "fletch0"),
+        RouteTableOwnership::Foreign
+    );
+    assert_eq!(
+        classify_route_table(Some("default nexthop dev fletch0 weight 1"), "fletch0"),
+        RouteTableOwnership::Foreign
+    );
+
+    #[derive(Default)]
+    struct State {
+        rules: HashMap<String, Vec<String>>,
+        tables: HashMap<(String, String), Vec<String>>,
+        commands: Vec<Vec<String>>,
+    }
+    struct Runner(parking_lot::Mutex<State>);
+    impl IpCmdRunner for Runner {
+        fn query(&self, args: &[&str]) -> anyhow::Result<Option<String>> {
+            let st = self.0.lock();
+            match args {
+                [fam, "rule", "show"] => Ok(Some(
+                    st.rules.get(*fam).map(|v| v.join("\n")).unwrap_or_default(),
+                )),
+                [fam, "route", "show", "table", tbl] => Ok(st
+                    .tables
+                    .get(&((*fam).to_string(), (*tbl).to_string()))
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.join("\n"))),
+                other => anyhow::bail!("unexpected query: {other:?}"),
+            }
+        }
+        fn run(&self, args: &[&str]) -> anyhow::Result<()> {
+            let mut st = self.0.lock();
+            st.commands
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            match args {
+                [fam, "route", "replace", "default", "dev", dev, "table", tbl] => {
+                    let e = st
+                        .tables
+                        .entry(((*fam).to_string(), (*tbl).to_string()))
+                        .or_default();
+                    e.retain(|l| !l.starts_with("default "));
+                    e.push(format!("default dev {dev}"));
+                    Ok(())
+                }
+                [fam, "rule", "add", "table", "main", "suppress_prefixlength", "0", "pref", pref] =>
+                {
+                    st.rules
+                        .entry((*fam).to_string())
+                        .or_default()
+                        .push(format!(
+                            "{pref}:\tfrom all lookup main suppress_prefixlength 0"
+                        ));
+                    Ok(())
+                }
+                [fam, "rule", "add", "not", "fwmark", mark, "table", tbl, "pref", pref] => {
+                    st.rules
+                        .entry((*fam).to_string())
+                        .or_default()
+                        .push(format!("{pref}:\tnot from all fwmark {mark} lookup {tbl}"));
+                    Ok(())
+                }
+                other => anyhow::bail!("unexpected run: {other:?}"),
+            }
+        }
+        fn run_ok(&self, args: &[&str]) -> bool {
+            let mut st = self.0.lock();
+            st.commands
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            match args {
+                [fam, "rule", "del", "not", "fwmark", mark, "table", tbl, "pref", pref] => {
+                    let Some(list) = st.rules.get_mut(*fam) else {
+                        return false;
+                    };
+                    let pref_c = format!("{pref}:");
+                    if let Some(pos) = list.iter().position(|line| {
+                        let toks: Vec<&str> = line.split_whitespace().collect();
+                        toks.first() == Some(&pref_c.as_str())
+                            && toks.contains(&"not")
+                            && toks.windows(2).any(|w| w[0] == "fwmark" && w[1] == *mark)
+                            && toks.windows(2).any(|w| w[0] == "lookup" && w[1] == *tbl)
+                    }) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                [fam, "rule", "del", "table", "main", "suppress_prefixlength", "0", "pref", pref] =>
+                {
+                    let Some(list) = st.rules.get_mut(*fam) else {
+                        return false;
+                    };
+                    let want = format!("{pref}:\tfrom all lookup main suppress_prefixlength 0");
+                    if let Some(pos) = list.iter().position(|l| l == &want) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                [fam, "route", "del", "default", "dev", dev, "table", tbl] => {
+                    let Some(list) = st.tables.get_mut(&((*fam).to_string(), (*tbl).to_string()))
+                    else {
+                        return false;
+                    };
+                    let want = format!("default dev {dev}");
+                    if let Some(pos) = list.iter().position(|l| l == &want) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ["link", "set", "dev", _, "down"] => true,
+                _ => false,
+            }
+        }
+    }
+
+    // A. Manual `default dev fletch0` in table 2022 (no pref-9000 rule) must be skipped
+    //    when a completely free table (2023) is available, and remain untouched on cleanup.
+    {
+        let runner = Runner(parking_lot::Mutex::new(State {
+            rules: HashMap::new(),
+            tables: HashMap::from([(
+                ("-4".into(), "2022".into()),
+                vec!["default dev fletch0".into()],
+            )]),
+            commands: Vec::new(),
+        }));
+        let mut guard = LinuxAutoRouteGuard::with_table_aliases("fletch0".into(), HashMap::new());
+        guard.install_family("-4", "6666", &runner).unwrap();
+        assert_eq!(guard.families()[0].table, "2023");
+        assert!(guard.families()[0].added_default_route);
+        guard.cleanup_with(&runner);
+        let st = runner.0.lock();
+        assert_eq!(
+            st.tables.get(&("-4".into(), "2022".into())).unwrap(),
+            &vec!["default dev fletch0".to_string()],
+            "user-created default route in 2022 must survive untouched"
+        );
+        assert!(st
+            .tables
+            .get(&("-4".into(), "2023".into()))
+            .is_none_or(Vec::is_empty));
+    }
+
+    // B. Crashed Fletch table 2023 (`default dev fletch0` + stale pref-9000 `not fwmark` rule)
+    //    must still be reclaimed ahead of empty table 2022 so the stale rule stops hijacking traffic.
+    {
+        let runner = Runner(parking_lot::Mutex::new(State {
+            rules: HashMap::from([(
+                "-4".into(),
+                vec![format!(
+                    "{LINUX_AUTO_ROUTE_PREF}:\tnot from all fwmark 0x64 lookup 2023"
+                )],
+            )]),
+            tables: HashMap::from([(
+                ("-4".into(), "2023".into()),
+                vec!["default dev fletch0".into()],
+            )]),
+            commands: Vec::new(),
+        }));
+        let mut guard = LinuxAutoRouteGuard::with_table_aliases("fletch0".into(), HashMap::new());
+        guard.install_family("-4", "6666", &runner).unwrap();
+        assert_eq!(guard.families()[0].table, "2023");
+        assert!(guard.families()[0].added_default_route);
+        guard.cleanup_with(&runner);
+        let st = runner.0.lock();
+        assert!(
+            st.rules.get("-4").is_none_or(Vec::is_empty),
+            "stale 0x64 rule and current 6666 rule must both be removed"
+        );
+        assert!(st
+            .tables
+            .get(&("-4".into(), "2023".into()))
+            .is_none_or(Vec::is_empty));
+    }
+
+    // C. Manual `default dev fletch0` in 2022 referenced by a foreign policy rule must never
+    //    be hijacked even when all 15 remaining tables are occupied.
+    {
+        let mut tables = HashMap::from([(
+            ("-4".into(), "2022".into()),
+            vec!["default dev fletch0".into()],
+        )]);
+        for id in (LINUX_AUTO_ROUTE_TABLE_BASE + 1)
+            ..(LINUX_AUTO_ROUTE_TABLE_BASE + LINUX_AUTO_ROUTE_TABLE_SCAN)
+        {
+            tables.insert(
+                ("-4".into(), id.to_string()),
+                vec!["default dev wg0".into()],
+            );
+        }
+        let runner = Runner(parking_lot::Mutex::new(State {
+            rules: HashMap::from([(
+                "-4".into(),
+                vec!["5000:\tfrom 10.20.0.0/16 lookup 2022".into()],
+            )]),
+            tables,
+            commands: Vec::new(),
+        }));
+        let mut guard = LinuxAutoRouteGuard::with_table_aliases("fletch0".into(), HashMap::new());
+        let err = guard
+            .install_family("-4", "6666", &runner)
+            .expect_err("foreign-referenced OwnedByDev table must never be hijacked");
+        assert!(err.to_string().contains("no available Linux routing table"));
+        guard.cleanup_with(&runner);
+        let st = runner.0.lock();
+        assert_eq!(
+            st.tables.get(&("-4".into(), "2022".into())).unwrap(),
+            &vec!["default dev fletch0".to_string()]
+        );
+        assert_eq!(
+            st.rules.get("-4").unwrap(),
+            &vec!["5000:\tfrom 10.20.0.0/16 lookup 2022".to_string()]
+        );
+    }
+
+    // D. When all 15 other tables are occupied and 2022 holds an unreferenced `default dev fletch0`,
+    //    fallback reuses 2022 without overwriting or deleting the pre-existing route on exit.
+    {
+        let mut tables = HashMap::from([(
+            ("-4".into(), "2022".into()),
+            vec!["default dev fletch0".into()],
+        )]);
+        for id in (LINUX_AUTO_ROUTE_TABLE_BASE + 1)
+            ..(LINUX_AUTO_ROUTE_TABLE_BASE + LINUX_AUTO_ROUTE_TABLE_SCAN)
+        {
+            tables.insert(
+                ("-4".into(), id.to_string()),
+                vec!["default dev wg0".into()],
+            );
+        }
+        let runner = Runner(parking_lot::Mutex::new(State {
+            rules: HashMap::new(),
+            tables,
+            commands: Vec::new(),
+        }));
+        let mut guard = LinuxAutoRouteGuard::with_table_aliases("fletch0".into(), HashMap::new());
+        guard.install_family("-4", "6666", &runner).unwrap();
+        assert_eq!(guard.families()[0].table, "2022");
+        assert!(
+            !guard.families()[0].added_default_route,
+            "fallback reuse of unreferenced OwnedByDev table must not claim route ownership"
+        );
+        guard.cleanup_with(&runner);
+        let st = runner.0.lock();
+        assert!(
+            !st.commands
+                .iter()
+                .any(|c| c.get(1).map(String::as_str) == Some("route")),
+            "fallback reuse must neither replace nor delete pre-existing manual route: {:?}",
+            st.commands
+        );
+        assert_eq!(
+            st.tables.get(&("-4".into(), "2022".into())).unwrap(),
+            &vec!["default dev fletch0".to_string()],
+            "pre-existing manual default route must remain intact after cleanup"
+        );
+        assert!(st.rules.get("-4").is_none_or(Vec::is_empty));
+    }
 }

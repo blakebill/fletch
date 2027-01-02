@@ -369,11 +369,8 @@ impl LiveInboundRebinder {
                 s.0.mtu = pend;
             }
         }
-        let prev_egress = (
-            t.egress.routing_mark(),
-            t.egress.current_iface().unwrap_or_default(),
-        );
-        let target_mark = next_egress.map_or(prev_egress.0, |(m, _)| m);
+        let prev_egress = t.egress.snapshot();
+        let target_mark = next_egress.map_or(prev_egress.routing_mark, |(m, _)| m);
         let auto_mark = if c.auto_route { target_mark } else { 0 };
         if let Some(s) = st.as_mut() {
             if c.enable && s.2 == auto_mark && tun_same_cfg(&s.0, s.1, c, v6) {
@@ -414,10 +411,15 @@ impl LiveInboundRebinder {
             }
             Err(e) => {
                 if next_egress.is_some() {
-                    t.egress.set_linux_options(prev_egress.0, &prev_egress.1);
+                    t.egress
+                        .set_linux_options(prev_egress.routing_mark, prev_egress.iface_str());
                 }
                 let restored = if let Some((o, o6, o_mark)) = prev {
-                    let restore_mark = if o.auto_route { o_mark } else { prev_egress.0 };
+                    let restore_mark = if o.auto_route {
+                        o_mark
+                    } else {
+                        prev_egress.routing_mark
+                    };
                     opener(t.clone(), o, o6, restore_mark).await.ok()
                 } else {
                     None

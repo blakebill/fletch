@@ -785,14 +785,14 @@ impl HaloDial {
                 if st.conn.close_reason().is_some() {
                     self.quic_pool.invalidate(&st);
                 }
+                let fresh_gen = self.dns.egress().generation();
                 let fresh = Arc::new(self.dial_quic().await?);
                 if self.shutdown.is_cancelled() {
                     fresh.conn.close(0u32.into(), b"shutdown");
                     bail!("HALO outbound shutdown");
                 }
                 let fresh_slot = ActiveSlotGuard::claim(fresh.extra.active_streams.clone());
-                self.quic_pool
-                    .push_general(fresh.clone(), self.dns.egress().generation());
+                self.quic_pool.push_general(fresh.clone(), fresh_gen);
                 pool_hit = false;
                 self.open_quic_tcp_stream(fresh, fresh_slot, target, hints, imm_bulk)
                     .await

@@ -156,16 +156,14 @@ impl Tunnel {
             collect_local_ports(&cfg),
             self.local_ports.read().clone(),
         );
-        let prev_egress = (
-            self.egress.routing_mark(),
-            self.egress.current_iface().unwrap_or_default(),
-        );
+        let prev_egress = self.egress.snapshot();
         let rb = self.rebinder.read().clone();
         if let Some(rb) = rb {
             self.local_ports.write().extend(np.iter().copied());
             if let Err(err) = rb.sync_runtime_services(&cfg).await {
                 *self.local_ports.write() = pp;
-                self.egress.set_linux_options(prev_egress.0, &prev_egress.1);
+                self.egress
+                    .set_linux_options(prev_egress.routing_mark, prev_egress.iface_str());
                 return Err(err);
             }
         }

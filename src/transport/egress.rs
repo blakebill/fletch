@@ -15,7 +15,8 @@ use crate::common::stream as cs;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
 use anyhow::{anyhow, bail, Result};
-use parking_lot::RwLock;
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
@@ -38,25 +39,62 @@ use tokio::{
 pub static EGRESS_IPV4_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 pub static EGRESS_IPV6_IF_INDEX: AtomicU32 = AtomicU32::new(0);
 pub static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
-static EGRESS_IFACE_NAME: RwLock<String> = RwLock::new(String::new());
 pub static TUN_IPV4_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static TUN_IPV6_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static TUN_AUTO_DETECT_INTERFACE: AtomicBool = AtomicBool::new(true);
 pub static LINUX_TUN_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static EGRESS_GENERATION: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_NET_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Consistent point-in-time snapshot of co-varying egress socket options and generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressOptionsSnapshot {
+    pub routing_mark: u32,
+    pub iface: Option<Arc<str>>,
+    pub generation: u64,
+}
+
+impl EgressOptionsSnapshot {
+    #[inline]
+    pub fn iface_str(&self) -> &str {
+        self.iface.as_deref().unwrap_or("")
+    }
+}
+
+struct LinuxEgressState {
+    mark: u32,
+    iface: Option<Arc<str>>,
+    gen: u64,
+}
+
+struct EgressOptsCell {
+    state: ArcSwap<LinuxEgressState>,
+    write_mu: Mutex<()>,
+}
+
+impl EgressOptsCell {
+    fn new(mark: u32, gen: u64) -> Self {
+        Self {
+            state: ArcSwap::from_pointee(LinuxEgressState {
+                mark,
+                iface: None,
+                gen,
+            }),
+            write_mu: Mutex::new(()),
+        }
+    }
+}
 
 enum EgressBacking {
-    ProcessGlobal,
+    ProcessGlobal(EgressOptsCell),
     Isolated {
+        opts: EgressOptsCell,
         ipv4_if_index: AtomicU32,
         ipv6_if_index: AtomicU32,
-        routing_mark: AtomicU32,
-        iface_name: RwLock<String>,
         tun_ipv4_active: AtomicBool,
         tun_ipv6_active: AtomicBool,
         tun_auto_detect_interface: AtomicBool,
         linux_tun_active: AtomicBool,
-        local_gen: AtomicU64,
         ka_idle: AtomicU64,
         ka_iv: AtomicU64,
     },
@@ -67,23 +105,34 @@ pub struct EgressContext(EgressBacking);
 impl EgressContext {
     pub fn global() -> &'static Arc<Self> {
         static GLOBAL: OnceLock<Arc<EgressContext>> = OnceLock::new();
-        GLOBAL.get_or_init(|| Arc::new(Self(EgressBacking::ProcessGlobal)))
+        GLOBAL.get_or_init(|| {
+            Arc::new(Self(EgressBacking::ProcessGlobal(EgressOptsCell::new(
+                ROUTING_MARK.load(Acquire),
+                EGRESS_GENERATION.load(Acquire),
+            ))))
+        })
     }
 
     pub fn new_isolated() -> Arc<Self> {
         Arc::new(Self(EgressBacking::Isolated {
+            opts: EgressOptsCell::new(0, 1),
             ipv4_if_index: AtomicU32::new(0),
             ipv6_if_index: AtomicU32::new(0),
-            routing_mark: AtomicU32::new(0),
-            iface_name: RwLock::new(String::new()),
             tun_ipv4_active: AtomicBool::new(false),
             tun_ipv6_active: AtomicBool::new(false),
             tun_auto_detect_interface: AtomicBool::new(true),
             linux_tun_active: AtomicBool::new(false),
-            local_gen: AtomicU64::new(1),
             ka_idle: AtomicU64::new(15),
             ka_iv: AtomicU64::new(15),
         }))
+    }
+
+    #[inline]
+    fn opts(&self) -> &EgressOptsCell {
+        match &self.0 {
+            EgressBacking::ProcessGlobal(opts) => opts,
+            EgressBacking::Isolated { opts, .. } => opts,
+        }
     }
 
     #[inline]
@@ -92,73 +141,80 @@ impl EgressContext {
     }
 
     #[inline]
-    pub fn generation(&self) -> u64 {
-        match &self.0 {
-            EgressBacking::ProcessGlobal => EGRESS_GENERATION.load(Acquire),
-            EgressBacking::Isolated { local_gen, .. } => local_gen
-                .load(Acquire)
-                .wrapping_add(EGRESS_GENERATION.load(Acquire).saturating_sub(1)),
+    pub fn snapshot(&self) -> EgressOptionsSnapshot {
+        let s = self.opts().state.load();
+        let generation = if self.is_isolated() {
+            s.gen.wrapping_add(GLOBAL_NET_EPOCH.load(Acquire))
+        } else {
+            s.gen
+        };
+        EgressOptionsSnapshot {
+            routing_mark: s.mark,
+            iface: s.iface.clone(),
+            generation,
         }
     }
 
     #[inline]
+    pub fn generation(&self) -> u64 {
+        let g = self.opts().state.load().gen;
+        if self.is_isolated() {
+            g.wrapping_add(GLOBAL_NET_EPOCH.load(Acquire))
+        } else {
+            g
+        }
+    }
+
     pub fn bump_generation(&self) {
-        match &self.0 {
-            EgressBacking::ProcessGlobal => {
-                EGRESS_GENERATION.fetch_add(1, AcqRel);
-            }
-            EgressBacking::Isolated { local_gen, .. } => {
-                local_gen.fetch_add(1, AcqRel);
-            }
+        let cell = self.opts();
+        let _g = cell.write_mu.lock();
+        let cur = cell.state.load();
+        let next_gen = cur.gen.wrapping_add(1);
+        cell.state.store(Arc::new(LinuxEgressState {
+            mark: cur.mark,
+            iface: cur.iface.clone(),
+            gen: next_gen,
+        }));
+        if !self.is_isolated() {
+            EGRESS_GENERATION.store(next_gen, Release);
+            GLOBAL_NET_EPOCH.fetch_add(1, AcqRel);
         }
     }
 
     #[inline]
     pub fn routing_mark(&self) -> u32 {
-        match &self.0 {
-            EgressBacking::ProcessGlobal => ROUTING_MARK.load(Acquire),
-            EgressBacking::Isolated { routing_mark, .. } => routing_mark.load(Acquire),
-        }
+        self.opts().state.load().mark
     }
 
     pub fn current_iface(&self) -> Option<String> {
-        let lock = match &self.0 {
-            EgressBacking::ProcessGlobal => &EGRESS_IFACE_NAME,
-            EgressBacking::Isolated { iface_name, .. } => iface_name,
-        };
-        let cur = lock.read();
-        (!cur.is_empty()).then(|| cur.clone())
+        self.opts().state.load().iface.as_deref().map(str::to_owned)
     }
 
     pub fn set_linux_options(&self, mark: u32, iface: &str) {
         let trimmed = iface.trim();
-        let (mark_atom, iface_lock) = match &self.0 {
-            EgressBacking::ProcessGlobal => (&ROUTING_MARK, &EGRESS_IFACE_NAME),
-            EgressBacking::Isolated {
-                routing_mark,
-                iface_name,
-                ..
-            } => (routing_mark, iface_name),
-        };
-        let prev_mark = mark_atom.swap(mark, AcqRel);
-        let iface_changed = {
-            let cur = iface_lock.read();
-            cur.as_str() != trimmed
-        };
-        if iface_changed {
-            let mut w = iface_lock.write();
-            w.clear();
-            w.push_str(trimmed);
+        let cell = self.opts();
+        let _g = cell.write_mu.lock();
+        let cur = cell.state.load();
+        if cur.mark == mark && cur.iface.as_deref().unwrap_or("") == trimmed {
+            return;
         }
-        if prev_mark != mark || iface_changed {
-            self.bump_generation();
+        let next_iface: Option<Arc<str>> = (!trimmed.is_empty()).then(|| Arc::from(trimmed));
+        let next_gen = cur.gen.wrapping_add(1);
+        cell.state.store(Arc::new(LinuxEgressState {
+            mark,
+            iface: next_iface,
+            gen: next_gen,
+        }));
+        if !self.is_isolated() {
+            ROUTING_MARK.store(mark, Release);
+            EGRESS_GENERATION.store(next_gen, Release);
         }
     }
 
     #[inline]
     pub fn set_linux_tun_active(&self, active: bool) {
         match &self.0 {
-            EgressBacking::ProcessGlobal => LINUX_TUN_ACTIVE.store(active, Relaxed),
+            EgressBacking::ProcessGlobal(_) => LINUX_TUN_ACTIVE.store(active, Relaxed),
             EgressBacking::Isolated {
                 linux_tun_active, ..
             } => linux_tun_active.store(active, Relaxed),
@@ -168,7 +224,7 @@ impl EgressContext {
     #[inline]
     pub fn linux_tun_active(&self) -> bool {
         match &self.0 {
-            EgressBacking::ProcessGlobal => LINUX_TUN_ACTIVE.load(Relaxed),
+            EgressBacking::ProcessGlobal(_) => LINUX_TUN_ACTIVE.load(Relaxed),
             EgressBacking::Isolated {
                 linux_tun_active, ..
             } => linux_tun_active.load(Relaxed),
@@ -178,7 +234,7 @@ impl EgressContext {
     #[inline]
     pub fn set_tcp_keepalive(&self, idle: u64, iv: u64) {
         match &self.0 {
-            EgressBacking::ProcessGlobal => cs::set_tcp_keepalive_config(idle, iv),
+            EgressBacking::ProcessGlobal(_) => cs::set_tcp_keepalive_config(idle, iv),
             EgressBacking::Isolated { ka_idle, ka_iv, .. } => {
                 ka_idle.store(idle, Relaxed);
                 ka_iv.store(iv, Relaxed);
@@ -189,7 +245,7 @@ impl EgressContext {
     #[inline]
     pub fn tcp_keepalive(&self) -> (u64, u64) {
         match &self.0 {
-            EgressBacking::ProcessGlobal => cs::tcp_keepalive_config(),
+            EgressBacking::ProcessGlobal(_) => cs::tcp_keepalive_config(),
             EgressBacking::Isolated { ka_idle, ka_iv, .. } => {
                 (ka_idle.load(Relaxed), ka_iv.load(Relaxed))
             }
@@ -199,7 +255,7 @@ impl EgressContext {
     #[inline]
     fn if_indices(&self) -> (u32, u32) {
         match &self.0 {
-            EgressBacking::ProcessGlobal => (
+            EgressBacking::ProcessGlobal(_) => (
                 EGRESS_IPV4_IF_INDEX.load(Relaxed),
                 EGRESS_IPV6_IF_INDEX.load(Relaxed),
             ),
@@ -214,7 +270,7 @@ impl EgressContext {
     #[inline]
     fn tun_flags(&self) -> (bool, bool, bool, bool) {
         match &self.0 {
-            EgressBacking::ProcessGlobal => (
+            EgressBacking::ProcessGlobal(_) => (
                 TUN_IPV4_ACTIVE.load(Relaxed),
                 TUN_IPV6_ACTIVE.load(Relaxed),
                 TUN_AUTO_DETECT_INTERFACE.load(Relaxed),
@@ -242,9 +298,15 @@ impl EgressContext {
         t4 || t6 || l_tun || e4 != 0 || e6 != 0
     }
 
-    pub fn bind_socket_options(&self, sock: &Socket, is_v6: bool) -> Result<()> {
+    pub fn bind_socket_options_from_snapshot(
+        &self,
+        sock: &Socket,
+        is_v6: bool,
+        snap: &EgressOptionsSnapshot,
+    ) -> Result<()> {
         #[cfg(windows)]
         {
+            let _ = snap;
             use windows_sys::Win32::Networking::WinSock::*;
             let (e4, e6) = self.if_indices();
             let (idx, lvl, uo, mo, val) = if !is_v6 {
@@ -266,19 +328,24 @@ impl EgressContext {
         #[cfg(target_os = "linux")]
         {
             let _ = is_v6;
-            let mark = self.routing_mark();
-            if mark != 0 {
-                sock.set_mark(mark)
-                    .with_context(|| format!("set SO_MARK={mark:#x} on egress socket"))?;
+            if snap.routing_mark != 0 {
+                sock.set_mark(snap.routing_mark).with_context(|| {
+                    format!("set SO_MARK={:#x} on egress socket", snap.routing_mark)
+                })?;
             }
-            if let Some(dev) = self.current_iface() {
+            if let Some(dev) = snap.iface.as_deref() {
                 sock.bind_device(Some(dev.as_bytes()))
                     .with_context(|| format!("set SO_BINDTODEVICE='{dev}' on egress socket"))?;
             }
         }
         #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = (sock, is_v6);
+        let _ = (sock, is_v6, snap);
         Ok(())
+    }
+
+    pub fn bind_socket_options(&self, sock: &Socket, is_v6: bool) -> Result<()> {
+        let snap = self.snapshot();
+        self.bind_socket_options_from_snapshot(sock, is_v6, &snap)
     }
 
     pub fn bind_physical_socket(&self, v6: bool, lo: bool, tcp: bool) -> Result<Socket> {
