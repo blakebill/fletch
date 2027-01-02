@@ -1614,6 +1614,50 @@ impl EngineInner {
             has_healthy_sampled,
         }
     }
+    fn resolve_promotions(
+        &self,
+        rows: &[ScoreRow],
+        st: &BaseRowStats,
+    ) -> (Option<usize>, Option<usize>) {
+        let opts = &self.opts;
+        let lim = st.min_b * 2.0 + 50.0;
+        let pref_promote = self
+            .preferred
+            .filter(|&want| want < rows.len() && rows[want].base <= lim);
+        let sticky_promote = st.sticky.filter(|&want| {
+            if want >= rows.len() {
+                return false;
+            }
+            let r = &rows[want];
+            if !(r.healthy && st.sticky_local_healthy && r.base <= lim) {
+                return false;
+            }
+            let challenger_wins = st.min_b <= r.base * (1.0 - opts.hysteresis_ratio)
+                && (r.base - st.min_b) >= opts.hysteresis_abs_ms;
+            !challenger_wins
+        });
+        (pref_promote, sticky_promote)
+    }
+    fn apply_exploration_bonuses(&self, rows: &mut [ScoreRow], st: &BaseRowStats) {
+        let opts = &self.opts;
+        let max_bonus = if st.has_healthy_sampled {
+            opts.exploration_ms * 0.5
+        } else {
+            opts.exploration_ms
+        };
+        let lt = (st.total as f64 + 2.0).ln();
+        let b0 = (opts.exploration_ms * 0.5 * lt.sqrt()).min(max_bonus);
+        for r in rows.iter_mut() {
+            if !r.healthy {
+                continue;
+            }
+            r.score -= if r.att == 0 {
+                b0
+            } else {
+                (opts.exploration_ms * 0.5 * (lt / (r.att as f64 + 1.0)).sqrt()).min(max_bonus)
+            };
+        }
+    }
     fn score_rows(
         &self,
         host: &str,
@@ -1626,41 +1670,9 @@ impl EngineInner {
             if self.stats[net as usize].is_empty() {
                 return;
             }
-            let opts = &self.opts;
             let st = self.collect_base_rows(key, net, Instant::now(), rows);
-            let max_bonus = if st.has_healthy_sampled {
-                opts.exploration_ms * 0.5
-            } else {
-                opts.exploration_ms
-            };
-            let lt = (st.total as f64 + 2.0).ln();
-            let b0 = (opts.exploration_ms * 0.5 * lt.sqrt()).min(max_bonus);
-            for r in rows.iter_mut() {
-                if !r.healthy {
-                    continue;
-                }
-                r.score -= if r.att == 0 {
-                    b0
-                } else {
-                    (opts.exploration_ms * 0.5 * (lt / (r.att as f64 + 1.0)).sqrt()).min(max_bonus)
-                };
-            }
-            let lim = st.min_b * 2.0 + 50.0;
-            let pref_promote = self
-                .preferred
-                .filter(|&want| want < rows.len() && rows[want].base <= lim);
-            let sticky_promote = st.sticky.filter(|&want| {
-                if want >= rows.len() {
-                    return false;
-                }
-                let r = &rows[want];
-                if !(r.healthy && st.sticky_local_healthy && r.base <= lim) {
-                    return false;
-                }
-                let challenger_wins = st.min_b <= r.base * (1.0 - opts.hysteresis_ratio)
-                    && (r.base - st.min_b) >= opts.hysteresis_abs_ms;
-                !challenger_wins
-            });
+            let (pref_promote, sticky_promote) = self.resolve_promotions(rows, &st);
+            self.apply_exploration_bonuses(rows, &st);
             let mut prefix_len = 0usize;
             if let Some(p_idx) = pref_promote {
                 rows.swap(0, p_idx);
@@ -1699,52 +1711,16 @@ impl EngineInner {
             if members.is_empty() {
                 return None;
             }
-            let opts = &self.opts;
             let mut rows = Vec::with_capacity(members.len());
             let st = self.collect_base_rows(key, net, Instant::now(), &mut rows);
-            let lim = st.min_b * 2.0 + 50.0;
-            if let Some(want) = self.preferred {
-                if want < rows.len() && rows[want].base <= lim {
-                    return Some(want);
-                }
+            let (pref_promote, sticky_promote) = self.resolve_promotions(&rows, &st);
+            if let Some(idx) = pref_promote.or(sticky_promote) {
+                return Some(idx);
             }
-            if let Some(want) = st.sticky {
-                if want < rows.len() {
-                    let r = &rows[want];
-                    if r.healthy && st.sticky_local_healthy && r.base <= lim {
-                        let challenger_wins = st.min_b <= r.base * (1.0 - opts.hysteresis_ratio)
-                            && (r.base - st.min_b) >= opts.hysteresis_abs_ms;
-                        if !challenger_wins {
-                            return Some(want);
-                        }
-                    }
-                }
-            }
-            let max_bonus = if st.has_healthy_sampled {
-                opts.exploration_ms * 0.5
-            } else {
-                opts.exploration_ms
-            };
-            let lt = (st.total as f64 + 2.0).ln();
-            let b0 = (opts.exploration_ms * 0.5 * lt.sqrt()).min(max_bonus);
-            let mut best: Option<(usize, f64)> = None;
-            for r in &rows {
-                let mut sc = r.score;
-                if r.healthy {
-                    sc -= if r.att == 0 {
-                        b0
-                    } else {
-                        (opts.exploration_ms * 0.5 * (lt / (r.att as f64 + 1.0)).sqrt())
-                            .min(max_bonus)
-                    };
-                }
-                if best.is_none_or(|(b_idx, b_sc)| {
-                    sc.total_cmp(&b_sc).then_with(|| r.idx.cmp(&b_idx)).is_lt()
-                }) {
-                    best = Some((r.idx, sc));
-                }
-            }
-            best.map(|(idx, _)| idx)
+            self.apply_exploration_bonuses(&mut rows, &st);
+            rows.iter()
+                .min_by(|a, b| cmp_score_row(a, b))
+                .map(|r| r.idx)
         })
     }
 }
@@ -2028,6 +2004,157 @@ mod tests {
                 && m.consecutive_fails == 0
                 && m.penalty == 0.0
                 && m.last_penalty_decay.is_none()
+        );
+    }
+
+    #[test]
+    fn score_rows_and_select_top_idx_inner_equivalence() {
+        let tags = |n: usize| -> Vec<String> { (0..n).map(|i| format!("m{i}")).collect() };
+        let assert_top_eq =
+            |eng: &SmartEngine, host: &str, expected: Option<usize>, label: &str| {
+                let inner = eng.inner.read();
+                let mut full = Vec::new();
+                inner.score_rows(host, SmartNetwork::Tcp, &mut full, None);
+                let mut topk = Vec::new();
+                inner.score_rows(host, SmartNetwork::Tcp, &mut topk, Some(2));
+                let top_idx = inner.select_top_idx_inner(host, SmartNetwork::Tcp);
+                assert_eq!(top_idx, expected, "{label}: select_top_idx_inner");
+                assert_eq!(
+                    full.first().map(|r| r.idx),
+                    expected,
+                    "{label}: score_rows(None)"
+                );
+                assert_eq!(
+                    topk.first().map(|r| r.idx),
+                    expected,
+                    "{label}: score_rows(Some(2))"
+                );
+            };
+
+        // 1. Empty member list
+        let empty = SmartEngine::new(&[], SmartOptions::for_mode("balanced"));
+        assert_top_eq(&empty, "empty.example", None, "empty");
+
+        // 2. Exploration bonuses and ties
+        let tied = SmartEngine::new(&tags(3), SmartOptions::for_mode("balanced"));
+        // Equal sampled scores and attempt counts break ties by lowest idx
+        for tag in ["m0", "m1", "m2"] {
+            tied.record_for(
+                "tie.example",
+                SmartNetwork::Tcp,
+                tag,
+                Outcome::Success,
+                40.0,
+            );
+        }
+        assert_top_eq(
+            &tied,
+            "tie.example",
+            Some(0),
+            "equal sampled scores break ties by idx",
+        );
+        {
+            let inner = tied.inner.read();
+            let mut rows = Vec::new();
+            inner.score_rows("tie.example", SmartNetwork::Tcp, &mut rows, None);
+            let order: Vec<usize> = rows.iter().map(|r| r.idx).collect();
+            assert_eq!(order, vec![0, 1, 2], "equal score tie order");
+        }
+        // Sample m0 and m1 more times at the same latency; less-sampled m2 wins via exploration bonus
+        for _ in 0..8 {
+            tied.record_for(
+                "tie.example",
+                SmartNetwork::Tcp,
+                "m0",
+                Outcome::Success,
+                40.0,
+            );
+            tied.record_for(
+                "tie.example",
+                SmartNetwork::Tcp,
+                "m1",
+                Outcome::Success,
+                40.0,
+            );
+        }
+        assert_top_eq(
+            &tied,
+            "tie.example",
+            Some(2),
+            "less-sampled member wins via exploration bonus",
+        );
+
+        // 3. Preferred promotion + sticky == 0 remapping
+        let mut opts = SmartOptions::for_mode("balanced");
+        opts.hysteresis_ratio = 0.25;
+        opts.hysteresis_abs_ms = 25.0;
+        let eng = SmartEngine::new(&tags(4), opts);
+        for (tag, ms) in [("m0", 20.0), ("m1", 30.0), ("m2", 45.0), ("m3", 60.0)] {
+            eng.record_for("pref.example", SmartNetwork::Tcp, tag, Outcome::Success, ms);
+        }
+        eng.set_preferred("m2");
+        eng.remember_host_for("pref.example", SmartNetwork::Tcp, "m0");
+        assert_top_eq(
+            &eng,
+            "pref.example",
+            Some(2),
+            "preferred promotion with sticky at idx 0",
+        );
+        {
+            let inner = eng.inner.read();
+            let mut rows = Vec::new();
+            inner.score_rows("pref.example", SmartNetwork::Tcp, &mut rows, None);
+            assert_eq!(rows[0].idx, 2, "preferred placed at pos 0");
+            assert_eq!(rows[1].idx, 0, "sticky idx 0 remapped to pos 1");
+        }
+
+        // 4. Sticky hysteresis: hold when challenger margin is below threshold, yield when exceeded
+        eng.set_preferred("");
+        eng.remember_host_for("pref.example", SmartNetwork::Tcp, "m1");
+        // m0=20ms vs m1=30ms: diff 10ms < 25ms hysteresis_abs_ms -> sticky m1 holds
+        assert_top_eq(&eng, "pref.example", Some(1), "sticky hysteresis holds");
+
+        // m0=20ms vs m3=60ms: 60 <= 20*2+50 (within cap), 20 <= 60*0.75 (45) and 60-20 >= 25 -> challenger wins
+        eng.remember_host_for("pref.example", SmartNetwork::Tcp, "m3");
+        assert_top_eq(
+            &eng,
+            "pref.example",
+            Some(0),
+            "sticky hysteresis yields to faster challenger",
+        );
+
+        // 5. Promotion-cap rejection (base > min_b * 2.0 + 50.0) for both preferred and sticky
+        let cap_eng = SmartEngine::new(&tags(3), SmartOptions::for_mode("balanced"));
+        for _ in 0..5 {
+            cap_eng.record_for(
+                "cap.example",
+                SmartNetwork::Tcp,
+                "m0",
+                Outcome::Success,
+                10.0,
+            );
+            cap_eng.record_for(
+                "cap.example",
+                SmartNetwork::Tcp,
+                "m1",
+                Outcome::Success,
+                250.0,
+            );
+            cap_eng.record_for(
+                "cap.example",
+                SmartNetwork::Tcp,
+                "m2",
+                Outcome::Success,
+                300.0,
+            );
+        }
+        cap_eng.set_preferred("m2");
+        cap_eng.remember_host_for("cap.example", SmartNetwork::Tcp, "m1");
+        assert_top_eq(
+            &cap_eng,
+            "cap.example",
+            Some(0),
+            "promotion cap rejects slow preferred and sticky",
         );
     }
 }
