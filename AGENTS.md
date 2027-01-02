@@ -35,6 +35,18 @@ pre-commit run --hook-stage pre-push --all-files
 - **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
 - **CI parity**: The `lint-linux` job in `.github/workflows/ci.yml` runs `pre-commit/action` with `SKIP=lint-shell,license-and-asset-guard,cargo-fmt,cargo-clippy` so the four file-hygiene hooks and `actionlint` are enforced in CI alongside the native shell, policy, and Rust steps.
 
+## Dependency Security & License Audit
+
+Mirrors the `audit` job in `.github/workflows/ci.yml` and `.github/workflows/security-audit.yml`. Validates RustSec advisories, `GPL-3.0-only` license compatibility, the `ring`-only cryptography ban (`aws-lc-rs` / `aws-lc-sys`), and crate sources against `deny.toml`:
+
+```bash
+# Install cargo-deny once if not already installed
+cargo install --locked cargo-deny
+
+# Run all cargo-deny checks (advisories, bans, licenses, sources)
+cargo deny check
+```
+
 ## Static Checks & Lints
 
 Mirrors `lint-linux` (`Validate shell scripts`, `Run pre-commit hygiene and workflow lints`, and `Format and Clippy static checks`) and `lint-windows` (`Clippy static checks (Windows amd64)`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
