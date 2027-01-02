@@ -10,6 +10,12 @@ This guide mirrors `.github/workflows/ci.yml` so developers and coding agents ca
 - Do not bypass hooks with `--no-verify`.
 - Never commit `assets/wintun_amd64.dll` or `assets/wintun_arm64.dll` into the repository.
 
+## Rust Toolchain
+
+- `rust-toolchain.toml` pins Rust `1.101.0` (`profile = "minimal"`, `components = ["rustfmt", "clippy"]`) so local `cargo` commands and `.pre-commit-config.yaml` hooks automatically run on the same compiler and linter versions as CI.
+- `Cargo.toml` declares `rust-version = "1.101.0"` as the minimum supported Rust version (MSRV).
+- When upgrading Rust in the future, update `rust-toolchain.toml`, `Cargo.toml` (`rust-version`), `.github/workflows/ci.yml`, and `.github/workflows/release.yml` together.
+
 ## Pre-commit Setup
 
 Install the `pre-commit` framework (`pip install pre-commit` or `pipx install pre-commit`), then install both commit and push hooks:
