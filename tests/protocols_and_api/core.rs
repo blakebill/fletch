@@ -7691,3 +7691,272 @@ async fn get_configs_flat_latency_across_profile_sizes() {
         "GET /configs latency regressed on large profile: minimal={minimal_avg:?}, large={large_avg:?}, budget={budget:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cache_fakeip_flush_clears_pools_and_cache_file() {
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let yaml = r#"
+mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: silent
+profile:
+  store-fake-ip: true
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: "fc00::/18"
+rules:
+  - MATCH,DIRECT
+"#;
+    let cfg = parse_and_validate_yaml(yaml).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let api_addr = start_controller(
+        "127.0.0.1:0",
+        "flush-secret".to_string(),
+        None,
+        tunnel.clone(),
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+
+    let v4 = tunnel.dns.fakeip.allocate_v4("flush-v4.example.test");
+    let v6 = tunnel
+        .dns
+        .fakeip
+        .allocate_v6("flush-v6.example.test")
+        .expect("IPv6 fake-ip must be allocated");
+    assert_eq!(
+        tunnel.dns.fakeip.lookup(IpAddr::V4(v4)).as_deref(),
+        Some("flush-v4.example.test")
+    );
+    assert_eq!(
+        tunnel.dns.fakeip.lookup(IpAddr::V6(v6)).as_deref(),
+        Some("flush-v6.example.test")
+    );
+
+    tunnel.dns.fakeip.persist();
+    let cache_path = tmp.path().join("fake-ip-cache.json");
+    assert!(
+        cache_path.exists(),
+        "fake-ip-cache.json must exist before flush"
+    );
+
+    let mut stream = TcpStream::connect(api_addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let req = format!(
+        "POST /cache/fakeip/flush HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer flush-secret\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    );
+    let (status, body) = send_keepalive_http(&mut stream, &req).await;
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+
+    assert_eq!(
+        tunnel.dns.fakeip.lookup(IpAddr::V4(v4)),
+        None,
+        "v4_pool must be cleared after POST /cache/fakeip/flush"
+    );
+    assert_eq!(
+        tunnel.dns.fakeip.lookup(IpAddr::V6(v6)),
+        None,
+        "v6_pool must be cleared after POST /cache/fakeip/flush"
+    );
+    assert!(
+        !cache_path.exists(),
+        "fake-ip-cache.json must be removed after POST /cache/fakeip/flush"
+    );
+
+    shutdown.cancel();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cache_fakeip_flush_does_not_block_async_worker_during_reload() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    init_crypto_provider();
+    let tmp = tempfile::tempdir().unwrap();
+    let make_yaml = |range: &str| {
+        format!(
+            r#"
+mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: silent
+profile:
+  store-fake-ip: true
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: {range}
+  fake-ip-range6: "fc00::/18"
+rules:
+  - MATCH,DIRECT
+"#
+        )
+    };
+    let cfg = parse_and_validate_yaml(&make_yaml("198.18.0.1/16")).unwrap();
+    let tunnel = Tunnel::from_config(cfg, tmp.path()).unwrap();
+    let shutdown = CancellationToken::new();
+    let api_addr = start_controller(
+        "127.0.0.1:0",
+        "stall-secret".to_string(),
+        None,
+        tunnel.clone(),
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Populate a large fake-IP pool (~30k v4 + 30k v6 entries) and persist it so a range-changing
+    // config reload holds reload_mu across JSON deserialization and persist_state atomic disk I/O.
+    for i in 0..30_000 {
+        let host = format!("host-{i:05}.fakeip-stall-test.example.com");
+        let _ = tunnel.dns.fakeip.allocate_v4(&host);
+        let _ = tunnel.dns.fakeip.allocate_v6(&host);
+    }
+    tunnel.dns.fakeip.persist();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_probe = stop.clone();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_probe = ticks.clone();
+
+    // Heartbeat task on the single Tokio worker thread measures scheduling stall gaps.
+    let probe = tokio::spawn(async move {
+        let mut max_gap = Duration::ZERO;
+        let mut last = Instant::now();
+        while !stop_probe.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let now = Instant::now();
+            let gap = now.saturating_duration_since(last);
+            if gap > max_gap {
+                max_gap = gap;
+            }
+            last = now;
+            ticks_probe.fetch_add(1, Ordering::Relaxed);
+        }
+        max_gap
+    });
+
+    // Trigger a range-changing PUT /configs reload (which runs reload_returning_state on a
+    // blocking thread while holding reload_mu across disk read + persist_state write).
+    let reload_started = Arc::new(tokio::sync::Notify::new());
+    let reload_started_tx = reload_started.clone();
+    let reload_task = tokio::spawn({
+        let yaml_b = make_yaml("198.19.0.1/16");
+        async move {
+            let mut stream = TcpStream::connect(api_addr).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let body = serde_json::json!({ "payload": yaml_b }).to_string();
+            let req = format!(
+                "PUT /configs HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer stall-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            reload_started_tx.notify_one();
+            let mut buf = Vec::with_capacity(256);
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading PUT /configs response");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+                    let status: u16 = hdrs
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap();
+                    assert_eq!(status, 204);
+                    break;
+                }
+            }
+        }
+    });
+
+    // Wait briefly so PUT /configs has parsed the small YAML and entered reload_returning_state
+    // (holding reload_mu across disk read + persist_state write), then send POST /cache/fakeip/flush
+    // concurrently and verify that both the single-worker probe and a concurrent GET /version
+    // continue making progress while the flush waits on reload_mu.
+    let flush_started = Arc::new(tokio::sync::Notify::new());
+    let flush_started_tx = flush_started.clone();
+    let flush_task = tokio::spawn(async move {
+        reload_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut stream = TcpStream::connect(api_addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let req = format!(
+            "POST /cache/fakeip/flush HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer stall-secret\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let t0 = Instant::now();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        flush_started_tx.notify_one();
+        let mut buf = Vec::with_capacity(256);
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF reading POST /cache/fakeip/flush response"
+            );
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdrs = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+                let status: u16 = hdrs
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse().ok())
+                    .unwrap();
+                assert_eq!(status, 204);
+                break;
+            }
+        }
+        t0.elapsed()
+    });
+
+    let version_task = tokio::spawn(async move {
+        flush_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let t0 = Instant::now();
+        let mut stream = TcpStream::connect(api_addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let req = format!(
+            "GET /version HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer stall-secret\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let (status, _) = send_keepalive_http(&mut stream, &req).await;
+        assert_eq!(status, 200);
+        t0.elapsed()
+    });
+
+    let (r1, r2, r3) = tokio::join!(reload_task, flush_task, version_task);
+    r1.unwrap();
+    let flush_elapsed = r2.unwrap();
+    let version_elapsed = r3.unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let max_gap = probe.await.unwrap();
+    let total_ticks = ticks.load(Ordering::Relaxed);
+    eprintln!(
+        "cache_fakeip_flush single-worker probe: max_gap={max_gap:?}, total_ticks={total_ticks}, flush_elapsed={flush_elapsed:?}, version_elapsed={version_elapsed:?}"
+    );
+    assert!(
+        total_ticks >= 10,
+        "concurrent Tokio probe task must make progress during flush and reload (ticks={total_ticks}, max_gap={max_gap:?})"
+    );
+    assert!(
+        max_gap < Duration::from_millis(150),
+        "single Tokio worker stalled during concurrent fake-IP flush and reload: max_gap={max_gap:?}, flush_elapsed={flush_elapsed:?}, version_elapsed={version_elapsed:?}"
+    );
+
+    shutdown.cancel();
+}
