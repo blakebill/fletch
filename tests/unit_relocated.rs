@@ -10317,3 +10317,525 @@ async fn socks5_udp_framing_buffer_reuse_regression() {
         let _ = echo_task.await;
     }
 }
+
+#[test]
+fn linux_auto_route_guard_ownership_collision_and_ipv6_rollback() {
+    use fletch::inbound::tun::linux_route::{
+        IpCmdRunner, LinuxAutoRouteGuard, LINUX_AUTO_ROUTE_MAIN_PREF, LINUX_AUTO_ROUTE_PREF,
+    };
+
+    #[derive(Default)]
+    struct MockState {
+        rules: HashMap<String, Vec<String>>,
+        tables: HashMap<(String, String), Vec<String>>,
+        fail_run_tokens: Option<Vec<String>>,
+        commands: Vec<Vec<String>>,
+    }
+
+    struct MockIpRunner(parking_lot::Mutex<MockState>);
+
+    impl MockIpRunner {
+        fn new() -> Self {
+            Self(parking_lot::Mutex::new(MockState::default()))
+        }
+
+        fn apply_delete(st: &mut MockState, args: &[&str]) -> bool {
+            match args {
+                [fam, "rule", "del", "not", "fwmark", mark, "table", tbl, "pref", pref] => {
+                    let Some(list) = st.rules.get_mut(*fam) else {
+                        return false;
+                    };
+                    let pref_colon = format!("{pref}:");
+                    if let Some(pos) = list.iter().position(|line| {
+                        let toks: Vec<&str> = line.split_whitespace().collect();
+                        toks.first() == Some(&pref_colon.as_str())
+                            && toks.contains(&"not")
+                            && toks.windows(2).any(|w| w[0] == "fwmark" && w[1] == *mark)
+                            && toks.windows(2).any(|w| w[0] == "lookup" && w[1] == *tbl)
+                    }) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                [fam, "rule", "del", "table", "main", "suppress_prefixlength", "0", "pref", pref] =>
+                {
+                    let Some(list) = st.rules.get_mut(*fam) else {
+                        return false;
+                    };
+                    let want = format!("{pref}:\tfrom all lookup main suppress_prefixlength 0");
+                    if let Some(pos) = list.iter().position(|line| line == &want) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                [fam, "route", "del", "default", "dev", dev, "table", tbl] => {
+                    let Some(list) = st.tables.get_mut(&((*fam).to_string(), (*tbl).to_string()))
+                    else {
+                        return false;
+                    };
+                    let want = format!("default dev {dev}");
+                    if let Some(pos) = list.iter().position(|line| line == &want) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ["link", "set", "dev", _, "down"] => true,
+                _ => false,
+            }
+        }
+    }
+
+    impl IpCmdRunner for MockIpRunner {
+        fn query(&self, args: &[&str]) -> anyhow::Result<Option<String>> {
+            let st = self.0.lock();
+            match args {
+                [fam, "rule", "show"] => {
+                    let joined = st.rules.get(*fam).map(|v| v.join("\n")).unwrap_or_default();
+                    Ok(Some(joined))
+                }
+                [fam, "route", "show", "table", tbl] => {
+                    let lines = st.tables.get(&((*fam).to_string(), (*tbl).to_string()));
+                    match lines {
+                        Some(v) if !v.is_empty() => Ok(Some(v.join("\n"))),
+                        _ => Ok(None),
+                    }
+                }
+                other => bail!("unexpected mock ip query: {other:?}"),
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> anyhow::Result<()> {
+            let mut st = self.0.lock();
+            st.commands
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            if let Some(toks) = &st.fail_run_tokens {
+                if toks.iter().all(|t| args.contains(&t.as_str())) {
+                    bail!("injected ip failure for {:?}", args);
+                }
+            }
+            match args {
+                [fam, "route", "replace", "default", "dev", dev, "table", tbl] => {
+                    let entry = st
+                        .tables
+                        .entry(((*fam).to_string(), (*tbl).to_string()))
+                        .or_default();
+                    entry.retain(|l| !l.starts_with("default "));
+                    entry.push(format!("default dev {dev}"));
+                    Ok(())
+                }
+                [fam, "rule", "add", "table", "main", "suppress_prefixlength", "0", "pref", pref] =>
+                {
+                    st.rules
+                        .entry((*fam).to_string())
+                        .or_default()
+                        .push(format!(
+                            "{pref}:\tfrom all lookup main suppress_prefixlength 0"
+                        ));
+                    Ok(())
+                }
+                [fam, "rule", "add", "not", "fwmark", mark, "table", tbl, "pref", pref] => {
+                    st.rules
+                        .entry((*fam).to_string())
+                        .or_default()
+                        .push(format!("{pref}:\tnot from all fwmark {mark} lookup {tbl}"));
+                    Ok(())
+                }
+                other => bail!("unexpected mock ip run: {other:?}"),
+            }
+        }
+
+        fn run_ok(&self, args: &[&str]) -> bool {
+            let mut st = self.0.lock();
+            st.commands
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            Self::apply_delete(&mut st, args)
+        }
+    }
+
+    // 1. Table collision, rule-referenced empty table, conditional 8999, foreign 9000 preservation,
+    //    crash-recovery stale rule cleanup on owned table, and non-destructive cleanup.
+    {
+        let runner = MockIpRunner::new();
+        {
+            let mut st = runner.0.lock();
+            st.rules.insert(
+                "-4".into(),
+                vec![
+                    format!("{LINUX_AUTO_ROUTE_MAIN_PREF}:\tfrom 10.0.0.0/8 lookup main suppress_prefixlength 0"),
+                    format!("{LINUX_AUTO_ROUTE_PREF}:\tfrom 192.168.1.0/24 lookup 100"),
+                    "9001:\tfrom all fwmark 0x99 lookup 2023".into(),
+                ],
+            );
+            st.tables.insert(
+                ("-4".into(), "2022".into()),
+                vec!["default via 10.0.0.1 dev wg0".into()],
+            );
+            // IPv6 already has an unconditional 8999 suppress rule + a foreign 9000 rule
+            // + a crashed-Fletch leftover route/rule on table 2022 owned by fletch0.
+            st.rules.insert(
+                "-6".into(),
+                vec![
+                    format!("{LINUX_AUTO_ROUTE_MAIN_PREF}:\tfrom all lookup main suppress_prefixlength 0"),
+                    format!("{LINUX_AUTO_ROUTE_PREF}:\tfrom 2001:db8::/32 lookup 200"),
+                    format!("{LINUX_AUTO_ROUTE_PREF}:\tnot from all fwmark 0x64 lookup 2022"),
+                ],
+            );
+            st.tables.insert(
+                ("-6".into(), "2022".into()),
+                vec!["default dev fletch0".into()],
+            );
+        }
+
+        let mut guard = LinuxAutoRouteGuard::new("fletch0".into());
+        guard.install_family("-4", "6666", &runner).unwrap();
+        guard.install_family("-6", "6666", &runner).unwrap();
+
+        assert_eq!(guard.families().len(), 2);
+        assert_eq!(guard.families()[0].table, "2024");
+        assert!(guard.families()[0].added_default_route);
+        assert!(guard.families()[0].added_main_suppress_rule);
+        assert!(guard.families()[0].added_fwmark_rule);
+        assert_eq!(guard.families()[1].table, "2022");
+        assert!(guard.families()[1].added_default_route);
+        assert!(
+            !guard.families()[1].added_main_suppress_rule,
+            "existing unconditional 8999 rule must be reused without taking ownership"
+        );
+        assert!(guard.families()[1].added_fwmark_rule);
+
+        guard.cleanup_with(&runner);
+
+        let st = runner.0.lock();
+        assert!(
+            !st.commands
+                .iter()
+                .any(|c| c.iter().any(|tok| tok == "flush")),
+            "cleanup must never flush whole routing tables: {:?}",
+            st.commands
+        );
+        for cmd in &st.commands {
+            if cmd.len() >= 3 && cmd[1] == "rule" && cmd[2] == "del" {
+                assert!(
+                    cmd.iter().any(|t| t == "table"),
+                    "every `ip rule del` must carry full selectors including table, got: {cmd:?}"
+                );
+            }
+        }
+        assert!(
+            st.commands
+                .iter()
+                .any(|c| c
+                    == &vec!["-4", "route", "del", "default", "dev", "fletch0", "table", "2024"]),
+            "must delete exact owned v4 default route"
+        );
+        assert!(
+            st.commands
+                .iter()
+                .any(|c| c
+                    == &vec!["-6", "route", "del", "default", "dev", "fletch0", "table", "2022"]),
+            "must delete exact owned v6 default route"
+        );
+        assert!(
+            st.commands
+                .iter()
+                .any(|c| c == &vec!["link", "set", "dev", "fletch0", "down"]),
+            "cleanup must bring TUN link down"
+        );
+        assert_eq!(
+            st.rules.get("-4").unwrap(),
+            &vec![
+                format!("{LINUX_AUTO_ROUTE_MAIN_PREF}:\tfrom 10.0.0.0/8 lookup main suppress_prefixlength 0"),
+                format!("{LINUX_AUTO_ROUTE_PREF}:\tfrom 192.168.1.0/24 lookup 100"),
+                "9001:\tfrom all fwmark 0x99 lookup 2023".to_string(),
+            ],
+            "all foreign IPv4 rules must survive cleanup untouched"
+        );
+        assert_eq!(
+            st.tables.get(&("-4".into(), "2022".into())).unwrap(),
+            &vec!["default via 10.0.0.1 dev wg0".to_string()],
+            "foreign route in table 2022 must survive untouched"
+        );
+        assert!(
+            st.tables
+                .get(&("-4".into(), "2024".into()))
+                .is_none_or(Vec::is_empty),
+            "owned v4 table 2024 must be empty after cleanup"
+        );
+        assert_eq!(
+            st.rules.get("-6").unwrap(),
+            &vec![
+                format!("{LINUX_AUTO_ROUTE_MAIN_PREF}:\tfrom all lookup main suppress_prefixlength 0"),
+                format!("{LINUX_AUTO_ROUTE_PREF}:\tfrom 2001:db8::/32 lookup 200"),
+            ],
+            "pre-existing unconditional 8999 and foreign 9000 IPv6 rules must remain, stale 0x64 removed"
+        );
+        assert!(
+            st.tables
+                .get(&("-6".into(), "2022".into()))
+                .is_none_or(Vec::is_empty),
+            "owned v6 table 2022 must be empty after cleanup"
+        );
+    }
+
+    // 2. Failure on `suppress_prefixlength 0` must propagate and roll back the installed route.
+    {
+        let runner = MockIpRunner::new();
+        runner.0.lock().fail_run_tokens = Some(vec![
+            "-4".into(),
+            "rule".into(),
+            "add".into(),
+            "suppress_prefixlength".into(),
+        ]);
+        let mut guard = LinuxAutoRouteGuard::new("fletch0".into());
+        assert!(
+            guard.install_family("-4", "6666", &runner).is_err(),
+            "suppress_prefixlength 0 failure must not be ignored"
+        );
+        guard.cleanup_with(&runner);
+        let st = runner.0.lock();
+        assert!(
+            st.tables
+                .get(&("-4".into(), "2022".into()))
+                .is_none_or(Vec::is_empty),
+            "partial v4 default route must be rolled back"
+        );
+        assert!(
+            !st.commands
+                .iter()
+                .any(|c| c.len() >= 3 && c[1] == "rule" && c[2] == "del"),
+            "must not attempt deleting rules that were never installed"
+        );
+        assert!(st
+            .commands
+            .iter()
+            .any(|c| c == &vec!["link", "set", "dev", "fletch0", "down"]));
+    }
+
+    // 3. Partial IPv6 install failure must propagate and roll back both partial IPv6 and full IPv4.
+    {
+        let runner = MockIpRunner::new();
+        let mut guard = LinuxAutoRouteGuard::new("fletch0".into());
+        guard.install_family("-4", "6666", &runner).unwrap();
+        runner.0.lock().fail_run_tokens = Some(vec![
+            "-6".into(),
+            "rule".into(),
+            "add".into(),
+            "fwmark".into(),
+        ]);
+        assert!(
+            guard.install_family("-6", "6666", &runner).is_err(),
+            "IPv6 auto-route failure must propagate"
+        );
+        guard.cleanup_with(&runner);
+        let st = runner.0.lock();
+        assert!(
+            st.rules.get("-4").is_none_or(Vec::is_empty),
+            "IPv4 rules must be rolled back when IPv6 install fails"
+        );
+        assert!(
+            st.rules.get("-6").is_none_or(Vec::is_empty),
+            "partial IPv6 8999 rule must be rolled back when IPv6 fwmark rule fails"
+        );
+        assert!(
+            st.tables
+                .get(&("-4".into(), "2022".into()))
+                .is_none_or(Vec::is_empty),
+            "IPv4 default route must be rolled back"
+        );
+        assert!(
+            st.tables
+                .get(&("-6".into(), "2022".into()))
+                .is_none_or(Vec::is_empty),
+            "partial IPv6 default route must be rolled back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tun_reload_failure_restores_egress_mark_before_reopening_old_tun() {
+    use fletch::inbound::LiveInboundRebinder;
+
+    struct EgressRestoreGuard(u32, String);
+    impl Drop for EgressRestoreGuard {
+        fn drop(&mut self) {
+            fletch::dns::set_linux_egress_options(self.0, &self.1);
+        }
+    }
+
+    let _restore = EgressRestoreGuard(
+        fletch::dns::ROUTING_MARK.load(Ordering::Acquire),
+        fletch::dns::current_egress_iface().unwrap_or_default(),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg = fletch::config::parse_and_validate_yaml(
+        "mode: rule\nrouting-mark: 100\ninterface-name: eth0\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(base_cfg, tmp.path()).unwrap();
+    fletch::dns::set_linux_egress_options(100, "eth0");
+    let sd = CancellationToken::new();
+    let rb = LiveInboundRebinder::new(&tun, tmp.path().to_path_buf(), sd.clone(), true);
+
+    let cfg_old = TunConfig {
+        enable: true,
+        device: "fletch-old0".into(),
+        auto_route: true,
+        ..Default::default()
+    };
+    let mut initial_seen = Vec::new();
+    rb.sync_tun_mock_for_test(&cfg_old, false, Some((100, "eth0")), |cfg, _v6, mark| {
+        initial_seen.push((
+            cfg.device.clone(),
+            mark,
+            fletch::dns::ROUTING_MARK.load(Ordering::Acquire),
+            fletch::dns::current_egress_iface(),
+        ));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        initial_seen,
+        vec![(
+            "fletch-old0".to_string(),
+            100,
+            100,
+            Some("eth0".to_string())
+        )]
+    );
+
+    let cfg_new = TunConfig {
+        enable: true,
+        device: "fletch-new0".into(),
+        auto_route: true,
+        ..Default::default()
+    };
+    let mut reload_events = Vec::new();
+    let err = rb
+        .sync_tun_mock_for_test(&cfg_new, false, Some((200, "eth1")), |cfg, _v6, mark| {
+            reload_events.push((
+                cfg.device.clone(),
+                mark,
+                fletch::dns::ROUTING_MARK.load(Ordering::Acquire),
+                fletch::dns::current_egress_iface(),
+            ));
+            if cfg.device == "fletch-new0" {
+                bail!("simulated TUN open failure");
+            }
+            Ok(())
+        })
+        .await;
+    assert!(err.is_err(), "simulated TUN reload failure must return Err");
+    assert_eq!(
+        reload_events,
+        vec![
+            (
+                "fletch-new0".to_string(),
+                200,
+                200,
+                Some("eth1".to_string())
+            ),
+            (
+                "fletch-old0".to_string(),
+                100,
+                100,
+                Some("eth0".to_string())
+            ),
+        ],
+        "global egress mark/iface must be rolled back BEFORE reopening the old TUN"
+    );
+    assert_eq!(fletch::dns::ROUTING_MARK.load(Ordering::Acquire), 100);
+    assert_eq!(fletch::dns::current_egress_iface().as_deref(), Some("eth0"));
+
+    // Restored slot must retain mark=100 so re-applying the old config is a no-op.
+    rb.sync_tun_mock_for_test(&cfg_old, false, Some((100, "eth0")), |_, _, _| {
+        panic!("restored TUN slot must match mark=100 and hit no-op fast path");
+    })
+    .await
+    .unwrap();
+
+    rb.shutdown_all().await;
+    sd.cancel();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_egress_mark_and_bind_device_errors_propagate() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    struct EgressRestoreGuard(u32, String);
+    impl Drop for EgressRestoreGuard {
+        fn drop(&mut self) {
+            fletch::dns::set_linux_egress_options(self.0, &self.1);
+        }
+    }
+
+    let _restore = EgressRestoreGuard(
+        fletch::dns::ROUTING_MARK.load(Ordering::Acquire),
+        fletch::dns::current_egress_iface().unwrap_or_default(),
+    );
+
+    // 1. Non-existent SO_BINDTODEVICE interface must error on non-loopback UDP and TCP,
+    //    while loopback sockets skip egress options and still succeed.
+    fletch::dns::set_linux_egress_options(0, "fletch_no_if99");
+    let udp_err = fletch::dns::resolver::create_std_udp_socket_for_ip(false, false)
+        .expect_err("non-existent interface-name must fail UDP socket creation");
+    assert!(
+        format!("{udp_err:#}").contains("SO_BINDTODEVICE"),
+        "unexpected UDP error: {udp_err:#}"
+    );
+    let tcp_err = fletch::dns::resolver::dial_physical_tcp(
+        "192.0.2.1:80".parse().unwrap(),
+        Duration::from_millis(200),
+    )
+    .await
+    .expect_err("non-existent interface-name must fail TCP dial");
+    assert!(
+        format!("{tcp_err:#}").contains("SO_BINDTODEVICE"),
+        "unexpected TCP error: {tcp_err:#}"
+    );
+    assert!(
+        fletch::dns::resolver::create_std_udp_socket_for_ip(false, true).is_ok(),
+        "loopback socket must not apply egress SO_BINDTODEVICE"
+    );
+
+    // 2. Non-zero SO_MARK must propagate EPERM on unprivileged environments for both
+    //    outbound physical sockets and TPROXY transparent reply sockets.
+    let probe = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    let unprivileged_mark = probe.set_mark(0x1a0a).is_err();
+    fletch::dns::set_linux_egress_options(0x1a0a, "");
+    if unprivileged_mark {
+        let mark_err = fletch::dns::resolver::create_std_udp_socket_for_ip(false, false)
+            .expect_err("unprivileged SO_MARK must fail egress socket creation");
+        assert!(
+            format!("{mark_err:#}").contains("SO_MARK"),
+            "unexpected SO_MARK error: {mark_err:#}"
+        );
+        assert!(
+            fletch::dns::resolver::create_std_udp_socket_for_ip(false, true).is_ok(),
+            "loopback socket must not apply egress SO_MARK"
+        );
+        let tproxy_err = fletch::inbound::tproxy::open_transparent_reply_socket(
+            "127.0.0.1:0".parse().unwrap(),
+            0x1a0a,
+        )
+        .expect_err("unprivileged SO_MARK must fail TPROXY reply socket creation");
+        assert_eq!(
+            tproxy_err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "unexpected TPROXY reply socket error: {tproxy_err}"
+        );
+    } else {
+        assert!(
+            fletch::dns::resolver::create_std_udp_socket_for_ip(false, false).is_ok(),
+            "privileged SO_MARK egress socket creation should succeed"
+        );
+    }
+}

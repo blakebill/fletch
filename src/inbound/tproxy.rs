@@ -513,7 +513,7 @@ mod imp {
         matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
     }
 
-    fn open_transparent_reply_socket(
+    pub fn open_transparent_reply_socket(
         from_sa: SocketAddr,
         mark: u32,
     ) -> io::Result<std::net::UdpSocket> {
@@ -528,11 +528,11 @@ mod imp {
         }
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_reuse_port(true);
-        set_transparent_sockopt(&sock, from_sa.is_ipv6())?;
         // Only tag SO_MARK so OUTPUT mangle bypasses replies; never bind WAN SO_BINDTODEVICE on LAN replies.
         if mark != 0 {
-            let _ = sock.set_mark(mark);
+            sock.set_mark(mark)?;
         }
+        set_transparent_sockopt(&sock, from_sa.is_ipv6())?;
         sock.set_nonblocking(true)?;
         sock.bind(&from_sa.into())?;
         Ok(sock.into())
@@ -802,6 +802,6 @@ pub use imp::{bind_transparent_listeners, start_redir_listener, start_tproxy_lis
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use imp::{
-    send_tproxy_udp_reply_with, TproxyReplySocketPool, MAX_TPROXY_REPLY_SOCKS,
-    TPROXY_REPLY_SOCK_IDLE_TTL_MS,
+    open_transparent_reply_socket, send_tproxy_udp_reply_with, TproxyReplySocketPool,
+    MAX_TPROXY_REPLY_SOCKS, TPROXY_REPLY_SOCK_IDLE_TTL_MS,
 };

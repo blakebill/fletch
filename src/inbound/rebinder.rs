@@ -3,7 +3,7 @@ use super::server::start_configured_listeners;
 #[cfg(feature = "client")]
 use super::tun;
 #[cfg(feature = "client")]
-use std::sync::atomic::AtomicBool;
+use std::{future::Future, sync::atomic::AtomicBool};
 use {
     super::mixed::{start_mixed_listener, try_resolve_inbound_bind_ips},
     super::tproxy::bind_transparent_listeners,
@@ -275,16 +275,25 @@ impl LiveInboundRebinder {
         self.sync_listeners_locked(ls, v6).await
     }
     #[cfg(feature = "client")]
-    async fn open_tun(&self, t: &Arc<Tunnel>, c: TunConfig, v6: bool) -> Result<TunSlot> {
+    async fn open_tun(
+        &self,
+        t: &Arc<Tunnel>,
+        c: TunConfig,
+        v6: bool,
+        routing_mark: u32,
+    ) -> Result<TunSlot> {
         let tok = self.root.child_token();
-        let auto_mark = if c.auto_route {
-            crate::dns::ROUTING_MARK.load(Relaxed)
-        } else {
-            0
-        };
-        let h = tun::start_tun(c.clone(), v6, &self.workdir, t.clone(), tok.clone())
-            .await
-            .inspect_err(|_| tok.cancel())?;
+        let auto_mark = if c.auto_route { routing_mark } else { 0 };
+        let h = tun::start_tun_with_mark(
+            c.clone(),
+            v6,
+            routing_mark,
+            &self.workdir,
+            t.clone(),
+            tok.clone(),
+        )
+        .await
+        .inspect_err(|_| tok.cancel())?;
         let mut actual = c;
         actual.stack = h.effective_stack().to_string();
         actual.mtu = t.get_tun_mtu();
@@ -324,11 +333,113 @@ impl LiveInboundRebinder {
         let _op = self.op_lock.lock().await;
         self.sync_dns_locked(enable, listen).await
     }
-    async fn sync_tun_locked(&self, c: &TunConfig, v6: bool) -> Result<()> {
+    #[cfg(feature = "client")]
+    async fn sync_tun_with_opener<F, Fut>(
+        &self,
+        c: &TunConfig,
+        v6: bool,
+        next_egress: Option<(u32, &str)>,
+        mut opener: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Arc<Tunnel>, TunConfig, bool, u32) -> Fut,
+        Fut: Future<Output = Result<TunSlot>>,
+    {
+        let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
+            if let Some((nm, ni)) = next_egress {
+                crate::dns::set_linux_egress_options(nm, ni);
+            }
+            return Ok(());
+        };
+        if self
+            .orphan_checked
+            .compare_exchange(false, true, AcqRel, Acquire)
+            .is_ok()
+        {
+            tun::win_route::recover_stale_tun_ownership(&self.workdir);
+        }
+        let mut st = self.tun.lock().await;
+        let pend = self.pending_tun_mtu.swap(0, AcqRel);
+        if pend != 0 {
+            if let Some(s) = st.as_mut() {
+                s.0.mtu = pend;
+            }
+        }
+        let prev_egress = (
+            crate::dns::ROUTING_MARK.load(Acquire),
+            crate::dns::current_egress_iface().unwrap_or_default(),
+        );
+        let target_mark = next_egress.map_or(prev_egress.0, |(m, _)| m);
+        let auto_mark = if c.auto_route { target_mark } else { 0 };
+        if let Some(s) = st.as_mut() {
+            if c.enable && s.2 == auto_mark && tun_same_cfg(&s.0, s.1, c, v6) {
+                s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
+                if let Some((nm, ni)) = next_egress {
+                    crate::dns::set_linux_egress_options(nm, ni);
+                }
+                return Ok(());
+            }
+        } else if !c.enable {
+            if let Some((nm, ni)) = next_egress {
+                crate::dns::set_linux_egress_options(nm, ni);
+            }
+            return Ok(());
+        }
+        let prev_mtu = t.get_tun_mtu();
+        let prev = match st.take() {
+            Some((oc, o6, o_mark, tok, h)) => {
+                tok.cancel();
+                h.close().await;
+                Some((oc, o6, o_mark))
+            }
+            None => None,
+        };
+        if !c.enable {
+            if let Some((nm, ni)) = next_egress {
+                crate::dns::set_linux_egress_options(nm, ni);
+            }
+            return Ok(());
+        }
+        if let Some((nm, ni)) = next_egress {
+            crate::dns::set_linux_egress_options(nm, ni);
+        }
+        match opener(t.clone(), c.clone(), v6, target_mark).await {
+            Ok(s) => {
+                *st = Some(s);
+                Ok(())
+            }
+            Err(e) => {
+                if next_egress.is_some() {
+                    crate::dns::set_linux_egress_options(prev_egress.0, &prev_egress.1);
+                }
+                let restored = if let Some((o, o6, o_mark)) = prev {
+                    let restore_mark = if o.auto_route { o_mark } else { prev_egress.0 };
+                    opener(t.clone(), o, o6, restore_mark).await.ok()
+                } else {
+                    None
+                };
+                if restored.is_none() {
+                    t.tun_mtu.store(prev_mtu, Release);
+                    t.config.write().tun.mtu = prev_mtu;
+                }
+                *st = restored;
+                Err(e)
+            }
+        }
+    }
+    async fn sync_tun_locked(
+        &self,
+        c: &TunConfig,
+        v6: bool,
+        next_egress: Option<(u32, &str)>,
+    ) -> Result<()> {
         #[cfg(not(feature = "client"))]
         {
             let _ = v6;
             if !c.enable || !self.manage_tun {
+                if let Some((nm, ni)) = next_egress {
+                    crate::dns::set_linux_egress_options(nm, ni);
+                }
                 return Ok(());
             }
             Err(anyhow!(
@@ -337,72 +448,45 @@ impl LiveInboundRebinder {
         }
         #[cfg(feature = "client")]
         {
-            let Some(t) = self.tunnel.upgrade().filter(|_| self.manage_tun) else {
-                return Ok(());
-            };
-            if self
-                .orphan_checked
-                .compare_exchange(false, true, AcqRel, Acquire)
-                .is_ok()
-            {
-                tun::win_route::recover_stale_tun_ownership(&self.workdir);
-            }
-            let mut st = self.tun.lock().await;
-            let pend = self.pending_tun_mtu.swap(0, AcqRel);
-            if pend != 0 {
-                if let Some(s) = st.as_mut() {
-                    s.0.mtu = pend;
-                }
-            }
-            let auto_mark = if c.auto_route {
-                crate::dns::ROUTING_MARK.load(Relaxed)
-            } else {
-                0
-            };
-            if let Some(s) = st.as_mut() {
-                if c.enable && s.2 == auto_mark && tun_same_cfg(&s.0, s.1, c, v6) {
-                    s.0.mtu = crate::config::normalize_tun_mtu(c.mtu);
-                    return Ok(());
-                }
-            } else if !c.enable {
-                return Ok(());
-            }
-            let prev_mtu = t.get_tun_mtu();
-            let prev = match st.take() {
-                Some((oc, o6, _, tok, h)) => {
-                    tok.cancel();
-                    h.close().await;
-                    Some((oc, o6))
-                }
-                None => None,
-            };
-            if !c.enable {
-                return Ok(());
-            }
-            match self.open_tun(&t, c.clone(), v6).await {
-                Ok(s) => {
-                    *st = Some(s);
-                    Ok(())
-                }
-                Err(e) => {
-                    let restored = if let Some((o, o6)) = prev {
-                        self.open_tun(&t, o, o6).await.ok()
-                    } else {
-                        None
-                    };
-                    if restored.is_none() {
-                        t.tun_mtu.store(prev_mtu, Release);
-                        t.config.write().tun.mtu = prev_mtu;
-                    }
-                    *st = restored;
-                    Err(e)
-                }
-            }
+            self.sync_tun_with_opener(c, v6, next_egress, |t, cfg, v6, mark| async move {
+                self.open_tun(&t, cfg, v6, mark).await
+            })
+            .await
         }
     }
     pub async fn sync_tun(&self, c: &TunConfig, v6: bool) -> Result<()> {
         let _op = self.op_lock.lock().await;
-        self.sync_tun_locked(c, v6).await
+        self.sync_tun_locked(c, v6, None).await
+    }
+    #[cfg(feature = "client")]
+    #[doc(hidden)]
+    pub async fn sync_tun_mock_for_test<F>(
+        &self,
+        c: &TunConfig,
+        v6: bool,
+        next_egress: Option<(u32, &str)>,
+        mut on_open: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&TunConfig, bool, u32) -> Result<()>,
+    {
+        let _op = self.op_lock.lock().await;
+        let root = self.root.clone();
+        self.sync_tun_with_opener(c, v6, next_egress, |t, cfg, ipv6, mark| {
+            let res = on_open(&cfg, ipv6, mark);
+            let root = root.clone();
+            async move {
+                res?;
+                let tok = root.child_token();
+                let auto_mark = if cfg.auto_route { mark } else { 0 };
+                let h = tun::TunHandle::noop_for_test(t.clone());
+                let mut actual = cfg;
+                actual.stack = h.effective_stack().to_string();
+                actual.mtu = t.get_tun_mtu();
+                Ok((actual, ipv6, auto_mark, tok, h))
+            }
+        })
+        .await
     }
     pub async fn shutdown_all(&self) {
         let _op = self.op_lock.lock().await;
@@ -498,7 +582,9 @@ impl InboundRebinder for LiveInboundRebinder {
             if res.is_ok() {
                 res = self.sync_dns_locked(c.dns.enable, &c.dns.listen).await;
                 if res.is_ok() {
-                    res = self.sync_tun_locked(&c.tun, c.ipv6).await;
+                    res = self
+                        .sync_tun_locked(&c.tun, c.ipv6, Some((c.routing_mark, &c.interface_name)))
+                        .await;
                     if res.is_err() {
                         let _ = self
                             .sync_dns_locked(pd.is_some(), pd.as_deref().unwrap_or(""))

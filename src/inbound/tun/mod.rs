@@ -1,3 +1,5 @@
+#[doc(hidden)]
+pub mod linux_route;
 #[cfg(target_os = "linux")]
 mod linux_tun;
 #[cfg(target_os = "linux")]
@@ -71,6 +73,18 @@ pub struct TunHandle {
     tunnel: Arc<Tunnel>,
 }
 impl TunHandle {
+    #[doc(hidden)]
+    pub fn noop_for_test(tunnel: Arc<Tunnel>) -> Self {
+        Self {
+            #[cfg(windows)]
+            win: None,
+            #[cfg(target_os = "linux")]
+            linux: None,
+            eff_stack: "smoltcp",
+            stop: Arc::new(AtomicBool::new(false)),
+            tunnel,
+        }
+    }
     pub fn effective_stack(&self) -> &'static str {
         self.eff_stack
     }
@@ -386,8 +400,28 @@ fn spawn_wintun_reader(
 
 #[cfg(windows)]
 pub async fn start_tun(
+    cfg: TunConfig,
+    enable_v6: bool,
+    workdir: &Path,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<TunHandle> {
+    start_tun_with_mark(
+        cfg,
+        enable_v6,
+        crate::dns::ROUTING_MARK.load(Acquire),
+        workdir,
+        tun,
+        sd,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub async fn start_tun_with_mark(
     mut cfg: TunConfig,
     enable_v6: bool,
+    _routing_mark: u32,
     workdir: &Path,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
@@ -561,11 +595,30 @@ pub async fn start_tun(
 pub async fn start_tun(
     cfg: TunConfig,
     enable_v6: bool,
+    workdir: &Path,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<TunHandle> {
+    start_tun_with_mark(
+        cfg,
+        enable_v6,
+        crate::dns::ROUTING_MARK.load(Acquire),
+        workdir,
+        tun,
+        sd,
+    )
+    .await
+}
+#[cfg(target_os = "linux")]
+pub async fn start_tun_with_mark(
+    cfg: TunConfig,
+    enable_v6: bool,
+    routing_mark: u32,
     _workdir: &Path,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
 ) -> Result<TunHandle> {
-    let (lt, stop) = linux_tun::start_linux_tun(cfg, enable_v6, tun.clone(), sd)
+    let (lt, stop) = linux_tun::start_linux_tun(cfg, enable_v6, routing_mark, tun.clone(), sd)
         .await
         .map_err(|e| anyhow!("Start TUN listening error: {e:#}"))?;
     Ok(TunHandle {
@@ -577,8 +630,19 @@ pub async fn start_tun(
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub async fn start_tun(
+    cfg: TunConfig,
+    enable_v6: bool,
+    workdir: &Path,
+    tun: Arc<Tunnel>,
+    sd: CancellationToken,
+) -> Result<TunHandle> {
+    start_tun_with_mark(cfg, enable_v6, 0, workdir, tun, sd).await
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+pub async fn start_tun_with_mark(
     _: TunConfig,
     _: bool,
+    _: u32,
     _: &Path,
     _: Arc<Tunnel>,
     _: CancellationToken,

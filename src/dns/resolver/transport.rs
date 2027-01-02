@@ -9,6 +9,8 @@ use crate::transport::h3::{
     encode_h3_data_frame, encode_h3_headers_frame, read_h3_headers_map, read_quic_varint_async,
     read_quic_varint_opt_async,
 };
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use hickory_proto::op::{Message, ResponseCode::*};
 use hickory_proto::rr::RecordType as RT;
 use hyper::{
@@ -2224,7 +2226,7 @@ pub(super) async fn system_lookup(host: &str, ipv6: bool) -> Result<Vec<IpAddr>>
     }
     Ok(v4)
 }
-pub fn bind_egress_socket_options(sock: &Socket, is_v6: bool) {
+pub fn bind_egress_socket_options(sock: &Socket, is_v6: bool) -> Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Networking::WinSock::*;
@@ -2249,16 +2251,19 @@ pub fn bind_egress_socket_options(sock: &Socket, is_v6: bool) {
     #[cfg(target_os = "linux")]
     {
         let _ = is_v6;
-        let mark = ROUTING_MARK.load(Relaxed);
+        let mark = ROUTING_MARK.load(Acquire);
         if mark != 0 {
-            let _ = sock.set_mark(mark);
+            sock.set_mark(mark)
+                .with_context(|| format!("set SO_MARK={mark:#x} on egress socket"))?;
         }
         if let Some(dev) = crate::dns::resolver::current_egress_iface() {
-            let _ = sock.bind_device(Some(dev.as_bytes()));
+            sock.bind_device(Some(dev.as_bytes()))
+                .with_context(|| format!("set SO_BINDTODEVICE='{dev}' on egress socket"))?;
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (sock, is_v6);
+    Ok(())
 }
 pub(super) fn bind_physical_socket(v6: bool, lo: bool, tcp: bool) -> Result<Socket> {
     if !lo {
@@ -2298,7 +2303,7 @@ pub(super) fn bind_physical_socket(v6: bool, lo: bool, tcp: bool) -> Result<Sock
         crate::dns::disable_udp_connreset_raw(s.as_raw_socket() as usize);
     }
     if !lo {
-        bind_egress_socket_options(&s, v6);
+        bind_egress_socket_options(&s, v6)?;
     }
     let ip = match (v6, lo) {
         (true, true) => V6(Ipv6Addr::LOCALHOST),

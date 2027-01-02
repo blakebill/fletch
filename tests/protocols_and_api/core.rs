@@ -668,6 +668,7 @@ rules:
     assert_eq!(cfg_json3["tun"]["auto-detect-interface"], true);
 
     fletch::log_store::LogHub::global().set_level(prev_log_level);
+    fletch::dns::set_linux_egress_options(0, "");
     shutdown.cancel();
     let _ = DialFeedbackStore::global().snapshot_since(0, true);
 }

@@ -1118,10 +1118,9 @@ impl Tunnel {
             self.local_ports.read().clone(),
         );
         let prev_egress = (
-            crate::dns::ROUTING_MARK.load(Relaxed),
+            crate::dns::ROUTING_MARK.load(Acquire),
             crate::dns::current_egress_iface().unwrap_or_default(),
         );
-        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
         let rb = self.rebinder.read().clone();
         if let Some(rb) = rb {
             self.local_ports.write().extend(np.iter().copied());
@@ -1131,6 +1130,7 @@ impl Tunnel {
                 return Err(err);
             }
         }
+        crate::dns::set_linux_egress_options(cfg.routing_mark, &cfg.interface_name);
         *self.local_ports.write() = np;
         let store_fake = cfg.profile.store_fake_ip && (cfg.dns.enable || cfg.tun.enable);
         if has_staged_providers {

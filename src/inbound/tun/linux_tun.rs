@@ -1,23 +1,23 @@
 use {
     super::{
+        linux_route::{IpCmdRunner, LinuxAutoRouteGuard, SystemIpRunner},
         spawn_tun_data_workers,
         stack::{PacketPool, TunTxSink, MAX_POOLED_CAP, RX_FLUSH},
         TunRxBatcher,
     },
     crate::{
         config::{normalize_tun_mtu, TunConfig},
-        dns::{LINUX_TUN_ACTIVE, ROUTING_MARK},
+        dns::LINUX_TUN_ACTIVE,
         klog_error, klog_warn,
         log_store::LogLevel::Info,
         tunnel::Tunnel,
     },
-    anyhow::{anyhow, bail, Context, Result},
+    anyhow::{anyhow, Context, Result},
     ipnet::{Ipv4Net, Ipv6Net},
     std::{
         fs::File,
         io,
         os::fd::{AsRawFd, FromRawFd},
-        process::Command,
         sync::{
             atomic::{AtomicBool, Ordering::*},
             Arc,
@@ -31,94 +31,9 @@ use {
 const LINUX_IFF_TUN: libc::c_short = 0x0001;
 const LINUX_IFF_NO_PI: libc::c_short = 0x1000;
 const LINUX_TUNSETIFF: u64 = 0x4004_54ca;
-const LINUX_AUTO_ROUTE_TABLE: &str = "2022";
-const LINUX_AUTO_ROUTE_MAIN_PREF: &str = "8999";
-const LINUX_AUTO_ROUTE_PREF: &str = "9000";
-
-fn del_ip_rule_pref(fam: &str, pref: &str) {
-    while Command::new("ip")
-        .args([fam, "rule", "del", "pref", pref])
-        .status()
-        .is_ok_and(|s| s.success())
-    {}
-}
-
-fn install_family_auto_route(fam: &str, dev: &str, mark_s: &str) -> Result<()> {
-    del_ip_rule_pref(fam, LINUX_AUTO_ROUTE_MAIN_PREF);
-    del_ip_rule_pref(fam, LINUX_AUTO_ROUTE_PREF);
-    run_ip(&[
-        fam,
-        "route",
-        "replace",
-        "default",
-        "dev",
-        dev,
-        "table",
-        LINUX_AUTO_ROUTE_TABLE,
-    ])?;
-    let _ = run_ip(&[
-        fam,
-        "rule",
-        "add",
-        "table",
-        "main",
-        "suppress_prefixlength",
-        "0",
-        "pref",
-        LINUX_AUTO_ROUTE_MAIN_PREF,
-    ]);
-    run_ip(&[
-        fam,
-        "rule",
-        "add",
-        "not",
-        "fwmark",
-        mark_s,
-        "table",
-        LINUX_AUTO_ROUTE_TABLE,
-        "pref",
-        LINUX_AUTO_ROUTE_PREF,
-    ])
-}
-
-fn cleanup_linux_routes(dev: &str, had_auto_route: bool, has_v6: bool) {
-    if had_auto_route {
-        for fam in if has_v6 {
-            &["-4", "-6"][..]
-        } else {
-            &["-4"][..]
-        } {
-            del_ip_rule_pref(fam, LINUX_AUTO_ROUTE_MAIN_PREF);
-            del_ip_rule_pref(fam, LINUX_AUTO_ROUTE_PREF);
-            let _ = Command::new("ip")
-                .args([fam, "route", "flush", "table", LINUX_AUTO_ROUTE_TABLE])
-                .status();
-        }
-    }
-    let _ = Command::new("ip")
-        .args(["link", "set", "dev", dev, "down"])
-        .status();
-}
-
-struct LinuxTunRollback<'a> {
-    dev: &'a str,
-    auto_route: bool,
-    has_v6: bool,
-    active: bool,
-}
-
-impl Drop for LinuxTunRollback<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            cleanup_linux_routes(self.dev, self.auto_route, self.has_v6);
-        }
-    }
-}
 
 pub(super) struct LinuxTun {
-    dev: String,
-    auto_route_mark: Option<u32>,
-    has_v6: bool,
+    route_guard: Option<LinuxAutoRouteGuard>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -141,8 +56,9 @@ impl LinuxTun {
     }
 
     fn cleanup_routes(&mut self) {
-        let had = self.auto_route_mark.take().is_some();
-        cleanup_linux_routes(&self.dev, had, self.has_v6);
+        if let Some(mut guard) = self.route_guard.take() {
+            guard.cleanup_with(&SystemIpRunner);
+        }
     }
 }
 
@@ -180,18 +96,6 @@ fn open_tun_device(name: &str) -> Result<(File, String)> {
         .collect();
     let actual_name = String::from_utf8(actual_bytes).unwrap_or_else(|_| name.to_string());
     Ok((file, actual_name))
-}
-
-fn run_ip(args: &[&str]) -> Result<()> {
-    let out = Command::new("ip")
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to execute `ip {}`", args.join(" ")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("`ip {}` failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(())
 }
 
 fn normalize_linux_dev(raw: &str) -> String {
@@ -288,6 +192,7 @@ pub async fn run_linux_tun_writer(
 pub(super) async fn start_linux_tun(
     mut cfg: TunConfig,
     enable_v6: bool,
+    routing_mark: u32,
     tun: Arc<Tunnel>,
     sd: CancellationToken,
 ) -> Result<(LinuxTun, Arc<AtomicBool>)> {
@@ -299,54 +204,46 @@ pub(super) async fn start_linux_tun(
         .unwrap_or("198.19.0.1/30")
         .parse()
         .unwrap_or_else(|_| "198.19.0.1/30".parse().unwrap());
-    let v6: Option<Ipv6Net> = enable_v6
-        .then(|| {
-            cfg.inet6_address
-                .first()
-                .map(String::as_str)
-                .unwrap_or("fdfe:dcba:9876::1/126")
-                .parse()
-                .ok()
-        })
-        .flatten();
+    let v6: Option<Ipv6Net> = if enable_v6 {
+        let raw = cfg
+            .inet6_address
+            .first()
+            .map(String::as_str)
+            .unwrap_or("fdfe:dcba:9876::1/126");
+        Some(
+            raw.parse::<Ipv6Net>()
+                .with_context(|| format!("invalid Linux TUN inet6-address '{raw}'"))?,
+        )
+    } else {
+        None
+    };
     let mtu = normalize_tun_mtu(cfg.mtu);
     let (file, dev) = open_tun_device(&req_dev)?;
 
     let mtu_s = mtu.to_string();
     let v4_s = v4.to_string();
-    let mut rb = LinuxTunRollback {
-        dev: &dev,
-        auto_route: false,
-        has_v6: v6.is_some(),
-        active: true,
-    };
-    run_ip(&["link", "set", "dev", &dev, "mtu", &mtu_s, "up"])?;
+    let mut route_guard = LinuxAutoRouteGuard::new(dev.clone());
+    SystemIpRunner.run(&["link", "set", "dev", &dev, "mtu", &mtu_s, "up"])?;
     // BusyBox ip addr often lacks `replace`; flush + add is idempotent on both BusyBox and iproute2.
-    let _ = Command::new("ip")
-        .args(["-4", "addr", "flush", "dev", &dev])
-        .status();
-    run_ip(&["-4", "addr", "add", &v4_s, "dev", &dev])?;
+    let _ = SystemIpRunner.run_ok(&["-4", "addr", "flush", "dev", &dev]);
+    SystemIpRunner.run(&["-4", "addr", "add", &v4_s, "dev", &dev])?;
     if let Some(n6) = v6 {
         let v6_s = n6.to_string();
-        let _ = Command::new("ip")
-            .args(["-6", "addr", "flush", "dev", &dev])
-            .status();
-        if let Err(e) = run_ip(&["-6", "addr", "add", &v6_s, "dev", &dev]) {
-            klog_warn!("[TUN] Linux IPv6 address setup skipped on {dev}: {e:#}");
-        }
+        let _ = SystemIpRunner.run_ok(&["-6", "addr", "flush", "dev", &dev]);
+        SystemIpRunner
+            .run(&["-6", "addr", "add", &v6_s, "dev", &dev])
+            .with_context(|| format!("configure IPv6 address {v6_s} on Linux TUN {dev}"))?;
     }
 
-    let mut auto_route_mark = None;
     if cfg.auto_route {
-        let mark = ROUTING_MARK.load(Relaxed);
-        if mark > 0 {
-            let mark_s = mark.to_string();
-            rb.auto_route = true;
-            install_family_auto_route("-4", &dev, &mark_s)?;
+        if routing_mark > 0 {
+            let mark_s = routing_mark.to_string();
+            route_guard.install_family("-4", &mark_s, &SystemIpRunner)?;
             if v6.is_some() {
-                let _ = install_family_auto_route("-6", &dev, &mark_s);
+                route_guard
+                    .install_family("-6", &mark_s, &SystemIpRunner)
+                    .with_context(|| format!("install Linux IPv6 auto-route on {dev}"))?;
             }
-            auto_route_mark = Some(mark);
         } else {
             klog_warn!(
                 "[TUN] auto-route requested on Linux without routing-mark; skipping default route to avoid loops"
@@ -428,8 +325,6 @@ pub(super) async fn start_linux_tun(
         }));
     }
 
-    rb.active = false;
-    drop(rb);
     tun.register_linux_tun_device(&dev);
     LINUX_TUN_ACTIVE.store(true, Relaxed);
     tun.set_tun_stack("smoltcp");
@@ -442,9 +337,7 @@ pub(super) async fn start_linux_tun(
     );
     Ok((
         LinuxTun {
-            dev,
-            auto_route_mark,
-            has_v6: v6.is_some(),
+            route_guard: Some(route_guard),
             workers,
         },
         stop,
