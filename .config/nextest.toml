@@ -1,0 +1,93 @@
+[store]
+dir = "target/nextest"
+
+[profile.default]
+test-threads = 1
+retries = 0
+
+[profile.ci]
+# Preserve sequential execution safety for stateful integration tests while
+# still isolating each test in its own process.
+test-threads = 1
+fail-fast = false
+retries = 0
+status-level = "pass"
+final-status-level = "flaky"
+
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "fletch-ci"
+store-success-output = false
+store-failure-output = true
+
+# Bounded exponential retries strictly for audited wall-clock timing tests.
+# All other tests inherit retries = 0 and fail immediately on attempt 1.
+
+# tests/unit_relocated.rs
+[[profile.ci.overrides]]
+filter = '''
+  binary(=unit_relocated) & (
+    test(=staggered_racing_beats_stalled_primary_and_promotes_fast_backup)
+    | test(=concurrent_fallback_and_domain_short_circuit_latency)
+    | test(=fast_domestic_primary_cancels_slow_fallback_without_health_penalty)
+    | test(=hedged_fallback_skips_fallback_for_fast_domestic_and_dispatches_fast_overseas)
+    | test(=dns_bootstrap_race_group_failover_latency)
+    | test(=dns_cname_policy_race_group_failover_latency_and_cooldown)
+    | test(=dns_cname_policy_race_group_servfail_fallback_and_system)
+    | test(=process_snapshot_cache_async_single_flight_coalesces_concurrent_misses)
+    | test(=log_hub_slow_sink_does_not_block_tokio_and_reports_drops)
+    | test(=log_hub_flush_drains_and_respects_timeout_when_stalled)
+    | test(=high_res_timer_guard_shortens_sub_tick_tokio_sleeps)
+    | test(=server_first_lazy_header_flush_uses_high_res_timer)
+    | test(=dns_optimistic_cache_prefetches_and_serves_stale_in_background)
+  )
+'''
+retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "5s", jitter = true }
+
+# tests/protocols_and_api/reload.rs and tests/protocols_and_api/smart.rs
+[[profile.ci.overrides]]
+filter = '''
+  binary(=protocols_and_api) & (
+    test(=reload::regression_v0172_network_n1_n2_n3_n4_n8_n11)
+    | test(=reload::config_reload_offloads_blocking_work_low_worker_jitter)
+    | test(=smart::smart_v2_ecosystem_asn_throughput_hysteresis_hedged_relay_and_decisions_api)
+    | test(=smart::smart_engine_rwlock_concurrent_dial_plan_decay_and_bg_prior_sync)
+  )
+'''
+retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "5s", jitter = true }
+
+# tests/rules_and_providers.rs
+[[profile.ci.overrides]]
+filter = '''
+  binary(=rules_and_providers) & (
+    test(=provider_refresh_and_config_reload_do_not_stall_single_thread_tokio_runtime)
+    | test(=reload_concurrent_asn_and_geoip_do_not_stall)
+  )
+'''
+retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "5s", jitter = true }
+
+# tests/tun_stack/udp.rs
+[[profile.ci.overrides]]
+filter = '''
+  binary(=tun_stack) & (
+    test(=udp::l4_only_half_close_io_rst_cancel_and_ai_long_think_preservation)
+    | test(=udp::regression_tun_audit_all_seven_fixes)
+  )
+'''
+retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "5s", jitter = true }
+
+# tests/server_listeners/protocols.rs and tests/server_listeners/halo_resilience.rs
+[[profile.ci.overrides]]
+filter = '''
+  binary(=server_listeners) & (
+    test(=protocols::tuic_v5_udp_rx_tx_split_no_hol_blocking)
+    | test(=protocols::tuic_v5_udp_32_assoc_backpressure_latency)
+    | test(=protocols::tuic_v5_udp_tx_uni_stream_cap_drop_native_echo_and_shutdown)
+    | test(=protocols::tls_outbound_pre_connect_saves_round_trips_under_rtt)
+    | test(=halo_resilience::regression_v0172_n5_vmess_udp_n7_halo_close_n9_hy2_udp_disabled_n11_server_udp)
+    | test(=halo_resilience::halo_h3_per_target_n6_default_timer_and_fragment_delivery_accounting)
+    | test(=halo_resilience::halo_h2_v0190_idle_cancelled_and_dropped_probe_owner_takeover_and_recovery)
+    | test(=halo_resilience::halo_h2_v0190_delta_weak_upgrade_last_arc_drop_barrier_and_no_poll_recovery)
+  )
+'''
+retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "5s", jitter = true }

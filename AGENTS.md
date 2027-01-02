@@ -88,7 +88,21 @@ cargo check --profile ci-test --locked --features bench
 
 ## Full Test Suite
 
-`Cargo.toml` sets `test = false` on the library and binary targets; all tests live in the five integration test targets and are run sequentially (`--test-threads=1`).
+`Cargo.toml` sets `test = false` on the library and binary targets; all tests live in the five integration test targets and are run sequentially (`test-threads = 1` in `.config/nextest.toml`, or `--test-threads=1` with `cargo test`).
+
+CI runs the five integration test binaries with `cargo-nextest` (`0.9.155`) using `--profile ci`, which isolates each test in its own process, enforces `retries = 0` on deterministic tests, applies bounded exponential retries (`count = 2`) exclusively to audited wall-clock timing tests, and emits JUnit XML to `target/nextest/ci/junit.xml`.
+
+### Installing `cargo-nextest` locally
+
+Install the pinned `cargo-nextest` binary (Linux/macOS/Windows) via `cargo-binstall`, the prebuilt release archive, or `cargo install`:
+
+```bash
+# Prebuilt binary (Linux x86_64 example; see https://nexte.st/docs/installation/pre-built-binaries/ for other targets)
+curl -LsSf https://get.nexte.st/0.9.155/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+
+# Or build from crates.io
+cargo install cargo-nextest --version 0.9.155 --locked
+```
 
 ### Linux (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`)
 
@@ -98,14 +112,18 @@ Mirrors `Run full test suite (Linux)` in `.github/workflows/ci.yml`:
 # Optional: raise socket buffer limits for QUIC tests (best-effort on Linux)
 sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
 
-# Exact CI test targets
+# Exact CI command (cargo-nextest with ci profile and JUnit output)
 GNU_TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
-cargo test --profile ci-test --locked --target "$GNU_TARGET" --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
+cargo nextest run --profile ci --cargo-profile ci-test --locked --target "$GNU_TARGET" --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated
 ```
 
-Host-target shorthand (matches the `pre-push` hook):
+Host-target shorthand (`cargo-nextest`) and `cargo test` fallback (used in the `pre-push` hook for contributors without `cargo-nextest`):
 
 ```bash
+# Host-target cargo-nextest CI parity
+cargo nextest run --profile ci --cargo-profile ci-test --locked
+
+# Fallback (matches .pre-commit-config.yaml pre-push hook)
 cargo test --profile ci-test --locked -- --test-threads=1
 ```
 
@@ -126,9 +144,18 @@ $exe = "target/$($env:TARGET)/ci-test/fletch.exe"
 & $exe geodata --help
 & $exe keygen --help
 
-# Run full sequential test suite
+# Run full sequential test suite (CI parity via cargo-nextest)
+cargo nextest run --profile ci --cargo-profile ci-test --locked --target $env:TARGET --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated
+
+# Fallback without cargo-nextest
 cargo test --profile ci-test --locked --target $env:TARGET --test protocols_and_api --test rules_and_providers --test server_listeners --test tun_stack --test unit_relocated -- --test-threads=1
 ```
+
+### Inspecting Flaky Retries and Nextest Config
+
+- Validate `.config/nextest.toml` syntax and groups: `cargo nextest show-config test-groups --profile ci`
+- Terminal output: `[profile.ci]` sets `status-level = "pass"` and `final-status-level = "flaky"`, so every retried timing test prints `TRY 1 FAIL` / `FLAKY 2/3` inline and is summarized at the end of the run.
+- JUnit XML report: Each `--profile ci` run writes `target/nextest/ci/junit.xml` (uploaded in CI as `nextest-junit-linux-{amd64,arm64}` and `nextest-junit-windows-{amd64,arm64}`) containing `<flakyFailure>` elements for every retried timing test alongside pass/fail counts.
 
 ## Linux Binary Smoke Checks & Debian Packaging Verification
 
