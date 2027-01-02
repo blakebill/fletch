@@ -5549,3 +5549,204 @@ async fn bench_halo_stream_udp_write_batching() {
 
     println!("==========================================================================================\n");
 }
+
+#[tokio::test]
+async fn socks5_udp_framing_buffer_reuse_benchmark() {
+    use fletch::config::{DnsConfig, ProxyConfig};
+    use fletch::inbound::mixed::start_mixed_listener;
+    use fletch::proxy::outbound::socks5::Socks5Outbound;
+    use fletch::proxy::OutboundHandler;
+    use tokio::net::UdpSocket;
+
+    const WARMUP: usize = 64;
+    const OUTBOUND_ITERS: usize = 5_000;
+    const INBOUND_ITERS: usize = 2_000;
+    let payload = vec![0xABu8; 1024];
+
+    println!(
+        "\n========== SOCKS5 UDP FRAMING BUFFER REUSE BENCHMARK (payload={}B) ==========",
+        payload.len()
+    );
+
+    // 1. Outbound Socks5UdpRelay::send_to steady-state allocation & throughput measurement
+    {
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_udp.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ctrl_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            let mut resp = BytesMut::new();
+            resp.put_slice(&[5, 0, 0]);
+            TargetAddr::Ip(relay_addr).write_socks5(&mut resp).unwrap();
+            s.write_all(&resp).await.unwrap();
+            s.flush().await.unwrap();
+            let mut drain = [0u8; 16];
+            let _ = s.read(&mut drain).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let geo = Arc::new(GeoDatabase::open(tmp.path()));
+        let dns = DnsResolver::new_with_doh_tls(
+            &DnsConfig::default(),
+            &std::collections::HashMap::new(),
+            geo,
+            false,
+            None,
+        );
+        let cfg = ProxyConfig {
+            name: "s5-bench".to_string(),
+            proto: "socks5".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: ctrl_addr.port(),
+            udp: Some(true),
+            ..Default::default()
+        };
+
+        let ob = Socks5Outbound::from_config_with_concurrency(&cfg, dns, false);
+        let target = TargetAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            443,
+        ));
+        let meta = Metadata::from_target(Network::Udp, "Bench", None, target.clone());
+        let dialed = ob.dial_udp(&meta).await.unwrap();
+
+        let mut sink_buf = [0u8; 2048];
+        for _ in 0..WARMUP {
+            dialed.conn.send_to(&payload, &target).await.unwrap();
+            let _ = relay_udp.try_recv(&mut sink_buf);
+        }
+        while relay_udp.try_recv(&mut sink_buf).is_ok() {}
+
+        let (allocs_before, bytes_before) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..OUTBOUND_ITERS {
+            dialed.conn.send_to(&payload, &target).await.unwrap();
+            let _ = relay_udp.try_recv(&mut sink_buf);
+        }
+        let elapsed = t0.elapsed();
+        let (allocs_after, bytes_after) = alloc_stats();
+
+        let delta_allocs = allocs_after.saturating_sub(allocs_before);
+        let delta_bytes = bytes_after.saturating_sub(bytes_before);
+        let pps = OUTBOUND_ITERS as f64 / elapsed.as_secs_f64();
+        println!(
+            "Socks5UdpRelay::send_to ({OUTBOUND_ITERS} pkts) : {pps:9.0} pkt/s | allocs={delta_allocs} ({:.2}/pkt) | alloc_bytes={delta_bytes} ({:.1} B/pkt)",
+            delta_allocs as f64 / OUTBOUND_ITERS as f64,
+            delta_bytes as f64 / OUTBOUND_ITERS as f64,
+        );
+        // PacketRelay::send_to uses #[async_trait] (1 boxed future per call); buffer reuse ensures
+        // no second per-packet BytesMut allocation of (32 + payload.len()) bytes occurs.
+        assert!(
+            delta_allocs <= OUTBOUND_ITERS + 16,
+            "expected at most 1 alloc/pkt (async_trait box) after warm-up, got {delta_allocs} for {OUTBOUND_ITERS} pkts"
+        );
+        assert!(
+            delta_bytes < OUTBOUND_ITERS * payload.len(),
+            "expected alloc_bytes ({delta_bytes}) < payload bytes ({}) proving BytesMut reuse",
+            OUTBOUND_ITERS * payload.len()
+        );
+
+        drop(dialed);
+        let _ = srv.await;
+    }
+
+    // 2. Inbound mixed SOCKS5 UDP ASSOCIATE reply path (socks5_dial_and_send_udp) throughput & allocs
+    {
+        let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let echo_cancel = CancellationToken::new();
+        let echo_cancel_c = echo_cancel.clone();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    _ = echo_cancel_c.cancelled() => break,
+                    r = echo_sock.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = r else { break };
+                        let _ = echo_sock.send_to(&buf[..n], peer).await;
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = parse_and_validate_yaml("mode: direct\n").unwrap();
+        let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+        let sd = CancellationToken::new();
+        let mixed_addr = start_mixed_listener(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tun,
+            sd.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut ctrl = tokio::net::TcpStream::connect(mixed_addr).await.unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        ctrl.read_exact(&mut m).await.unwrap();
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut head = [0u8; 3];
+        ctrl.read_exact(&mut head).await.unwrap();
+        let relay = match TargetAddr::read_socks5(&mut ctrl).await.unwrap() {
+            TargetAddr::Ip(sa) => sa,
+            other => panic!("expected IP relay addr, got {other:?}"),
+        };
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pkt = BytesMut::with_capacity(32 + payload.len());
+        pkt.put_slice(&[0, 0, 0]);
+        TargetAddr::Ip(echo_addr).write_socks5(&mut pkt).unwrap();
+        pkt.put_slice(&payload);
+        let mut rbuf = [0u8; 2048];
+
+        for _ in 0..WARMUP {
+            cli_udp.send_to(&pkt, relay).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli_udp.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[..3], &[0, 0, 0]);
+            let (_, consumed) = TargetAddr::parse_socks5_slice(&rbuf[3..n]).unwrap();
+            assert_eq!(n - 3 - consumed, payload.len());
+        }
+
+        let (allocs_before, bytes_before) = alloc_stats();
+        let t0 = Instant::now();
+        for _ in 0..INBOUND_ITERS {
+            cli_udp.send_to(&pkt, relay).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli_udp.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            black_box(n);
+        }
+        let elapsed = t0.elapsed();
+        let (allocs_after, bytes_after) = alloc_stats();
+
+        let delta_allocs = allocs_after.saturating_sub(allocs_before);
+        let delta_bytes = bytes_after.saturating_sub(bytes_before);
+        let pps = INBOUND_ITERS as f64 / elapsed.as_secs_f64();
+        println!(
+            "Mixed SOCKS5 UDP echo ({INBOUND_ITERS} pkts)   : {pps:9.0} pkt/s | allocs={delta_allocs} ({:.2}/pkt) | alloc_bytes={delta_bytes} ({:.1} B/pkt)",
+            delta_allocs as f64 / INBOUND_ITERS as f64,
+            delta_bytes as f64 / INBOUND_ITERS as f64,
+        );
+
+        drop(ctrl);
+        sd.cancel();
+        echo_cancel.cancel();
+        let _ = echo_task.await;
+    }
+
+    println!("==========================================================================================\n");
+}
