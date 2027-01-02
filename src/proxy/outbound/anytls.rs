@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::{
     collections::HashMap,
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
 };
 use {
     arc_swap::ArcSwap,
@@ -141,25 +141,6 @@ pub(crate) fn encode_frame(cmd: u8, sid: u32, data: &[u8]) -> Bytes {
     b.freeze()
 }
 pub use crate::common::udp_frame::write_uot_addr;
-pub async fn read_uot_addr<R: AsyncRead + Unpin>(r: &mut R) -> Result<TargetAddr> {
-    match r.read_u8().await? {
-        0 => Ok(TargetAddr::Ip(
-            (Ipv4Addr::from(r.read_u32().await?), r.read_u16().await?).into(),
-        )),
-        1 => Ok(TargetAddr::Ip(
-            (Ipv6Addr::from(r.read_u128().await?), r.read_u16().await?).into(),
-        )),
-        2 => {
-            let mut d = vec![0u8; r.read_u8().await? as usize];
-            r.read_exact(&mut d).await?;
-            Ok(TargetAddr::Domain(
-                String::from_utf8(d).map_err(|_| anyhow!("bad UoT UTF-8"))?,
-                r.read_u16().await?,
-            ))
-        }
-        other => bail!("unsupported UoT atyp 0x{other:02x}"),
-    }
-}
 pub(crate) fn pop_anytls_frame(slab: &mut BytesMut) -> Option<(u8, u32, Bytes)> {
     if slab.len() < 7 {
         return None;

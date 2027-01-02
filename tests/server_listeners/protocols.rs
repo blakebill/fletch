@@ -1378,7 +1378,8 @@ listeners:
     // while per-packet frames use UoT AddrParser ATYP 0x00)
     {
         use bytes::{BufMut, BytesMut};
-        use fletch::proxy::outbound::anytls::{read_uot_addr, write_uot_addr};
+        use fletch::common::udp_frame::{parse_anytls_uot_frame, FrameParse};
+        use fletch::proxy::outbound::anytls::write_uot_addr;
         use sha2::{Digest, Sha256};
 
         let mut tls = connect_tls(
@@ -1439,11 +1440,11 @@ listeners:
                 if hdr[0] == 10 {
                     saw_server_settings = true;
                 } else if hdr[0] == 2 && !body.is_empty() {
-                    let mut cur = std::io::Cursor::new(&body[..]);
-                    let from = read_uot_addr(&mut cur).await.unwrap();
-                    let plen = cur.read_u16().await.unwrap() as usize;
-                    let mut data = vec![0u8; plen];
-                    cur.read_exact(&mut data).await.unwrap();
+                    let FrameParse::Complete(frame) = parse_anytls_uot_frame(&body, true) else {
+                        panic!("expected complete AnyTLS UoT frame");
+                    };
+                    let from = frame.addr.expect("UoT frame missing address");
+                    let data = &body[frame.payload_range.0..frame.payload_range.1];
                     assert_eq!(from, TargetAddr::Ip(udp_echo));
                     assert_eq!(data, msg);
                     got_echo = true;

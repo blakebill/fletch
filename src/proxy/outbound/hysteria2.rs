@@ -220,9 +220,6 @@ pub fn parse_hy2_auth_response(qp: &[u8]) -> (bool, bool) {
         .is_some_and(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
     (status_ok, peer_udp)
 }
-pub fn check_h3_status_233(qp: &[u8]) -> bool {
-    parse_hy2_auth_response(qp).0
-}
 pub fn parse_bandwidth_bps(spec: Option<&str>) -> u64 {
     let Some(s) = spec.map(|r| r.trim().to_ascii_lowercase()) else {
         return 0;

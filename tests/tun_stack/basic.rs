@@ -1857,7 +1857,7 @@ async fn system_tcp_mixed_stack_nat_checksums_e2e_and_lifecycle() {
     use fletch::inbound::tun::stack::DnsHijackMatcher;
     use fletch::inbound::tun::system_tcp::{
         compute_full_tcp_checksum, derive_nat_v4, derive_nat_v6, rewrite_ipv4_tcp_in_place,
-        rewrite_ipv6_tcp_in_place, SystemTcpAction, SystemTcpHandle, SystemTcpNat,
+        rewrite_ipv6_tcp_in_place_at, SystemTcpAction, SystemTcpHandle, SystemTcpNat,
         SYSTEM_TCP_PROBE_REPLY,
     };
     use smoltcp::wire::IpListenEndpoint;
@@ -2012,14 +2012,14 @@ async fn system_tcp_mixed_stack_nat_checksums_e2e_and_lifecycle() {
         let d2 = "fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap();
         let sp2 = 20000 + (iter as u16);
         let dp2 = 45001u16;
-        rewrite_ipv6_tcp_in_place(&mut pkt, s1, d1, sp1, dp1, s2, d2, sp2, dp2);
+        rewrite_ipv6_tcp_in_place_at(&mut pkt, 40, s1, d1, sp1, dp1, s2, d2, sp2, dp2);
         assert_eq!(
             u16::from_be_bytes([pkt[56], pkt[57]]),
             compute_full_tcp_checksum(&pkt).unwrap(),
             "IPv6 incremental TCP csum mismatch at iter={iter}"
         );
 
-        rewrite_ipv6_tcp_in_place(&mut pkt, s2, d2, sp2, dp2, s1, d1, sp1, dp1);
+        rewrite_ipv6_tcp_in_place_at(&mut pkt, 40, s2, d2, sp2, dp2, s1, d1, sp1, dp1);
         assert_eq!(
             pkt, orig,
             "IPv6 reverse rewrite did not restore original bytes"
