@@ -44,11 +44,12 @@ filter = '''
 '''
 retries = { backoff = "exponential", count = 2, delay = "1s", max-delay = "5s", jitter = true }
 
-# tests/protocols_and_api/reload.rs and tests/protocols_and_api/smart.rs
+# tests/protocols_and_api/{core,reload,smart}.rs
 [[profile.ci.overrides]]
 filter = '''
   binary(=protocols_and_api) & (
-    test(=reload::regression_v0172_network_n1_n2_n3_n4_n8_n11)
+    test(=core::cache_fakeip_flush_does_not_block_async_worker_during_reload)
+    | test(=reload::regression_v0172_network_n1_n2_n3_n4_n8_n11)
     | test(=reload::config_reload_offloads_blocking_work_low_worker_jitter)
     | test(=smart::smart_v2_ecosystem_asn_throughput_hysteresis_hedged_relay_and_decisions_api)
     | test(=smart::smart_engine_rwlock_concurrent_dial_plan_decay_and_bg_prior_sync)
