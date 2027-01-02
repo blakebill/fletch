@@ -1,11 +1,7 @@
-use crate::geodata::fgd::{
-    encode_geosite_v2_from_raw_louds as enc_louds, merge_ranges, normalize_ip, FgdGeoIpInput,
-    FgdGeoSiteViewV2,
-};
-use crate::rules::HostLower;
+use crate::geodata::fgd::{merge_ranges, FgdGeoIpInput};
 use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
-use std::{io::Cursor, net::IpAddr};
+use std::io::Cursor;
 
 const MRS_MAGIC: [u8; 4] = *b"MRS\x01";
 const MAX_MRS_BYTES: usize = 64 << 20;
@@ -16,10 +12,6 @@ const V4_HI: u128 = 0xFFFF_FFFF_FFFF;
 pub enum MrsBehavior {
     Domain = 0,
     IpCidr = 1,
-}
-pub enum MrsRuleSet {
-    Domain(MrsDomainSet),
-    IpCidr(MrsIpCidrSet),
 }
 pub enum ParsedMrsRaw {
     Domain {
@@ -43,56 +35,6 @@ fn finish_ip(mut v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> IpRanges {
             .map(|&(s, e)| ((s.max(V4_LO) - V4_LO) as u32, (e.min(V4_HI) - V4_LO) as u32)),
     );
     (merge_ranges(v4), v6)
-}
-#[inline]
-fn has<T: Ord>(rs: &[(T, T)], v: T) -> bool {
-    let i = rs.partition_point(|(s, _)| *s <= v);
-    i > 0 && v <= rs[i - 1].1
-}
-#[derive(Debug, Default)]
-pub struct MrsIpCidrSet {
-    v4: Vec<(u32, u32)>,
-    v6: Vec<(u128, u128)>,
-    count: usize,
-}
-impl MrsIpCidrSet {
-    pub fn from_cidrs(cidrs: &[IpNet]) -> Self {
-        let g = FgdGeoIpInput::from_cidrs(cidrs, false);
-        let (v4, v6) = finish_ip(g.v4, g.v6);
-        Self {
-            v4,
-            v6,
-            count: cidrs.len(),
-        }
-    }
-    pub fn count(&self) -> usize {
-        self.count
-    }
-    pub fn matches(&self, ip: IpAddr) -> bool {
-        match normalize_ip(ip) {
-            IpAddr::V4(a) => has(&self.v4, a.into()),
-            IpAddr::V6(a) => has(&self.v6, a.into()),
-        }
-    }
-}
-#[derive(Debug, Default)]
-pub struct MrsDomainSet {
-    fgd_payload: Vec<u8>,
-    count: usize,
-}
-impl MrsDomainSet {
-    pub fn count(&self) -> usize {
-        self.count
-    }
-    pub fn matches(&self, domain: &str) -> bool {
-        if self.fgd_payload.is_empty() || domain.is_empty() {
-            return false;
-        }
-        let low = HostLower::from_raw(domain);
-        !low.as_str().is_empty()
-            && FgdGeoSiteViewV2::parse(&self.fgd_payload)
-                .is_ok_and(|v| v.matches_trie_and_keywords_filtered(low.as_str(), 0, 0))
-    }
 }
 fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     let end = pos
@@ -162,26 +104,6 @@ pub fn parse_mrs_raw(compressed: &[u8], expected: MrsBehavior) -> Result<ParsedM
     }
     let (v4, v6) = finish_ip(v4, v6);
     Ok(ParsedMrsRaw::IpCidr { v4, v6, count })
-}
-pub fn parse_mrs(compressed: &[u8], expected: MrsBehavior) -> Result<MrsRuleSet> {
-    Ok(match parse_mrs_raw(compressed, expected)? {
-        ParsedMrsRaw::IpCidr { v4, v6, count } => {
-            MrsRuleSet::IpCidr(MrsIpCidrSet { v4, v6, count })
-        }
-        ParsedMrsRaw::Domain {
-            leaves,
-            label_bitmap: bm,
-            labels,
-            count,
-        } => {
-            let fgd_payload = if bm.is_empty() {
-                vec![]
-            } else {
-                enc_louds(&leaves, &bm, &labels)
-            };
-            MrsRuleSet::Domain(MrsDomainSet { fgd_payload, count })
-        }
-    })
 }
 fn build_raw_louds(patterns: &[String]) -> (Vec<u64>, Vec<u64>, Vec<u8>) {
     let (mut keys, mut leaves, mut bm, mut labels) =
@@ -280,14 +202,14 @@ pub fn encode_mrs_domain_set_zstd(patterns: &[String]) -> Vec<u8> {
     wrap_zstd_raw_frame(&raw)
 }
 pub fn encode_mrs_ipcidr_set_zstd(cidrs: &[IpNet]) -> Vec<u8> {
-    let set = MrsIpCidrSet::from_cidrs(cidrs);
-    let mut raw = mrs_hdr(MrsBehavior::IpCidr, set.count);
-    push_i64(&mut raw, set.v4.len() + set.v6.len());
-    for a in set
-        .v4
+    let g = FgdGeoIpInput::from_cidrs(cidrs, false);
+    let (v4, v6) = finish_ip(g.v4, g.v6);
+    let mut raw = mrs_hdr(MrsBehavior::IpCidr, cidrs.len());
+    push_i64(&mut raw, v4.len() + v6.len());
+    for a in v4
         .iter()
         .flat_map(|&(s, e)| [V4_LO + s as u128, V4_LO + e as u128])
-        .chain(set.v6.iter().flat_map(|&(s, e)| [s, e]))
+        .chain(v6.iter().flat_map(|&(s, e)| [s, e]))
     {
         raw.extend_from_slice(&a.to_be_bytes());
     }
