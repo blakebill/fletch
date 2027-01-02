@@ -4,12 +4,13 @@ use base64::Engine;
 use common::{build_geoip_dat, build_geosite_dat, http_get_json};
 use fletch::common::{Metadata, Network, TargetAddr};
 use fletch::config::parse_and_validate_yaml;
-use fletch::geodata::fgd::FgdFile;
+use fletch::geodata::fgd::{encode_geosite_v2_from_raw_louds, FgdFile, FgdGeoSiteViewV2};
 use fletch::geodata::{compile_fgd_from_raw, verify_asn_mmdb, GeoDatabase, RawBuildOptions};
 use fletch::hub::start_controller;
 use fletch::init_crypto_provider;
 use fletch::provider::mrs::{
-    encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd, parse_mrs, MrsBehavior, MrsRuleSet,
+    encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd, parse_mrs_raw, MrsBehavior,
+    ParsedMrsRaw,
 };
 use fletch::provider::proxy_provider::parse_proxy_provider_payload;
 use fletch::provider::ProviderManager;
@@ -31,15 +32,25 @@ fn mrs_v1_zstd_domain_and_ipcidr_roundtrip_and_share_link_parsing() {
         ".github.io".to_string(),
         "exact.only.dev".to_string(),
     ]);
-    match parse_mrs(&dom_bytes, MrsBehavior::Domain).unwrap() {
-        MrsRuleSet::Domain(ds) => {
-            assert!(ds.matches("google.com"));
-            assert!(ds.matches("www.google.com"));
-            assert!(ds.matches("docs.github.io"));
-            assert!(!ds.matches("github.io"));
-            assert!(ds.matches("exact.only.dev"));
-            assert!(!ds.matches("sub.exact.only.dev"));
-            assert!(!ds.matches("evilgoogle.com"));
+    match parse_mrs_raw(&dom_bytes, MrsBehavior::Domain).unwrap() {
+        ParsedMrsRaw::Domain {
+            leaves,
+            label_bitmap,
+            labels,
+            count,
+        } => {
+            assert_eq!(count, 3);
+            assert!(!label_bitmap.is_empty());
+            let fgd_payload = encode_geosite_v2_from_raw_louds(&leaves, &label_bitmap, &labels);
+            let view = FgdGeoSiteViewV2::parse(&fgd_payload).unwrap();
+            let matches_dom = |d: &str| view.matches_trie_and_keywords_filtered(d, 0, 0);
+            assert!(matches_dom("google.com"));
+            assert!(matches_dom("www.google.com"));
+            assert!(matches_dom("docs.github.io"));
+            assert!(!matches_dom("github.io"));
+            assert!(matches_dom("exact.only.dev"));
+            assert!(!matches_dom("sub.exact.only.dev"));
+            assert!(!matches_dom("evilgoogle.com"));
         }
         _ => panic!("expected DomainSet"),
     }
@@ -51,13 +62,45 @@ fn mrs_v1_zstd_domain_and_ipcidr_roundtrip_and_share_link_parsing() {
         "2001:db8::/32".parse().unwrap(),
     ];
     let ip_bytes = encode_mrs_ipcidr_set_zstd(&cidrs);
-    match parse_mrs(&ip_bytes, MrsBehavior::IpCidr).unwrap() {
-        MrsRuleSet::IpCidr(set) => {
-            assert_eq!(set.count(), 3);
-            assert!(set.matches(IpAddr::V4(Ipv4Addr::new(10, 20, 5, 9))));
-            assert!(set.matches(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))));
-            assert!(!set.matches(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-            assert!(set.matches("2001:db8::1".parse().unwrap()));
+    match parse_mrs_raw(&ip_bytes, MrsBehavior::IpCidr).unwrap() {
+        ParsedMrsRaw::IpCidr { v4, v6, count } => {
+            assert_eq!(count, 3);
+            assert_eq!(
+                v4,
+                vec![
+                    (
+                        u32::from(Ipv4Addr::new(10, 20, 0, 0)),
+                        u32::from(Ipv4Addr::new(10, 20, 255, 255)),
+                    ),
+                    (
+                        u32::from(Ipv4Addr::new(203, 0, 113, 0)),
+                        u32::from(Ipv4Addr::new(203, 0, 113, 255)),
+                    ),
+                ]
+            );
+            assert_eq!(
+                v6,
+                vec![(
+                    u128::from("2001:db8::".parse::<Ipv6Addr>().unwrap()),
+                    u128::from(
+                        "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+                            .parse::<Ipv6Addr>()
+                            .unwrap()
+                    ),
+                )]
+            );
+            let in_v4 = |ip: Ipv4Addr| {
+                let v = u32::from(ip);
+                v4.iter().any(|&(s, e)| (s..=e).contains(&v))
+            };
+            let in_v6 = |ip: Ipv6Addr| {
+                let v = u128::from(ip);
+                v6.iter().any(|&(s, e)| (s..=e).contains(&v))
+            };
+            assert!(in_v4(Ipv4Addr::new(10, 20, 5, 9)));
+            assert!(in_v4(Ipv4Addr::new(203, 0, 113, 42)));
+            assert!(!in_v4(Ipv4Addr::new(8, 8, 8, 8)));
+            assert!(in_v6("2001:db8::1".parse().unwrap()));
         }
         _ => panic!("expected IpCidrSet"),
     }
@@ -1362,36 +1405,69 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
     use fletch::dns::fakeip::{wildcard_domain_match, FakeIpPool};
     use fletch::geodata::fgd::{compile_fgd_v2_bytes, FgdGeoIpInput, FgdGeoSiteViewV2};
     use fletch::provider::mrs::{
-        encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd, parse_mrs, wrap_zstd_raw_frame,
-        MrsBehavior, MrsIpCidrSet, MrsRuleSet,
+        encode_mrs_domain_set_zstd, encode_mrs_ipcidr_set_zstd, parse_mrs_raw, wrap_zstd_raw_frame,
+        MrsBehavior, ParsedMrsRaw,
     };
     use fletch::provider::proxy_provider::parse_proxy_provider_payload;
     use fletch::provider::rule_provider::RuleProviderEntry;
     use fletch::rules::RuleSetLookup;
 
     // 1. MRS v1: adjacent/overlapping CIDR coalescing + ::ffff: IPv4-mapped + 0-rule MRS + invalid UTF-8
-    let cidr_set = MrsIpCidrSet::from_cidrs(&[
+    let coalesced_ip = encode_mrs_ipcidr_set_zstd(&[
         "10.0.0.0/24".parse().unwrap(),
         "10.0.1.0/24".parse().unwrap(),
         "10.0.0.128/25".parse().unwrap(),
+        "::ffff:10.0.0.5/128".parse().unwrap(),
         "2001:db8::/33".parse().unwrap(),
         "2001:db8:8000::/33".parse().unwrap(),
     ]);
-    assert!(cidr_set.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
-    assert!(cidr_set.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 200))));
-    assert!(!cidr_set.matches(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1))));
-    // ::ffff:10.0.0.5 IPv4-mapped IPv6 matches IPv4 CIDR
-    let mapped: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
-    assert!(cidr_set.matches(mapped));
-    assert!(cidr_set.matches("2001:db8:ffff::1".parse().unwrap()));
+    match parse_mrs_raw(&coalesced_ip, MrsBehavior::IpCidr).unwrap() {
+        ParsedMrsRaw::IpCidr { v4, v6, count } => {
+            assert_eq!(count, 6);
+            assert_eq!(
+                v4,
+                vec![(
+                    u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                    u32::from(Ipv4Addr::new(10, 0, 1, 255)),
+                )]
+            );
+            assert_eq!(
+                v6,
+                vec![(
+                    u128::from("2001:db8::".parse::<Ipv6Addr>().unwrap()),
+                    u128::from(
+                        "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+                            .parse::<Ipv6Addr>()
+                            .unwrap()
+                    ),
+                )]
+            );
+        }
+        _ => panic!("expected IpCidr MRS"),
+    }
 
     let empty_dom = encode_mrs_domain_set_zstd(&[]);
-    let parsed_empty_dom = parse_mrs(&empty_dom, MrsBehavior::Domain).unwrap();
-    assert!(matches!(parsed_empty_dom, MrsRuleSet::Domain(ref s) if s.count() == 0));
+    let parsed_empty_dom = parse_mrs_raw(&empty_dom, MrsBehavior::Domain).unwrap();
+    assert!(matches!(
+        parsed_empty_dom,
+        ParsedMrsRaw::Domain {
+            ref leaves,
+            ref label_bitmap,
+            ref labels,
+            count: 0,
+        } if leaves.is_empty() && label_bitmap.is_empty() && labels.is_empty()
+    ));
 
     let empty_ip = encode_mrs_ipcidr_set_zstd(&[]);
-    let parsed_empty_ip = parse_mrs(&empty_ip, MrsBehavior::IpCidr).unwrap();
-    assert!(matches!(parsed_empty_ip, MrsRuleSet::IpCidr(ref s) if s.count() == 0));
+    let parsed_empty_ip = parse_mrs_raw(&empty_ip, MrsBehavior::IpCidr).unwrap();
+    assert!(matches!(
+        parsed_empty_ip,
+        ParsedMrsRaw::IpCidr {
+            ref v4,
+            ref v6,
+            count: 0,
+        } if v4.is_empty() && v6.is_empty()
+    ));
 
     // Craft an MRS v1 domain payload with invalid UTF-8 in domain bytes -> must error
     {
@@ -1405,7 +1481,7 @@ fn audit_regressions_mrs_providers_rules_geodata_and_fakeip() {
         raw.extend_from_slice(&4u64.to_le_bytes()); // length = 4
         raw.extend_from_slice(&[0xff, 0xfe, b'.', b'a']); // invalid UTF-8
         let compressed = wrap_zstd_raw_frame(&raw);
-        assert!(parse_mrs(&compressed, MrsBehavior::Domain).is_err());
+        assert!(parse_mrs_raw(&compressed, MrsBehavior::Domain).is_err());
     }
 
     // 2. RuleProvider: path confinement, Classical no-resolve & # comments, nested RULE-SET recursion guard
@@ -2016,10 +2092,17 @@ proxies:
         multi.extend_from_slice(&2u32.to_le_bytes());
         multi.extend_from_slice(b"OK");
         multi.extend_from_slice(&wrap_zstd_raw_frame(&raw_mrs[split..]));
-        match parse_mrs(&multi, MrsBehavior::IpCidr).unwrap() {
-            MrsRuleSet::IpCidr(set) => {
-                assert!(set.matches(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 42))));
-                assert!(!set.matches(IpAddr::V4(Ipv4Addr::new(10, 78, 0, 1))));
+        match parse_mrs_raw(&multi, MrsBehavior::IpCidr).unwrap() {
+            ParsedMrsRaw::IpCidr { v4, v6, count } => {
+                assert_eq!(count, 1);
+                assert_eq!(
+                    v4,
+                    vec![(
+                        u32::from(Ipv4Addr::new(10, 77, 0, 0)),
+                        u32::from(Ipv4Addr::new(10, 77, 0, 255)),
+                    )]
+                );
+                assert!(v6.is_empty());
             }
             _ => panic!("expected IpCidr MRS"),
         }
