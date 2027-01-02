@@ -4086,6 +4086,185 @@ async fn dns_udp_multiplexed_pool_benchmark() {
     );
 }
 
+#[tokio::test]
+async fn dns_udp_and_doq_transport_allocation_benchmark() {
+    use fletch::config::DnsConfig;
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record};
+    use quinn::{
+        crypto::rustls::QuicServerConfig, Endpoint, EndpointConfig,
+        ServerConfig as QuinnServerConfig,
+    };
+    use std::collections::HashMap;
+    use tokio::net::UdpSocket;
+
+    init_crypto_provider();
+    const QUERIES: usize = 64;
+
+    fn make_a_reply(req_bytes: &[u8], ip: Ipv4Addr) -> Vec<u8> {
+        let req = Message::from_vec(req_bytes).unwrap();
+        let q = req.queries()[0].clone();
+        let mut resp = Message::new();
+        resp.set_id(req.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_recursion_available(true)
+            .set_response_code(ResponseCode::NoError);
+        resp.add_query(q.clone());
+        resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
+        resp.to_vec().unwrap()
+    }
+
+    let stop = CancellationToken::new();
+
+    // 1. Direct UDP loopback server
+    let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_srv.local_addr().unwrap();
+    let stop_u = stop.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let res = tokio::select! {
+                biased;
+                _ = stop_u.cancelled() => break,
+                r = udp_srv.recv_from(&mut buf) => r,
+            };
+            let Ok((n, peer)) = res else { break };
+            let reply = make_a_reply(&buf[..n], Ipv4Addr::new(198, 51, 100, 11));
+            let _ = udp_srv.send_to(&reply, peer).await;
+        }
+    });
+
+    // 2. In-process DoQ loopback server
+    let (cert, key) = common::generate_self_signed_tls();
+    let mut srv_tls = fletch::ring_server_config_builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    srv_tls.alpn_protocols = vec![b"doq".to_vec()];
+    let qsrv =
+        QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
+    let quic_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let doq_addr = quic_udp.local_addr().unwrap();
+    let ep = Endpoint::new(
+        EndpointConfig::default(),
+        Some(qsrv),
+        quic_udp,
+        quinn::default_runtime().unwrap(),
+    )
+    .unwrap();
+    let stop_q = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            let inc = tokio::select! {
+                biased;
+                _ = stop_q.cancelled() => break,
+                opt = ep.accept() => match opt {
+                    Some(v) => v,
+                    None => break,
+                }
+            };
+            tokio::spawn(async move {
+                let Ok(conn) = inc.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    tokio::spawn(async move {
+                        let mut lb = [0u8; 2];
+                        if recv.read_exact(&mut lb).await.is_err() {
+                            return;
+                        }
+                        let n = u16::from_be_bytes(lb) as usize;
+                        let mut q = vec![0u8; n];
+                        if recv.read_exact(&mut q).await.is_err() {
+                            return;
+                        }
+                        assert_eq!((q[0], q[1]), (0, 0));
+                        let resp = make_a_reply(&q, Ipv4Addr::new(198, 51, 100, 12));
+                        let mut frame = Vec::with_capacity(2 + resp.len());
+                        frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(&resp);
+                        let _ = send.write_all(&frame).await;
+                        let _ = send.finish();
+                    });
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let geo = Arc::new(GeoDatabase::open(tmp.path()));
+
+    let udp_cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("udp://{udp_addr}")],
+        ..Default::default()
+    };
+    let udp_resolver = DnsResolver::new(&udp_cfg, &HashMap::new(), geo.clone(), false);
+    udp_resolver.resolve("warmup.udp.alloc.test").await.unwrap();
+
+    let (udp_a0, udp_b0) = alloc_stats();
+    let t_udp = Instant::now();
+    for i in 0..QUERIES {
+        let ips = udp_resolver
+            .resolve(&format!("u-{i}.udp.alloc.test"))
+            .await
+            .unwrap();
+        black_box(ips);
+    }
+    let udp_dur = t_udp.elapsed();
+    let (udp_a1, udp_b1) = alloc_stats();
+
+    let doq_cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("quic://{doq_addr}#skip-cert-verify=true")],
+        ..Default::default()
+    };
+    let doq_resolver = DnsResolver::new(&doq_cfg, &HashMap::new(), geo, false);
+    doq_resolver.resolve("warmup.doq.alloc.test").await.unwrap();
+
+    let (doq_a0, doq_b0) = alloc_stats();
+    let t_doq = Instant::now();
+    for i in 0..QUERIES {
+        let ips = doq_resolver
+            .resolve(&format!("q-{i}.doq.alloc.test"))
+            .await
+            .unwrap();
+        black_box(ips);
+    }
+    let doq_dur = t_doq.elapsed();
+    let (doq_a1, doq_b1) = alloc_stats();
+
+    let udp_allocs = udp_a1 - udp_a0;
+    let udp_bytes = udp_b1 - udp_b0;
+    let doq_allocs = doq_a1 - doq_a0;
+    let doq_bytes = doq_b1 - doq_b0;
+
+    println!(
+        "\n========== DNS UDP vs DoQ TRANSPORT ALLOCATION BENCHMARK ({QUERIES} uncached lookups) =========="
+    );
+    println!(
+        "UDP Mux [Pooled] : {:7.2} ms | allocs={udp_allocs:5} ({} KiB, {:.1} allocs/query)",
+        udp_dur.as_secs_f64() * 1000.0,
+        udp_bytes / 1024,
+        udp_allocs as f64 / QUERIES as f64
+    );
+    println!(
+        "DoQ     [Pooled] : {:7.2} ms | allocs={doq_allocs:5} ({} KiB, {:.1} allocs/query)",
+        doq_dur.as_secs_f64() * 1000.0,
+        doq_bytes / 1024,
+        doq_allocs as f64 / QUERIES as f64
+    );
+    println!(
+        "========================================================================================\n"
+    );
+
+    assert!(udp_allocs > 0 && doq_allocs > 0);
+    stop.cancel();
+}
+
 #[cfg(feature = "server")]
 #[tokio::test]
 #[ignore]

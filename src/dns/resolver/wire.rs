@@ -264,31 +264,42 @@ pub(super) fn wire_qname_eq(mut wire: &[u8], name: &Name) -> bool {
         wire = &wire[len..];
     }
 }
-pub(super) fn validate_resp(req_b: &[u8], resp_b: &[u8]) -> Result<Message> {
+pub(super) fn validate_resp_head(
+    req_id: u16,
+    q_opt: Option<(&[u8], RT)>,
+    resp_b: &[u8],
+) -> Result<Message> {
     let resp = Message::from_vec(resp_b)?;
     if resp.message_type() != MessageType::Response {
         bail!("DNS upstream QR=0");
     }
-    if let Some((req_id, q_opt)) = parse_wire_req_head(req_b) {
-        if resp.id() != req_id {
-            bail!("DNS ID mismatch");
-        }
-        let Some((wire_qname, req_qt)) = q_opt else {
-            return Ok(resp);
-        };
-        let Some(aq) = resp.queries().first() else {
-            if resp.response_code() == NoError && !resp.answers().is_empty() {
-                bail!("DNS no question");
-            }
-            return Ok(resp);
-        };
-        if aq.query_type() != req_qt {
-            bail!("DNS qtype mismatch");
-        }
-        if !wire_qname_eq(wire_qname, aq.name()) {
-            bail!("DNS qname mismatch");
+    if resp.id() != req_id {
+        bail!("DNS ID mismatch");
+    }
+    let Some((wire_qname, req_qt)) = q_opt else {
+        return Ok(resp);
+    };
+    let Some(aq) = resp.queries().first() else {
+        if resp.response_code() == NoError && !resp.answers().is_empty() {
+            bail!("DNS no question");
         }
         return Ok(resp);
+    };
+    if aq.query_type() != req_qt {
+        bail!("DNS qtype mismatch");
+    }
+    if !wire_qname_eq(wire_qname, aq.name()) {
+        bail!("DNS qname mismatch");
+    }
+    Ok(resp)
+}
+pub(super) fn validate_resp(req_b: &[u8], resp_b: &[u8]) -> Result<Message> {
+    if let Some((req_id, q_opt)) = parse_wire_req_head(req_b) {
+        return validate_resp_head(req_id, q_opt, resp_b);
+    }
+    let resp = Message::from_vec(resp_b)?;
+    if resp.message_type() != MessageType::Response {
+        bail!("DNS upstream QR=0");
     }
     let Ok(req) = Message::from_vec(req_b) else {
         return Ok(resp);
