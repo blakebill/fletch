@@ -239,6 +239,7 @@ fn try_claim_slot(
 }
 
 mod dial;
+mod dual_tier_pool;
 mod h2_pool;
 mod quic_pool;
 mod udp_adaptive;
@@ -246,12 +247,15 @@ mod udp_quic;
 mod udp_stream;
 
 use dial::*;
+use dual_tier_pool::*;
 use h2_pool::*;
 use quic_pool::*;
 use udp_adaptive::*;
 use udp_quic::*;
 use udp_stream::*;
 
+#[doc(hidden)]
+pub use h2_pool::verify_h2_pool_fast_lane_for_test;
 #[doc(hidden)]
 pub use quic_pool::verify_quic_pool_fast_lane_for_test;
 #[doc(hidden)]

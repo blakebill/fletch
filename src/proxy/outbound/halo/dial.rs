@@ -961,7 +961,7 @@ impl HaloDial {
             let Some(dial) = weak.upgrade() else {
                 return;
             };
-            let _fg = dial.quic_pool.fast_lock.lock().await;
+            let _fg = dial.quic_pool.fast_lock().lock().await;
             if sd.is_cancelled() || dial.quic_pool.has_clean_fast_lane() {
                 return;
             }
@@ -1129,9 +1129,9 @@ impl HaloDial {
                 let rem = dial.quic_pool.prune_idle()
                     + dial.h2_pool.prune_idle(&dial.profile)
                     + dial.tcp_standby.prune_idle();
-                let busy = dial.quic_pool.dialing.load(Acquire) > 0
+                let busy = dial.quic_pool.dialing().load(Acquire) > 0
                     || dial.quic_pool.fast_prewarming.load(Acquire)
-                    || dial.h2_pool.dialing.load(Acquire) > 0
+                    || dial.h2_pool.dialing().load(Acquire) > 0
                     || dial.h2_pool.prewarming.load(Acquire)
                     || dial.tcp_standby.is_replenishing();
                 if rem == 0 && !busy {
@@ -1218,7 +1218,7 @@ impl HaloDial {
                 return Ok((best, slot, true));
             }
 
-            let _ig = self.quic_pool.init_lock.lock().await;
+            let _ig = self.quic_pool.init_lock().lock().await;
             if self.quic_pool.has_live_general() {
                 drop(_ig);
                 continue;
@@ -1578,7 +1578,7 @@ impl HaloDial {
                 return;
             };
             if !sd.is_cancelled() && !dial.h2_pool.has_clean_fast_lane(&dial.profile) {
-                let _fg = dial.h2_pool.fast_lock.lock().await;
+                let _fg = dial.h2_pool.fast_lock().lock().await;
                 if !sd.is_cancelled() && !dial.h2_pool.has_clean_fast_lane(&dial.profile) {
                     let res = tokio::select! {
                         biased;
@@ -1651,7 +1651,7 @@ impl HaloDial {
                 }
                 drop(slot);
             }
-            let _fg = self.h2_pool.fast_lock.lock().await;
+            let _fg = self.h2_pool.fast_lock().lock().await;
             if let Some((fast, slot)) = self.h2_pool.pick_fast_lane(&self.profile) {
                 if allow_prewarm {
                     self.spawn_prewarm_h2_pool();
@@ -1704,7 +1704,7 @@ impl HaloDial {
             return Ok((entry, slot, true));
         }
 
-        let _g = self.h2_pool.init_lock.lock().await;
+        let _g = self.h2_pool.init_lock().lock().await;
         if let Some((entry, slot, _, _, _)) = self.h2_pool.pick_best(&self.profile) {
             return Ok((entry, slot, true));
         }
