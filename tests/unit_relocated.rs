@@ -6686,6 +6686,262 @@ async fn dns_udp_pool_evicts_broken_relay_and_recovers_on_single_redial() {
     assert_eq!(dialer.tcp_dials.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn dns_udp_pool_handles_oversized_queries_and_fallback_validation() {
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::rdata::TXT;
+    use hickory_proto::rr::{Name, RecordType as RT};
+
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp_sock.local_addr().unwrap().port();
+    let seen_max_len = Arc::new(AtomicUsize::new(0));
+    let seen_max_len_srv = seen_max_len.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+            seen_max_len_srv.fetch_max(n, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let q = req.queries()[0].clone();
+            let qname = q.name().to_utf8();
+
+            if qname.eq_ignore_ascii_case("fallback.") {
+                // 1. Spoofed QNAME with valid TXID -> must be rejected by fallback validator.
+                let mut bad_qname = Message::new();
+                bad_qname
+                    .set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_op_code(OpCode::Query);
+                let evil = Name::from_ascii("evil.").unwrap();
+                bad_qname.add_query(Query::query(evil.clone(), RT::TXT));
+                bad_qname.add_answer(Record::from_rdata(
+                    evil,
+                    60,
+                    RData::TXT(TXT::new(vec!["spoofed-qname".into()])),
+                ));
+                let _ = udp_sock.send_to(&bad_qname.to_vec().unwrap(), peer).await;
+
+                // 2. Spoofed QTYPE with valid TXID + QNAME -> must be rejected by fallback validator.
+                let mut bad_qtype = Message::new();
+                bad_qtype
+                    .set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_op_code(OpCode::Query);
+                bad_qtype.add_query(Query::query(q.name().clone(), RT::A));
+                let _ = udp_sock.send_to(&bad_qtype.to_vec().unwrap(), peer).await;
+
+                // 3. Genuine TXT response -> must be accepted.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let mut resp = Message::new();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .set_op_code(OpCode::Query)
+                .set_recursion_desired(true)
+                .set_recursion_available(true);
+            resp.add_query(q.clone());
+            resp.add_answer(Record::from_rdata(
+                q.name().clone(),
+                60,
+                RData::TXT(TXT::new(vec![format!("len={n}")])),
+            ));
+            let _ = udp_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("udp://127.0.0.1:{port}")],
+        ..Default::default()
+    };
+    let resolver = make_test_resolver(&cfg, None);
+
+    // 1. Oversized (> 512 bytes) UDP query: TXT query with a large additional TXT record
+    //    so wire length exceeds the 512-byte stack buffer and exercises heap fallback.
+    let mut big_req = Message::new();
+    big_req
+        .set_id(0x4242)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true);
+    let big_name = Name::from_ascii("oversized.udp.test.").unwrap();
+    big_req.add_query(Query::query(big_name.clone(), RT::TXT));
+    big_req.add_additional(Record::from_rdata(
+        big_name,
+        0,
+        RData::TXT(TXT::new(vec![
+            "A".repeat(200),
+            "B".repeat(200),
+            "C".repeat(160),
+        ])),
+    ));
+    let big_wire = big_req.to_vec().unwrap();
+    assert!(
+        big_wire.len() > 512,
+        "test query must exceed 512 bytes, got {}",
+        big_wire.len()
+    );
+
+    let big_resp_wire = resolver.handle_dns_packet(&big_wire).await.unwrap();
+    let big_resp = Message::from_vec(&big_resp_wire).unwrap();
+    assert_eq!(big_resp.id(), 0x4242);
+    assert_eq!(
+        seen_max_len.load(Ordering::SeqCst),
+        big_wire.len(),
+        "oversized UDP query must be transmitted without truncation"
+    );
+    let txt_val = big_resp.answers()[0].data().unwrap().to_string();
+    assert_eq!(txt_val, format!("len={}", big_wire.len()));
+
+    // 2. Fallback validation query: QNAME uses a backward compression pointer to byte 11
+    //    (0x00 root label in ARCOUNT), which causes parse_wire_req_head to return None
+    //    while Message::from_vec parses "fallback." normally.
+    let fallback_wire = vec![
+        0x51, 0x52, // ID = 0x5152
+        0x01, 0x00, // Flags: standard query, RD=1
+        0x00, 0x01, // QDCOUNT = 1
+        0x00, 0x00, // ANCOUNT = 0
+        0x00, 0x00, // NSCOUNT = 0
+        0x00, 0x00, // ARCOUNT = 0 (byte 11 == 0x00)
+        0x08, b'f', b'a', b'l', b'l', b'b', b'a', b'c', b'k', 0xC0,
+        0x0B, // "fallback." via pointer
+        0x00, 0x10, // QTYPE = TXT (16)
+        0x00, 0x01, // QCLASS = IN (1)
+    ];
+    let parsed_fallback = Message::from_vec(&fallback_wire).unwrap();
+    assert_eq!(parsed_fallback.queries()[0].name().to_utf8(), "fallback.");
+
+    let fb_resp_wire = resolver.handle_dns_packet(&fallback_wire).await.unwrap();
+    let fb_resp = Message::from_vec(&fb_resp_wire).unwrap();
+    assert_eq!(fb_resp.id(), 0x5152);
+    assert_eq!(fb_resp.queries()[0].name().to_utf8(), "fallback.");
+    assert_eq!(fb_resp.queries()[0].query_type(), RT::TXT);
+    assert_eq!(
+        fb_resp.answers()[0].data().unwrap().to_string(),
+        format!("len={}", fallback_wire.len())
+    );
+}
+
+#[tokio::test]
+async fn dns_doq_wire_framing_zeroes_id_and_restores_orig_id() {
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::rdata::TXT;
+    use hickory_proto::rr::{Name, RecordType as RT};
+    use quinn::{
+        crypto::rustls::QuicServerConfig, Endpoint, EndpointConfig,
+        ServerConfig as QuinnServerConfig,
+    };
+
+    fletch::init_crypto_provider();
+
+    let captured_frames = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+    let captured_srv = captured_frames.clone();
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let cert = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
+    let key = rustls::pki_types::PrivateKeyDer::try_from(ck.key_pair.serialize_der()).unwrap();
+    let mut srv_tls = fletch::ring_server_config_builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    srv_tls.alpn_protocols = vec![b"doq".to_vec()];
+    let qsrv =
+        QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(srv_tls).unwrap()));
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let doq_addr = udp.local_addr().unwrap();
+    let ep = Endpoint::new(
+        EndpointConfig::default(),
+        Some(qsrv),
+        udp,
+        quinn::default_runtime().unwrap(),
+    )
+    .unwrap();
+    tokio::spawn(async move {
+        while let Some(inc) = ep.accept().await {
+            let cap = captured_srv.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = inc.await else {
+                    return;
+                };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let cap = cap.clone();
+                    tokio::spawn(async move {
+                        let Ok(raw_stream) = recv.read_to_end(65536).await else {
+                            return;
+                        };
+                        cap.lock().push(raw_stream.clone());
+                        if raw_stream.len() < 14 {
+                            return;
+                        }
+                        let q = &raw_stream[2..];
+                        let req = Message::from_vec(q).unwrap();
+                        let q0 = req.queries()[0].clone();
+                        let mut resp = Message::new();
+                        resp.set_id(0)
+                            .set_message_type(MessageType::Response)
+                            .set_op_code(OpCode::Query)
+                            .set_recursion_desired(true)
+                            .set_recursion_available(true);
+                        resp.add_query(q0.clone());
+                        resp.add_answer(Record::from_rdata(
+                            q0.name().clone(),
+                            60,
+                            RData::TXT(TXT::new(vec!["doq-ok".into()])),
+                        ));
+                        let resp_wire = resp.to_vec().unwrap();
+                        let mut frame = Vec::with_capacity(2 + resp_wire.len());
+                        frame.extend_from_slice(&(resp_wire.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(&resp_wire);
+                        let _ = send.write_all(&frame).await;
+                        let _ = send.finish();
+                    });
+                }
+            });
+        }
+    });
+
+    let cfg = DnsConfig {
+        enable: true,
+        ipv6: false,
+        nameserver: vec![format!("quic://{doq_addr}#skip-cert-verify=true")],
+        ..Default::default()
+    };
+    let resolver = make_test_resolver(&cfg, None);
+
+    let mut req = Message::new();
+    req.set_id(0xBEEF)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true);
+    req.add_query(Query::query(
+        Name::from_ascii("framing.doq.test.").unwrap(),
+        RT::TXT,
+    ));
+    let req_wire = req.to_vec().unwrap();
+
+    let resp_wire = resolver.handle_dns_packet(&req_wire).await.unwrap();
+    let resp = Message::from_vec(&resp_wire).unwrap();
+    assert_eq!(resp.id(), 0xBEEF, "DoQ response must restore original TXID");
+    assert_eq!(resp.answers()[0].data().unwrap().to_string(), "doq-ok");
+
+    let frames = captured_frames.lock();
+    assert_eq!(frames.len(), 1);
+    let raw = &frames[0];
+    assert_eq!(raw.len(), 2 + req_wire.len());
+    assert_eq!(
+        u16::from_be_bytes([raw[0], raw[1]]) as usize,
+        req_wire.len()
+    );
+    assert_eq!(&raw[2..4], &[0, 0], "RFC 9250 DoQ message ID must be 0");
+    assert_eq!(
+        &raw[4..],
+        &req_wire[2..],
+        "DoQ payload after zeroed ID must match original query bytes"
+    );
+}
+
 // =========================================================================
 // Stream-Framed UDP Parser Unit Tests & Counting-Stream Regression Tests
 // =========================================================================

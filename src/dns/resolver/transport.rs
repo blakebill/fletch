@@ -915,6 +915,20 @@ impl UdpTransport {
         Ok(())
     }
 
+    async fn send_with_id(&self, req: &[u8], wire_id: u16) -> Result<()> {
+        let id_bytes = wire_id.to_be_bytes();
+        if req.len() <= 512 {
+            let mut buf = [0u8; 512];
+            buf[..req.len()].copy_from_slice(req);
+            buf[0..2].copy_from_slice(&id_bytes);
+            self.send(&buf[..req.len()]).await
+        } else {
+            let mut buf = req.to_vec();
+            buf[0..2].copy_from_slice(&id_bytes);
+            self.send(&buf).await
+        }
+    }
+
     async fn recv(&self, buf: &mut [u8]) -> Result<Option<usize>> {
         match self {
             Self::Direct { sock, addr } => match sock.recv_from(buf).await {
@@ -927,14 +941,66 @@ impl UdpTransport {
     }
 }
 
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum UdpExpectedReq {
+    NoQuestion,
+    InlineQuestion {
+        qname: [u8; 255],
+        qname_len: u8,
+        qtype: RT,
+    },
+    Fallback(Arc<[u8]>),
+}
+
+impl UdpExpectedReq {
+    fn from_req(wire_id: u16, req: &[u8]) -> Self {
+        match parse_wire_req_head(req) {
+            Some((_, None)) => Self::NoQuestion,
+            Some((_, Some((wire_qname, qtype)))) if wire_qname.len() <= 255 => {
+                let mut qname = [0u8; 255];
+                qname[..wire_qname.len()].copy_from_slice(wire_qname);
+                Self::InlineQuestion {
+                    qname,
+                    qname_len: wire_qname.len() as u8,
+                    qtype,
+                }
+            }
+            _ => {
+                let mut patched = req.to_vec();
+                patched[0..2].copy_from_slice(&wire_id.to_be_bytes());
+                Self::Fallback(Arc::from(patched))
+            }
+        }
+    }
+
+    fn validate(&self, wire_id: u16, resp_b: &[u8]) -> Result<Message> {
+        match self {
+            Self::NoQuestion => validate_resp_head(wire_id, None, resp_b),
+            Self::InlineQuestion {
+                qname,
+                qname_len,
+                qtype,
+            } => validate_resp_head(
+                wire_id,
+                Some((&qname[..usize::from(*qname_len)], *qtype)),
+                resp_b,
+            ),
+            Self::Fallback(req_b) => validate_resp(req_b, resp_b),
+        }
+    }
+}
+
 struct UdpWaiter {
-    wire_req: Arc<Vec<u8>>,
+    token: u64,
+    expected: UdpExpectedReq,
     orig_id: [u8; 2],
     tx: tokio::sync::oneshot::Sender<std::result::Result<(Vec<u8>, Message), String>>,
 }
 
 struct UdpMuxPending {
     closed_err: Option<String>,
+    next_token: u64,
     waiters: HashMap<u16, UdpWaiter>,
 }
 
@@ -967,7 +1033,7 @@ pub(super) struct DnsUdpMuxClient {
 struct UdpPendingGuard<'a> {
     shared: &'a MuxShared<UdpMuxPending>,
     wire_id: u16,
-    wire_req: Arc<Vec<u8>>,
+    token: u64,
     armed: bool,
 }
 
@@ -977,7 +1043,7 @@ impl Drop for UdpPendingGuard<'_> {
             let mut p = self.shared.pending.lock();
             if p.waiters
                 .get(&self.wire_id)
-                .is_some_and(|w| Arc::ptr_eq(&w.wire_req, &self.wire_req))
+                .is_some_and(|w| w.token == self.token)
             {
                 p.waiters.remove(&self.wire_id);
             }
@@ -990,6 +1056,7 @@ impl DnsUdpMuxClient {
         let transport = Arc::new(transport);
         let shared = MuxShared::new(UdpMuxPending {
             closed_err: None,
+            next_token: 0,
             waiters: HashMap::new(),
         });
 
@@ -1015,33 +1082,34 @@ impl DnsUdpMuxClient {
                     continue;
                 }
                 let wire_id = u16::from_be_bytes([buf[0], buf[1]]);
-                let wire_req = {
+                let candidate = {
                     let p = rd_shared.pending.lock();
-                    p.waiters.get(&wire_id).map(|w| w.wire_req.clone())
+                    p.waiters
+                        .get(&wire_id)
+                        .map(|w| (w.token, w.expected.clone()))
                 };
-                let Some(wire_req) = wire_req else {
+                let Some((token, expected)) = candidate else {
                     continue;
                 };
-                let Ok(mut msg) = validate_resp(&wire_req, &buf[..n]) else {
+                let Ok(mut msg) = expected.validate(wire_id, &buf[..n]) else {
                     continue;
                 };
-                let mut resp_bytes = buf[..n].to_vec();
                 let waiter = {
                     let mut p = rd_shared.pending.lock();
-                    if p.waiters
-                        .get(&wire_id)
-                        .is_some_and(|w| Arc::ptr_eq(&w.wire_req, &wire_req))
-                    {
+                    if p.waiters.get(&wire_id).is_some_and(|w| w.token == token) {
                         p.waiters.remove(&wire_id)
                     } else {
                         None
                     }
                 };
                 if let Some(w) = waiter {
-                    resp_bytes[0] = w.orig_id[0];
-                    resp_bytes[1] = w.orig_id[1];
-                    msg.set_id(u16::from_be_bytes(w.orig_id));
-                    let _ = w.tx.send(Ok((resp_bytes, msg)));
+                    if !w.tx.is_closed() {
+                        let mut resp_bytes = buf[..n].to_vec();
+                        resp_bytes[0] = w.orig_id[0];
+                        resp_bytes[1] = w.orig_id[1];
+                        msg.set_id(u16::from_be_bytes(w.orig_id));
+                        let _ = w.tx.send(Ok((resp_bytes, msg)));
+                    }
                 }
             }
         });
@@ -1057,6 +1125,42 @@ impl DnsUdpMuxClient {
 
     pub(super) fn is_closed(&self) -> bool {
         self.inner.shared.is_closed()
+    }
+
+    fn register_waiter(
+        &self,
+        req: &[u8],
+        orig_id: [u8; 2],
+        tx: tokio::sync::oneshot::Sender<std::result::Result<(Vec<u8>, Message), String>>,
+        lbl: &str,
+    ) -> Result<(u16, u64)> {
+        let mut p = self.inner.shared.pending.lock();
+        if let Some(err) = &p.closed_err {
+            bail!("{lbl} {err}");
+        }
+        let id = (0..8)
+            .map(|_| rand::random::<u16>())
+            .find(|c| !p.waiters.contains_key(c))
+            .or_else(|| {
+                let start = rand::random::<u16>();
+                (0..=u16::MAX)
+                    .map(|off| start.wrapping_add(off))
+                    .find(|c| !p.waiters.contains_key(c))
+            })
+            .ok_or_else(|| anyhow!("{lbl} wire ID space exhausted"))?;
+        let token = p.next_token;
+        p.next_token = p.next_token.wrapping_add(1);
+        let expected = UdpExpectedReq::from_req(id, req);
+        p.waiters.insert(
+            id,
+            UdpWaiter {
+                token,
+                expected,
+                orig_id,
+                tx,
+            },
+        );
+        Ok((id, token))
     }
 
     pub(super) async fn exchange(
@@ -1084,38 +1188,11 @@ impl DnsUdpMuxClient {
         .await?;
 
         let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
-        let mut wire_buf = req.to_vec();
-        let (wire_id, wire_req) = {
-            let mut p = self.inner.shared.pending.lock();
-            if let Some(err) = &p.closed_err {
-                bail!("{lbl} {err}");
-            }
-            let id = (0..8)
-                .map(|_| rand::random::<u16>())
-                .find(|c| !p.waiters.contains_key(c))
-                .or_else(|| {
-                    let start = rand::random::<u16>();
-                    (0..=u16::MAX)
-                        .map(|off| start.wrapping_add(off))
-                        .find(|c| !p.waiters.contains_key(c))
-                })
-                .ok_or_else(|| anyhow!("{lbl} wire ID space exhausted"))?;
-            wire_buf[0..2].copy_from_slice(&id.to_be_bytes());
-            let wire_req = Arc::new(wire_buf);
-            p.waiters.insert(
-                id,
-                UdpWaiter {
-                    wire_req: wire_req.clone(),
-                    orig_id,
-                    tx: resp_tx,
-                },
-            );
-            (id, wire_req)
-        };
+        let (wire_id, token) = self.register_waiter(req, orig_id, resp_tx, lbl)?;
         let mut guard = UdpPendingGuard {
             shared: &self.inner.shared,
             wire_id,
-            wire_req: wire_req.clone(),
+            token,
             armed: true,
         };
 
@@ -1123,7 +1200,7 @@ impl DnsUdpMuxClient {
             let send_res = tokio::select! {
                 biased;
                 _ = self.inner.shared.cancel.cancelled() => Err(self.inner.shared.closed_error(lbl)),
-                r = self.inner.io.send(&wire_req) => r,
+                r = self.inner.io.send_with_id(req, wire_id) => r,
             };
             if let Err(e) = send_res {
                 self.inner.shared.fail_all(format!("send error: {e}"));
@@ -1538,16 +1615,13 @@ async fn doq_exchange(conn: &quinn::Connection, req: &[u8]) -> Result<(Vec<u8>, 
         bail!("DoQ short request");
     }
     let orig_id = [req[0], req[1]];
-    let mut q = req.to_vec();
-    q[0] = 0;
-    q[1] = 0;
-    let n = u16::try_from(q.len()).map_err(|_| anyhow!("DoQ >64KiB"))?;
+    let n = u16::try_from(req.len()).map_err(|_| anyhow!("DoQ >64KiB"))?;
+    let [len_hi, len_lo] = n.to_be_bytes();
+    let hdr = [len_hi, len_lo, 0, 0];
     let (mut send, mut recv) = timed(2000, "DoQ open_bi", conn.open_bi()).await?;
-    let mut frame = Vec::with_capacity(2 + q.len());
-    frame.extend_from_slice(&n.to_be_bytes());
-    frame.extend_from_slice(&q);
     timed(2500, "DoQ write", async {
-        send.write_all(&frame).await?;
+        send.write_all(&hdr).await?;
+        send.write_all(&req[2..]).await?;
         send.finish().map_err(|e| anyhow!("DoQ finish: {e}"))
     })
     .await?;
