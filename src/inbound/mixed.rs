@@ -133,24 +133,6 @@ pub fn try_resolve_inbound_bind_ips(
     }
 }
 
-pub fn resolve_inbound_bind_ips(
-    allow_lan: bool,
-    bind_addr: &str,
-    ipv6: bool,
-) -> Vec<(IpAddr, bool)> {
-    try_resolve_inbound_bind_ips(allow_lan, bind_addr, ipv6).unwrap_or_else(|e| {
-        klog_warn!("[inbound] {e}; falling back to localhost");
-        if ipv6 {
-            vec![
-                (V4(Ipv4Addr::LOCALHOST), true),
-                (V6(Ipv6Addr::LOCALHOST), false),
-            ]
-        } else {
-            vec![(V4(Ipv4Addr::LOCALHOST), true)]
-        }
-    })
-}
-
 async fn run_hs<F: Future<Output = Result<T>>, T>(
     sd: &CancellationToken,
     fut: F,

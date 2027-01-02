@@ -2041,6 +2041,7 @@ async fn aead_in_place_and_server_first_protocol_stress() {
 #[tokio::test]
 async fn full_pipeline_audit_regressions() {
     use fletch::common::stream::{BoxedStream, FirstByteObserveStream};
+    use fletch::common::udp_frame::{parse_anytls_uot_frame, FrameParse};
     use fletch::dns::fakeip::{wildcard_domain_match, FakeIpPool};
     use fletch::dns::resolver::{dial_physical_tcp, EGRESS_IPV6_IF_INDEX, TUN_IPV6_ACTIVE};
     use fletch::provider::proxy_provider::{parse_single_share_link, ProxyProviderEntry};
@@ -2048,9 +2049,9 @@ async fn full_pipeline_audit_regressions() {
     use fletch::proxy::group::smart::SmartGroup;
     use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
     use fletch::proxy::group::MemberSource;
-    use fletch::proxy::outbound::anytls::{read_uot_addr, write_uot_addr};
+    use fletch::proxy::outbound::anytls::write_uot_addr;
     use fletch::proxy::outbound::hysteria2::{
-        check_h3_status_233, read_quic_varint_async, write_quic_varint,
+        parse_hy2_auth_response, read_quic_varint_async, write_quic_varint,
     };
     use fletch::proxy::outbound::vmess::{vmess_kdf, VmessSecurity, VmessStream};
     use fletch::proxy::{DelayHistory, DialedTcp, DialedUdp, OutboundHandler};
@@ -2478,10 +2479,10 @@ proxy-groups:
     {
         // RFC 9204 static name ref `:status` (index 24 = 0x5f 0x09) + Huffman "233" (`0x83 0x13 0x2c 0xff`)
         let qpack_huff_233 = [0x00u8, 0x00, 0x5f, 0x09, 0x83, 0x13, 0x2c, 0xff];
-        assert!(check_h3_status_233(&qpack_huff_233));
+        assert!(parse_hy2_auth_response(&qpack_huff_233).0);
         // Plain ASCII `:status: 233`
         let qpack_plain_233 = [0x00u8, 0x00, 0x5f, 0x09, 0x03, b'2', b'3', b'3'];
-        assert!(check_h3_status_233(&qpack_plain_233));
+        assert!(parse_hy2_auth_response(&qpack_plain_233).0);
         // Must reject `:status: 404` even if padding header contains "233"
         let qpack_404_with_233_pad = [
             0x00u8,
@@ -2496,7 +2497,7 @@ proxy-groups:
             b'3',
             b'3',
         ];
-        assert!(!check_h3_status_233(&qpack_404_with_233_pad));
+        assert!(!parse_hy2_auth_response(&qpack_404_with_233_pad).0);
 
         // Live QUIC check: H3 control uni-stream stays open (no FIN) & Huffman 233 auth succeeds
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -2600,11 +2601,17 @@ proxy-groups:
             TargetAddr::Ip("[2001:db8::1]:443".parse().unwrap()),
             TargetAddr::Domain("dns.google".to_string(), 53),
         ] {
+            let payload = b"uot-test";
             let mut buf = BytesMut::new();
             write_uot_addr(&addr, &mut buf).unwrap();
-            let mut cursor = std::io::Cursor::new(buf.as_ref());
-            let decoded = read_uot_addr(&mut cursor).await.unwrap();
-            assert_eq!(decoded, addr);
+            buf.put_u16(payload.len() as u16);
+            buf.put_slice(payload);
+            let FrameParse::Complete(frame) = parse_anytls_uot_frame(&buf, true) else {
+                panic!("expected complete AnyTLS UoT frame for {addr:?}");
+            };
+            assert_eq!(frame.addr, Some(addr));
+            assert_eq!(&buf[frame.payload_range.0..frame.payload_range.1], payload);
+            assert_eq!(frame.total, buf.len());
         }
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -2652,17 +2659,20 @@ proxy-groups:
                         // Wait for 8B UoT v2 header + UoT packet (1+4+2+2+6 = 15B) = 23B
                         if stream_data.len() >= 23 {
                             assert_eq!(&stream_data[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
-                            let mut cur = std::io::Cursor::new(&stream_data[8..]);
-                            let dst = read_uot_addr(&mut cur).await.unwrap();
+                            let FrameParse::Complete(frame) =
+                                parse_anytls_uot_frame(&stream_data[8..], true)
+                            else {
+                                panic!("expected complete AnyTLS UoT frame");
+                            };
+                            let dst = frame.addr.expect("UoT frame missing address");
                             assert_eq!(dst, TargetAddr::Ip("8.8.8.8:53".parse().unwrap()));
-                            let plen = cur.read_u16().await.unwrap() as usize;
-                            let mut body = vec![0u8; plen];
-                            cur.read_exact(&mut body).await.unwrap();
+                            let body =
+                                &stream_data[8 + frame.payload_range.0..8 + frame.payload_range.1];
                             // Echo back UoT packet frame
                             let mut reply_pkt = BytesMut::new();
                             write_uot_addr(&dst, &mut reply_pkt).unwrap();
                             reply_pkt.put_u16(body.len() as u16);
-                            reply_pkt.put_slice(&body);
+                            reply_pkt.put_slice(body);
                             let mut frame = BytesMut::new();
                             frame.put_u8(2);
                             frame.put_u32(sid);
@@ -3213,7 +3223,7 @@ dns:
 #[tokio::test]
 async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
     use fletch::cli::CliArgs;
-    use fletch::inbound::mixed::{resolve_inbound_bind_ips, start_mixed_listener};
+    use fletch::inbound::mixed::{start_mixed_listener, try_resolve_inbound_bind_ips};
     use fletch::log_store::{LogHub, LogLevel};
     use fletch::proxy::group::smart_engine::{Outcome, SmartEngine, SmartNetwork, SmartOptions};
     use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -3266,22 +3276,26 @@ async fn audit_regressions_cli_mixed_hub_dns_and_smart() {
 
     init_crypto_provider();
 
-    // 1. CLI argument parsing & resolve_inbound_bind_ips
+    // 1. CLI argument parsing & try_resolve_inbound_bind_ips
     let help_args = CliArgs::parse_from_iter(["fletch", "-h"]).unwrap();
     assert!(help_args.show_help);
     let help_long = CliArgs::parse_from_iter(["fletch", "--help"]).unwrap();
     assert!(help_long.show_help);
     assert!(CliArgs::parse_from_iter(["fletch", "--unknown-flag"]).is_err());
 
-    let binds_lan = resolve_inbound_bind_ips(true, "*", false);
+    let binds_lan = try_resolve_inbound_bind_ips(true, "*", false).unwrap();
     assert_eq!(binds_lan, vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true)]);
-    let binds_specific = resolve_inbound_bind_ips(true, "127.0.0.1", true);
+    let binds_specific = try_resolve_inbound_bind_ips(true, "127.0.0.1", true).unwrap();
     assert_eq!(
         binds_specific,
         vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), true)]
     );
-    let binds_invalid = resolve_inbound_bind_ips(false, "not-an-ip", false);
-    assert_eq!(binds_invalid, vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), true)]);
+    let binds_localhost = try_resolve_inbound_bind_ips(false, "not-an-ip", false).unwrap();
+    assert_eq!(
+        binds_localhost,
+        vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), true)]
+    );
+    assert!(try_resolve_inbound_bind_ips(true, "not-an-ip", false).is_err());
 
     // 2. LogLevel::Silent drops normal Error/Info logs, permits only fatal event
     {

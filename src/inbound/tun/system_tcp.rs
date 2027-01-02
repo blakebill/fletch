@@ -589,21 +589,6 @@ pub fn rewrite_ipv6_tcp_in_place_at(
     }
     put16(pkt, l4_off + 16, !(sum as u16));
 }
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn rewrite_ipv6_tcp_in_place(
-    pkt: &mut [u8],
-    os: Ipv6Addr,
-    od: Ipv6Addr,
-    osp: u16,
-    odp: u16,
-    ns: Ipv6Addr,
-    nd: Ipv6Addr,
-    nsp: u16,
-    ndp: u16,
-) {
-    rewrite_ipv6_tcp_in_place_at(pkt, 40, os, od, osp, odp, ns, nd, nsp, ndp);
-}
 pub fn compute_full_tcp_checksum(pkt: &[u8]) -> Option<u16> {
     let p = parse_ip_packet(pkt)?;
     if p.proto != 6 || p.payload.len() < 20 {
