@@ -37,27 +37,43 @@ pre-commit run --all-files
 pre-commit run --hook-stage pre-push --all-files
 ```
 
-- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `bash scripts/lint-shell.sh` (`bash -n` + `shellcheck`), `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
-- **Push stage (`pre-push`)**: `client` / `server` / `bench` feature-gate `cargo check` commands and `cargo test --profile ci-test --locked -- --test-threads=1`.
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `actionlint` (GitHub Actions workflow static checks), `bash scripts/lint-shell.sh` (`bash -n` + `shellcheck`), `LICENSE` / Wintun DLL policy guard, `cargo fmt --check`, and `cargo clippy -- -D warnings`.
+- **Push stage (`pre-push`)**: `client` / `server` feature-gate `cargo check` commands, `bench` all-target `cargo clippy -- -D warnings`, and `cargo test --profile ci-test --locked -- --test-threads=1`.
+- **CI parity**: The `lint-linux` job in `.github/workflows/ci.yml` runs `pre-commit/action` with `SKIP=lint-shell,license-and-asset-guard,cargo-fmt,cargo-clippy` so the four file-hygiene hooks and `actionlint` are enforced in CI alongside the native shell, policy, and Rust steps.
+
+## Dependency Security & License Audit
+
+Mirrors the `cargo-deny` step in `lint-linux` (`.github/workflows/ci.yml`) and the standalone `audit` job in `.github/workflows/security-audit.yml`. Validates RustSec advisories, `GPL-3.0-only` license compatibility, the `ring`-only cryptography ban (`aws-lc-rs` / `aws-lc-sys`), and crate sources against `deny.toml`:
+
+```bash
+# Install cargo-deny once if not already installed
+cargo install --locked cargo-deny
+
+# Run all cargo-deny checks (advisories, bans, licenses, sources)
+cargo deny check
+```
 
 ## Static Checks & Lints
 
-Mirrors `lint-linux` (`Validate shell scripts` and `Format and Clippy static checks`) and `lint-windows` (`Clippy static checks (Windows amd64)`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
+Mirrors `lint-linux` (`Validate shell scripts`, `Run pre-commit hygiene and workflow lints`, and `Format and Clippy static checks`) and `lint-windows` (`Clippy static checks (Windows amd64)`) in `.github/workflows/ci.yml`. All warnings are denied (`-D warnings`) on both Linux `amd64` and Windows `amd64` in CI:
 
 ```bash
 # 1. Validate shell script syntax and ShellCheck rules
 bash scripts/lint-shell.sh
 
-# 2. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
+# 2. Run pre-commit file-hygiene hooks and actionlint workflow checks
+SKIP=lint-shell,license-and-asset-guard,cargo-fmt,cargo-clippy pre-commit run --all-files
+
+# 3. Verify GPLv3 LICENSE header and absence of bundled Wintun DLLs
 test -f LICENSE
-head -n 1 LICENSE | grep -q "GNU GENERAL PUBLIC LICENSE"
+grep -q "GNU GENERAL PUBLIC LICENSE" < <(head -n 1 LICENSE)
 test ! -e assets/wintun_amd64.dll
 test ! -e assets/wintun_arm64.dll
 
-# 3. Check Rust formatting (enforces Unix LF line endings)
+# 4. Check Rust formatting (enforces Unix LF line endings)
 cargo fmt --check -- --config newline_style=Unix
 
-# 4. Run strict Clippy static checks on Linux (omit --target to check host target)
+# 5. Run strict Clippy static checks on Linux (omit --target to check host target)
 cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 ```
 
@@ -75,13 +91,26 @@ cargo clippy --profile ci-test --locked --all-targets -- -D warnings
 
 ## Feature-Gate Checks
 
-Mirrors `lint-linux` (`Check client, server, and bench feature gates`) in `.github/workflows/ci.yml`:
+Mirrors `lint-linux` (`Check client, server, and bench feature gates`) and `lint-windows` (`Check client, server, and bench feature gates (Windows amd64)`) in `.github/workflows/ci.yml`:
+
+Linux (`x86_64-unknown-linux-gnu`):
 
 ```bash
 # With explicit CI target (replace x86_64-unknown-linux-gnu with your target triple or omit --target for host)
 cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features client
 cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --no-default-features --features server
-cargo check --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench
+cargo clippy --profile ci-test --locked --target x86_64-unknown-linux-gnu --features bench --all-targets -- -D warnings
+```
+
+Windows (`x86_64-pc-windows-msvc`, `pwsh`):
+
+```powershell
+cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features client
+if ($LASTEXITCODE -ne 0) { throw "cargo check (client) failed with exit code $LASTEXITCODE" }
+cargo check --profile ci-test --locked --target x86_64-pc-windows-msvc --no-default-features --features server
+if ($LASTEXITCODE -ne 0) { throw "cargo check (server) failed with exit code $LASTEXITCODE" }
+cargo clippy --profile ci-test --locked --target x86_64-pc-windows-msvc --features bench --all-targets -- -D warnings
+if ($LASTEXITCODE -ne 0) { throw "cargo clippy (bench) failed with exit code $LASTEXITCODE" }
 ```
 
 Host-target equivalents (used in the `pre-push` hook on Linux and Windows):
@@ -89,7 +118,7 @@ Host-target equivalents (used in the `pre-push` hook on Linux and Windows):
 ```bash
 cargo check --profile ci-test --locked --no-default-features --features client
 cargo check --profile ci-test --locked --no-default-features --features server
-cargo check --profile ci-test --locked --features bench
+cargo clippy --profile ci-test --locked --features bench --all-targets -- -D warnings
 ```
 
 ## Full Test Suite
@@ -170,6 +199,34 @@ echo "# user-customized" | sudo tee -a /etc/fletch/config.yaml >/dev/null
 sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "dist/ci/fletch_${VER}_${DEB_ARCH}.deb" </dev/null
 sudo grep -q "# user-customized" /etc/fletch/config.yaml
 sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
+```
+
+## Linux Musl Static Build & Smoke Checks
+
+Mirrors `build-linux-musl` in `.github/workflows/ci.yml` for catching static Linux musl build, C/assembly linking (`ring`/`blake3`), `libc` ABI, and CLI startup regressions locally:
+
+```bash
+# 1. Install musl-tools (Debian/Ubuntu) and the Rust musl target
+MUSL_TARGET="x86_64-unknown-linux-musl" # or aarch64-unknown-linux-musl
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends musl-tools
+rustup target add "$MUSL_TARGET"
+
+# 2. Build static Linux binary with musl-gcc
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CC_aarch64_unknown_linux_musl=musl-gcc \
+cargo build --profile ci-test --locked --target "$MUSL_TARGET"
+
+# 3. Verify static linkage and smoke-check CLI commands
+BIN="target/${MUSL_TARGET}/ci-test/fletch"
+ls -lh "$BIN"
+FILE_INFO="$(file "$BIN")"
+echo "$FILE_INFO"
+printf '%s\n' "$FILE_INFO" | grep -Eq 'statically linked|static-pie linked'
+"$BIN" --version
+"$BIN" geodata --help
+"$BIN" keygen reality
+"$BIN" keygen halo
 ```
 
 ## Release Gating

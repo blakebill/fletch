@@ -12,6 +12,11 @@ repos:
       - id: check-yaml
       - id: check-merge-conflict
 
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint
+
   - repo: local
     hooks:
       - id: lint-shell
@@ -69,8 +74,8 @@ repos:
         stages: [pre-push]
 
       - id: cargo-check-bench
-        name: cargo check feature gate (bench)
-        entry: cargo check --profile ci-test --locked --features bench
+        name: cargo clippy feature gate (bench, -D warnings)
+        entry: cargo clippy --profile ci-test --locked --features bench --all-targets -- -D warnings
         language: system
         pass_filenames: false
         always_run: true
