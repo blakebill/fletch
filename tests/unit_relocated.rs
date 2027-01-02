@@ -4252,6 +4252,47 @@ fn win_tun_route_plan_respects_strict_route_and_auto_detect_interface() {
 }
 
 #[test]
+fn win_route_egress_row_scoring_and_tie_breaking() {
+    use fletch::inbound::tun::win_route::{
+        score_best_if_row, score_physical_gateway_row, update_best_if,
+    };
+
+    // Physical gateway scoring: loopback (24), propVirtual (53), and tunnel (131) are excluded
+    for skipped_type in [24, 53, 131] {
+        assert_eq!(
+            score_physical_gateway_row(skipped_type, true, 10, 5),
+            None,
+            "interface type {skipped_type} must be rejected"
+        );
+    }
+    // Non-gateway rows are excluded unless PPP (23)
+    assert_eq!(score_physical_gateway_row(6, false, 10, 5), None);
+    assert_eq!(score_physical_gateway_row(23, false, 10, 5), Some(100_015));
+    // Gateway row on Ethernet (6) scores without penalty
+    assert_eq!(score_physical_gateway_row(6, true, 25, 10), Some(35));
+
+    // Best-interface fallback scoring: /0 vs /1 penalty (500_000) and non-gateway penalty (1_000_000)
+    assert_eq!(score_best_if_row(0, true, 25, 10), 35);
+    assert_eq!(score_best_if_row(1, true, 25, 10), 500_035);
+    assert_eq!(score_best_if_row(0, false, 25, 10), 1_000_035);
+    assert_eq!(score_best_if_row(1, false, 25, 10), 1_500_035);
+
+    // Strict `<` tie-breaking preserves the first minimum interface index
+    let (mut best_if, mut best_sc) = (0u32, u64::MAX);
+    update_best_if(&mut best_if, &mut best_sc, 12, 50);
+    assert_eq!((best_if, best_sc), (12, 50));
+    // Equal score must keep first interface (12)
+    update_best_if(&mut best_if, &mut best_sc, 7, 50);
+    assert_eq!((best_if, best_sc), (12, 50));
+    // Higher score must keep current best
+    update_best_if(&mut best_if, &mut best_sc, 3, 60);
+    assert_eq!((best_if, best_sc), (12, 50));
+    // Strictly lower score replaces current best
+    update_best_if(&mut best_if, &mut best_sc, 9, 49);
+    assert_eq!((best_if, best_sc), (9, 49));
+}
+
+#[test]
 fn dry_run_outbound_protocols_match_runtime_and_reject_dns() {
     use fletch::config::{parse_and_validate_yaml_with_report, ValidationOptions};
 
