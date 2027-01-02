@@ -97,10 +97,45 @@ pub fn plan_win_tun_routes(
     }
 }
 
+#[doc(hidden)]
+pub fn score_physical_gateway_row(
+    if_type: u32,
+    has_next_hop: bool,
+    iface_metric: u32,
+    route_metric: u32,
+) -> Option<u64> {
+    if matches!(if_type, 24 | 53 | 131) || (!has_next_hop && if_type != 23) {
+        return None;
+    }
+    Some(if has_next_hop { 0 } else { 100_000 } + iface_metric as u64 + route_metric as u64)
+}
+
+#[doc(hidden)]
+pub fn score_best_if_row(
+    prefix_len: u8,
+    has_next_hop: bool,
+    iface_metric: u32,
+    route_metric: u32,
+) -> u64 {
+    let gw_penalty = if has_next_hop { 0 } else { 1_000_000 };
+    let prefix_penalty = if prefix_len == 0 { 0 } else { 500_000 };
+    gw_penalty + prefix_penalty + iface_metric as u64 + route_metric as u64
+}
+
+#[doc(hidden)]
+pub fn update_best_if(best_if: &mut u32, best_sc: &mut u64, if_index: u32, score: u64) {
+    if score < *best_sc {
+        (*best_sc, *best_if) = (score, if_index);
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use {
-        super::{parse_reg_nameserver_output, plan_win_tun_routes, TunRouteEntry},
+        super::{
+            parse_reg_nameserver_output, plan_win_tun_routes, score_best_if_row,
+            score_physical_gateway_row, update_best_if, TunRouteEntry,
+        },
         crate::{
             common::write_bytes_atomic,
             dns::resolver::{
@@ -277,46 +312,65 @@ mod imp {
         }
         running && is_fletch
     }
+    struct ForwardTableGuard(*mut MIB_IPFORWARD_TABLE2);
+    impl ForwardTableGuard {
+        fn fetch(family: u16) -> Option<Self> {
+            let mut tbl: *mut MIB_IPFORWARD_TABLE2 = null_mut();
+            if unsafe { GetIpForwardTable2(family, &mut tbl) } != NO_ERROR || tbl.is_null() {
+                return None;
+            }
+            Some(Self(tbl))
+        }
+        fn rows(&self) -> &[MIB_IPFORWARD_ROW2] {
+            unsafe {
+                let base = addr_of!((*self.0).Table).cast::<MIB_IPFORWARD_ROW2>();
+                from_raw_parts(base, (*self.0).NumEntries as usize)
+            }
+        }
+    }
+    impl Drop for ForwardTableGuard {
+        fn drop(&mut self) {
+            unsafe {
+                FreeMibTable(self.0.cast());
+            }
+        }
+    }
     fn purge_tun_routes_for_luid(luid_val: u64, v6: bool) {
         let family = if v6 { AF_INET6 } else { AF_INET };
-        let mut tbl: *mut MIB_IPFORWARD_TABLE2 = null_mut();
-        if unsafe { GetIpForwardTable2(family, &mut tbl) } != NO_ERROR || tbl.is_null() {
+        let Some(tbl) = ForwardTableGuard::fetch(family) else {
             return;
-        }
-        unsafe {
-            let base = addr_of!((*tbl).Table).cast::<MIB_IPFORWARD_ROW2>();
-            for r in from_raw_parts(base, (*tbl).NumEntries as usize) {
-                let pl = r.DestinationPrefix.PrefixLength;
-                if r.InterfaceLuid.Value != luid_val || (pl != 0 && pl != 1) {
-                    continue;
-                }
-                let is_managed = if v6 {
-                    let b = r.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte;
-                    if pl == 0 {
-                        b.iter().all(|&x| x == 0)
-                    } else {
-                        (b[0] == 0x00 || b[0] == 0x80) && b[1..].iter().all(|&x| x == 0)
-                    }
+        };
+        for r in tbl.rows() {
+            let pl = r.DestinationPrefix.PrefixLength;
+            if unsafe { r.InterfaceLuid.Value } != luid_val || (pl != 0 && pl != 1) {
+                continue;
+            }
+            let is_managed = if v6 {
+                let b = unsafe { r.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte };
+                if pl == 0 {
+                    b.iter().all(|&x| x == 0)
                 } else {
-                    let o = r
-                        .DestinationPrefix
+                    (b[0] == 0x00 || b[0] == 0x80) && b[1..].iter().all(|&x| x == 0)
+                }
+            } else {
+                let o = unsafe {
+                    r.DestinationPrefix
                         .Prefix
                         .Ipv4
                         .sin_addr
                         .S_un
                         .S_addr
-                        .to_ne_bytes();
-                    if pl == 0 {
-                        o == [0, 0, 0, 0]
-                    } else {
-                        (o[0] == 0 || o[0] == 128) && o[1] == 0 && o[2] == 0 && o[3] == 0
-                    }
+                        .to_ne_bytes()
                 };
-                if is_managed {
-                    let _ = DeleteIpForwardEntry2(r);
+                if pl == 0 {
+                    o == [0, 0, 0, 0]
+                } else {
+                    (o[0] == 0 || o[0] == 128) && o[1] == 0 && o[2] == 0 && o[3] == 0
                 }
+            };
+            if is_managed {
+                let _ = unsafe { DeleteIpForwardEntry2(r) };
             }
-            FreeMibTable(tbl.cast());
         }
     }
     fn delete_unicast_addr(luid_val: u64, ip: IpAddr, pfx: u8) {
@@ -721,44 +775,49 @@ mod imp {
         ifr.InterfaceLuid = br.InterfaceLuid;
         unsafe { GetIfEntry2(&mut ifr) == NO_ERROR && matches!(ifr.Type, 53 | 131) }
     }
-    fn discover_physical_gateway_if(family: u16) -> u32 {
-        let mut tbl: *mut MIB_IPFORWARD_TABLE2 = null_mut();
-        if unsafe { GetIpForwardTable2(family, &mut tbl) } != NO_ERROR || tbl.is_null() {
+    fn scan_forward_table_best_if(
+        family: u16,
+        max_prefix_len: u8,
+        skip_luid: Option<u64>,
+        mut score_row: impl FnMut(&MIB_IPFORWARD_ROW2, &MIB_IPINTERFACE_ROW, bool) -> Option<u64>,
+    ) -> u32 {
+        let Some(tbl) = ForwardTableGuard::fetch(family) else {
             return 0;
-        }
+        };
         let (mut best_if, mut best_sc) = (0u32, u64::MAX);
-        unsafe {
-            let base = addr_of!((*tbl).Table).cast::<MIB_IPFORWARD_ROW2>();
-            for r in from_raw_parts(base, (*tbl).NumEntries as usize) {
-                if r.DestinationPrefix.PrefixLength != 0 || r.InterfaceIndex == 0 {
-                    continue;
-                }
-                let mut ifc: MIB_IPINTERFACE_ROW = zeroed();
-                (ifc.Family, ifc.InterfaceLuid) = (family, r.InterfaceLuid);
-                if GetIpInterfaceEntry(&mut ifc) != NO_ERROR || !ifc.Connected {
-                    continue;
-                }
-                let mut ifr: MIB_IF_ROW2 = zeroed();
-                ifr.InterfaceLuid = r.InterfaceLuid;
-                if GetIfEntry2(&mut ifr) != NO_ERROR || matches!(ifr.Type, 24 | 53 | 131) {
-                    continue;
-                }
-                let gw = if family == AF_INET {
-                    r.NextHop.Ipv4.sin_addr.S_un.S_addr != 0
-                } else {
-                    r.NextHop.Ipv6.sin6_addr.u.Byte.iter().any(|&b| b != 0)
-                };
-                if !gw && ifr.Type != 23 {
-                    continue;
-                }
-                let sc = if gw { 0 } else { 100_000 } + ifc.Metric as u64 + r.Metric as u64;
-                if sc < best_sc {
-                    (best_sc, best_if) = (sc, r.InterfaceIndex);
-                }
+        for r in tbl.rows() {
+            let pl = r.DestinationPrefix.PrefixLength;
+            if pl > max_prefix_len
+                || skip_luid.is_some_and(|skip| unsafe { r.InterfaceLuid.Value } == skip)
+                || r.InterfaceIndex == 0
+            {
+                continue;
             }
-            FreeMibTable(tbl.cast());
+            let mut ifc: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
+            (ifc.Family, ifc.InterfaceLuid) = (family, r.InterfaceLuid);
+            if unsafe { GetIpInterfaceEntry(&mut ifc) } != NO_ERROR || !ifc.Connected {
+                continue;
+            }
+            let gw = if family == AF_INET {
+                unsafe { r.NextHop.Ipv4.sin_addr.S_un.S_addr != 0 }
+            } else {
+                unsafe { r.NextHop.Ipv6.sin6_addr.u.Byte.iter().any(|&b| b != 0) }
+            };
+            if let Some(sc) = score_row(r, &ifc, gw) {
+                update_best_if(&mut best_if, &mut best_sc, r.InterfaceIndex, sc);
+            }
         }
         best_if
+    }
+    fn discover_physical_gateway_if(family: u16) -> u32 {
+        scan_forward_table_best_if(family, 0, None, |r, ifc, gw| {
+            let mut ifr: MIB_IF_ROW2 = unsafe { zeroed() };
+            ifr.InterfaceLuid = r.InterfaceLuid;
+            if unsafe { GetIfEntry2(&mut ifr) } != NO_ERROR {
+                return None;
+            }
+            score_physical_gateway_row(ifr.Type, gw, ifc.Metric, r.Metric)
+        })
     }
     fn discover_best_if(family: u16, probe: IpAddr, skip: u64) -> u32 {
         let (dst, mut br, mut bs): (SOCKADDR_INET, MIB_IPFORWARD_ROW2, SOCKADDR_INET) =
@@ -769,39 +828,14 @@ mod imp {
         {
             return br.InterfaceIndex;
         }
-        let mut tbl: *mut MIB_IPFORWARD_TABLE2 = null_mut();
-        if unsafe { GetIpForwardTable2(family, &mut tbl) } != NO_ERROR || tbl.is_null() {
-            return 0;
-        }
-        let (mut best_if, mut best_sc) = (0u32, u64::MAX);
-        unsafe {
-            let base = addr_of!((*tbl).Table).cast::<MIB_IPFORWARD_ROW2>();
-            for r in from_raw_parts(base, (*tbl).NumEntries as usize) {
-                let pl = r.DestinationPrefix.PrefixLength;
-                if pl > 1 || r.InterfaceLuid.Value == skip || r.InterfaceIndex == 0 {
-                    continue;
-                }
-                let mut ifc: MIB_IPINTERFACE_ROW = zeroed();
-                (ifc.Family, ifc.InterfaceLuid) = (family, r.InterfaceLuid);
-                if GetIpInterfaceEntry(&mut ifc) != NO_ERROR || !ifc.Connected {
-                    continue;
-                }
-                let gw = if family == AF_INET {
-                    r.NextHop.Ipv4.sin_addr.S_un.S_addr != 0
-                } else {
-                    r.NextHop.Ipv6.sin6_addr.u.Byte.iter().any(|&b| b != 0)
-                };
-                let sc = if gw { 0 } else { 1_000_000 }
-                    + if pl == 0 { 0 } else { 500_000 }
-                    + ifc.Metric as u64
-                    + r.Metric as u64;
-                if sc < best_sc {
-                    (best_sc, best_if) = (sc, r.InterfaceIndex);
-                }
-            }
-            FreeMibTable(tbl.cast());
-        }
-        best_if
+        scan_forward_table_best_if(family, 1, Some(skip), |r, ifc, gw| {
+            Some(score_best_if_row(
+                r.DestinationPrefix.PrefixLength,
+                gw,
+                ifc.Metric,
+                r.Metric,
+            ))
+        })
     }
     fn add_unicast_addr(
         luid: &NET_LUID_LH,
