@@ -7623,6 +7623,11 @@ async fn halo_quic_pool_fast_lane_clean_dead_and_poisoned() {
     fletch::proxy::outbound::halo::verify_quic_pool_fast_lane_for_test().await;
 }
 
+#[tokio::test]
+async fn halo_h2_pool_fast_lane_clean_dead_and_poisoned() {
+    fletch::proxy::outbound::halo::verify_h2_pool_fast_lane_for_test().await;
+}
+
 #[test]
 fn vless_xudp_frame_encoder_batch_and_truncation() {
     use bytes::{Buf, BytesMut};
