@@ -9681,3 +9681,146 @@ async fn halo_stream_udp_mid_send_cancel_and_drop_shutdown() {
         );
     }
 }
+
+#[tokio::test]
+async fn vmess_udp_direct_buffer_copy_edge_cases() {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes128Gcm, Nonce};
+    use fletch::proxy::outbound::vmess::{vmess_kdf, VmessSecurity, VmessStream};
+    use md5::{Digest as _, Md5};
+    use sha2::Sha256;
+
+    let uid = uuid::Uuid::new_v4();
+    let mut md5 = Md5::new();
+    md5.update(uid.as_bytes());
+    md5.update(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
+    let cmd_key: [u8; 16] = md5.finalize().into();
+
+    let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+    let srv = tokio::spawn(async move {
+        let mut auth_id = [0u8; 16];
+        server_io.read_exact(&mut auth_id).await.unwrap();
+        let mut enc_len = [0u8; 18];
+        server_io.read_exact(&mut enc_len).await.unwrap();
+        let mut conn_nonce = [0u8; 8];
+        server_io.read_exact(&mut conn_nonce).await.unwrap();
+        let lkey = vmess_kdf(
+            &cmd_key,
+            &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce],
+        );
+        let liv = vmess_kdf(
+            &cmd_key,
+            &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce],
+        );
+        let plen = Aes128Gcm::new_from_slice(&lkey[..16])
+            .unwrap()
+            .decrypt(
+                Nonce::from_slice(&liv[..12]),
+                Payload {
+                    msg: &enc_len,
+                    aad: &auth_id,
+                },
+            )
+            .unwrap();
+        let hlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
+        let mut enc_hdr = vec![0u8; hlen + 16];
+        server_io.read_exact(&mut enc_hdr).await.unwrap();
+        let hkey = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
+        let hiv = vmess_kdf(
+            &cmd_key,
+            &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce],
+        );
+        let hdr = Aes128Gcm::new_from_slice(&hkey[..16])
+            .unwrap()
+            .decrypt(
+                Nonce::from_slice(&hiv[..12]),
+                Payload {
+                    msg: &enc_hdr,
+                    aad: &auth_id,
+                },
+            )
+            .unwrap();
+        let req_iv: [u8; 16] = hdr[1..17].try_into().unwrap();
+        let req_key: [u8; 16] = hdr[17..33].try_into().unwrap();
+        let resp_v = hdr[33];
+        let rkey_full: [u8; 32] = Sha256::digest(req_key).into();
+        let riv_full: [u8; 32] = Sha256::digest(req_iv).into();
+        let rkey = &rkey_full[..16];
+        let riv = &riv_full[..16];
+
+        let mut wire = Vec::new();
+        let rlkey = vmess_kdf(rkey, &[b"AEAD Resp Header Len Key"]);
+        let rliv = vmess_kdf(riv, &[b"AEAD Resp Header Len IV"]);
+        wire.extend_from_slice(
+            &Aes128Gcm::new_from_slice(&rlkey[..16])
+                .unwrap()
+                .encrypt(Nonce::from_slice(&rliv[..12]), &4u16.to_be_bytes()[..])
+                .unwrap(),
+        );
+        let rhkey = vmess_kdf(rkey, &[b"AEAD Resp Header Key"]);
+        let rhiv = vmess_kdf(riv, &[b"AEAD Resp Header IV"]);
+        wire.extend_from_slice(
+            &Aes128Gcm::new_from_slice(&rhkey[..16])
+                .unwrap()
+                .encrypt(
+                    Nonce::from_slice(&rhiv[..12]),
+                    &[resp_v, 0x01, 0x00, 0x00][..],
+                )
+                .unwrap(),
+        );
+
+        let cipher = Aes128Gcm::new_from_slice(rkey).unwrap();
+        let mut push_chunk = |cnt: u16, payload: &[u8]| {
+            let mut nonce = [0u8; 12];
+            nonce[..2].copy_from_slice(&cnt.to_be_bytes());
+            nonce[2..12].copy_from_slice(&riv[2..12]);
+            let ct = cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap();
+            wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&ct);
+        };
+
+        // 1) Single datagram, 2-3) back-to-back datagrams in one buffer,
+        // 4) datagram larger than caller buffer, 5) datagram after truncation, 6) empty-chunk EOF
+        push_chunk(0, b"single-dgram");
+        push_chunk(1, b"back-to-back-1");
+        push_chunk(2, b"back-to-back-2");
+        push_chunk(3, b"0123456789abcdef");
+        push_chunk(4, b"after-truncation");
+        push_chunk(5, b"");
+
+        server_io.write_all(&wire).await.unwrap();
+        server_io.flush().await.unwrap();
+    });
+
+    let mut vs = VmessStream::connect(
+        Box::new(client_io),
+        &cmd_key,
+        VmessSecurity::Aes128Gcm,
+        &TargetAddr::Domain("udp-direct.local".to_string(), 53),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut buf = [0u8; 64];
+    let n = vs.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"single-dgram");
+
+    let n = vs.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"back-to-back-1");
+
+    let n = vs.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"back-to-back-2");
+
+    let mut small = [0u8; 6];
+    let n = vs.read(&mut small).await.unwrap();
+    assert_eq!(&small[..n], b"012345");
+
+    let n = vs.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"after-truncation");
+
+    let n = vs.read(&mut buf).await.unwrap();
+    assert_eq!(n, 0, "empty chunk must signal EOF");
+
+    srv.await.unwrap();
+}
