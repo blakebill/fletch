@@ -37,7 +37,7 @@ pre-commit run --hook-stage pre-push --all-files
 
 ## Dependency Security & License Audit
 
-Mirrors the `audit` job in `.github/workflows/ci.yml` and `.github/workflows/security-audit.yml`. Validates RustSec advisories, `GPL-3.0-only` license compatibility, the `ring`-only cryptography ban (`aws-lc-rs` / `aws-lc-sys`), and crate sources against `deny.toml`:
+Mirrors the `cargo-deny` step in `lint-linux` (`.github/workflows/ci.yml`) and the standalone `audit` job in `.github/workflows/security-audit.yml`. Validates RustSec advisories, `GPL-3.0-only` license compatibility, the `ring`-only cryptography ban (`aws-lc-rs` / `aws-lc-sys`), and crate sources against `deny.toml`:
 
 ```bash
 # Install cargo-deny once if not already installed

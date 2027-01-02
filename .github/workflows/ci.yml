@@ -14,22 +14,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  audit:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Run cargo-deny policy and advisory checks
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-
   lint-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -41,6 +25,11 @@ jobs:
 
       - name: Validate shell scripts
         run: bash scripts/lint-shell.sh
+
+      - name: Run cargo-deny policy and advisory checks
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -345,36 +334,20 @@ jobs:
       - lint-windows
       - test-windows
       - test-linux
+      - build-linux-musl
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
       - name: Verify all upstream CI jobs succeeded
         env:
-          LINT_LINUX_RESULT: ${{ needs.lint-linux.result }}
-          LINT_WINDOWS_RESULT: ${{ needs.lint-windows.result }}
-          TEST_WINDOWS_RESULT: ${{ needs.test-windows.result }}
-          TEST_LINUX_RESULT: ${{ needs.test-linux.result }}
+          NEEDS_JSON: ${{ toJson(needs) }}
         run: |
           set -euo pipefail
-          echo "lint-linux: ${LINT_LINUX_RESULT}"
-          echo "lint-windows: ${LINT_WINDOWS_RESULT}"
-          echo "test-windows: ${TEST_WINDOWS_RESULT}"
-          echo "test-linux: ${TEST_LINUX_RESULT}"
-          failed=0
-          for entry in \
-            "lint-linux:${LINT_LINUX_RESULT}" \
-            "lint-windows:${LINT_WINDOWS_RESULT}" \
-            "test-windows:${TEST_WINDOWS_RESULT}" \
-            "test-linux:${TEST_LINUX_RESULT}"; do
-            job="${entry%%:*}"
-            result="${entry#*:}"
-            if [ "${result}" != "success" ]; then
-              echo "::error::Upstream job '${job}' did not succeed (result: ${result})."
-              failed=1
-            fi
-          done
-          if [ "${failed}" -ne 0 ]; then
+          echo "$NEEDS_JSON" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"')"
+          if [ -n "$bad" ]; then
+            echo "::error::Upstream CI job(s) failed: ${bad//$'\n'/ }"
             exit 1
           fi

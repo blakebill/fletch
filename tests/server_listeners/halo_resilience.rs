@@ -1636,13 +1636,10 @@ listeners:
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn halo_v0182_udp_reorder_handoff_n6_and_cold_probe_regressions() {
     use bytes::{Buf, BytesMut};
-    use fletch::transport::{
-        h2::encode_h3_response_headers,
-        halo::{
-            decode_halo_quic_dgram, decode_halo_stream_udp, encode_halo_quic_dgrams,
-            encode_halo_stream_udp, HaloTelemetry, CARRIER_H2, FRAME_FIN, FRAME_HDR_LEN,
-            FRAME_UDP_DGRAM,
-        },
+    use fletch::transport::halo::{
+        decode_halo_quic_dgram, decode_halo_stream_udp, encode_halo_quic_dgrams,
+        encode_halo_stream_udp, HaloTelemetry, CARRIER_H2, FRAME_FIN, FRAME_HDR_LEN,
+        FRAME_UDP_DGRAM,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -2239,16 +2236,7 @@ listeners:
                 };
                 let Ok(conn) = inc.await else { return };
                 // Auth stream -> reply 200 + fast1
-                let c_auth = conn.clone();
-                tokio::spawn(async move {
-                    if let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
-                        let mut tmp = [0u8; 1024];
-                        let _ = recv.read(&mut tmp).await;
-                        let resp = encode_h3_response_headers("200", &[]);
-                        let _ = send.write_all(&resp).await;
-                        let _ = send.finish();
-                    }
-                });
+                spawn_mock_halo_quic_auth(conn.clone());
                 let mut assocs: HashMap<u16, TargetAddr> = HashMap::new();
                 let mut echoed = 0u32;
                 let mut swept = false;
@@ -2991,10 +2979,7 @@ async fn halo_h1_independent_path_close_shared_fate_and_handoff_drain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
-    use fletch::transport::{
-        h2::encode_h3_response_headers,
-        halo::{decode_halo_quic_dgram, encode_halo_quic_dgrams},
-    };
+    use fletch::transport::halo::{decode_halo_quic_dgram, encode_halo_quic_dgrams};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Instant;
 
@@ -3022,16 +3007,7 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
                 }
             };
             let Ok(conn) = inc.await else { return };
-            let c_auth = conn.clone();
-            tokio::spawn(async move {
-                if let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
-                    let mut tmp = [0u8; 1024];
-                    let _ = recv.read(&mut tmp).await;
-                    let resp = encode_h3_response_headers("200", &[]);
-                    let _ = send.write_all(&resp).await;
-                    let _ = send.finish();
-                }
-            });
+            spawn_mock_halo_quic_auth(conn.clone());
             // Wait for 1 trigger packet to capture aid, then emit controlled PID sequence
             let first = tokio::select! {
                 _ = sd_m.cancelled() => return,
@@ -3416,12 +3392,9 @@ async fn halo_h2_multi_relay_isolation_two_cycle_recovery_and_forced_modes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn halo_h3_per_target_n6_default_timer_and_fragment_delivery_accounting() {
     use bytes::{Buf, BytesMut};
-    use fletch::transport::{
-        h2::encode_h3_response_headers,
-        halo::{
-            decode_halo_quic_dgram, decode_halo_stream_udp, encode_halo_quic_dgrams,
-            encode_halo_stream_udp, HaloTelemetry, FRAME_FIN, FRAME_HDR_LEN, FRAME_UDP_DGRAM,
-        },
+    use fletch::transport::halo::{
+        decode_halo_quic_dgram, decode_halo_stream_udp, encode_halo_quic_dgrams,
+        encode_halo_stream_udp, HaloTelemetry, FRAME_FIN, FRAME_HDR_LEN, FRAME_UDP_DGRAM,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -3454,16 +3427,7 @@ async fn halo_h3_per_target_n6_default_timer_and_fragment_delivery_accounting() 
                 }
             };
             let Ok(conn) = inc.await else { return };
-            let c_auth = conn.clone();
-            tokio::spawn(async move {
-                if let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
-                    let mut tmp = [0u8; 1024];
-                    let _ = recv.read(&mut tmp).await;
-                    let resp = encode_h3_response_headers("200", &[]);
-                    let _ = send.write_all(&resp).await;
-                    let _ = send.finish();
-                }
-            });
+            spawn_mock_halo_quic_auth(conn.clone());
             let first = match conn.read_datagram().await {
                 Ok(d) => d,
                 Err(_) => return,
@@ -3656,16 +3620,7 @@ async fn halo_h3_per_target_n6_default_timer_and_fragment_delivery_accounting() 
                 }
             };
             let Ok(conn) = inc.await else { return };
-            let c_auth = conn.clone();
-            tokio::spawn(async move {
-                if let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
-                    let mut tmp = [0u8; 1024];
-                    let _ = recv.read(&mut tmp).await;
-                    let resp = encode_h3_response_headers("200", &[]);
-                    let _ = send.write_all(&resp).await;
-                    let _ = send.finish();
-                }
-            });
+            spawn_mock_halo_quic_auth(conn.clone());
             let mut assocs: HashMap<u16, TargetAddr> = HashMap::new();
             let mut aid_a: Option<u16> = None;
             let mut echoed_a = 0u32;
@@ -5781,10 +5736,7 @@ async fn quality_v0190_halo_udp_fallback_aid_multi_target_fidelity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quality_v0190_halo_1000_cycle_degrade_recover_stress() {
-    use fletch::transport::{
-        h2::encode_h3_response_headers,
-        halo::{decode_halo_quic_dgram, encode_halo_quic_dgrams, HaloTelemetry},
-    };
+    use fletch::transport::halo::{decode_halo_quic_dgram, encode_halo_quic_dgrams, HaloTelemetry};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
@@ -5813,16 +5765,7 @@ async fn quality_v0190_halo_1000_cycle_degrade_recover_stress() {
                 }
             };
             let Ok(conn) = inc.await else { return };
-            let c_auth = conn.clone();
-            tokio::spawn(async move {
-                if let Ok((mut send, mut recv)) = c_auth.accept_bi().await {
-                    let mut tmp = [0u8; 1024];
-                    let _ = recv.read(&mut tmp).await;
-                    let resp = encode_h3_response_headers("200", &[]);
-                    let _ = send.write_all(&resp).await;
-                    let _ = send.finish();
-                }
-            });
+            spawn_mock_halo_quic_auth(conn.clone());
             let mut srv_pid = 1u16;
             loop {
                 let raw = tokio::select! {

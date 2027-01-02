@@ -400,6 +400,18 @@ fn build_mock_halo_quic_endpoint(port: u16) -> quinn::Endpoint {
     quinn::Endpoint::server(srv_cfg, ([127, 0, 0, 1], port).into()).unwrap()
 }
 
+fn spawn_mock_halo_quic_auth(conn: quinn::Connection) {
+    tokio::spawn(async move {
+        if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let _ = recv.read_to_end(4096).await;
+            let resp = fletch::transport::h2::encode_h3_response_headers("200", &[]);
+            if send.write_all(&resp).await.is_ok() && send.finish().is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            }
+        }
+    });
+}
+
 async fn drive_udp_to_fallback(
     proxy: &SplitHaloFaultProxy,
     pool_name: &str,
