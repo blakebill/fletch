@@ -1,6 +1,7 @@
 use {
     super::{
         canon_ip, FakeRev, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
+        UdpReturnMode, UdpRxHandler,
     },
     crate::{
         common::{
@@ -455,6 +456,31 @@ async fn handle_socks5(
     }
 }
 
+struct Socks5UdpRxHandler {
+    udp: Arc<UdpSocket>,
+    fk: Arc<RwLock<FakeRev>>,
+    ret_mode: UdpReturnMode,
+    cli: SocketAddr,
+    rx_buf: Mutex<BytesMut>,
+}
+
+impl UdpRxHandler for Socks5UdpRxHandler {
+    async fn on_rx(&self, st: TargetAddr, payload: &[u8]) -> bool {
+        let mut p = self.rx_buf.lock().await;
+        p.clear();
+        p.reserve(32 + payload.len());
+        p.put_slice(&[0, 0, 0]);
+        if FakeRev::rewrite_reply_with_lock(&self.fk, st, &self.ret_mode)
+            .write_socks5(&mut p)
+            .is_err()
+        {
+            return true;
+        }
+        p.put_slice(payload);
+        self.udp.send_to(&p, self.cli).await.is_ok()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn socks5_dial_and_send_udp(
     ph: UdpRelayPoolHandle,
@@ -483,12 +509,13 @@ async fn socks5_dial_and_send_udp(
     else {
         return;
     };
-    let (us, fk_rx, ret_mode, rx_buf) = (
-        udp.clone(),
-        fk.clone(),
-        pre.ret_mode.clone(),
-        Arc::new(Mutex::new(BytesMut::new())),
-    );
+    let on_rx = Socks5UdpRxHandler {
+        udp: udp.clone(),
+        fk: fk.clone(),
+        ret_mode: pre.ret_mode.clone(),
+        cli,
+        rx_buf: Mutex::new(BytesMut::new()),
+    };
     let Ok(Some((ob_name, relay, act))) = ph
         .get_or_dial(
             pre.slot_key.clone(),
@@ -498,24 +525,7 @@ async fn socks5_dial_and_send_udp(
             pre.route_gen,
             &pre.meta,
             Some(sweep),
-            move |st, pkt| {
-                let (us, fk_rx, ret_mode, rx_buf) =
-                    (us.clone(), fk_rx.clone(), ret_mode.clone(), rx_buf.clone());
-                async move {
-                    let mut p = rx_buf.lock().await;
-                    p.clear();
-                    p.reserve(32 + pkt.len());
-                    p.put_slice(&[0, 0, 0]);
-                    if FakeRev::rewrite_reply_with_lock(&fk_rx, st, &ret_mode)
-                        .write_socks5(&mut p)
-                        .is_err()
-                    {
-                        return true;
-                    }
-                    p.put_slice(&pkt);
-                    us.send_to(&p, cli).await.is_ok()
-                }
-            },
+            on_rx,
         )
         .await
     else {

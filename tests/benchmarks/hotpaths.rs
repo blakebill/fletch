@@ -3319,7 +3319,7 @@ async fn log_hub_async_stdout_benchmark() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_pool_cold_dial_and_warm_contention_benchmark() {
-    use fletch::inbound::{UdpRelayPool, UdpSlotKey};
+    use fletch::inbound::{NoopUdpRxHandler, UdpRelayPool, UdpSlotKey};
     use fletch::log_store::{LogHub, LogLevel};
     use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
     use tokio::sync::Notify;
@@ -3430,7 +3430,7 @@ rules:
                 route_gen,
                 &meta,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await
             .unwrap();
@@ -3454,7 +3454,7 @@ rules:
                 route_gen,
                 &meta,
                 None,
-                |_, _| async { true },
+                NoopUdpRxHandler,
             )
             .await;
         black_box(pool.try_get_warm(&warm_key, route_gen, &ob));
@@ -3475,7 +3475,7 @@ rules:
                     route_gen,
                     &meta,
                     None,
-                    |_, _| async { true },
+                    NoopUdpRxHandler,
                 )
                 .await,
         );
@@ -3504,7 +3504,7 @@ rules:
                     route_gen,
                     &meta_c,
                     None,
-                    |_, _| async { true },
+                    NoopUdpRxHandler,
                 )
                 .await;
             ops += 1;
@@ -3547,6 +3547,360 @@ rules:
     cancel.cancel();
     gate.notify_waiters();
     pool.teardown();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn udp_pool_rx_loop_borrowed_slice_benchmark() {
+    use fletch::inbound::{UdpRelayPool, UdpRxHandler, UdpSlotKey};
+    use fletch::log_store::{LogHub, LogLevel};
+    use fletch::proxy::{DialedTcp, DialedUdp, OutboundHandler, PacketRelay};
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::Notify;
+
+    init_crypto_provider();
+
+    struct LogLevelGuard(LogLevel);
+    impl Drop for LogLevelGuard {
+        fn drop(&mut self) {
+            LogHub::global().set_level(self.0);
+        }
+    }
+    let _log_guard = LogLevelGuard(LogHub::global().level());
+    LogHub::global().set_level(LogLevel::Silent);
+
+    const PAYLOAD_LEN: usize = 1200;
+    const WARMUP_PKTS: usize = 1_000;
+    const MEASURED_PKTS: usize = 50_000;
+
+    struct BurstRelay {
+        payload: [u8; PAYLOAD_LEN],
+        src: TargetAddr,
+        remaining: AtomicUsize,
+        counting: AtomicBool,
+        recv_box_allocs: AtomicUsize,
+        recv_box_bytes: AtomicUsize,
+        gate: Arc<Notify>,
+        closed: AtomicBool,
+    }
+
+    impl BurstRelay {
+        fn new() -> Self {
+            let mut payload = [0u8; PAYLOAD_LEN];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = (i & 0xff) as u8;
+            }
+            Self {
+                payload,
+                src: TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
+                remaining: AtomicUsize::new(0),
+                counting: AtomicBool::new(false),
+                recv_box_allocs: AtomicUsize::new(0),
+                recv_box_bytes: AtomicUsize::new(0),
+                gate: Arc::new(Notify::new()),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn release(&self, count: usize, track_box: bool) {
+            if track_box {
+                self.recv_box_allocs.store(0, Ordering::Relaxed);
+                self.recv_box_bytes.store(0, Ordering::Relaxed);
+            }
+            self.counting.store(track_box, Ordering::Release);
+            self.remaining.store(count, Ordering::Release);
+            self.gate.notify_one();
+        }
+    }
+
+    impl PacketRelay for BurstRelay {
+        fn send_to<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            data: &'life1 [u8],
+            _target: &'life2 TargetAddr,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<usize>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(std::future::ready(Ok(data.len())))
+        }
+
+        fn recv_from<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            buf: &'life1 mut [u8],
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<(usize, TargetAddr)>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let rem = self.remaining.load(Ordering::Acquire);
+            if rem > 0 {
+                self.remaining.store(rem - 1, Ordering::Relaxed);
+                buf[..PAYLOAD_LEN].copy_from_slice(&self.payload);
+                let track = self.counting.load(Ordering::Relaxed);
+                let (a0, b0) = if track { alloc_stats() } else { (0, 0) };
+                let fut = Box::pin(std::future::ready(Ok((PAYLOAD_LEN, self.src.clone()))));
+                if track {
+                    let (a1, b1) = alloc_stats();
+                    self.recv_box_allocs
+                        .fetch_add(a1.saturating_sub(a0), Ordering::Relaxed);
+                    self.recv_box_bytes
+                        .fetch_add(b1.saturating_sub(b0), Ordering::Relaxed);
+                }
+                return fut;
+            }
+            let track = self.counting.load(Ordering::Relaxed);
+            let (a0, b0) = if track { alloc_stats() } else { (0, 0) };
+            let fut = Box::pin(async move {
+                loop {
+                    let rem = self.remaining.load(Ordering::Acquire);
+                    if rem > 0 {
+                        self.remaining.store(rem - 1, Ordering::Relaxed);
+                        buf[..PAYLOAD_LEN].copy_from_slice(&self.payload);
+                        return Ok((PAYLOAD_LEN, self.src.clone()));
+                    }
+                    if self.closed.load(Ordering::Acquire) {
+                        anyhow::bail!("closed");
+                    }
+                    self.gate.notified().await;
+                }
+            });
+            if track {
+                let (a1, b1) = alloc_stats();
+                self.recv_box_allocs
+                    .fetch_add(a1.saturating_sub(a0), Ordering::Relaxed);
+                self.recv_box_bytes
+                    .fetch_add(b1.saturating_sub(b0), Ordering::Relaxed);
+            }
+            fut
+        }
+    }
+
+    struct BurstOutbound {
+        relay: Arc<BurstRelay>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for BurstOutbound {
+        fn name(&self) -> &str {
+            "BurstOb"
+        }
+        fn proto_type(&self) -> &str {
+            "BurstUdp"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _: &Metadata) -> anyhow::Result<DialedTcp> {
+            anyhow::bail!("tcp unused")
+        }
+        async fn dial_udp(&self, _: &Metadata) -> anyhow::Result<DialedUdp> {
+            Ok(DialedUdp::simple(self.relay.clone(), self.name()))
+        }
+    }
+
+    struct SliceOnlyRxHandler {
+        seen: Arc<AtomicUsize>,
+        target: Arc<AtomicUsize>,
+        done: Arc<Notify>,
+    }
+
+    impl UdpRxHandler for SliceOnlyRxHandler {
+        fn on_rx(&self, _src: TargetAddr, payload: &[u8]) -> impl Future<Output = bool> + Send {
+            black_box(payload.len());
+            black_box(payload[0]);
+            let prev = self.seen.fetch_add(1, Ordering::Relaxed);
+            if prev + 1 == self.target.load(Ordering::Acquire) {
+                self.done.notify_one();
+            }
+            std::future::ready(true)
+        }
+    }
+
+    struct AllocatingVecRxHandler {
+        seen: Arc<AtomicUsize>,
+        target: Arc<AtomicUsize>,
+        done: Arc<Notify>,
+    }
+
+    impl UdpRxHandler for AllocatingVecRxHandler {
+        fn on_rx(&self, _src: TargetAddr, payload: &[u8]) -> impl Future<Output = bool> + Send {
+            // Simulates the pre-change `buf[..n].to_vec()` per-packet copy.
+            let owned = black_box(payload.to_vec());
+            black_box(owned.len());
+            black_box(owned[0]);
+            drop(owned);
+            let prev = self.seen.fetch_add(1, Ordering::Relaxed);
+            if prev + 1 == self.target.load(Ordering::Acquire) {
+                self.done.notify_one();
+            }
+            std::future::ready(true)
+        }
+    }
+
+    async fn run_rx_case<H: UdpRxHandler>(
+        tun: &Arc<Tunnel>,
+        handler: H,
+        seen: &Arc<AtomicUsize>,
+        target: &Arc<AtomicUsize>,
+        done: &Arc<Notify>,
+    ) -> (f64, usize, usize) {
+        let route_gen = tun.config_generation();
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(UdpRelayPool::new(tun.clone(), cancel.clone()));
+        let handle = pool.handle();
+        let relay = Arc::new(BurstRelay::new());
+        let ob: Arc<dyn OutboundHandler> = Arc::new(BurstOutbound {
+            relay: relay.clone(),
+        });
+        let meta = Metadata::from_target(
+            Network::Udp,
+            "Bench",
+            None,
+            TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
+        );
+        let key = UdpSlotKey::Shared(Arc::from("BurstOb"));
+
+        let res = handle
+            .get_or_dial(
+                key,
+                ob,
+                "MATCH".to_string(),
+                String::new(),
+                route_gen,
+                &meta,
+                None,
+                handler,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_some());
+
+        // Warmup so the spawned RX task and its 65,535-byte buffer are already allocated.
+        seen.store(0, Ordering::Relaxed);
+        target.store(WARMUP_PKTS, Ordering::Release);
+        let wait_warmup = done.notified();
+        tokio::pin!(wait_warmup);
+        wait_warmup.as_mut().enable();
+        relay.release(WARMUP_PKTS, false);
+        wait_warmup.await;
+        // Let the RX task park cleanly on `self.gate.notified()` before measuring.
+        tokio::task::yield_now().await;
+
+        seen.store(0, Ordering::Relaxed);
+        target.store(MEASURED_PKTS, Ordering::Release);
+        let wait_done = done.notified();
+        tokio::pin!(wait_done);
+        wait_done.as_mut().enable();
+
+        let (a0, b0) = alloc_stats();
+        let t0 = Instant::now();
+        relay.release(MEASURED_PKTS, true);
+        wait_done.await;
+        let elapsed = t0.elapsed();
+        let (a1, b1) = alloc_stats();
+
+        let total_allocs = a1.saturating_sub(a0);
+        let total_bytes = b1.saturating_sub(b0);
+        let box_allocs = relay.recv_box_allocs.load(Ordering::Relaxed);
+        let box_bytes = relay.recv_box_bytes.load(Ordering::Relaxed);
+        let rx_loop_allocs = total_allocs.saturating_sub(box_allocs);
+        let rx_loop_bytes = total_bytes.saturating_sub(box_bytes);
+        let ns_per_pkt = elapsed.as_nanos() as f64 / MEASURED_PKTS as f64;
+
+        relay.closed.store(true, Ordering::Release);
+        cancel.cancel();
+        relay.gate.notify_waiters();
+        pool.teardown();
+
+        (ns_per_pkt, rx_loop_allocs, rx_loop_bytes)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = parse_and_validate_yaml(
+        r#"
+mode: rule
+log-level: silent
+proxies:
+  - { name: BurstOb, type: direct }
+rules:
+  - MATCH,BurstOb
+"#,
+    )
+    .unwrap();
+    let tun = Tunnel::from_config(cfg, tmp.path()).unwrap();
+
+    // 1. Before (simulated `buf[..n].to_vec()` per reply packet).
+    let seen_vec = Arc::new(AtomicUsize::new(0));
+    let target_vec = Arc::new(AtomicUsize::new(0));
+    let done_vec = Arc::new(Notify::new());
+    let (before_ns, before_allocs, before_bytes) = run_rx_case(
+        &tun,
+        AllocatingVecRxHandler {
+            seen: seen_vec.clone(),
+            target: target_vec.clone(),
+            done: done_vec.clone(),
+        },
+        &seen_vec,
+        &target_vec,
+        &done_vec,
+    )
+    .await;
+
+    // 2. After (borrowed `&[u8]` slice via `UdpRxHandler`).
+    let seen_slice = Arc::new(AtomicUsize::new(0));
+    let target_slice = Arc::new(AtomicUsize::new(0));
+    let done_slice = Arc::new(Notify::new());
+    let (after_ns, after_allocs, after_bytes) = run_rx_case(
+        &tun,
+        SliceOnlyRxHandler {
+            seen: seen_slice.clone(),
+            target: target_slice.clone(),
+            done: done_slice.clone(),
+        },
+        &seen_slice,
+        &target_slice,
+        &done_slice,
+    )
+    .await;
+
+    println!(
+        "\n========== UDP POOL RX LOOP BORROWED-SLICE BENCHMARK ({MEASURED_PKTS} pkts, {PAYLOAD_LEN}B) =========="
+    );
+    println!(
+        "Before (owned Vec<u8> copy)      : {before_ns:8.1} ns/pkt | {:5.2} allocs/pkt | {:7.1} B/pkt",
+        before_allocs as f64 / MEASURED_PKTS as f64,
+        before_bytes as f64 / MEASURED_PKTS as f64,
+    );
+    println!(
+        "After  (borrowed &[u8] slice)    : {after_ns:8.1} ns/pkt | {:5.2} allocs/pkt | {:7.1} B/pkt",
+        after_allocs as f64 / MEASURED_PKTS as f64,
+        after_bytes as f64 / MEASURED_PKTS as f64,
+    );
+    println!("===========================================================================================\n");
+
+    // Verify zero per-packet heap allocations in the UdpRelayPool RX loop for slice-only handlers.
+    assert_eq!(
+        after_allocs, 0,
+        "UdpRelayPool RX loop must perform 0 per-packet heap allocations for slice-only UdpRxHandler"
+    );
+    assert_eq!(
+        after_bytes, 0,
+        "UdpRelayPool RX loop must allocate 0 per-packet bytes for slice-only UdpRxHandler"
+    );
+    // Regression guard: reverting to per-packet Vec<u8> allocation must trigger the assertion.
+    assert!(
+        before_allocs >= MEASURED_PKTS,
+        "allocating to_vec() handler should record >= 1 alloc/pkt (got {before_allocs} for {MEASURED_PKTS} pkts)"
+    );
+    assert!(
+        before_bytes >= MEASURED_PKTS * PAYLOAD_LEN,
+        "allocating to_vec() handler should record >= {PAYLOAD_LEN} B/pkt"
+    );
 }
 
 #[cfg(target_os = "linux")]

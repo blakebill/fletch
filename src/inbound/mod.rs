@@ -22,4 +22,7 @@ pub use udp_nat::{UdpNatBackend, UdpNatTable, MAX_UDP_NAT_SESSIONS};
 pub use udp_pool::UdpPoolStatsSnapshot;
 pub(crate) use udp_pool::{FastDispatchOutcome, PreRoutedUdp, UdpPoolStats};
 #[doc(hidden)]
-pub use udp_pool::{UdpRelayPool, UdpRelayPoolHandle, MAX_UDP_RELAYS};
+pub use udp_pool::{
+    NoopUdpRxHandler, SyncUdpRxHandler, UdpRelayPool, UdpRelayPoolHandle, UdpRxHandler,
+    MAX_UDP_RELAYS,
+};

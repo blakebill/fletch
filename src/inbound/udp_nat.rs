@@ -1,7 +1,10 @@
 use {
     crate::{
         common::{mono_ms, FastMap, Metadata, TargetAddr},
-        inbound::{FakeRev, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle},
+        inbound::{
+            FakeRev, FastDispatchOutcome, PreRoutedUdp, UdpRelayPool, UdpRelayPoolHandle,
+            UdpReturnMode, UdpRxHandler,
+        },
         tunnel::Tunnel,
     },
     parking_lot::RwLock,
@@ -225,6 +228,36 @@ impl<B: UdpNatBackend> UdpNatTable<B> {
     }
 }
 
+struct UdpNatRxHandler<B> {
+    backend: B,
+    ph: UdpRelayPoolHandle,
+    fk: Arc<RwLock<FakeRev>>,
+    active_ms: Arc<AtomicU64>,
+    fb_ip: Arc<RwLock<IpAddr>>,
+    ret_mode: UdpReturnMode,
+    peer: SocketAddr,
+}
+
+impl<B: UdpNatBackend> UdpRxHandler for UdpNatRxHandler<B> {
+    async fn on_rx(&self, rsrc: TargetAddr, payload: &[u8]) -> bool {
+        let fb = *self.fb_ip.read();
+        let Some(from_sa) = FakeRev::resolve_tun_src_with_lock(
+            &self.fk,
+            rsrc,
+            &self.ret_mode,
+            self.peer.is_ipv6(),
+            fb,
+        ) else {
+            return true;
+        };
+        self.backend.on_activity();
+        self.active_ms.store(mono_ms(), Relaxed);
+        self.backend
+            .send_reply(self.ph.tun(), from_sa, self.peer, payload)
+            .await
+    }
+}
+
 async fn dial_and_send_udp<B: UdpNatBackend>(req: SlowDialRequest<B>) {
     let SlowDialRequest {
         ph,
@@ -248,14 +281,15 @@ async fn dial_and_send_udp<B: UdpNatBackend>(req: SlowDialRequest<B>) {
     else {
         return;
     };
-    let (backend_rx, ph_rx, fk_rx, active_rx, fb_rx, ret_mode) = (
-        backend.clone(),
-        ph.clone(),
-        fake.clone(),
-        active_ms.clone(),
-        last_dst_ip.clone(),
-        pre.ret_mode.clone(),
-    );
+    let on_rx = UdpNatRxHandler {
+        backend: backend.clone(),
+        ph: ph.clone(),
+        fk: fake.clone(),
+        active_ms: active_ms.clone(),
+        fb_ip: last_dst_ip.clone(),
+        ret_mode: pre.ret_mode.clone(),
+        peer,
+    };
     let dialed = match ph
         .get_or_dial(
             pre.slot_key.clone(),
@@ -265,31 +299,7 @@ async fn dial_and_send_udp<B: UdpNatBackend>(req: SlowDialRequest<B>) {
             pre.route_gen,
             &pre.meta,
             Some(sweep),
-            move |rsrc, payload| {
-                let (backend, ph, fk, active_ms, fb_ip, ret_mode) = (
-                    backend_rx.clone(),
-                    ph_rx.clone(),
-                    fk_rx.clone(),
-                    active_rx.clone(),
-                    fb_rx.clone(),
-                    ret_mode.clone(),
-                );
-                async move {
-                    let fb = *fb_ip.read();
-                    let Some(from_sa) = FakeRev::resolve_tun_src_with_lock(
-                        &fk,
-                        rsrc,
-                        &ret_mode,
-                        peer.is_ipv6(),
-                        fb,
-                    ) else {
-                        return true;
-                    };
-                    backend.on_activity();
-                    active_ms.store(mono_ms(), Relaxed);
-                    backend.send_reply(ph.tun(), from_sa, peer, &payload).await
-                }
-            },
+            on_rx,
         )
         .await
     {
