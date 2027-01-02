@@ -74,8 +74,8 @@ repos:
         stages: [pre-push]
 
       - id: cargo-check-bench
-        name: cargo check feature gate (bench)
-        entry: cargo check --profile ci-test --locked --features bench
+        name: cargo clippy feature gate (bench, -D warnings)
+        entry: cargo clippy --profile ci-test --locked --features bench --all-targets -- -D warnings
         language: system
         pass_filenames: false
         always_run: true
