@@ -182,6 +182,34 @@ sudo grep -q "# user-customized" /etc/fletch/config.yaml
 sudo DEBIAN_FRONTEND=noninteractive dpkg -P fletch </dev/null
 ```
 
+## Linux Musl Static Build & Smoke Checks
+
+Mirrors `build-linux-musl` in `.github/workflows/ci.yml` for catching static Linux musl build, C/assembly linking (`ring`/`blake3`), `libc` ABI, and CLI startup regressions locally:
+
+```bash
+# 1. Install musl-tools (Debian/Ubuntu) and the Rust musl target
+MUSL_TARGET="x86_64-unknown-linux-musl" # or aarch64-unknown-linux-musl
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends musl-tools
+rustup target add "$MUSL_TARGET"
+
+# 2. Build static Linux binary with musl-gcc
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CC_aarch64_unknown_linux_musl=musl-gcc \
+cargo build --profile ci-test --locked --target "$MUSL_TARGET"
+
+# 3. Verify static linkage and smoke-check CLI commands
+BIN="target/${MUSL_TARGET}/ci-test/fletch"
+ls -lh "$BIN"
+FILE_INFO="$(file "$BIN")"
+echo "$FILE_INFO"
+printf '%s\n' "$FILE_INFO" | grep -Eq 'statically linked|static-pie linked'
+"$BIN" --version
+"$BIN" geodata --help
+"$BIN" keygen reality
+"$BIN" keygen halo
+```
+
 ## Release Gating
 
 - The release workflow (`.github/workflows/release.yml`) checks in the `meta` job that `.github/workflows/ci.yml` has at least one completed run with `conclusion == "success"` for the commit SHA being released before starting build or publish jobs.
